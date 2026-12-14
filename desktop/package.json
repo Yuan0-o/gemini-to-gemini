@@ -1,6 +1,6 @@
 {
   "name": "gemini-to-gemini-desktop",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "private": true,
   "description": "Tauri 2 Windows desktop client & local bridge daemon for gemini-to-gemini",
   "scripts": {

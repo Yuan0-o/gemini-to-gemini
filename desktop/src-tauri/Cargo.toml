@@ -1,6 +1,6 @@
 [package]
 name = "gemini-desktop"
-version = "1.5.5"
+version = "1.5.6"
 description = "Windows desktop client & secure DPAPI local bridge agent for gemini-to-gemini"
 authors = ["gemini-to-gemini"]
 edition = "2021"

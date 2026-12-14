@@ -1,11 +1,11 @@
 ; GTG Client Windows NSIS Installer Script (Unicode, Per-User, Zero-UAC)
-; Build with: makensis /DAPP_VERSION="1.5.5" /DEXE_PATH="..." /DICON_PATH="..." /DOUT_FILE="..." installer.nsi
+; Build with: makensis /DAPP_VERSION="1.5.6" /DEXE_PATH="..." /DICON_PATH="..." /DOUT_FILE="..." installer.nsi
 
 Unicode True
 SetCompressor /SOLID lzma
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.5.5"
+  !define APP_VERSION "1.5.6"
 !endif
 !ifndef APP_NAME
   !define APP_NAME "GTG"

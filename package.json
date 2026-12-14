@@ -1,6 +1,6 @@
 {
   "name": "gemini-to-gemini",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "private": true,
   "description": "Self-hosted 1:1 Google Gemini Web platform with multi-slot browser automation, per-user isolation, and zero-disk streaming media relay.",
   "license": "MIT",

@@ -5,7 +5,7 @@ const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url
 
 export default defineConfig({
   define: {
-    __GTG_APP_VERSION__: JSON.stringify(pkg.version || "1.5.5"),
+    __GTG_APP_VERSION__: JSON.stringify(pkg.version || "1.5.6"),
   },
   build: {
     target: "es2020",
