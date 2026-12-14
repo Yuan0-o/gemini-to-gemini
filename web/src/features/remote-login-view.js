@@ -50,6 +50,7 @@ export const REMOTE_LOGIN_COPY = Object.freeze({
   backspace: "退格",
   checkStatus: "核验登录态",
   closeWindow: "关闭窗口",
+  stillOnGoogleAuthHint: "检测到页面仍在 Google 登录页，请完成账号选择并进入 Gemini 主页",
 });
 
 const VALID_SLOT_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -70,6 +71,65 @@ function resolveMouseButton(buttonNum) {
   if (buttonNum === 2) return "right";
   if (buttonNum === 1) return "middle";
   return "left";
+}
+
+const GOOGLE_AUTH_PATH_RE = /\b(?:ServiceLogin|accountchooser|signin\/v[23]|Logout|challenge)\b/i;
+const GEMINI_NON_APP_PATH_RE = /^\/(?:about|faq|privacy|terms)(?:\/|$)/i;
+
+export function isGoogleAuthUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "accounts.google.com" ||
+      host === "accounts.youtube.com" ||
+      host === "myaccount.google.com" ||
+      host === "consent.google.com"
+    ) {
+      return true;
+    }
+    return GOOGLE_AUTH_PATH_RE.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isPlausibleGeminiDestination(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return true;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "gemini.google.com") {
+      return false;
+    }
+    if (GEMINI_NON_APP_PATH_RE.test(parsed.pathname || "/")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isPlausibleSignedInPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  if (data?.health?.googleSignedIn === false) return false;
+  if (data?.googleSignedIn === false || data?.signedIn === false) return false;
+  const payloadUrl = String(data?.url || data?.pageUrl || "").trim();
+  if (!payloadUrl) return true;
+  if (isGoogleAuthUrl(payloadUrl)) {
+    return false;
+  }
+  return isPlausibleGeminiDestination(payloadUrl);
 }
 
 export function parseRemoteLoginHash(hash = "") {
@@ -288,6 +348,7 @@ export function createRemoteLoginView({
   let heading = REMOTE_LOGIN_COPY.inProgress;
   let hint = REMOTE_LOGIN_COPY.connecting;
   let reconnectNotice = "";
+  let warningNotice = "";
   let errorMessage = "";
   let signedIn = false;
   let stopDispatched = false;
@@ -436,13 +497,31 @@ export function createRemoteLoginView({
   }
 
   function broadcastLoginSuccess(payload = {}) {
+    const health =
+      payload?.health && typeof payload.health === "object"
+        ? { ...payload.health }
+        : {
+            googleSignedIn: true,
+            ...(payload?.googleAccount ? { googleAccount: String(payload.googleAccount) } : {}),
+            ...(payload?.online !== undefined ? { online: Boolean(payload.online) } : {}),
+          };
+    const googleAccount = String(payload?.googleAccount ?? health?.googleAccount ?? "").trim();
+    if (googleAccount && !health.googleAccount) {
+      health.googleAccount = googleAccount;
+    }
+    if (health.googleSignedIn === undefined) {
+      health.googleSignedIn = true;
+    }
+
     const message = {
       type: "slot_login_complete",
       slotId: activeSlotId,
       slotName: activeSlotName,
       ...(activeNodeId ? { nodeId: activeNodeId } : {}),
+      state: "signed_in",
+      googleAccount,
       sessionId: payload?.sessionId ?? sessionId,
-      health: payload?.health ?? null,
+      health,
     };
 
     const ChannelCtor =
@@ -475,18 +554,64 @@ export function createRemoteLoginView({
 
   function handleSignedIn(payload = {}) {
     if (signedIn) return;
+    const data = payload && typeof payload === "object" ? payload : {};
+    if (!isPlausibleSignedInPayload(data)) {
+      if (data.url || data.pageUrl) {
+        pageUrl = String(data.url || data.pageUrl);
+      }
+      signedIn = false;
+      loginState = "waiting";
+      heading = REMOTE_LOGIN_COPY.stillOnGoogleAuthHint;
+      hint = REMOTE_LOGIN_COPY.stillOnGoogleAuthHint;
+      warningNotice = REMOTE_LOGIN_COPY.stillOnGoogleAuthHint;
+      overlays?.toast?.(REMOTE_LOGIN_COPY.stillOnGoogleAuthHint, {
+        type: "warning",
+        durationMs: 4000,
+      });
+      render();
+      notifyStateChange();
+      return;
+    }
+
+    if (data.url || data.pageUrl) {
+      pageUrl = String(data.url || data.pageUrl);
+    }
+
+    const resolvedHealth =
+      data?.health && typeof data.health === "object"
+        ? { ...data.health }
+        : {
+            googleSignedIn: true,
+            ...(data?.googleAccount ? { googleAccount: String(data.googleAccount) } : {}),
+            ...(data?.online !== undefined ? { online: Boolean(data.online) } : {}),
+          };
+    const resolvedGoogleAccount = String(
+      data?.googleAccount ?? resolvedHealth?.googleAccount ?? "",
+    ).trim();
+    if (resolvedGoogleAccount && !resolvedHealth.googleAccount) {
+      resolvedHealth.googleAccount = resolvedGoogleAccount;
+    }
+    if (resolvedHealth.googleSignedIn === undefined) {
+      resolvedHealth.googleSignedIn = true;
+    }
+
     signedIn = true;
     stopDispatched = true;
     loginState = "signed_in";
     connectionState = "closed";
     reconnectNotice = "";
+    warningNotice = "";
     errorMessage = "";
-    heading = String(payload?.heading || REMOTE_LOGIN_COPY.verifiedSynced);
-    hint = String(payload?.hint || REMOTE_LOGIN_COPY.verifiedSynced);
+    heading = String(data?.heading || REMOTE_LOGIN_COPY.verifiedSynced);
+    hint = String(data?.hint || REMOTE_LOGIN_COPY.verifiedSynced);
 
     abortStream();
     clearInputQueue("signed_in");
-    broadcastLoginSuccess(payload);
+    broadcastLoginSuccess({
+      ...data,
+      googleAccount: resolvedGoogleAccount,
+      health: resolvedHealth,
+    });
 
     overlays?.toast?.(REMOTE_LOGIN_COPY.verifiedSynced, {
       type: "info",
@@ -498,7 +623,11 @@ export function createRemoteLoginView({
         onLoginSuccess({
           slotId: activeSlotId,
           slotName: activeSlotName,
-          payload,
+          ...(activeNodeId ? { nodeId: activeNodeId } : {}),
+          state: "signed_in",
+          googleAccount: resolvedGoogleAccount,
+          health: resolvedHealth,
+          payload: data,
         });
       } catch {
         // 回调异常不外抛
@@ -542,6 +671,7 @@ export function createRemoteLoginView({
         return;
       }
       if (data.state) {
+        warningNotice = "";
         loginState = String(data.state);
       }
       render();
@@ -567,6 +697,11 @@ export function createRemoteLoginView({
     }
 
     if (eventName === "signed_in_saving") {
+      if (!isPlausibleSignedInPayload(data)) {
+        handleSignedIn(data);
+        return;
+      }
+      warningNotice = "";
       loginState = "saving";
       heading = String(data.heading || REMOTE_LOGIN_COPY.saving);
       hint = REMOTE_LOGIN_COPY.saving;
@@ -689,6 +824,7 @@ export function createRemoteLoginView({
     loginState = "starting";
     errorMessage = "";
     reconnectNotice = "";
+    warningNotice = "";
     heading = REMOTE_LOGIN_COPY.inProgress;
     hint = REMOTE_LOGIN_COPY.connecting;
     render();
@@ -720,6 +856,9 @@ export function createRemoteLoginView({
         if (res?.state === "signed_in") {
           startInFlight = false;
           handleSignedIn(res);
+          if (!signedIn) {
+            connectStream();
+          }
           return { ok: true, sessionId };
         }
 
@@ -813,10 +952,16 @@ export function createRemoteLoginView({
             : await api.getSlotLoginStatus(activeSlotId)
           : await api.requestJson(statusUrl);
       if (destroyed || !authorized) return { ok: false };
+      if (res?.url || res?.pageUrl) {
+        pageUrl = String(res.url || res.pageUrl);
+      }
       if (res?.state === "signed_in") {
         handleSignedIn(res);
-      } else if (res?.heading) {
-        heading = String(res.heading);
+        return { ok: true, state: signedIn ? "signed_in" : loginState };
+      }
+      if (res?.heading || res?.hint) {
+        if (res.heading) heading = String(res.heading);
+        if (res.hint) hint = String(res.hint);
         render();
         notifyStateChange();
       }
@@ -1204,7 +1349,7 @@ export function createRemoteLoginView({
 
   function patchBannersInPlace() {
     if (!shellRefs?.bannersEl) return;
-    const nextSig = `${reconnectNotice || ""}|${signedIn ? 1 : 0}|${errorMessage || ""}`;
+    const nextSig = `${reconnectNotice || ""}|${warningNotice || ""}|${signedIn ? 1 : 0}|${errorMessage || ""}`;
     if (nextSig === lastBannerSig) return;
     lastBannerSig = nextSig;
     clearNode(shellRefs.bannersEl);
@@ -1217,6 +1362,15 @@ export function createRemoteLoginView({
       reconnBar.appendChild(createIconSpan("spinnerRing"));
       reconnBar.appendChild(createEl("span", { text: reconnectNotice }));
       shellRefs.bannersEl.appendChild(reconnBar);
+    }
+
+    if (warningNotice && !signedIn) {
+      const warnStrip = createEl("div", {
+        className: "gem-admin-alert-strip",
+        attrs: { "data-rlogin-warning": "true", role: "status" },
+      });
+      warnStrip.appendChild(createEl("span", { text: warningNotice }));
+      shellRefs.bannersEl.appendChild(warnStrip);
     }
 
     if (signedIn) {
@@ -1396,7 +1550,10 @@ export function createRemoteLoginView({
 
     const headRight = createEl("div", { className: "gem-rlogin-header-actions" });
     const badgeSpec = getStatusBadgeSpec();
-    const statusBadgeEl = createEl("span", { className: `gem-admin-badge ${badgeSpec.cls}` });
+    const statusBadgeEl = createEl("span", {
+      className: `gem-admin-badge ${badgeSpec.cls}`,
+      attrs: { "data-rlogin-badge": "true" },
+    });
     statusBadgeEl.appendChild(createEl("span", { className: "gem-admin-dot" }));
     const statusLabelEl = createEl("span", { text: badgeSpec.label });
     statusBadgeEl.appendChild(statusLabelEl);
@@ -1623,15 +1780,15 @@ export function createRemoteLoginView({
   async function mount(containerEl = null, opts = {}) {
     if (destroyed) return { authorized: false, started: false };
     if (containerEl) mountContainer = containerEl;
+    const parsedHash = win?.location?.hash ? parseRemoteLoginHash(win.location.hash) : null;
     if (opts?.slotId) activeSlotId = String(opts.slotId).trim();
     if (opts?.slotName) activeSlotName = String(opts.slotName).trim();
+    if (opts?.nodeId !== undefined) activeNodeId = String(opts.nodeId ?? "").trim();
 
-    if (!activeSlotId && win?.location?.hash) {
-      const parsed = parseRemoteLoginHash(win.location.hash);
-      if (parsed) {
-        activeSlotId = parsed.slotId;
-        if (!activeSlotName && parsed.slotName) activeSlotName = parsed.slotName;
-      }
+    if (parsedHash) {
+      if (!activeSlotId) activeSlotId = parsedHash.slotId;
+      if (!activeSlotName && parsedHash.slotName) activeSlotName = parsedHash.slotName;
+      if (!activeNodeId && parsedHash.nodeId) activeNodeId = String(parsedHash.nodeId).trim();
     }
 
     mounted = true;
@@ -1709,6 +1866,7 @@ export function createRemoteLoginView({
       authorized,
       slotId: activeSlotId,
       slotName: activeSlotName,
+      nodeId: activeNodeId,
       sessionId,
       engine,
       loginState,

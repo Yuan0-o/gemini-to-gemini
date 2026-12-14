@@ -19,10 +19,13 @@ if (!process.env.DATA_DIR) {
 const {
   SlotLoginManager,
   createSlotLoginManager,
+  inspectLoginPage,
   terminateChildProcess,
   startPrivateXvfb,
 } = await import("../src/slot-login-wizard.mjs");
 const { createAdminRouter } = await import("../src/admin-routes.mjs");
+const { createSlotPool } = await import("../src/slot-pool.mjs");
+const { createClusterManager } = await import("../src/cluster-manager.mjs");
 const { hashPassword } = await import("../src/db.mjs");
 
 test.after(() => {
@@ -1473,5 +1476,902 @@ test("Group3-#13: DELETE /api/admin/slots/:id surfaces disk cleanup failure, tra
       try { holderProc.kill("SIGKILL"); } catch {}
     }
     await srv.close();
+  }
+});
+
+// ==================== MILESTONE C: REMOTE LOGIN AUTH TRUTHFULNESS, SLOT HEALTH SYNC & CLUSTER PROXY SYNC ====================
+
+function createInspectDomPageMock({
+  url = "https://accounts.google.com/v3/signin",
+  cookies = [],
+  bodyText = "",
+  elements = [],
+} = {}) {
+  let currentUrl = url;
+  const matchElement = (el, selector) => {
+    const s = selector.trim();
+    if (s === "a, button") return el.tagName === "A" || el.tagName === "BUTTON";
+    if (s === "h1, [data-a11y-title-piece], #headingText") {
+      return el.tagName === "H1" || Boolean(el.attrs?.["data-a11y-title-piece"]) || el.id === "headingText";
+    }
+    if (s === "#headingSubtext, [jsname='V67aGc'], p, .yTaH4c") {
+      return el.id === "headingSubtext" || el.attrs?.jsname === "V67aGc" || el.tagName === "P" || el.className?.includes("yTaH4c");
+    }
+    if (s.includes(".ql-editor") && s.includes("rich-textarea")) {
+      return el.className?.includes("ql-editor") || el.tagName === "RICH-TEXTAREA" || (el.attrs?.contenteditable === "true" && el.attrs?.role === "textbox");
+    }
+    if (s.includes("Google Account") || s.includes("Google 账号")) {
+      const label = el.attrs?.["aria-label"] || "";
+      return (el.tagName === "A" || el.tagName === "BUTTON") && (label.includes("Google Account") || label.includes("Google 账号"));
+    }
+    if (s.includes("a[href*=\"accounts.google.com\"]") || s.includes("ServiceLogin")) {
+      return el.tagName === "A" && /(accounts\.google\.com|ServiceLogin|AccountChooser)/i.test(el.attrs?.href || "");
+    }
+    if (s.includes("input#identifierId")) return el.tagName === "INPUT" && (el.attrs?.type === "email" || el.id === "identifierId");
+    if (s === 'input[type="password"]') return el.tagName === "INPUT" && el.attrs?.type === "password";
+    if (s.includes("recaptcha") || s.includes("captcha")) {
+      return (el.tagName === "IFRAME" && /recaptcha|captcha/i.test(`${el.attrs?.src || ""} ${el.attrs?.title || ""}`)) || Boolean(el.attrs?.["data-sitekey"]);
+    }
+    if (s.includes("totpPin")) return el.tagName === "INPUT" && el.attrs?.name === "totpPin";
+    return false;
+  };
+
+  const makeEl = (spec) => {
+    const el = {
+      tagName: String(spec.tagName || "DIV").toUpperCase(),
+      id: spec.id || "",
+      className: spec.className || "",
+      children: [],
+      _rawText: spec.textContent ?? spec.innerText ?? "",
+      innerText: spec.innerText ?? spec.textContent ?? "",
+      offsetParent: spec.visible === false ? null : {},
+      attrs: spec.attrs || {},
+      get textContent() {
+        if (this.children.length > 0) {
+          return this.children.map((c) => c.textContent).join("");
+        }
+        return this._rawText;
+      },
+      set textContent(val) {
+        this._rawText = String(val ?? "");
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+      },
+      getBoundingClientRect() {
+        return spec.visible === false ? { width: 0, height: 0 } : { width: 120, height: 32 };
+      },
+      querySelectorAll(subSel) {
+        const tags = String(subSel || "")
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (tags.includes(ch.tagName) || (tags.some((t) => t.startsWith(".")) && ch.className && tags.some((t) => t.startsWith(".") && ch.className.includes(t.slice(1))))) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      cloneNode(deep = false) {
+        const copy = makeEl({
+          tagName: this.tagName,
+          id: this.id,
+          className: this.className,
+          textContent: this._rawText,
+          innerText: this.innerText,
+          visible: this.offsetParent !== null,
+          attrs: { ...this.attrs },
+          children: deep ? this.children.map((c) => c.cloneNode(true)) : [],
+        });
+        return copy;
+      },
+      remove() {
+        if (this._parent) {
+          this._parent.children = this._parent.children.filter((c) => c !== this);
+        }
+      },
+    };
+    if (Array.isArray(spec.children)) {
+      el.children = spec.children.map((c) => {
+        const child = typeof c.cloneNode === "function" ? c : makeEl(c);
+        child._parent = el;
+        return child;
+      });
+    }
+    return el;
+  };
+
+  const wrappedEls = elements.map(makeEl);
+  const page = {
+    isClosed: () => false,
+    url: () => currentUrl,
+    setUrl(next) {
+      currentUrl = next;
+    },
+    evaluate: async (fn) => {
+      const prevWin = globalThis.window;
+      const prevDoc = globalThis.document;
+      const prevLoc = globalThis.location;
+      globalThis.location = { href: currentUrl };
+      globalThis.window = {
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", fontSize: "16px" }),
+      };
+      globalThis.document = {
+        body: { innerText: bodyText },
+        querySelectorAll: (sel) => wrappedEls.filter((el) => matchElement(el, sel)),
+        querySelector: (sel) => wrappedEls.find((el) => matchElement(el, sel)) || null,
+      };
+      try {
+        return fn();
+      } finally {
+        globalThis.window = prevWin;
+        globalThis.document = prevDoc;
+        globalThis.location = prevLoc;
+      }
+    },
+  };
+  const context = {
+    cookies: async () => cookies,
+  };
+  return { page, context };
+}
+
+test("Regression (Screenshot 1): inspectLoginPage rejects accountchooser & signed-out Gemini with stale PSID while preserving wizard sub-states", async () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const stalePsid = {
+    name: "__Secure-1PSID",
+    value: "g.a000stale-psid-value-1234567890",
+    domain: ".google.com",
+    path: "/",
+    expires: futureExp,
+  };
+  const chooserUrl =
+    "https://accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app&ec=GAZAkgU&followup=https://gemini.google.com/app";
+
+  // 1. Screenshot 1 exact accountchooser URL + stale PSID -> NEVER signed_in
+  {
+    const { page, context } = createInspectDomPageMock({
+      url: chooserUrl,
+      cookies: [stalePsid],
+      bodyText: "选择账号\nlemimusii@gmail.com\n已退出账号",
+      elements: [{ tagName: "H1", innerText: "选择账号" }],
+    });
+    const res = await inspectLoginPage(page, context);
+    assert.notEqual(res.state, "signed_in");
+    assert.equal(res.state, "waiting");
+    assert.equal(res.reason, "google_account_chooser");
+  }
+
+  // 2. Signed-out Gemini /app with .ql-editor + Sign-in link + stale PSID -> NEVER signed_in
+  {
+    const { page, context } = createInspectDomPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Meet Gemini, your personal AI assistant",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        { tagName: "A", textContent: "立即登录", attrs: { href: "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app" } },
+      ],
+    });
+    const res = await inspectLoginPage(page, context);
+    assert.notEqual(res.state, "signed_in");
+    assert.equal(res.state, "waiting");
+  }
+
+  // 2b. HIGH-02 & M3: <button><mat-icon>login</mat-icon><span>Sign in</span></button> + "You've been signed out" + .ql-editor + stale companion cookies
+  {
+    const staleSapisid = {
+      name: "SAPISID",
+      value: "stale-sapisid-value-123456",
+      domain: ".google.com",
+      path: "/",
+      expires: futureExp,
+    };
+    const { page, context } = createInspectDomPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid, staleSapisid],
+      bodyText: "You've been signed out\nSign in to continue",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "BUTTON",
+          children: [
+            { tagName: "MAT-ICON", textContent: "login" },
+            { tagName: "SPAN", textContent: "Sign in" },
+          ],
+        },
+      ],
+    });
+    const res = await inspectLoginPage(page, context);
+    assert.notEqual(res.state, "signed_in");
+    assert.equal(res.state, "waiting");
+    assert.equal(res.reason, "gemini_sign_in_prompt");
+  }
+
+  // 2c. Signed-in account avatar link using SignOutOptions + aria-label="Google Account: Test User (tester@example.com)" -> MUST classify as signed_in
+  {
+    const { page, context } = createInspectDomPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Gemini",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "A",
+          attrs: {
+            "aria-label": "Google Account: Test User (tester@example.com)",
+            href: "https://accounts.google.com/SignOutOptions?hl=en&continue=https://gemini.google.com/app",
+          },
+        },
+      ],
+    });
+    const res = await inspectLoginPage(page, context);
+    assert.equal(res.state, "signed_in");
+    assert.equal(res.googleAccount, "Google Account: Test User (tester@example.com)");
+  }
+
+  // 2d. ServiceLogin link without signed-in account aria-label remains rejected
+  {
+    const { page, context } = createInspectDomPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Gemini",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "A",
+          textContent: "Sign in",
+          attrs: {
+            href: "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app",
+          },
+        },
+      ],
+    });
+    const res = await inspectLoginPage(page, context);
+    assert.notEqual(res.state, "signed_in");
+    assert.equal(res.state, "waiting");
+    assert.equal(res.reason, "gemini_sign_in_prompt");
+  }
+
+  // 3. Wizard sub-states (email / password / captcha_detected) remain intact on accounts.google.com
+  {
+    const emailMock = createInspectDomPageMock({
+      url: "https://accounts.google.com/v3/signin/identifier?continue=https://gemini.google.com/app",
+      cookies: [stalePsid],
+      elements: [{ tagName: "INPUT", id: "identifierId", attrs: { type: "email" } }],
+    });
+    assert.equal((await inspectLoginPage(emailMock.page, emailMock.context)).state, "email");
+
+    const passMock = createInspectDomPageMock({
+      url: "https://accounts.google.com/v3/signin/challenge/pwd?continue=https://gemini.google.com/app",
+      cookies: [stalePsid],
+      elements: [{ tagName: "INPUT", attrs: { type: "password" } }],
+    });
+    assert.equal((await inspectLoginPage(passMock.page, passMock.context)).state, "password");
+
+    const captchaMock = createInspectDomPageMock({
+      url: "https://accounts.google.com/v3/signin/challenge/recaptcha?continue=https://gemini.google.com/app",
+      cookies: [stalePsid],
+      elements: [{ tagName: "IFRAME", attrs: { src: "https://www.google.com/recaptcha/api2/anchor" } }],
+    });
+    assert.equal((await inspectLoginPage(captchaMock.page, captchaMock.context)).state, "captcha_detected");
+  }
+});
+
+test("Regression: accountchooser -> gemini.google.com/app saves storage-state.json (interactive & fast-path) and hydrates SlotPoolManager + /api/admin/slots + /api/admin/overview", async () => {
+  for (const openRemoteBrowser of [true, false]) {
+    const ctx = createIsolatedDb(`sync-${openRemoteBrowser ? "interactive" : "fast"}`);
+    ctx.db.exec(`
+      CREATE TABLE IF NOT EXISTS user_conversations (
+        user_id TEXT NOT NULL,
+        slot_id TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, slot_id, cid)
+      );
+    `);
+
+    const events = [];
+    const harness = createFakeBrowserHarness({ events, inspectState: "waiting" });
+    let poolLaunchCount = 0;
+    const realPool = createSlotPool({
+      db: ctx.db,
+      cacheBaseDir: ctx.cacheDir,
+      launchContextFn: async () => {
+        poolLaunchCount += 1;
+        throw new Error("Should not launch Chromium synchronously during resumeSlotAfterLogin");
+      },
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 22, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+
+    const storageWrites = [];
+    let currentStep = openRemoteBrowser ? "accountchooser" : "signed_in";
+    const chooserUrl =
+      "https://accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app&ec=GAZAkgU";
+
+    const wrappedLaunch = async (profileDir, launchOpts) => {
+      const browserCtx = await harness.launchPersistentContext(profileDir, launchOpts);
+      browserCtx.cookies = async () => [
+        {
+          name: "__Secure-1PSID",
+          value: "g.a000genuine-psid-value-1234567890",
+          domain: ".google.com",
+          path: "/",
+          expires: Math.floor(Date.now() / 1000) + 3600,
+        },
+        {
+          name: "SAPISID",
+          value: "genuine-sapisid-value",
+          domain: ".google.com",
+          path: "/",
+          expires: Math.floor(Date.now() / 1000) + 3600,
+        },
+      ];
+      browserCtx.storageState = async ({ path: outPath } = {}) => {
+        const payload = { cookies: await browserCtx.cookies(), origins: [] };
+        if (outPath) {
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, JSON.stringify(payload), "utf8");
+          storageWrites.push(outPath);
+        }
+        return payload;
+      };
+      browserCtx._page.url = () =>
+        currentStep === "signed_in" ? "https://gemini.google.com/app" : chooserUrl;
+      return browserCtx;
+    };
+
+    const inspectFn = async () => {
+      if (currentStep === "signed_in") {
+        return {
+          state: "signed_in",
+          heading: "Google 登录已完成",
+          hint: "real-user@gmail.com",
+          googleAccount: "Google Account: Real User (real-user@gmail.com)",
+          url: "https://gemini.google.com/app",
+        };
+      }
+      return {
+        state: "waiting",
+        reason: "google_account_chooser",
+        heading: "请选择 Google 账号",
+        hint: "点击账号完成登录",
+        url: chooserUrl,
+      };
+    };
+
+    const resumeSpyCalls = [];
+    const origResume = realPool.resumeSlotAfterLogin.bind(realPool);
+    realPool.resumeSlotAfterLogin = async (slotId, opts) => {
+      resumeSpyCalls.push({ slotId, opts });
+      return origResume(slotId, opts);
+    };
+
+    const loginManager = createSlotLoginManager({
+      db: ctx.db,
+      slotPool: realPool,
+      launchPersistentContext: wrappedLaunch,
+      spawnFn: harness.spawnFn,
+      findXvfbBinaryFn: () => "/usr/bin/Xvfb",
+      fsOps: harness.fakeFsOps,
+      reclaimStaleProfileLocks: harness.reclaimFn,
+      inspectLoginPageFn: inspectFn,
+      cacheBaseDir: ctx.cacheDir,
+      disconnectGraceMs: 100,
+      xvfbStopTimeoutMs: 40,
+      browserCloseTimeoutMs: 300,
+      browserKillTimeoutMs: 80,
+      heartbeatIntervalMs: 5000,
+      watchIntervalMs: 5000,
+      postNavigateWaitMs: 0,
+    });
+
+    const app = express();
+    app.use(express.json({ limit: "2mb" }));
+    app.use(
+      "/api/admin",
+      createAdminRouter({
+        db: ctx.db,
+        slotPool: realPool,
+        loginManager,
+        requireAuth: createAuthMiddleware(ctx.db),
+        testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 22, httpStatus: 204 }),
+        reclaimProfileLockFn: harness.reclaimFn,
+        slotsDir: ctx.slotsDir,
+        cacheBaseDir: ctx.cacheDir,
+      })
+    );
+    const server = http.createServer(app);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+    try {
+      const startRes = await rawHttpRequest(baseUrl, "POST", `/api/admin/slots/${ctx.slotId}/login/start`, {
+        token: ctx.adminToken,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ openRemoteBrowser }),
+      });
+      assert.equal(startRes.status, 200);
+
+      let completionPayload = startRes.json;
+      if (openRemoteBrowser) {
+        assert.equal(startRes.json.state, "remote_browser");
+        // While on accountchooser, /login/status MUST stay waiting (not signed_in)
+        const waitingRes = await rawHttpRequest(baseUrl, "GET", `/api/admin/slots/${ctx.slotId}/login/status`, {
+          token: ctx.adminToken,
+        });
+        assert.equal(waitingRes.status, 200);
+        assert.equal(waitingRes.json.state, "waiting");
+
+        // Transition to genuine Gemini /app
+        currentStep = "signed_in";
+        const signedInRes = await rawHttpRequest(baseUrl, "GET", `/api/admin/slots/${ctx.slotId}/login/status`, {
+          token: ctx.adminToken,
+        });
+        assert.equal(signedInRes.status, 200);
+        completionPayload = signedInRes.json;
+      }
+
+      assert.equal(completionPayload.state, "signed_in");
+      assert.equal(completionPayload.url, "https://gemini.google.com/app");
+
+      // storage-state.json must be saved atomically
+      const expectedStatePath = path.join(path.dirname(ctx.profileDir), "storage-state.json");
+      assert.equal(fs.existsSync(expectedStatePath), true, `storage-state.json must exist (openRemoteBrowser=${openRemoteBrowser})`);
+      const savedState = JSON.parse(fs.readFileSync(expectedStatePath, "utf8"));
+      assert.ok(savedState.cookies.some((c) => c.name === "__Secure-1PSID"));
+      assert.ok(storageWrites.length >= 1);
+
+      // resumeSlotAfterLogin received verifiedLogin & did not launch Chromium
+      assert.equal(resumeSpyCalls.length, 1);
+      assert.equal(resumeSpyCalls[0].opts?.verifiedLogin?.googleSignedIn, true);
+      assert.equal(poolLaunchCount, 0);
+
+      // Immediate truth across listSlotStatuses(), /api/admin/slots, and /api/admin/overview
+      const statuses = await realPool.listSlotStatuses();
+      assert.equal(statuses[0].googleSignedIn, true);
+      assert.equal(statuses[0].online, true);
+      assert.match(statuses[0].googleAccount, /real-user@gmail\.com/);
+
+      const slotsRes = await rawHttpRequest(baseUrl, "GET", "/api/admin/slots", { token: ctx.adminToken });
+      assert.equal(slotsRes.status, 200);
+      assert.equal(slotsRes.json.slots[0].googleSignedIn, true);
+      assert.equal(slotsRes.json.slots[0].online, true);
+      assert.match(slotsRes.json.slots[0].googleAccount, /real-user@gmail\.com/);
+
+      const ovRes = await rawHttpRequest(baseUrl, "GET", "/api/admin/overview", { token: ctx.adminToken });
+      assert.equal(ovRes.status, 200);
+      assert.equal(ovRes.json.signedInSlotsCount, 1);
+      assert.equal(ovRes.json.slotsCount, 1);
+      assert.equal(ovRes.json.slots[0].googleSignedIn, true);
+      assert.equal(ovRes.json.slots[0].online, true);
+    } finally {
+      await loginManager.stopAll();
+      await realPool.shutdownAll();
+      await new Promise((resolve) => server.close(resolve));
+      ctx.db.close();
+    }
+  }
+});
+
+test("Regression: _completeLoginAndResume aborts completion if pre-completion re-verify bounces back to accounts.google.com", async () => {
+  const ctx = createIsolatedDb("reverify-bounce");
+  const events = [];
+  const slotPool = createFakeSlotPool(events);
+  const harness = createFakeBrowserHarness({ events, inspectState: "waiting" });
+
+  let inspectCalls = 0;
+  const loginManager = createSlotLoginManager({
+    db: ctx.db,
+    slotPool,
+    launchPersistentContext: harness.launchPersistentContext,
+    spawnFn: harness.spawnFn,
+    findXvfbBinaryFn: () => "/usr/bin/Xvfb",
+    fsOps: harness.fakeFsOps,
+    reclaimStaleProfileLocks: harness.reclaimFn,
+    inspectLoginPageFn: async () => {
+      inspectCalls += 1;
+      return {
+        state: "waiting",
+        reason: "google_account_chooser",
+        heading: "选择账号",
+        hint: "已退出账号",
+        url: "https://accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app",
+      };
+    },
+    cacheBaseDir: ctx.cacheDir,
+    watchIntervalMs: 5000,
+    postNavigateWaitMs: 0,
+  });
+
+  try {
+    await loginManager.startLogin(ctx.slotId, ctx.adminId, { openRemoteBrowser: true });
+    const session = loginManager.sessions.get(ctx.slotId);
+    assert.ok(session);
+
+    const res = await loginManager._completeLoginAndResume(session, {
+      state: "signed_in",
+      googleAccount: "stale@example.com",
+      url: "https://gemini.google.com/app",
+    });
+
+    assert.ok(inspectCalls >= 1, "Must re-verify inspectLoginPageFn before completing");
+    assert.equal(session.closed, false, "Session must stay open when re-verify bounces to accounts.google.com");
+    assert.equal(session.completing, false);
+    assert.notEqual(res?.state, "signed_in");
+    assert.equal(slotPool.resumeCalls.length, 0);
+    const statePath = path.join(path.dirname(ctx.profileDir), "storage-state.json");
+    assert.equal(fs.existsSync(statePath), false);
+  } finally {
+    await loginManager.stopAll();
+    ctx.db.close();
+  }
+});
+
+test("Regression: Master proxy to Slave /login/status (signed_in) and /login/stream SSE (signed_in/close) triggers clusterManager.syncNode", async () => {
+  const ctx = createIsolatedDb("cluster-sync");
+  const clusterManager = createClusterManager({ db: ctx.db, nodeType: "master" });
+  const slotPool = createFakeSlotPool([]);
+
+  let slaveInfoRequests = 0;
+  let slaveSignedIn = false;
+  let emitSseComplete = null;
+
+  const slaveServer = http.createServer((req, res) => {
+    if (req.url === "/api/cluster/v1/info") {
+      slaveInfoRequests += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          nodeType: "slave",
+          proxyReachable: true,
+          slots: [
+            {
+              id: "slave-slot-1",
+              slotId: "slave-slot-1",
+              name: "Slave-Slot-1",
+              enabled: true,
+              online: slaveSignedIn,
+              googleSignedIn: slaveSignedIn,
+              googleEmail: slaveSignedIn ? "slave@example.com" : "",
+              queueDepth: 0,
+              busy: false,
+            },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.url === "/api/cluster/v1/slots/slave-slot-1/login/status") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          slotId: "slave-slot-1",
+          state: "signed_in",
+          url: "https://gemini.google.com/app",
+          health: { googleSignedIn: true, googleAccount: "slave@example.com", online: true },
+        })
+      );
+      return;
+    }
+
+    if (req.url === "/api/cluster/v1/slots/slave-slot-1/login/stream") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+      });
+      res.write(`event: meta\ndata: ${JSON.stringify({ type: "meta", state: "remote_browser" })}\n\n`);
+      emitSseComplete = () => {
+        res.write(
+          `event: signed_in\ndata: ${JSON.stringify({
+            type: "signed_in",
+            slotId: "slave-slot-1",
+            state: "signed_in",
+            url: "https://gemini.google.com/app",
+          })}\n\n`
+        );
+        res.end();
+      };
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => slaveServer.listen(0, "127.0.0.1", resolve));
+  const slavePort = slaveServer.address().port;
+  const node = clusterManager.createNode({
+    name: "slave-alpha",
+    protocol: "http",
+    host: "127.0.0.1",
+    port: slavePort,
+    apiKey: "cluster-key-1234567890",
+  });
+
+  const app = express();
+  app.use(
+    "/api/admin",
+    createAdminRouter({
+      db: ctx.db,
+      slotPool,
+      clusterManager,
+      nodeType: "master",
+      requireAuth: createAuthMiddleware(ctx.db),
+      slotsDir: ctx.slotsDir,
+      cacheBaseDir: ctx.cacheDir,
+    })
+  );
+  const masterServer = http.createServer(app);
+  await new Promise((resolve) => masterServer.listen(0, "127.0.0.1", resolve));
+  const masterBaseUrl = `http://127.0.0.1:${masterServer.address().port}`;
+
+  const waitForCondition = async (pred, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return Boolean(pred());
+  };
+
+  try {
+    // 1. Proxied GET /login/status returning signed_in triggers syncNode
+    slaveSignedIn = true;
+    const beforeInfo1 = slaveInfoRequests;
+    const stRes = await rawHttpRequest(
+      masterBaseUrl,
+      "GET",
+      `/api/admin/cluster/nodes/${node.id}/slots/slave-slot-1/login/status`,
+      { token: ctx.adminToken }
+    );
+    assert.equal(stRes.status, 200);
+    assert.equal(stRes.json.state, "signed_in");
+    assert.equal(
+      await waitForCondition(() => slaveInfoRequests > beforeInfo1),
+      true,
+      "GET /login/status signed_in must trigger clusterManager.syncNode"
+    );
+    await waitForCondition(() => clusterManager.getNodeById(node.id).onlineSlotCount === 1);
+    assert.equal(clusterManager.getNodeById(node.id).onlineSlotCount, 1);
+
+    // 2. Proxied SSE /login/stream emitting event: signed_in triggers syncNode without buffering frames
+    const beforeInfo2 = slaveInfoRequests;
+    const ssePromise = new Promise((resolve, reject) => {
+      const u = new URL(
+        `/api/admin/cluster/nodes/${node.id}/slots/slave-slot-1/login/stream`,
+        masterBaseUrl
+      );
+      const chunks = [];
+      const req = http.get(
+        {
+          hostname: u.hostname,
+          port: u.port,
+          path: u.pathname,
+          headers: { Authorization: `Bearer ${ctx.adminToken}` },
+        },
+        (res) => {
+          res.on("data", (c) => {
+            chunks.push(c.toString("utf8"));
+            if (chunks.join("").includes("event: meta") && emitSseComplete) {
+              const fn = emitSseComplete;
+              emitSseComplete = null;
+              fn();
+            }
+          });
+          res.on("end", () => resolve(chunks.join("")));
+        }
+      );
+      req.on("error", reject);
+    });
+
+    const sseText = await ssePromise;
+    assert.match(sseText, /event: meta/);
+    assert.match(sseText, /event: signed_in/);
+    assert.equal(
+      await waitForCondition(() => slaveInfoRequests > beforeInfo2),
+      true,
+      "SSE signed_in/close must trigger clusterManager.syncNode"
+    );
+  } finally {
+    await new Promise((resolve) => masterServer.close(resolve));
+    await new Promise((resolve) => slaveServer.close(resolve));
+    ctx.db.close();
+  }
+});
+
+test("Regression (HIGH-01 & M1): stopLogin racing _completeLoginAndResume returns idle, concurrent completing callers get full payload, and storageState failure refuses signed_in", async () => {
+  // 1. stopLogin racing with _completeLoginAndResume in-flight re-verify -> stopped idle, NEVER signed_in or verifiedLogin resume
+  {
+    const ctx = createIsolatedDb("race-stop-complete");
+    const events = [];
+    const resumeArgCalls = [];
+    const slotPool = createFakeSlotPool(events);
+    slotPool.resumeSlotAfterLogin = async (slotId, opts) => {
+      resumeArgCalls.push({ slotId, opts });
+      return { ok: true, slotId, resumed: true, loginLocked: false };
+    };
+    const harness = createFakeBrowserHarness({ events, inspectState: "waiting" });
+
+    let inspectCalls = 0;
+    let releaseInspect;
+    const inspectStarted = new Promise((r) => {
+      releaseInspect = r;
+    });
+    const loginManager = createSlotLoginManager({
+      db: ctx.db,
+      slotPool,
+      launchPersistentContext: async (dir, opts) => {
+        const b = await harness.launchPersistentContext(dir, opts);
+        b.storageState = async ({ path: outPath } = {}) => {
+          if (outPath) fs.writeFileSync(outPath, JSON.stringify({ cookies: [], origins: [] }), "utf8");
+          return { cookies: [], origins: [] };
+        };
+        return b;
+      },
+      spawnFn: harness.spawnFn,
+      findXvfbBinaryFn: () => "/usr/bin/Xvfb",
+      fsOps: harness.fakeFsOps,
+      reclaimStaleProfileLocks: harness.reclaimFn,
+      inspectLoginPageFn: async () => {
+        inspectCalls += 1;
+        if (inspectCalls === 1) {
+          releaseInspect();
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return {
+          state: "signed_in",
+          googleAccount: "race@example.com",
+          url: "https://gemini.google.com/app",
+        };
+      },
+      cacheBaseDir: ctx.cacheDir,
+      watchIntervalMs: 5000,
+      postNavigateWaitMs: 0,
+    });
+
+    try {
+      await loginManager.startLogin(ctx.slotId, ctx.adminId, { openRemoteBrowser: true });
+      const session = loginManager.sessions.get(ctx.slotId);
+      const completeP = loginManager._completeLoginAndResume(session);
+      await inspectStarted;
+      const stopRes = await loginManager.stopLogin(ctx.slotId, { reason: "manual_stop" });
+      const completeRes = await completeP;
+
+      assert.equal(stopRes.ok, true);
+      assert.equal(stopRes.stopped, true);
+      assert.equal(stopRes.state, "idle");
+      assert.equal(completeRes.state, "idle");
+      assert.equal(completeRes.stopped, true);
+      assert.equal(
+        resumeArgCalls.some((c) => Boolean(c.opts?.verifiedLogin)),
+        false,
+        "stopLogin race must NEVER resume slot with verifiedLogin"
+      );
+      const statePath = path.join(path.dirname(ctx.profileDir), "storage-state.json");
+      assert.equal(fs.existsSync(statePath), false);
+    } finally {
+      await loginManager.stopAll();
+      ctx.db.close();
+    }
+  }
+
+  // 2. Concurrent _completeLoginAndResume callers while storageState is in flight both get full url/googleAccount/health
+  {
+    const ctx = createIsolatedDb("concurrent-completing");
+    const events = [];
+    const slotPool = createFakeSlotPool(events);
+    const harness = createFakeBrowserHarness({ events, inspectState: "signed_in" });
+    const loginManager = createSlotLoginManager({
+      db: ctx.db,
+      slotPool,
+      launchPersistentContext: async (dir, opts) => {
+        const b = await harness.launchPersistentContext(dir, opts);
+        b.storageState = async ({ path: outPath } = {}) => {
+          await new Promise((r) => setTimeout(r, 35));
+          const payload = { cookies: [{ name: "__Secure-1PSID", value: "g.a000valid-1234567890" }], origins: [] };
+          if (outPath) fs.writeFileSync(outPath, JSON.stringify(payload), "utf8");
+          return payload;
+        };
+        b._page.url = () => "https://gemini.google.com/app";
+        return b;
+      },
+      spawnFn: harness.spawnFn,
+      findXvfbBinaryFn: () => "/usr/bin/Xvfb",
+      fsOps: harness.fakeFsOps,
+      reclaimStaleProfileLocks: harness.reclaimFn,
+      inspectLoginPageFn: async () => ({
+        state: "signed_in",
+        googleAccount: "concurrent@example.com",
+        url: "https://gemini.google.com/app",
+      }),
+      cacheBaseDir: ctx.cacheDir,
+      watchIntervalMs: 5000,
+      postNavigateWaitMs: 0,
+    });
+
+    try {
+      await loginManager.startLogin(ctx.slotId, ctx.adminId, { openRemoteBrowser: true });
+      const session = loginManager.sessions.get(ctx.slotId);
+      const [resA, resB] = await Promise.all([
+        loginManager._completeLoginAndResume(session),
+        loginManager._completeLoginAndResume(session),
+      ]);
+
+      for (const r of [resA, resB]) {
+        assert.equal(r.ok, true);
+        assert.equal(r.state, "signed_in");
+        assert.equal(r.url, "https://gemini.google.com/app");
+        assert.equal(r.googleAccount, "concurrent@example.com");
+        assert.equal(r.health?.googleSignedIn, true);
+      }
+    } finally {
+      await loginManager.stopAll();
+      ctx.db.close();
+    }
+  }
+
+  // 3. storage-state persistence failure refuses signed_in & does not pass verifiedLogin
+  {
+    const ctx = createIsolatedDb("persist-fail");
+    const events = [];
+    const resumeArgCalls = [];
+    const slotPool = createFakeSlotPool(events);
+    slotPool.resumeSlotAfterLogin = async (slotId, opts) => {
+      resumeArgCalls.push({ slotId, opts });
+      return { ok: true, slotId, resumed: true, loginLocked: false };
+    };
+    const harness = createFakeBrowserHarness({ events, inspectState: "signed_in" });
+    const loginManager = createSlotLoginManager({
+      db: ctx.db,
+      slotPool,
+      launchPersistentContext: async (dir, opts) => {
+        const b = await harness.launchPersistentContext(dir, opts);
+        b.storageState = async () => {
+          throw new Error("EACCES: disk write failed");
+        };
+        b._page.url = () => "https://gemini.google.com/app";
+        return b;
+      },
+      spawnFn: harness.spawnFn,
+      findXvfbBinaryFn: () => "/usr/bin/Xvfb",
+      fsOps: harness.fakeFsOps,
+      reclaimStaleProfileLocks: harness.reclaimFn,
+      inspectLoginPageFn: async () => ({
+        state: "signed_in",
+        googleAccount: "fail@example.com",
+        url: "https://gemini.google.com/app",
+      }),
+      cacheBaseDir: ctx.cacheDir,
+      watchIntervalMs: 5000,
+      postNavigateWaitMs: 0,
+    });
+
+    try {
+      await loginManager.startLogin(ctx.slotId, ctx.adminId, { openRemoteBrowser: true });
+      const session = loginManager.sessions.get(ctx.slotId);
+      const res = await loginManager._completeLoginAndResume(session);
+      assert.equal(res.ok, false);
+      assert.notEqual(res.state, "signed_in");
+      assert.equal(res.state, "waiting");
+      assert.equal(
+        resumeArgCalls.some((c) => Boolean(c.opts?.verifiedLogin)),
+        false,
+        "Persistence failure must NOT resume slot with verifiedLogin"
+      );
+    } finally {
+      await loginManager.stopAll();
+      ctx.db.close();
+    }
   }
 });

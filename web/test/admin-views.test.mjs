@@ -33,6 +33,7 @@ import {
   buildRemoteLoginHash,
   computeLoginContainedRect,
   createRemoteLoginView,
+  isPlausibleSignedInPayload,
   mapLoginClientPoint,
   parseLoginFramePayload,
   parseRemoteLoginHash,
@@ -1477,6 +1478,307 @@ test("9. 账号槽位删除（M07 二次确认取消不触发、确认后调用 
   );
 
   adminConsole.destroy();
+  overlays.destroy();
+  store.destroy();
+});
+
+test("10. remote-login-view 拒绝 accounts.google.com/accountchooser 伪造 signed_in，并在真实 gemini.google.com/app 登录时广播传播 health 与 googleAccount", async () => {
+  const accountChooserUrl =
+    "https://accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app&ec=GAZAkgU";
+  const busFactory = createBroadcastBus();
+  const { doc, win } = createFakeDom({ hash: "#remote-login/slot-90c63123?name=Gemini-Slot-2" });
+  const store = createAppStore({ doc, win });
+  store.setUser({ id: "u-admin", username: "admin_owner", role: "admin" });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+
+  let capturedStreamOpts = null;
+  const api = createMockAdminApi({
+    openSlotLoginStream(slotId, streamOpts) {
+      api.calls.push({ name: "openSlotLoginStream", args: [slotId, streamOpts] });
+      capturedStreamOpts = streamOpts;
+      return { abort() {}, done: Promise.resolve() };
+    },
+  });
+
+  const receivedBroadcasts = [];
+  const observerCh = busFactory("gemini_slot_login");
+  observerCh.onmessage = (ev) => {
+    receivedBroadcasts.push(ev.data);
+  };
+
+  const rloginContainer = doc.createElement("div");
+  doc.body.appendChild(rloginContainer);
+  let successCalls = 0;
+  const remoteView = createRemoteLoginView({
+    container: rloginContainer,
+    store,
+    overlays,
+    api,
+    doc,
+    win,
+    broadcastChannelFactory: busFactory,
+    onLoginSuccess: () => {
+      successCalls += 1;
+    },
+  });
+
+  await remoteView.mount();
+  assert.ok(capturedStreamOpts);
+
+  // 1. 收到带 accounts.google.com/v3/signin/accountchooser 的伪造 signed_in -> 必须拒签并保持 waiting
+  capturedStreamOpts.onEvent({
+    event: "signed_in",
+    data: {
+      type: "signed_in",
+      slotId: "slot-90c63123",
+      state: "signed_in",
+      url: accountChooserUrl,
+      health: { googleSignedIn: true, googleAccount: "stale@example.com" },
+    },
+  });
+  assert.equal(remoteView.getState().signedIn, false);
+  assert.equal(remoteView.getState().loginState, "waiting");
+  assert.equal(successCalls, 0);
+  assert.equal(receivedBroadcasts.length, 0);
+  const badgeAfterFake = rloginContainer.querySelector("[data-rlogin-badge='true']");
+  assert.ok(badgeAfterFake, "远程登录状态徽标 [data-rlogin-badge='true'] 必须存在");
+  assert.notEqual(badgeAfterFake.textContent.trim(), "已登录");
+
+  // 1b. isPlausibleSignedInPayload 直接校验：拒绝非 Gemini 域名 / 非 app 营销页 / consent & myaccount，但兼容省略 url
+  assert.equal(isPlausibleSignedInPayload({ type: "signed_in", state: "signed_in" }), true);
+  assert.equal(
+    isPlausibleSignedInPayload({ type: "signed_in", url: "https://gemini.google.com/app" }),
+    true,
+  );
+  for (const badUrl of [
+    "https://example.com/app",
+    "https://gemini.google.com/about",
+    "https://gemini.google.com/faq",
+    "https://consent.google.com/m?continue=https://gemini.google.com/app",
+    "https://myaccount.google.com/security",
+    accountChooserUrl,
+  ]) {
+    assert.equal(
+      isPlausibleSignedInPayload({ type: "signed_in", url: badUrl }),
+      false,
+      `isPlausibleSignedInPayload 必须拒绝 ${badUrl}`,
+    );
+  }
+
+  // 2. 收到带 pageUrl=accountchooser 的 meta state=signed_in 或 health.googleSignedIn=false -> 同样拒签
+  capturedStreamOpts.onEvent({
+    event: "meta",
+    data: {
+      type: "meta",
+      slotId: "slot-90c63123",
+      state: "signed_in",
+      pageUrl: accountChooserUrl,
+    },
+  });
+  assert.equal(remoteView.getState().signedIn, false);
+  assert.equal(remoteView.getState().loginState, "waiting");
+  assert.equal(successCalls, 0);
+
+  capturedStreamOpts.onEvent({
+    event: "signed_in",
+    data: {
+      type: "signed_in",
+      slotId: "slot-90c63123",
+      state: "signed_in",
+      url: "https://gemini.google.com/app",
+      health: { googleSignedIn: false },
+    },
+  });
+  assert.equal(remoteView.getState().signedIn, false);
+  assert.equal(remoteView.getState().loginState, "waiting");
+  assert.equal(successCalls, 0);
+
+  // 3. 收到真实 https://gemini.google.com/app 的 signed_in -> 成功转态并通过 gemini_slot_login 传播 health / googleAccount
+  capturedStreamOpts.onEvent({
+    event: "signed_in",
+    data: {
+      type: "signed_in",
+      slotId: "slot-90c63123",
+      state: "signed_in",
+      url: "https://gemini.google.com/app",
+      googleAccount: "verified-user@gmail.com",
+      health: {
+        googleSignedIn: true,
+        googleAccount: "verified-user@gmail.com",
+        online: true,
+      },
+    },
+  });
+  assert.equal(remoteView.getState().signedIn, true);
+  assert.equal(remoteView.getState().loginState, "signed_in");
+  assert.equal(successCalls, 1);
+  assert.equal(receivedBroadcasts.length, 1);
+  assert.equal(receivedBroadcasts[0].slotId, "slot-90c63123");
+  assert.equal(receivedBroadcasts[0].health?.googleSignedIn, true);
+  assert.equal(receivedBroadcasts[0].health?.googleAccount, "verified-user@gmail.com");
+
+  observerCh.close();
+  remoteView.destroy();
+  overlays.destroy();
+  store.destroy();
+});
+
+test("11. admin-console isSlotAuthExpired 排除瞬态非鉴权错误且 handleLoginCompleteEvent 同步更新 store.setSlotStatus(health + online)", async () => {
+  // 1. 瞬态网络/代理错误不得误判为登录失效；authExpired:true 或明确鉴权错误仍判为失效
+  assert.equal(isSlotAuthExpired({ googleSignedIn: false, lastError: "" }), false);
+  assert.equal(isSlotAuthExpired({ googleSignedIn: false, lastError: "proxy timeout 502" }), false);
+  assert.equal(isSlotAuthExpired({ googleSignedIn: false, lastError: "connect ECONNREFUSED 127.0.0.1:10808" }), false);
+  assert.equal(isSlotAuthExpired({ googleSignedIn: false, authExpired: true, lastError: "" }), true);
+  assert.equal(isSlotAuthExpired({ googleSignedIn: false, lastError: "SLOT_AUTH_EXPIRED" }), true);
+  assert.equal(
+    getSlotPrimaryLoginActionLabel({ googleSignedIn: false, lastError: "proxy timeout 502" }),
+    UI_COPY.admin.startRemoteLogin,
+  );
+
+  // 2. handleLoginCompleteEvent（经 BroadcastChannel gemini_slot_login 触发）刷新槽位并更新 store.slotStatus.health + online
+  const busFactory = createBroadcastBus();
+  const { doc, win } = createFakeDom();
+  const store = createAppStore({ doc, win });
+  store.setUser({ id: "u-admin", username: "admin_owner", role: "admin" });
+  store.setSlotStatus({
+    slotId: "slot-90c63123",
+    online: false,
+    googleSignedIn: false,
+    googleAccount: "",
+    health: { googleSignedIn: false, googleAccount: "", online: false },
+  });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const api = createMockAdminApi();
+
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const adminConsole = createAdminConsole({
+    container,
+    store,
+    overlays,
+    api,
+    doc,
+    win,
+    broadcastChannelFactory: busFactory,
+  });
+  await adminConsole.mount();
+
+  // 模拟后端在登录成功后已恢复该槽位
+  api.state.slots = api.state.slots.map((s) =>
+    s.id === "slot-90c63123"
+      ? {
+          ...s,
+          online: true,
+          googleSignedIn: true,
+          googleAccount: "verified-slot2@gmail.com",
+          lastError: "",
+        }
+      : s,
+  );
+
+  const senderCh = busFactory("gemini_slot_login");
+  senderCh.postMessage({
+    type: "slot_login_complete",
+    slotId: "slot-90c63123",
+    slotName: "Gemini-Slot-2",
+    googleAccount: "verified-slot2@gmail.com",
+    health: {
+      googleSignedIn: true,
+      googleAccount: "verified-slot2@gmail.com",
+      online: true,
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+
+  const nextSlotStatus = store.getState().slotStatus;
+  assert.equal(nextSlotStatus.slotId, "slot-90c63123");
+  assert.equal(nextSlotStatus.online, true);
+  assert.equal(nextSlotStatus.googleSignedIn, true);
+  assert.equal(nextSlotStatus.googleAccount, "verified-slot2@gmail.com");
+  assert.equal(nextSlotStatus.health?.googleSignedIn, true);
+  assert.equal(nextSlotStatus.health?.online, true);
+  assert.equal(nextSlotStatus.health?.googleAccount, "verified-slot2@gmail.com");
+
+  // 3. handleLoginCompleteEvent 去重（同一 sessionId/slotId 短窗重复投递只刷新一次）与跨槽位 store.slotStatus 保护
+  const listCallsBeforeDedupe = api.calls.filter((c) => c.name === "listAdminSlots").length;
+  const dupMsg = {
+    type: "slot_login_complete",
+    slotId: "slot-90c63123",
+    sessionId: "sess-dedupe-1",
+    state: "signed_in",
+    googleAccount: "verified-slot2@gmail.com",
+  };
+  senderCh.postMessage(dupMsg);
+  senderCh.postMessage(dupMsg);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(
+    api.calls.filter((c) => c.name === "listAdminSlots").length - listCallsBeforeDedupe,
+    1,
+    "短窗内重复 slot_login_complete 事件必须去重仅刷新一次",
+  );
+
+  // 跨槽位保护：当前绑定 slot-7caec1f7，收到 slot-90c63123 登录完成事件不得覆盖 slot-7caec1f7
+  store.setSlotStatus({
+    slotId: "slot-7caec1f7",
+    online: false,
+    googleSignedIn: false,
+    googleAccount: "",
+  });
+  senderCh.postMessage({
+    type: "slot_login_complete",
+    slotId: "slot-90c63123",
+    sessionId: "sess-other-slot",
+    state: "signed_in",
+    googleAccount: "verified-slot2@gmail.com",
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(store.getState().slotStatus.slotId, "slot-7caec1f7");
+  assert.equal(store.getState().slotStatus.googleSignedIn, false);
+
+  senderCh.close();
+  adminConsole.destroy();
+  overlays.destroy();
+  store.destroy();
+});
+
+test("12. remote-login-view mount() 从 #remote-login/slot-1?nodeId=node-a 解析并透传 nodeId", async () => {
+  const { doc, win } = createFakeDom({ hash: "#remote-login/slot-1?nodeId=node-a&name=NodeA-Slot1" });
+  const store = createAppStore({ doc, win });
+  store.setUser({ id: "u-admin", username: "admin_owner", role: "admin" });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const baseApi = createMockAdminApi();
+  const startLoginCalls = [];
+  const api = createMockAdminApi({
+    async startSlotLogin(slotId, payload, opts) {
+      startLoginCalls.push({ slotId, payload, opts });
+      return baseApi.startSlotLogin(slotId, payload, opts);
+    },
+  });
+
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const remoteView = createRemoteLoginView({
+    container,
+    store,
+    overlays,
+    api,
+    doc,
+    win,
+  });
+  const m = await remoteView.mount();
+  assert.equal(m.authorized, true);
+  assert.equal(m.started, true);
+
+  assert.equal(startLoginCalls.length, 1);
+  assert.equal(startLoginCalls[0].slotId, "slot-1");
+  assert.equal(startLoginCalls[0].opts?.nodeId, "node-a");
+
+  const streamCall = api.calls.find((c) => c.name === "openSlotLoginStream");
+  assert.equal(streamCall?.args?.[0], "slot-1");
+  assert.equal(streamCall?.args?.[1]?.nodeId, "node-a");
+
+  remoteView.destroy();
   overlays.destroy();
   store.destroy();
 });

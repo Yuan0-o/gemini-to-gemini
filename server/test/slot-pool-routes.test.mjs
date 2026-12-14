@@ -3181,3 +3181,731 @@ test("Real Chromium multi-tab concurrency: per-(slotId, cid) isolated Computer s
     await browser.close().catch(() => {});
   }
 });
+
+// ============================================================================
+// MILESTONE C: SlotPool Auth Truthfulness, Health Hydration, Storage Guard & Runtime Expiry
+// ============================================================================
+
+function createHealthInspectPageMock({
+  url = "https://gemini.google.com/app",
+  cookies = [],
+  bodyText = "",
+  elements = [],
+} = {}) {
+  let currentUrl = url;
+  const matchEl = (el, sel) => {
+    const s = sel.trim();
+    if (s === "a, button") return el.tagName === "A" || el.tagName === "BUTTON";
+    if (s.includes("Google Account") || s.includes("Google 账号")) {
+      const label = el.attrs?.["aria-label"] || "";
+      return (el.tagName === "A" || el.tagName === "BUTTON") && (label.includes("Google Account") || label.includes("Google 账号"));
+    }
+    if (s.includes("a[href*=\"accounts.google.com\"]") || s.includes("ServiceLogin")) {
+      return el.tagName === "A" && /(accounts\.google\.com|ServiceLogin|AccountChooser)/i.test(el.attrs?.href || "");
+    }
+    if (s.includes(".ql-editor") && s.includes("rich-textarea")) {
+      return el.className?.includes("ql-editor") || el.tagName === "RICH-TEXTAREA" || (el.attrs?.contenteditable === "true" && el.attrs?.role === "textbox");
+    }
+    if (s.includes("mavatar-user-name")) return el.className?.includes("mavatar-user-name");
+    if (s.includes("mavatar-tier-label")) return el.className?.includes("mavatar-tier-label");
+    if (s.includes("bard-mode-menu-button")) return el.attrs?.["data-test-id"] === "bard-mode-menu-button";
+    return false;
+  };
+  const makeEl = (spec) => {
+    const el = {
+      tagName: String(spec.tagName || "DIV").toUpperCase(),
+      className: spec.className || "",
+      children: [],
+      _rawText: spec.textContent ?? "",
+      offsetParent: spec.visible === false ? null : {},
+      attrs: spec.attrs || {},
+      get textContent() {
+        if (this.children.length > 0) {
+          return this.children.map((c) => c.textContent).join("");
+        }
+        return this._rawText;
+      },
+      set textContent(val) {
+        this._rawText = String(val ?? "");
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+      },
+      getBoundingClientRect() {
+        return spec.visible === false ? { width: 0, height: 0 } : { width: 120, height: 32 };
+      },
+      querySelectorAll(subSel) {
+        const tags = String(subSel || "")
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        const out = [];
+        const walk = (node) => {
+          for (const ch of node.children || []) {
+            if (tags.includes(ch.tagName) || (ch.className && tags.some((t) => t.startsWith(".") && ch.className.includes(t.slice(1))))) {
+              out.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      cloneNode(deep = false) {
+        return makeEl({
+          tagName: this.tagName,
+          className: this.className,
+          textContent: this._rawText,
+          visible: this.offsetParent !== null,
+          attrs: { ...this.attrs },
+          children: deep ? this.children.map((c) => c.cloneNode(true)) : [],
+        });
+      },
+      remove() {
+        if (this._parent) {
+          this._parent.children = this._parent.children.filter((c) => c !== this);
+        }
+      },
+    };
+    if (Array.isArray(spec.children)) {
+      el.children = spec.children.map((c) => {
+        const child = typeof c.cloneNode === "function" ? c : makeEl(c);
+        child._parent = el;
+        return child;
+      });
+    }
+    return el;
+  };
+  const wrappedEls = elements.map(makeEl);
+
+  let activeCookies = cookies;
+  const page = {
+    url: () => currentUrl,
+    isClosed: () => false,
+    setDefaultTimeout: () => {},
+    on: () => {},
+    goto: async (nextUrl) => {
+      // Simulate Google accountchooser redirect when requested URL is /app during signed-out case if needed
+      if (!String(nextUrl).startsWith("https://gemini.google.com")) {
+        currentUrl = String(nextUrl);
+      }
+    },
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (fn) => {
+      const prevWin = globalThis.window;
+      const prevDoc = globalThis.document;
+      const prevLoc = globalThis.location;
+      globalThis.location = { href: currentUrl };
+      globalThis.window = {
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      };
+      globalThis.document = {
+        body: { innerText: bodyText },
+        querySelectorAll: (sel) => wrappedEls.filter((el) => matchEl(el, sel)),
+        querySelector: (sel) => wrappedEls.find((el) => matchEl(el, sel)) || null,
+      };
+      try {
+        return fn();
+      } finally {
+        globalThis.window = prevWin;
+        globalThis.document = prevDoc;
+        globalThis.location = prevLoc;
+      }
+    },
+  };
+  const context = {
+    pages: () => [page],
+    newPage: async () => page,
+    addInitScript: async () => {},
+    on: () => {},
+    cookies: async () => activeCookies,
+    storageState: async ({ path: outPath } = {}) => {
+      const data = { cookies: activeCookies, origins: [] };
+      if (outPath) {
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, JSON.stringify(data), "utf8");
+      }
+      return data;
+    },
+    newCDPSession: async () => {
+      throw new Error("CDP_UNAVAILABLE_IN_MOCK");
+    },
+    close: async () => {},
+  };
+  return {
+    context,
+    page,
+    setUrl: (u) => {
+      currentUrl = u;
+    },
+    setCookies: (c) => {
+      activeCookies = c;
+    },
+  };
+}
+
+test("Regression: _inspectHealthUnlocked rejects accountchooser & signed-out .ql-editor + sign-in link with stale PSID", async () => {
+  seedIsolatedFixture();
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const stalePsid = {
+    name: "__Secure-1PSID",
+    value: "g.a000stale-psid-value-1234567890",
+    domain: ".google.com",
+    path: "/",
+    expires: futureExp,
+  };
+
+  // Case 1: Redirected / sitting on accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app
+  {
+    const chooserUrl =
+      "https://accounts.google.com/v3/signin/accountchooser?continue=https://gemini.google.com/app&ec=GAZAkgU";
+    const mock = createHealthInspectPageMock({
+      url: chooserUrl,
+      cookies: [stalePsid],
+      bodyText: "选择账号\n已退出账号",
+      elements: [],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      rt.cachedGoogleProfile = { displayName: "Old Cached", tier: "Ultra", avatarUrl: "" };
+      rt.lastHealth.googleSignedIn = true;
+      rt.lastHealth.googleAccount = "stale@example.com";
+
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, false);
+      assert.equal(health.googleAccount, "");
+      assert.equal(health.googleDisplayName, "");
+      assert.equal(rt.getStatusSnapshot().googleSignedIn, false);
+      assert.equal(rt.getStatusSnapshot().googleAccount, "");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+
+  // Case 2: On gemini.google.com/app with .ql-editor + Sign-in link (a[href*="accounts.google.com"]) + stale PSID
+  {
+    const mock = createHealthInspectPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Sign in to Gemini",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "A",
+          textContent: "立即登录",
+          attrs: { href: "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app" },
+        },
+      ],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, false);
+      assert.equal(health.googleAccount, "");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+});
+
+test("Regression: resumeSlotAfterLogin synchronously hydrates lastHealth without launching Chromium, resetSlot & markAuthExpired clear it, and persistStorageState guards against signed-out overwrite", async () => {
+  const { profileAlpha } = seedIsolatedFixture();
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const pastExp = Math.floor(Date.now() / 1000) - 60;
+
+  let launchCount = 0;
+  const mock = createHealthInspectPageMock({
+    url: "https://gemini.google.com/app",
+    cookies: [
+      {
+        name: "__Secure-1PSID",
+        value: "g.a000valid-psid-value-1234567890",
+        domain: ".google.com",
+        path: "/",
+        expires: futureExp,
+      },
+    ],
+  });
+
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => {
+      launchCount += 1;
+      return mock.context;
+    },
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 15, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  try {
+    await pool.suspendSlotForLogin("slot-alpha");
+
+    // 1. resumeSlotAfterLogin with verifiedLogin synchronously hydrates rt.lastHealth without launching Chromium
+    const checkedAt = new Date().toISOString();
+    const res = await pool.resumeSlotAfterLogin("slot-alpha", {
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "Google Account: Verified (verified@example.com)",
+        url: "https://gemini.google.com/app",
+        checkedAt,
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.resumed, true);
+    assert.equal(res.googleSignedIn, true);
+    assert.equal(res.googleAccount, "Google Account: Verified (verified@example.com)");
+    assert.equal(launchCount, 0, "resumeSlotAfterLogin must NOT launch Chromium");
+
+    const rt = pool.getSlotRuntime("slot-alpha");
+    const snap = rt.getStatusSnapshot();
+    assert.equal(snap.googleSignedIn, true);
+    assert.equal(snap.online, true);
+    assert.equal(snap.googleAccount, "Google Account: Verified (verified@example.com)");
+    assert.equal(snap.lastError, null);
+
+    const listed = await pool.listSlotStatuses();
+    const alphaStatus = listed.find((s) => s.slotId === "slot-alpha");
+    assert.equal(alphaStatus.googleSignedIn, true);
+    assert.equal(alphaStatus.online, true);
+    assert.equal(alphaStatus.googleAccount, "Google Account: Verified (verified@example.com)");
+
+    // 2. persistStorageState refuses to overwrite valid saved state when googleSignedIn === false or PSID expired
+    const statePath = path.join(path.dirname(profileAlpha), "storage-state.json");
+    const sentinel = JSON.stringify({ sentinel: "must-not-be-overwritten" });
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, sentinel, "utf8");
+
+    rt.context = mock.context;
+    rt.page = mock.page;
+
+    // 2a. googleSignedIn === false -> refuse overwrite
+    rt.lastHealth.googleSignedIn = false;
+    rt._cookieSnapshot.cookies = [
+      { name: "__Secure-1PSID", value: "g.a000valid-psid-value-1234567890", expires: futureExp },
+    ];
+    const savedWhileSignedOut = await rt.persistStorageState({ force: true });
+    assert.equal(savedWhileSignedOut, false);
+    assert.equal(fs.readFileSync(statePath, "utf8"), sentinel);
+
+    // 2b. Expired PSID -> refuse overwrite even if lastHealth.googleSignedIn is true
+    rt.lastHealth.googleSignedIn = true;
+    rt._cookieSnapshot.cookies = [
+      { name: "__Secure-1PSID", value: "g.a000expired-psid-1234567890", expires: pastExp },
+    ];
+    mock.setCookies([
+      { name: "__Secure-1PSID", value: "g.a000expired-psid-1234567890", expires: pastExp },
+    ]);
+    const savedWhileExpired = await rt.persistStorageState({ force: true });
+    assert.equal(savedWhileExpired, false);
+    assert.equal(fs.readFileSync(statePath, "utf8"), sentinel);
+
+    // 2c. Valid PSID + googleSignedIn === true -> writes cleanly
+    rt._cookieSnapshot.cookies = [
+      { name: "__Secure-1PSID", value: "g.a000valid-psid-value-1234567890", expires: futureExp },
+    ];
+    mock.setCookies([
+      { name: "__Secure-1PSID", value: "g.a000valid-psid-value-1234567890", expires: futureExp },
+    ]);
+    const savedValid = await rt.persistStorageState({ force: true });
+    assert.equal(savedValid, true);
+    assert.notEqual(fs.readFileSync(statePath, "utf8"), sentinel);
+
+    // 3. markAuthExpired invalidates googleSignedIn & clears googleAccount
+    rt.markAuthExpired("SLOT_AUTH_EXPIRED");
+    assert.equal(rt.lastHealth.googleSignedIn, false);
+    assert.equal(rt.lastHealth.online, false);
+    assert.equal(rt.lastHealth.googleAccount, "");
+    assert.equal(rt.getStatusSnapshot().googleSignedIn, false);
+
+    // 4. resetSlot clears lastHealth & removes storage-state.json
+    await pool.resumeSlotAfterLogin("slot-alpha", {
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "before-reset@example.com",
+        url: "https://gemini.google.com/app",
+        checkedAt,
+      },
+    });
+    const resetRes = await pool.resetSlot("slot-alpha");
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.reset, true);
+    assert.equal(fs.existsSync(statePath), false);
+    const afterResetList = await pool.listSlotStatuses();
+    const afterReset = afterResetList.find((s) => s.slotId === "slot-alpha");
+    assert.equal(afterReset.googleSignedIn, false);
+    assert.equal(afterReset.googleAccount, "");
+    assert.equal(afterReset.online, false);
+  } finally {
+    await pool.shutdownAll();
+  }
+});
+
+test("Regression: Slave /api/cluster/v1/info omits 'Not Signed In' as googleEmail when googleSignedIn is false", async () => {
+  const { createServerRuntime } = await import("../src/server.mjs");
+  const { CLUSTER_KEY_HEADER } = await import("../src/cluster-manager.mjs");
+  seedIsolatedFixture();
+
+  const mockPool = {
+    db,
+    configStore: {
+      getConfig: (_k, fb = "") => fb,
+      setConfig: () => {},
+      getAllConfig: () => ({}),
+    },
+    getSlotRuntime: () => null,
+    getSlotContext: () => null,
+    async listSlotStatuses() {
+      return [
+        {
+          slotId: "slot-alpha",
+          id: "slot-alpha",
+          name: "Alpha-Slot",
+          enabled: true,
+          online: true,
+          googleSignedIn: false,
+          googleAccount: "Not Signed In",
+          busy: false,
+          queueDepth: 0,
+        },
+        {
+          slotId: "slot-beta",
+          id: "slot-beta",
+          name: "Beta-Slot",
+          enabled: true,
+          online: true,
+          googleSignedIn: true,
+          googleAccount: "beta@example.com",
+          busy: false,
+          queueDepth: 0,
+        },
+      ];
+    },
+    async shutdownAll() {},
+  };
+
+  const mockLoginManager = {
+    getLoginStateSnapshot: () => ({ active: false, state: "idle", remoteMode: false, sseClients: 0 }),
+    stopAll: async () => {},
+  };
+
+  const runtime = createServerRuntime({
+    nodeType: "slave",
+    dbInstance: db,
+    slotPoolInstance: mockPool,
+    loginManagerInstance: mockLoginManager,
+    startClusterSync: false,
+  });
+  runtime.setBootProxyResult({ ok: true });
+  const key = runtime.clusterManager.createKey({ name: "slave-info-test-key" });
+  const srv = await startTestServer(runtime.app);
+
+  try {
+    const res = await fetch(`${srv.baseUrl}/api/cluster/v1/info`, {
+      headers: { [CLUSTER_KEY_HEADER]: key.key },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const alpha = body.slots.find((s) => s.slotId === "slot-alpha");
+    const beta = body.slots.find((s) => s.slotId === "slot-beta");
+    assert.equal(alpha.googleSignedIn, false);
+    assert.equal(alpha.googleEmail, "");
+    assert.equal(beta.googleSignedIn, true);
+    assert.equal(beta.googleEmail, "beta@example.com");
+  } finally {
+    runtime.stopBackgroundTimers?.();
+    await srv.close();
+  }
+});
+
+test("Regression (HIGH-02 & M3): _inspectHealthUnlocked rejects nested <button><mat-icon>login</mat-icon><span>Sign in</span></button> + 'Youve been signed out' + bare 'Google Account'", async () => {
+  seedIsolatedFixture();
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const stalePsid = {
+    name: "__Secure-1PSID",
+    value: "g.a000stale-psid-value-1234567890",
+    domain: ".google.com",
+    path: "/",
+    expires: futureExp,
+  };
+  const staleSapisid = {
+    name: "SAPISID",
+    value: "stale-sapisid-value-123456",
+    domain: ".google.com",
+    path: "/",
+    expires: futureExp,
+  };
+
+  // Case 1: Nested mat-icon + span Sign in button + "You've been signed out" + .ql-editor + stale companion cookies
+  {
+    const mock = createHealthInspectPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid, staleSapisid],
+      bodyText: "You've been signed out\nSign in to continue",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "BUTTON",
+          children: [
+            { tagName: "MAT-ICON", textContent: "login" },
+            { tagName: "SPAN", textContent: "Sign in" },
+          ],
+        },
+      ],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, false);
+      assert.equal(health.googleAccount, "");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+
+  // Case 2: Bare aria-label="Google Account" (or "Not Signed In" / "未登录") without composer/companion cookie -> NOT signed_in
+  for (const bareLabel of ["Google Account", "Not Signed In", "未登录"]) {
+    const mock = createHealthInspectPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Gemini",
+      elements: [{ tagName: "A", attrs: { "aria-label": bareLabel } }],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, false, `Bare label "${bareLabel}" must not mark slot signed in`);
+      assert.equal(health.googleAccount, "");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+
+  // Case 3: Signed-in avatar link with SignOutOptions + Google Account aria-label -> googleSignedIn: true; ServiceLogin remains false
+  {
+    const mock = createHealthInspectPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Gemini",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "A",
+          attrs: {
+            "aria-label": "Google Account: Test User (tester@example.com)",
+            href: "https://accounts.google.com/SignOutOptions?hl=en&continue=https://gemini.google.com/app",
+          },
+        },
+      ],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, true);
+      assert.equal(health.googleAccount, "Google Account: Test User (tester@example.com)");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+
+  {
+    const mock = createHealthInspectPageMock({
+      url: "https://gemini.google.com/app",
+      cookies: [stalePsid],
+      bodyText: "Gemini",
+      elements: [
+        { tagName: "DIV", className: "ql-editor" },
+        {
+          tagName: "A",
+          textContent: "Sign in",
+          attrs: {
+            href: "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app",
+          },
+        },
+      ],
+    });
+    const pool = createSlotPool({
+      db,
+      cacheBaseDir: TMP_SHM_DIR,
+      launchContextFn: async () => mock.context,
+      testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+      reclaimProfileLockFn: async () => ({ killed: [] }),
+    });
+    try {
+      const rt = pool.getSlotRuntime("slot-alpha");
+      rt.context = mock.context;
+      rt.page = mock.page;
+      const health = await rt._inspectHealthUnlocked();
+      assert.equal(health.googleSignedIn, false);
+      assert.equal(health.googleAccount, "");
+    } finally {
+      await pool.shutdownAll();
+    }
+  }
+});
+
+test("Regression (HIGH-03 & M2): media-stream-relay and upload-stream-relay invoke slotCtx.markAuthExpired on upstream 401 SLOT_AUTH_EXPIRED", async () => {
+  const { secret } = seedIsolatedFixture();
+  const fakeBrowser = createFakeBrowserContext();
+
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => fakeBrowser.context,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  const rt = pool.getSlotRuntime("slot-alpha");
+  await rt.ensureReady();
+
+  const markCalls = [];
+  const origMark = rt.markAuthExpired.bind(rt);
+  rt.markAuthExpired = (reason) => {
+    markCalls.push(reason);
+    return origMark(reason);
+  };
+
+  const mediaRelay = createMediaStreamRelay({
+    getSlotContext: (slotId) => pool.getSlotContext(slotId),
+    getSecretHex: () => secret,
+    streamRequest: async () => ({
+      status: 401,
+      headers: { "content-type": "application/json" },
+      stream: Readable.from([Buffer.from("Unauthorized")]),
+      abort: () => {},
+    }),
+  });
+
+  const uploadRelay = createUploadStreamRelay({
+    getSlotContext: (slotId) => pool.getSlotContext(slotId),
+    initUpload: async () => {
+      const err = new Error("Upstream returned 401 Unauthorized");
+      err.status = 401;
+      err.code = "SLOT_AUTH_EXPIRED";
+      throw err;
+    },
+    streamPut: async () => ({ status: 401, uploadPath: "", headers: {}, bytesTransferred: 0 }),
+  });
+
+  const app = express();
+  app.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      mediaStreamRelay: mediaRelay,
+      uploadStreamRelay: uploadRelay,
+    })
+  );
+  const srv = await startTestServer(app);
+
+  try {
+    // 1. Media relay upstream 401 -> invokes markAuthExpired & flips slot status to signed out
+    await pool.resumeSlotAfterLogin("slot-alpha", {
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "active@example.com",
+        url: "https://gemini.google.com/app",
+        checkedAt: new Date().toISOString(),
+      },
+    });
+    assert.equal((await pool.listSlotStatuses()).find((s) => s.slotId === "slot-alpha").googleSignedIn, true);
+
+    const signedImg = rt.signMediaToken("user-a", {
+      url: "https://lh3.googleusercontent.com/media/expired-test.png",
+      kind: "image",
+      filename: "expired.png",
+      mimeType: "image/png",
+    });
+    const mediaRes = await fetch(`${srv.baseUrl}/api/gemini/media/${signedImg.token}`, {
+      headers: { Authorization: "Bearer tok-alice" },
+    });
+    assert.equal(mediaRes.status, 401);
+    const mediaBody = await mediaRes.json();
+    assert.equal(mediaBody.code, "SLOT_AUTH_EXPIRED");
+    assert.equal(markCalls.length, 1);
+    const afterMedia = (await pool.listSlotStatuses()).find((s) => s.slotId === "slot-alpha");
+    assert.equal(afterMedia.googleSignedIn, false);
+    assert.equal(afterMedia.online, false);
+
+    // 2. Upload relay upstream 401 -> invokes markAuthExpired & flips slot status to signed out
+    await pool.resumeSlotAfterLogin("slot-alpha", {
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "active@example.com",
+        url: "https://gemini.google.com/app",
+        checkedAt: new Date().toISOString(),
+      },
+    });
+    const upBytes = Buffer.from("payload-bytes");
+    const upRes = await fetch(`${srv.baseUrl}/api/gemini/upload/stream`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer tok-alice",
+        "Content-Type": "application/octet-stream",
+        "X-Upload-Id": "upl_auth_expired_01",
+        "X-File-Name": encodeURIComponent("doc.bin"),
+        "X-File-Mime": "application/octet-stream",
+        "X-File-Size": String(upBytes.length),
+      },
+      body: upBytes,
+    });
+    assert.equal(upRes.status, 401);
+    const upBody = await upRes.json();
+    assert.equal(upBody.code, "SLOT_AUTH_EXPIRED");
+    assert.equal(markCalls.length, 2);
+    const afterUpload = (await pool.listSlotStatuses()).find((s) => s.slotId === "slot-alpha");
+    assert.equal(afterUpload.googleSignedIn, false);
+    assert.equal(afterUpload.online, false);
+  } finally {
+    await srv.close();
+    await pool.shutdownAll();
+  }
+});

@@ -252,8 +252,11 @@ function createAppController() {
   let workspaceEventReconnectTimer = null;
   let workspaceSyncDebounceTimer = null;
   let workspaceFocusSyncCleanup = null;
+  let workspaceLoginBroadcastChannel = null;
   let lastFocusSyncAt = 0;
   let lastVisibleTopView = "";
+  let slotStatusRefreshInFlight = null;
+  let lastSlotStatusRefreshAt = 0;
 
   // Chat streaming & conversation load state
   let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
@@ -664,6 +667,33 @@ function createAppController() {
     lastFailedSubmitPayload = null;
   }
 
+  function refreshSlotStatus({ force = false } = {}) {
+    if (currentMode !== "workspace" || typeof api.getGeminiStatus !== "function") {
+      return Promise.resolve(null);
+    }
+    if (slotStatusRefreshInFlight) {
+      return slotStatusRefreshInFlight;
+    }
+    const now = Date.now();
+    if (!force && now - lastSlotStatusRefreshAt < 2000) {
+      return Promise.resolve(appStore.getState().slotStatus);
+    }
+    lastSlotStatusRefreshAt = now;
+    slotStatusRefreshInFlight = Promise.resolve()
+      .then(() => api.getGeminiStatus())
+      .then((st) => {
+        if (st && currentMode === "workspace") {
+          appStore.setSlotStatus(st);
+        }
+        return st || null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        slotStatusRefreshInFlight = null;
+      });
+    return slotStatusRefreshInFlight;
+  }
+
   function stopWorkspaceEventSync() {
     if (workspaceEventReconnectTimer) {
       clearTimeout(workspaceEventReconnectTimer);
@@ -678,6 +708,13 @@ function createAppController() {
         workspaceEventSource.close();
       } catch {}
       workspaceEventSource = null;
+    }
+    if (workspaceLoginBroadcastChannel) {
+      try {
+        workspaceLoginBroadcastChannel.onmessage = null;
+        workspaceLoginBroadcastChannel.close?.();
+      } catch {}
+      workspaceLoginBroadcastChannel = null;
     }
     if (typeof workspaceFocusSyncCleanup === "function") {
       try {
@@ -727,12 +764,37 @@ function createAppController() {
       if (now - lastFocusSyncAt < 5000) return;
       lastFocusSyncAt = now;
       void sidebarCtrl?.loadConversations?.({ silent: true, force: false });
+      const slotSt = appStore.getState().slotStatus;
+      if (slotSt && (slotSt.googleSignedIn === false || slotSt.health?.googleSignedIn === false)) {
+        void refreshSlotStatus();
+      }
     };
+    const onLoginSyncMessage = (ev) => {
+      if (currentMode !== "workspace" || !dom) return;
+      const expectedOrigin = typeof window !== "undefined" ? window?.location?.origin : "";
+      if (ev?.origin && expectedOrigin && expectedOrigin !== "null" && ev.origin !== expectedOrigin) {
+        return;
+      }
+      const data = ev?.data ?? ev;
+      if (data && typeof data === "object" && data.type === "slot_login_complete") {
+        void refreshSlotStatus({ force: true });
+      }
+    };
+    if (typeof BroadcastChannel === "function") {
+      try {
+        workspaceLoginBroadcastChannel = new BroadcastChannel("gemini_slot_login");
+        workspaceLoginBroadcastChannel.onmessage = onLoginSyncMessage;
+      } catch {
+        workspaceLoginBroadcastChannel = null;
+      }
+    }
     if (typeof window !== "undefined" && typeof document !== "undefined") {
       window.addEventListener("focus", triggerFocusSync);
+      window.addEventListener("message", onLoginSyncMessage);
       document.addEventListener("visibilitychange", triggerFocusSync);
       workspaceFocusSyncCleanup = () => {
         window.removeEventListener("focus", triggerFocusSync);
+        window.removeEventListener("message", onLoginSyncMessage);
         document.removeEventListener("visibilitychange", triggerFocusSync);
       };
     }
@@ -2110,6 +2172,7 @@ function createAppController() {
   }
 
   function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false, fromHistory = false } = {}) {
+    const prevView = appStore.getState().view;
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
     activeConvTaskMeta = null;
@@ -2141,6 +2204,9 @@ function createAppController() {
     syncChatEmptyState([]);
     syncViewVisibility(appStore.getState());
     updateHashSilently("#/chat", { push: !fromHistory });
+    if (prevView === "admin") {
+      void refreshSlotStatus({ force: true });
+    }
   }
 
   async function openConversation(cid, { fromHistory = false } = {}) {
@@ -2272,8 +2338,12 @@ function createAppController() {
     convLoading = true;
 
     const curSt = appStore.getState();
+    const prevView = curSt.view;
     if (curSt.view !== "chat") {
       appStore.setView("chat");
+      if (prevView === "admin") {
+        void refreshSlotStatus({ force: true });
+      }
     }
     if (curSt.cid !== cleanCid || curSt.isTemporary) {
       appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
@@ -2414,6 +2484,7 @@ function createAppController() {
   function activateView(rawView, params = {}, { fromHistory = false } = {}) {
     const view = rawView === "personalization" ? "saved-info" : rawView;
     const st = appStore.getState();
+    const prevView = st.view;
 
     if (view === "admin" && st.role !== "admin") {
       overlayManager.toast(AUTH_COPY.unauthorizedPage, { type: "error" });
@@ -2442,6 +2513,10 @@ function createAppController() {
     updateHashSilently(buildAppHash(view, view === "chat" ? appStore.getState().cid : ""), {
       push: !fromHistory,
     });
+
+    if (prevView === "admin" && view !== "admin") {
+      void refreshSlotStatus({ force: true });
+    }
 
     if (SECONDARY_VIEWS.includes(view)) {
       void secondaryViewsCtrl?.setView?.(view, params);

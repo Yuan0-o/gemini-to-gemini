@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { execFile, spawn } from "node:child_process";
 import { chromium } from "playwright";
@@ -16,6 +17,12 @@ import {
   testProxyUpstream,
   toChromiumProxyConfig,
 } from "./proxy-net.mjs";
+import {
+  classifyGeminiLoginState,
+  hasValidGeminiAuthCookies,
+  isGeminiAppUrl,
+  isGoogleAuthUrl,
+} from "./gemini-auth-state.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
   RELAY_ERROR_CODES,
@@ -670,6 +677,8 @@ export class GeminiSlotRuntime {
     this.lastModelsAt = 0;
     this.lastActivityAt = pool.nowFn();
     this._lastStateSavedAt = 0;
+    this.lastError = "";
+    this.consecutiveFailures = 0;
     this._launchedProxyUrl = "";
     this._usesSharedBrowser = false;
     this._usesNativeChromeX11 = false;
@@ -1229,6 +1238,13 @@ export class GeminiSlotRuntime {
         if (signal?.aborted || isTargetClosedError(err)) {
           recycle = false;
         }
+        if (
+          err?.code === "SLOT_AUTH_EXPIRED" ||
+          Number(err?.status) === 401 ||
+          classifySlotError(err).code === "SLOT_AUTH_EXPIRED"
+        ) {
+          this.markAuthExpired(err?.message);
+        }
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
@@ -1732,7 +1748,10 @@ export class GeminiSlotRuntime {
         const list = await ctxRef.cookies(COOKIE_SNAPSHOT_URLS);
         if (this.context === ctxRef && Array.isArray(list)) {
           this.updateCookieSnapshot(list);
-          if (this._usesSharedBrowser && list.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10)) {
+          if (
+            this._usesSharedBrowser &&
+            hasValidGeminiAuthCookies(list, this.pool.nowFn()).hasPsid
+          ) {
             await this.persistStorageState({ force: false }).catch(() => {});
           }
         }
@@ -1757,10 +1776,30 @@ export class GeminiSlotRuntime {
     if (!force && this._lastStateSavedAt > 0 && now - this._lastStateSavedAt < 60_000) {
       return false;
     }
+    const curUrl = typeof this.page?.url === "function" ? String(this.page.url() || "") : "";
+    if (curUrl && isGoogleAuthUrl(curUrl)) {
+      return false;
+    }
+    if (
+      this.lastHealth?.googleSignedIn === false &&
+      (this.lastHealth?.lastCheckedAt !== null || fs.existsSync(statePath))
+    ) {
+      return false;
+    }
+    let cookies = Array.isArray(this._cookieSnapshot?.cookies) ? this._cookieSnapshot.cookies : [];
+    if (cookies.length === 0 && typeof this.context.cookies === "function") {
+      cookies = await this.context.cookies(COOKIE_SNAPSHOT_URLS).catch(() => []);
+    }
+    if (!hasValidGeminiAuthCookies(cookies, now).hasPsid) {
+      return false;
+    }
+    const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`;
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      const tmpPath = `${statePath}.tmp`;
       await this.context.storageState({ path: tmpPath });
+      if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 0) {
+        return false;
+      }
       fs.renameSync(tmpPath, statePath);
       try {
         fs.chmodSync(statePath, 0o600);
@@ -1769,6 +1808,12 @@ export class GeminiSlotRuntime {
       return true;
     } catch {
       return false;
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.rmSync(tmpPath, { force: true });
+        }
+      } catch {}
     }
   }
 
@@ -2165,6 +2210,13 @@ export class GeminiSlotRuntime {
         await this._closeBrowserOnly({ reclaimLock: false }).catch(() => {});
         await this.ensureReady();
         return await execOnce();
+      }
+      if (
+        err?.code === "SLOT_AUTH_EXPIRED" ||
+        Number(err?.status) === 401 ||
+        classifySlotError(err).code === "SLOT_AUTH_EXPIRED"
+      ) {
+        this.markAuthExpired(err?.message);
       }
       throw err;
     }
@@ -2775,7 +2827,7 @@ export class GeminiSlotRuntime {
     let gotoOk = true;
     try {
       const curUrl = typeof this.page.url === "function" ? String(this.page.url() || "") : "";
-      if (!this._usesNativeChromeX11 || !/gemini\.google\.com/i.test(curUrl)) {
+      if (!this._usesNativeChromeX11 || !isGeminiAppUrl(curUrl)) {
         await this.page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 35_000 });
       }
       if (typeof this.page.waitForSelector === "function") {
@@ -2807,10 +2859,7 @@ export class GeminiSlotRuntime {
     const nativeBrowserRef = this._nativeCdpBrowser;
     const nativeChildRef = this._nativeChromeChild;
     if (ctxRef && wasShared && saveState) {
-      const hasPsid = this._cookieSnapshot.cookies.some(
-        (c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10
-      );
-      if (hasPsid) {
+      if (hasValidGeminiAuthCookies(this._cookieSnapshot.cookies, this.pool.nowFn()).hasPsid) {
         await this.persistStorageState({ force: true }).catch(() => {});
       }
     }
@@ -2993,25 +3042,129 @@ export class GeminiSlotRuntime {
     }
 
     const curUrl = String(this.page?.url?.() || "");
-    if (!curUrl.includes("gemini.google.com") && !curUrl.includes("/sorry/") && !this.getTaskLease()) {
+    if (!isGeminiAppUrl(curUrl) && !curUrl.includes("/sorry/") && !this.getTaskLease()) {
       await this.page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+      if (typeof this.page.waitForSelector === "function") {
+        await this.page
+          .waitForSelector('.ql-editor, rich-textarea, a[href*="accounts.google.com"], a[aria-label*="Google"]', {
+            timeout: 1500,
+          })
+          .catch(() => {});
+      }
     }
 
     const cookies = await this._refreshCookieSnapshotFromContext();
-    const hasPsid = cookies.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10);
 
     const domInfo = await this.page
       .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          if (el.hidden || el.getAttribute?.("hidden") !== null || el.getAttribute?.("aria-hidden") === "true") {
+            return false;
+          }
+          try {
+            if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+              const style = window.getComputedStyle(el);
+              if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) {
+                return false;
+              }
+            }
+          } catch {}
+          if (typeof el.getBoundingClientRect === "function") {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }
+          return el.offsetParent !== null;
+        };
+        const SIGN_IN_TEXT_RE =
+          /^(Sign in|Sign in to Gemini|Sign in to Google|Log in|Use another account|登录|立即登录|登入|使用 Google 账号登录|登录 Gemini)$/i;
+        const extractCleanBtnText = (el) => {
+          if (!el) return "";
+          let raw = "";
+          if (typeof el.cloneNode === "function") {
+            try {
+              const clone = el.cloneNode(true);
+              clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols").forEach((n) => n.remove());
+              raw = clone.textContent || "";
+            } catch {
+              raw = el.textContent || "";
+            }
+          } else {
+            raw = el.textContent || "";
+          }
+          const normalized = String(raw).replace(/\s+/g, " ").trim();
+          if (SIGN_IN_TEXT_RE.test(normalized)) return normalized;
+          if (typeof el.querySelectorAll === "function") {
+            for (const child of el.querySelectorAll("span, a")) {
+              const ct = String(child.textContent || "").replace(/\s+/g, " ").trim();
+              if (SIGN_IN_TEXT_RE.test(ct)) return ct;
+            }
+          }
+          return normalized;
+        };
+        const isSignedInAccountEl = (el) => {
+          const aria = String(el?.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+          return Boolean(
+            aria &&
+              /(Google Account|Google 账号|Google 账户)/i.test(aria) &&
+              !/\b(not signed in|signed out|sign in)\b|未登录|已退出|立即登录|请登录/i.test(aria)
+          );
+        };
+        const isSignInHref = (rawHref) => {
+          const href = String(rawHref || "").trim();
+          if (!href) return false;
+          if (/SignOutOptions|ManageAccount|Logout/i.test(href)) return false;
+          if (/accounts\.google\.com\/(?:ServiceLogin|v3\/signin|signin|AccountChooser|InteractiveLogin|AddSession)/i.test(href)) {
+            return true;
+          }
+          if (/(?:^|\/)(?:ServiceLogin|AccountChooser)(?:\b|\?|#|$)/i.test(href)) {
+            return true;
+          }
+          try {
+            const u = new URL(href, location.href);
+            if (u.hostname.toLowerCase() === "accounts.google.com" && (u.pathname === "/" || u.pathname === "")) {
+              return true;
+            }
+          } catch {}
+          return false;
+        };
+        const isSignInEl = (el) => {
+          if (!isVis(el)) return false;
+          if (isSignedInAccountEl(el)) return false;
+          const aria = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+          if (SIGN_IN_TEXT_RE.test(aria) || /\bsign\s*in\b|立即登录|使用\s*Google\s*账号登录/i.test(aria)) {
+            return true;
+          }
+          const href = String(el.getAttribute?.("href") || el.getAttribute?.("data-href") || "");
+          if (isSignInHref(href)) {
+            return true;
+          }
+          const clean = extractCleanBtnText(el);
+          if (SIGN_IN_TEXT_RE.test(clean)) return true;
+          return /\b(Sign in|Sign in to Gemini|Sign in to Google|Log in)\b|(?:立即登录|使用 Google 账号登录|登录 Gemini)/i.test(
+            clean
+          );
+        };
         const url = location.href;
-        const isSorry = url.includes("/sorry/") || /unusual traffic|异常流量/i.test(document.body?.innerText || "");
-        const signInLink = Array.from(document.querySelectorAll("a, button")).find((el) => {
-          const t = (el.textContent || "").trim();
-          return (t === "Sign in" || t === "登录") && el.offsetParent !== null;
-        });
-        const acctBtn = document.querySelector(
-          'a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]'
+        const title = typeof document.title === "string" ? document.title : "";
+        const bodyText = document.body?.innerText || "";
+        const isSorry = url.includes("/sorry/") || /unusual traffic|异常流量/i.test(bodyText);
+        const signInBtn = Array.from(document.querySelectorAll("a, button")).find(isSignInEl);
+        const signInLink = Array.from(
+          document.querySelectorAll('a[href*="accounts.google.com"], a[href*="ServiceLogin"], a[href*="AccountChooser"]')
+        ).find((el) => isVis(el) && !isSignedInAccountEl(el) && isSignInHref(el.getAttribute?.("href")));
+        const hasComposer = Boolean(
+          Array.from(document.querySelectorAll('.ql-editor, [contenteditable="true"][role="textbox"], rich-textarea')).find(isVis)
         );
-        const acctLabel = acctBtn ? acctBtn.getAttribute("aria-label") || "" : "";
+        const acctSelector =
+          'a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]';
+        const acctBtn = Array.from(document.querySelectorAll(acctSelector)).find((el) => isVis(el)) || null;
+        const acctLabel = acctBtn ? (acctBtn.getAttribute("aria-label") || "").trim() : "";
+        const hasAccountButton = Boolean(acctBtn);
+        const hasAuthGateText =
+          /you.?ve been signed out|you have been signed out|sign in to continue|sign in to use gemini|已退出账号|已退出登录|登录已失效|请先登录|使用前请登录/i.test(
+            bodyText
+          );
         const nameEl = document.querySelector(".mavatar-user-name, bard-sidenav .user-name");
         const tierEl = document.querySelector(".mavatar-tier-label, bard-sidenav .tier-label");
         const avatarImg =
@@ -3029,9 +3182,14 @@ export class GeminiSlotRuntime {
         const currentModel = modelBtn ? (modelBtn.textContent || "").trim().replace(/\s+/g, " ") : "";
         return {
           url,
+          title,
           isSorry,
-          hasSignInButton: Boolean(signInLink),
+          hasComposer,
+          hasSignInButton: Boolean(signInBtn),
+          hasSignInLink: Boolean(signInLink),
+          hasAccountButton,
           googleAccount: acctLabel,
+          hasAuthGateText,
           displayName: (nameEl?.textContent || "").trim(),
           tier: (tierEl?.textContent || "").trim(),
           avatarUrl,
@@ -3040,9 +3198,20 @@ export class GeminiSlotRuntime {
       })
       .catch(() => ({}));
 
-    const captchaBlocked = Boolean(domInfo.isSorry || String(domInfo.url || "").includes("/sorry/"));
-    const signedIn = Boolean((hasPsid || domInfo.googleAccount) && !domInfo.hasSignInButton);
+    const resolvedUrl = String(domInfo?.url || this.page?.url?.() || "");
+    const authClass = classifyGeminiLoginState({
+      url: resolvedUrl,
+      title: domInfo?.title || "",
+      cookies,
+      domInfo,
+      nowMs: this.pool.nowFn(),
+    });
+    const captchaBlocked = Boolean(
+      domInfo.isSorry || String(resolvedUrl).includes("/sorry/") || authClass.state === "captcha_detected"
+    );
+    const signedIn = Boolean(authClass.isSignedIn && !captchaBlocked);
     if (signedIn) {
+      this.consecutiveFailures = 0;
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
       if (domInfo.tier) this.cachedGoogleProfile.tier = domInfo.tier;
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
@@ -3053,6 +3222,15 @@ export class GeminiSlotRuntime {
       this.invalidateConvCache(null);
     }
 
+    const nextError = captchaBlocked
+      ? "代理出口触发了人机验证，请在管理后台完成远程浏览器验证"
+      : !proxyTest?.ok
+        ? redactSensitiveErrorText(proxyTest?.error || "本机 10808 中转通道连接异常")
+        : !signedIn
+          ? "当前绑定账号登录已失效，请联系管理员重新验证"
+          : null;
+
+    this.lastError = nextError || "";
     this.lastHealth = {
       online: true,
       captchaBlocked,
@@ -3061,7 +3239,7 @@ export class GeminiSlotRuntime {
       proxyLatencyMs: proxyTest?.latencyMs ?? null,
       proxyOk: Boolean(proxyTest?.ok),
       googleSignedIn: signedIn,
-      googleAccount: domInfo.googleAccount || (signedIn ? "Google Account Active" : "Not Signed In"),
+      googleAccount: signedIn ? domInfo.googleAccount || authClass.googleAccount || "Google Account Active" : "",
       googleDisplayName: signedIn ? this.cachedGoogleProfile.displayName || "" : "",
       googleTier: signedIn ? this.cachedGoogleProfile.tier || "Ultra" : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
@@ -3074,12 +3252,8 @@ export class GeminiSlotRuntime {
       queueDepth: this.queueDepth,
       busy: this.busy,
       taskTakeoverActive: Boolean(this.getTaskLease()),
-      lastCheckedAt: new Date().toISOString(),
-      error: captchaBlocked
-        ? "代理出口触发了人机验证，请在管理后台完成远程浏览器验证"
-        : proxyTest?.ok
-          ? null
-          : redactSensitiveErrorText(proxyTest?.error || "本机 10808 中转通道连接异常"),
+      lastCheckedAt: new Date(this.pool.nowFn()).toISOString(),
+      error: nextError,
     };
     this.lastHealthAt = this.pool.nowFn();
     return this.lastHealth;
@@ -3222,8 +3396,34 @@ export class GeminiSlotRuntime {
     return p;
   }
 
+  markAuthExpired(reason = "当前绑定账号登录已失效，请联系管理员重新验证") {
+    const msg = redactSensitiveErrorText(reason) || "当前绑定账号登录已失效，请联系管理员重新验证";
+    this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+    this.invalidateConvCache(null);
+    this.lastError = msg;
+    this.lastHealthAt = 0;
+    this.lastHealth = {
+      ...this.lastHealth,
+      online: false,
+      googleSignedIn: false,
+      googleAccount: "",
+      googleDisplayName: "",
+      googleTier: "",
+      googleAvatarUpstreamUrl: "",
+      runningCids: [],
+      taskModeAvailable: false,
+      lastCheckedAt: new Date(this.pool.nowFn()).toISOString(),
+      error: msg,
+    };
+    return this.lastHealth;
+  }
+
   getStatusSnapshot() {
     const lease = this.getTaskLease();
+    const hasLivePage = Boolean(this.context && this.page && !this._isPageClosed());
+    const verifiedSignedInReady = Boolean(
+      this.lastHealth.googleSignedIn && !this.disposed && !this.isLoginLocked() && this.enabled
+    );
     return {
       id: this.slotId,
       slotId: this.slotId,
@@ -3232,8 +3432,8 @@ export class GeminiSlotRuntime {
       enabled: this.enabled,
       proxyOverride: this.proxyOverride ? maskProxyUrl(this.proxyOverride) : "",
       effectiveProxy: maskProxyUrl(this.getProxyUrl()),
-      online: Boolean(this.lastHealth.online && this.context && this.page && !this._isPageClosed()),
-      ready: Boolean(this.context && this.page && !this._isPageClosed() && !this.isLoginLocked()),
+      online: Boolean(this.lastHealth.online && (hasLivePage || verifiedSignedInReady)),
+      ready: Boolean(hasLivePage && !this.isLoginLocked()),
       googleSignedIn: Boolean(this.lastHealth.googleSignedIn),
       signedIn: Boolean(this.lastHealth.googleSignedIn),
       googleAccount: this.lastHealth.googleAccount || "",
@@ -4907,7 +5107,15 @@ export class SlotPoolManager extends EventEmitter {
     });
   }
 
-  async resumeSlotAfterLogin(slotId) {
+  markSlotAuthExpired(slotId, reason = "当前绑定账号登录已失效，请联系管理员重新验证") {
+    const rt = this.runtimes.get(String(slotId ?? "").trim());
+    if (rt && !rt.disposed) {
+      return rt.markAuthExpired(reason);
+    }
+    return null;
+  }
+
+  async resumeSlotAfterLogin(slotId, options = {}) {
     const id = String(slotId ?? "").trim();
     if (!id) {
       throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
@@ -4916,12 +5124,21 @@ export class SlotPoolManager extends EventEmitter {
     return await this.withLifecycleLock(id, async () => {
       this.loginLocks.delete(id);
       const row = this.getSlotRow(id);
-      const rt = this.runtimes.get(id);
+      let rt = this.runtimes.get(id);
+      const verifiedLogin =
+        options && typeof options === "object" && options.verifiedLogin?.googleSignedIn === true
+          ? options.verifiedLogin
+          : null;
+
+      if ((!rt || rt.disposed) && row && verifiedLogin) {
+        rt = new GeminiSlotRuntime(row, this);
+        this.runtimes.set(id, rt);
+      }
+
       if (rt) {
         rt._loginLocked = false;
         rt.clearCookieSnapshot();
         rt.invalidateConvCache(null);
-        rt.lastHealthAt = 0;
         rt.lastModelsAt = 0;
         if (row) {
           rt.name = String(row.name || id);
@@ -4930,6 +5147,34 @@ export class SlotPoolManager extends EventEmitter {
           rt.profileDir = String(row.profile_dir || rt.profileDir);
           rt.enabled = Boolean(row.enabled);
         }
+
+        if (verifiedLogin) {
+          const nowMs = this.nowFn();
+          const checkedAtIso = String(verifiedLogin.checkedAt || new Date(nowMs).toISOString());
+          const verifiedAccount = String(verifiedLogin.googleAccount || "").trim();
+          const nextAccount =
+            verifiedAccount && verifiedAccount.toLowerCase() !== "not signed in"
+              ? verifiedAccount
+              : rt.lastHealth?.googleAccount && rt.lastHealth.googleAccount.toLowerCase() !== "not signed in"
+                ? rt.lastHealth.googleAccount
+                : "Google Account Active";
+          rt.lastError = "";
+          rt.consecutiveFailures = 0;
+          rt.lastHealthAt = nowMs;
+          rt.lastHealth = {
+            ...rt.lastHealth,
+            online: Boolean(rt.enabled),
+            captchaBlocked: false,
+            proxyUrl: maskProxyUrl(rt.getProxyUrl()),
+            googleSignedIn: true,
+            googleAccount: nextAccount,
+            taskModeAvailable: Boolean(rt.enabled),
+            lastCheckedAt: checkedAtIso,
+            error: null,
+          };
+        } else {
+          rt.lastHealthAt = 0;
+        }
       }
       return {
         ok: true,
@@ -4937,6 +5182,14 @@ export class SlotPoolManager extends EventEmitter {
         resumed: true,
         loginLocked: false,
         enabled: Boolean(row?.enabled),
+        ...(rt && verifiedLogin
+          ? {
+              online: Boolean(rt.lastHealth.online),
+              googleSignedIn: Boolean(rt.lastHealth.googleSignedIn),
+              googleAccount: rt.lastHealth.googleAccount || "",
+              lastError: rt.lastHealth.error || null,
+            }
+          : {}),
       };
     });
   }
@@ -4981,6 +5234,25 @@ export class SlotPoolManager extends EventEmitter {
 
       if (rt) {
         rt._loginLocked = false;
+        rt.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+        rt.lastError = "";
+        rt.consecutiveFailures = 0;
+        rt.lastHealthAt = 0;
+        rt.lastHealth = {
+          ...rt.lastHealth,
+          online: false,
+          captchaBlocked: false,
+          browserPid: null,
+          googleSignedIn: false,
+          googleAccount: "",
+          googleDisplayName: "",
+          googleTier: "",
+          googleAvatarUpstreamUrl: "",
+          runningCids: [],
+          taskModeAvailable: false,
+          lastCheckedAt: null,
+          error: null,
+        };
         await rt.close({ dispose: true, reclaimLock: true });
         this.runtimes.delete(id);
       } else {

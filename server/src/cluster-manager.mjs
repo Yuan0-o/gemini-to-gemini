@@ -606,6 +606,8 @@ export function createClusterManager({
       targetPath = "",
       extraHeaders = {},
       rawBodyBuffer = null,
+      onSseEvent = null,
+      onClose = null,
     } = {}
   ) {
     if (!node || !node.baseUrl || !node.apiKey) {
@@ -670,6 +672,18 @@ export function createClusterManager({
       delete headers["transfer-encoding"];
     }
 
+    const MAX_TAP_BYTES = 8192;
+    const hasSseTap = typeof onSseEvent === "function";
+    const hasCloseTap = typeof onClose === "function";
+    let closeTapFired = false;
+    const fireCloseTap = (meta) => {
+      if (!hasCloseTap || closeTapFired) return;
+      closeTapFired = true;
+      try {
+        onClose(meta);
+      } catch {}
+    };
+
     let settled = false;
     const upstreamReq = transport.request(
       destUrl,
@@ -697,6 +711,22 @@ export function createClusterManager({
         if (typeof res.flushHeaders === "function") {
           res.flushHeaders();
         }
+
+        let sseTail = "";
+        let currentSseEvent = "";
+        let currentSseData = "";
+        let bodyTail = "";
+
+        const flushSseBlock = () => {
+          if (!hasSseTap || (!currentSseEvent && !currentSseData)) return;
+          const ev = { event: currentSseEvent || "message", data: currentSseData };
+          currentSseEvent = "";
+          currentSseData = "";
+          try {
+            onSseEvent(ev);
+          } catch {}
+        };
+
         upstreamRes.on("data", (chunk) => {
           if (!res.destroyed && !res.writableEnded) {
             const ok = res.write(chunk);
@@ -709,18 +739,64 @@ export function createClusterManager({
               });
             }
           }
+          if (hasSseTap && isSse) {
+            sseTail += chunk.toString("utf8");
+            let nlIdx = sseTail.indexOf("\n");
+            while (nlIdx !== -1) {
+              const line = sseTail.slice(0, nlIdx).replace(/\r$/, "");
+              sseTail = sseTail.slice(nlIdx + 1);
+              if (line === "") {
+                flushSseBlock();
+              } else if (line.startsWith("event:")) {
+                currentSseEvent = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                const part = line.slice(5).trim();
+                currentSseData = currentSseData ? `${currentSseData}\n${part}` : part;
+              }
+              nlIdx = sseTail.indexOf("\n");
+            }
+            if (sseTail.length > MAX_TAP_BYTES) {
+              sseTail = sseTail.slice(-MAX_TAP_BYTES);
+            }
+          } else if (hasCloseTap && !isSse && bodyTail.length < MAX_TAP_BYTES) {
+            const remaining = MAX_TAP_BYTES - bodyTail.length;
+            bodyTail += chunk.toString("utf8").slice(0, remaining);
+          }
         });
         upstreamRes.on("end", () => {
           settled = true;
+          if (hasSseTap && isSse) {
+            if (sseTail) {
+              const tailLine = sseTail.replace(/\r$/, "");
+              if (tailLine.startsWith("event:")) currentSseEvent = tailLine.slice(6).trim();
+              else if (tailLine.startsWith("data:")) {
+                const part = tailLine.slice(5).trim();
+                currentSseData = currentSseData ? `${currentSseData}\n${part}` : part;
+              }
+              sseTail = "";
+            }
+            flushSseBlock();
+          }
           if (!res.destroyed && !res.writableEnded) {
             res.end();
           }
+          fireCloseTap({
+            statusCode: upstreamRes.statusCode || 0,
+            isSse,
+            bodyTail,
+          });
         });
         upstreamRes.on("error", () => {
           settled = true;
           if (!res.destroyed && !res.writableEnded) {
             res.end();
           }
+          fireCloseTap({
+            statusCode: upstreamRes.statusCode || 0,
+            isSse,
+            bodyTail,
+            error: true,
+          });
         });
       }
     );

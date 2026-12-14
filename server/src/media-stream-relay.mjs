@@ -255,9 +255,10 @@ export function createMediaStreamRelay({
       res.off("close", onResClose);
     };
 
+    let slotCtx = null;
     try {
       // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
-      const slotCtx = await getSlotContext(payloadSlotId, req);
+      slotCtx = await getSlotContext(payloadSlotId, req);
       if (!slotCtx) {
         sendJsonError(req, res, 404, "NOT_FOUND", "未找到对应的账号槽位");
         return;
@@ -313,6 +314,9 @@ export function createMediaStreamRelay({
 
       if (upStatus === 401 || (upStatus === 200 && upContentType.includes("text/html"))) {
         upstream.abort();
+        try {
+          slotCtx?.markAuthExpired?.("当前绑定账号登录已失效，请联系管理员重新验证");
+        } catch {}
         sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
         return;
       }
@@ -395,6 +399,11 @@ export function createMediaStreamRelay({
         return;
       }
       const mapped = classifyMediaUpstreamError(err);
+      if (mapped.code === "SLOT_AUTH_EXPIRED") {
+        try {
+          slotCtx?.markAuthExpired?.(mapped.message || "当前绑定账号登录已失效，请联系管理员重新验证");
+        } catch {}
+      }
       if (!res.headersSent) {
         sendJsonError(req, res, mapped.status, mapped.code, mapped.message);
       } else if (!res.destroyed && !res.writableEnded) {

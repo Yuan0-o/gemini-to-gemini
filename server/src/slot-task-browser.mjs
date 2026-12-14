@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { RELAY_ERROR_CODES, createRelayError } from "./relay-provider.mjs";
+import { isGeminiAppUrl } from "./gemini-auth-state.mjs";
 
 /**
  * Gemini Task-Mode Live Remote Browser Controller (M05):
@@ -1367,13 +1368,18 @@ export class SlotTaskBrowserController {
 
     const currentUrl = safeReadPageMeta(page).url;
     if (currentUrl && currentUrl.includes(`/app/${targetCid}`)) return;
-    const isBlankDedicated = Boolean(state.ownedDedicatedTab && (!currentUrl || currentUrl === "about:blank"));
-    if (!isBlankDedicated && (!currentUrl || !currentUrl.includes("gemini.google.com"))) return;
-
     const targetOrigin =
       state.ownedDedicatedTab && runtime?._testAppOrigin
         ? String(runtime._testAppOrigin).replace(/\/+$/, "")
         : "https://gemini.google.com";
+    const isBlankDedicated = Boolean(state.ownedDedicatedTab && (!currentUrl || currentUrl === "about:blank"));
+    const isTestOriginUrl = Boolean(
+      state.ownedDedicatedTab &&
+        runtime?._testAppOrigin &&
+        currentUrl &&
+        currentUrl.startsWith(targetOrigin)
+    );
+    if (!isBlankDedicated && !isTestOriginUrl && !isGeminiAppUrl(currentUrl)) return;
     const lease = this._getActiveLease(runtime, targetCid);
     this._broadcastEvent(state, "status", {
       slotId: state.slotId,
@@ -2120,7 +2126,9 @@ export class SlotTaskBrowserController {
       if (!state.disposing && reason !== "slot_suspended" && reason !== "conversation_changed") {
         const targetPage = this._resolveTargetPage(state, runtime, stateCid);
         const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
-        if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
+        const testOrigin = runtime?._testAppOrigin ? String(runtime._testAppOrigin).replace(/\/+$/, "") : "";
+        const onGeminiOrTest = isGeminiAppUrl(pageUrl) || Boolean(testOrigin && pageUrl.startsWith(testOrigin));
+        if (targetPage && (state.activeCropRect || onGeminiOrTest)) {
           const relRes = await relinquishNativeGeminiControl(targetPage);
           relinquishedNative = Boolean(relRes?.relinquishedNative);
         }
@@ -2158,7 +2166,9 @@ export class SlotTaskBrowserController {
     if (shouldRelinquishNative) {
       const targetPage = this._resolveTargetPage(state, runtime, resolvedCid);
       const pageUrl = typeof targetPage?.url === "function" ? String(targetPage.url() || "") : "";
-      if (targetPage && (state.activeCropRect || pageUrl.includes("gemini.google.com"))) {
+      const testOrigin = runtime?._testAppOrigin ? String(runtime._testAppOrigin).replace(/\/+$/, "") : "";
+      const onGeminiOrTest = isGeminiAppUrl(pageUrl) || Boolean(testOrigin && pageUrl.startsWith(testOrigin));
+      if (targetPage && (state.activeCropRect || onGeminiOrTest)) {
         const relRes = await relinquishNativeGeminiControl(targetPage);
         relinquishedNative = Boolean(relRes?.relinquishedNative);
       }

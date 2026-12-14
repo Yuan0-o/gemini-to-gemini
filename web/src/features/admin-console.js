@@ -112,7 +112,7 @@ export function isSlotAuthExpired(slot) {
   if (slot.authExpired === true) return true;
   const errText = String(slot.lastError ?? slot.error ?? "").trim();
   if (!errText) return false;
-  return Boolean(errText) || SLOT_AUTH_EXPIRED_RE.test(errText);
+  return Boolean(slot.authExpired === true) || SLOT_AUTH_EXPIRED_RE.test(errText);
 }
 
 export function getSlotPrimaryLoginActionLabel(slot) {
@@ -581,6 +581,7 @@ export function createAdminConsole({
   onBack = null,
   onLogout = null,
   onStateChange = null,
+  onSlotStatusRefresh = null,
 } = {}) {
   let mountContainer = container;
   let mounted = false;
@@ -633,6 +634,9 @@ export function createAdminConsole({
   let unsubscribeStore = null;
   let broadcastChannel = null;
   let messageListenerAttached = false;
+  const LOGIN_COMPLETE_DEDUPE_MS = 2000;
+  const recentLoginCompleteAt = new Map();
+  const inFlightLoginComplete = new Map();
 
   function getCurrentUser() {
     return store?.getState?.()?.user ?? null;
@@ -2282,27 +2286,113 @@ export function createAdminConsole({
 
   async function handleLoginCompleteEvent(payload = {}) {
     if (destroyed || !isCurrentUserAdmin()) return;
-    overlays?.toast?.(ADMIN_EXTENDED_COPY.loginVerifiedSynced, {
-      type: "info",
-      durationMs: 3600,
-    });
-    if (payload?.nodeId && typeof api.syncClusterNode === "function") {
-      try {
-        await api.syncClusterNode(payload.nodeId);
-      } catch {}
-      await Promise.all([loadCluster(), loadOverview()]);
+    const payloadSlotId = String(payload?.slotId ?? "").trim();
+    const payloadNodeId = String(payload?.nodeId ?? "").trim();
+    const payloadSessionId = String(payload?.sessionId ?? "").trim();
+    const payloadState = String(payload?.state ?? "signed_in").trim();
+    const dedupeKey = `${payloadSlotId}:${payloadNodeId}:${payloadSessionId}:${payloadState}`;
+
+    if (inFlightLoginComplete.has(dedupeKey)) {
+      return inFlightLoginComplete.get(dedupeKey);
+    }
+
+    const now = Date.now();
+    for (const [k, ts] of recentLoginCompleteAt.entries()) {
+      if (now - ts > LOGIN_COMPLETE_DEDUPE_MS) {
+        recentLoginCompleteAt.delete(k);
+      }
+    }
+    const prevAt = recentLoginCompleteAt.get(dedupeKey) || 0;
+    if (now - prevAt < LOGIN_COMPLETE_DEDUPE_MS) {
       return;
     }
-    await Promise.all([loadSlots(), loadOverview()]);
-    if (payload?.slotId && typeof store?.setSlotStatus === "function") {
-      const updated = slots.find((s) => s.id === payload.slotId);
-      if (updated) {
-        store.setSlotStatus({
-          slotId: updated.id,
-          googleSignedIn: updated.googleSignedIn,
-          googleAccount: updated.googleAccount,
-        });
+    recentLoginCompleteAt.set(dedupeKey, now);
+
+    const run = (async () => {
+      overlays?.toast?.(ADMIN_EXTENDED_COPY.loginVerifiedSynced, {
+        type: "info",
+        durationMs: 3600,
+      });
+
+      const curSlotStatus = store?.getState?.()?.slotStatus ?? null;
+      const curSlotId = String(curSlotStatus?.slotId ?? "").trim();
+      const curNodeId = String(curSlotStatus?.nodeId ?? curSlotStatus?.remoteNodeId ?? "").trim();
+      const canUpdateStoreSlotStatus =
+        Boolean(payloadSlotId) &&
+        typeof store?.setSlotStatus === "function" &&
+        (!curSlotId || (curSlotId === payloadSlotId && curNodeId === payloadNodeId));
+
+      if (payloadNodeId) {
+        if (typeof api.syncClusterNode === "function") {
+          try {
+            await api.syncClusterNode(payloadNodeId);
+          } catch {}
+        }
+        await Promise.all([loadCluster(), loadOverview(), loadSlots()]);
+        if (canUpdateStoreSlotStatus) {
+          const matchedNode = clusterNodes.find((n) => n?.id === payloadNodeId);
+          const matchedRemote = Array.isArray(matchedNode?.remoteSlots)
+            ? matchedNode.remoteSlots.find((rs) => rs?.slotId === payloadSlotId)
+            : null;
+          if (matchedRemote) {
+            const signedIn = Boolean(matchedRemote.googleSignedIn);
+            const googleAccount = String(matchedRemote.googleEmail || matchedRemote.googleAccount || "").trim();
+            const online = Boolean(matchedRemote.online ?? signedIn);
+            store.setSlotStatus({
+              slotId: matchedRemote.slotId,
+              nodeId: payloadNodeId,
+              googleSignedIn: signedIn,
+              googleAccount,
+              online,
+              health: {
+                googleSignedIn: signedIn,
+                googleAccount,
+                online,
+              },
+            });
+          } else if (typeof api.getGeminiStatus === "function") {
+            try {
+              const freshStatus = await api.getGeminiStatus();
+              if (freshStatus && !destroyed) store.setSlotStatus(freshStatus);
+            } catch {}
+          }
+        }
+      } else {
+        const reloadTasks = [loadSlots(), loadOverview()];
+        if (currentNodeType === "master" && typeof api.listClusterNodes === "function") {
+          reloadTasks.push(loadCluster());
+        }
+        await Promise.all(reloadTasks);
+        if (canUpdateStoreSlotStatus) {
+          const updated = slots.find((s) => s.id === payloadSlotId);
+          if (updated) {
+            store.setSlotStatus({
+              slotId: updated.id,
+              googleSignedIn: updated.googleSignedIn,
+              googleAccount: updated.googleAccount,
+              online: updated.online,
+              health: {
+                googleSignedIn: updated.googleSignedIn,
+                googleAccount: updated.googleAccount,
+                online: updated.online,
+              },
+            });
+          }
+        }
       }
+
+      if (typeof onSlotStatusRefresh === "function") {
+        try {
+          await onSlotStatusRefresh(payload);
+        } catch {}
+      }
+    })();
+
+    inFlightLoginComplete.set(dedupeKey, run);
+    try {
+      return await run;
+    } finally {
+      inFlightLoginComplete.delete(dedupeKey);
     }
   }
 

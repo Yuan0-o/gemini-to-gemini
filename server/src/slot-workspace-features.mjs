@@ -28,6 +28,7 @@ import {
   executeStreamGenerateRpc,
 } from "./stream-rpc-parser.mjs";
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
+import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 
 /**
  * Gemini Official Secondary Workspace Features Engine (M05):
@@ -498,7 +499,7 @@ async function navigateFeaturePage(
   }
 
   const landedUrl = typeof page.url === "function" ? String(page.url() || "") : url;
-  if (/accounts\.google\.com/i.test(landedUrl)) {
+  if (isGoogleAuthUrl(landedUrl)) {
     throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
   }
   if (/google\.com\/sorry/i.test(landedUrl)) {

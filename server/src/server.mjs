@@ -614,8 +614,13 @@ export function createServerRuntime({
           const googleSignedIn = Boolean(rt.googleSignedIn ?? rt.signedIn ?? rt.health?.googleSignedIn ?? false);
           const online = Boolean(rt.online ?? rt.ready ?? rt.health?.online ?? false);
           const account = rt.googleAccount || rt.health?.googleAccount || "";
-          const googleEmail = typeof account === "string" ? account : String(account?.email || "");
-          const googleDisplayName = typeof account === "object" && account ? String(account.name || account.displayName || "") : "";
+          const rawEmail = typeof account === "string" ? account : String(account?.email || "");
+          const googleEmail =
+            googleSignedIn && rawEmail && rawEmail.trim().toLowerCase() !== "not signed in" ? rawEmail : "";
+          const googleDisplayName =
+            googleSignedIn && typeof account === "object" && account
+              ? String(account.name || account.displayName || "")
+              : "";
           return {
             id: row.id,
             slotId: row.id,

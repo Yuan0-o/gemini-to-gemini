@@ -1351,3 +1351,34 @@ test("Task 模式全量组件透传：remy-elicitation-card 单选/多选/多步
 
   strip.destroy();
 });
+
+test("Regression (HIGH-04): rich-cards executing action button renders act.label via textContent without innerHTML XSS injection", () => {
+  const { doc } = createMinimalDom();
+  const xssPayload = `<img src=x onerror="window.__xssInjected=1">确认执行`;
+  const strip = createInteractiveCardsStrip({
+    cards: [
+      {
+        cardId: "ic_exec_xss",
+        sourceTag: "interactive-card",
+        kind: "action",
+        status: "executing",
+        selectedLabel: xssPayload,
+        title: "安全卡片测试",
+        actions: [{ index: 0, label: xssPayload, variant: "primary" }],
+      },
+    ],
+    doc,
+  });
+
+  const btn = strip.element.querySelector('[data-interactive-action-index="0"]');
+  assert.ok(btn, "executing action button must render");
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.innerHTML, "", "Button itself must never receive raw innerHTML interpolation");
+  assert.equal(btn.children.length, 2, "Should contain spinner span + text label span");
+  const labelSpan = btn.children[1];
+  assert.equal(labelSpan.tagName, "SPAN");
+  assert.equal(labelSpan.innerHTML, "", "Label span must never use innerHTML");
+  assert.equal(labelSpan.textContent, xssPayload, "Label text must be preserved literally via textContent");
+
+  strip.destroy();
+});

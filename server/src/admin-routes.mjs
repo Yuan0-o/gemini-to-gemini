@@ -631,6 +631,11 @@ export function createAdminRouter({
         throw createRouteError(404, "NOT_FOUND", "从节点不存在");
       }
       const slotId = assertValidSlotId(req.params.slotId);
+      res.once("finish", () => {
+        setTimeout(() => {
+          void clusterManager.syncNode(node.id).catch(() => {});
+        }, 250).unref?.();
+      });
       clusterManager.proxyHttpRequestToSlave(req, res, {
         node,
         targetPath: `/api/cluster/v1/slots/${encodeURIComponent(slotId)}/login/stop`,
@@ -1805,14 +1810,59 @@ export function createAdminRouter({
       const qsIdx = String(req.originalUrl || "").indexOf("?");
       const queryStr = qsIdx >= 0 ? String(req.originalUrl).slice(qsIdx) : "";
       const targetPath = `/api/cluster/v1/slots${suffix}${queryStr}`;
-      if (["POST", "PUT", "PATCH", "DELETE"].includes(String(req.method || "").toUpperCase()) && !suffix.includes("/login/input")) {
+      const methodUpper = String(req.method || "").toUpperCase();
+      const isLoginStatus = methodUpper === "GET" && /\/login\/status$/.test(suffix);
+      const isLoginStream = methodUpper === "GET" && /\/login\/stream$/.test(suffix);
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(methodUpper) && !suffix.includes("/login/input")) {
         res.once("finish", () => {
           setTimeout(() => {
             void clusterManager.syncNode(node.id).catch(() => {});
           }, 400).unref?.();
         });
       }
-      clusterManager.proxyHttpRequestToSlave(req, res, { node, targetPath });
+
+      let streamSyncTriggered = false;
+      const triggerImmediateSync = () => {
+        if (streamSyncTriggered) return;
+        streamSyncTriggered = true;
+        void clusterManager.syncNode(node.id).catch(() => {});
+      };
+
+      clusterManager.proxyHttpRequestToSlave(req, res, {
+        node,
+        targetPath,
+        ...(isLoginStream
+          ? {
+              onSseEvent: (ev) => {
+                if (ev?.event === "signed_in" || ev?.event === "closed") {
+                  triggerImmediateSync();
+                }
+              },
+              onClose: () => {
+                triggerImmediateSync();
+              },
+            }
+          : {}),
+        ...(isLoginStatus
+          ? {
+              onClose: ({ statusCode, bodyTail }) => {
+                if (statusCode >= 200 && statusCode < 300 && bodyTail) {
+                  try {
+                    const parsed = JSON.parse(bodyTail);
+                    if (
+                      parsed?.state === "signed_in" ||
+                      parsed?.state === "idle" ||
+                      parsed?.stopped === true ||
+                      parsed?.health?.googleSignedIn === true
+                    ) {
+                      void clusterManager.syncNode(node.id).catch(() => {});
+                    }
+                  } catch {}
+                }
+              },
+            }
+          : {}),
+      });
     } catch (err) {
       sendError(res, err, 400, "UPSTREAM_BUSY", "代理操作从节点槽位失败");
     }

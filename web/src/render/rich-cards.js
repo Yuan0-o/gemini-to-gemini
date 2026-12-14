@@ -1983,7 +1983,13 @@ export function createInteractiveCardsStrip({
           btn.setAttribute("data-interactive-action-label", act.label);
           btn.disabled = locked || Boolean(act.disabled);
           if (card.status === "executing" && card.selectedLabel && card.selectedLabel === act.label) {
-            btn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>${act.label}</span>`;
+            const spinEl = doc.createElement("span");
+            spinEl.className = "gem-btn-inline-spin";
+            spinEl.innerHTML = Icons.spinnerRing;
+            const labelEl = doc.createElement("span");
+            labelEl.textContent = String(act.label || "");
+            btn.appendChild(spinEl);
+            btn.appendChild(labelEl);
           } else {
             btn.textContent = act.label;
           }

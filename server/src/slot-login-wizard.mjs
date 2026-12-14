@@ -11,6 +11,11 @@ import {
   sanitizeBrowserError,
   toChromiumProxyConfig,
 } from "./proxy-net.mjs";
+import {
+  classifyGeminiLoginState,
+  hasValidGeminiAuthCookies,
+  isGoogleAuthUrl,
+} from "./gemini-auth-state.mjs";
 
 const GOOGLE_LOGIN_URL =
   "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https%3A%2F%2Fgemini.google.com%2Fapp&followup=https%3A%2F%2Fgemini.google.com%2Fapp&ec=GAZAkgU&hl=zh-CN";
@@ -420,19 +425,101 @@ export async function inspectLoginPage(page, context) {
       "https://accounts.google.com",
     ]);
   } catch {}
-  const hasPsid = Array.isArray(cookies) && cookies.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10);
 
   const info = await page
     .evaluate(() => {
       const isVis = (el) => {
         if (!el) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
+        if (el.hidden || el.getAttribute?.("hidden") !== null || el.getAttribute?.("aria-hidden") === "true") {
+          return false;
+        }
+        try {
+          if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+            const style = window.getComputedStyle(el);
+            if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) {
+              return false;
+            }
+          }
+        } catch {}
+        if (typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }
+        return el.offsetParent !== null;
+      };
+
+      const SIGN_IN_TEXT_RE =
+        /^(Sign in|Sign in to Gemini|Sign in to Google|Log in|Use another account|登录|立即登录|登入|使用 Google 账号登录|登录 Gemini)$/i;
+      const extractCleanBtnText = (el) => {
+        if (!el) return "";
+        let raw = "";
+        if (typeof el.cloneNode === "function") {
+          try {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols").forEach((n) => n.remove());
+            raw = clone.textContent || "";
+          } catch {
+            raw = el.textContent || "";
+          }
+        } else {
+          raw = el.textContent || "";
+        }
+        const normalized = String(raw).replace(/\s+/g, " ").trim();
+        if (SIGN_IN_TEXT_RE.test(normalized)) return normalized;
+        if (typeof el.querySelectorAll === "function") {
+          for (const child of el.querySelectorAll("span, a")) {
+            const ct = String(child.textContent || "").replace(/\s+/g, " ").trim();
+            if (SIGN_IN_TEXT_RE.test(ct)) return ct;
+          }
+        }
+        return normalized;
+      };
+      const isSignedInAccountEl = (el) => {
+        const aria = String(el?.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+        return Boolean(
+          aria &&
+            /(Google Account|Google 账号|Google 账户)/i.test(aria) &&
+            !/\b(not signed in|signed out|sign in)\b|未登录|已退出|立即登录|请登录/i.test(aria)
+        );
+      };
+      const isSignInHref = (rawHref) => {
+        const href = String(rawHref || "").trim();
+        if (!href) return false;
+        if (/SignOutOptions|ManageAccount|Logout/i.test(href)) return false;
+        if (/accounts\.google\.com\/(?:ServiceLogin|v3\/signin|signin|AccountChooser|InteractiveLogin|AddSession)/i.test(href)) {
+          return true;
+        }
+        if (/(?:^|\/)(?:ServiceLogin|AccountChooser)(?:\b|\?|#|$)/i.test(href)) {
+          return true;
+        }
+        try {
+          const u = new URL(href, location.href);
+          if (u.hostname.toLowerCase() === "accounts.google.com" && (u.pathname === "/" || u.pathname === "")) {
+            return true;
+          }
+        } catch {}
+        return false;
+      };
+      const isSignInEl = (el) => {
+        if (!isVis(el)) return false;
+        if (isSignedInAccountEl(el)) return false;
+        const aria = String(el.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
+        if (SIGN_IN_TEXT_RE.test(aria) || /\bsign\s*in\b|立即登录|使用\s*Google\s*账号登录/i.test(aria)) {
+          return true;
+        }
+        const href = String(el.getAttribute?.("href") || el.getAttribute?.("data-href") || "");
+        if (isSignInHref(href)) {
+          return true;
+        }
+        const clean = extractCleanBtnText(el);
+        if (SIGN_IN_TEXT_RE.test(clean)) return true;
+        return /\b(Sign in|Sign in to Gemini|Sign in to Google|Log in)\b|(?:立即登录|使用 Google 账号登录|登录 Gemini)/i.test(
+          clean
+        );
       };
 
       const url = location.href;
+      const title = typeof document.title === "string" ? document.title : "";
       const bodyText = (document.body?.innerText || "").trim();
       const h1 =
         Array.from(document.querySelectorAll("h1, [data-a11y-title-piece], #headingText"))
@@ -450,20 +537,31 @@ export async function inspectLoginPage(page, context) {
       ).find((el) => isVis(el) && (el.innerText || "").trim().length > 1);
       const errorText = errEl ? (errEl.innerText || "").trim().slice(0, 220) : "";
 
-      const onGemini = url.includes("gemini.google.com");
+      const onGemini = (() => {
+        try {
+          const h = new URL(url).hostname.toLowerCase();
+          return h === "gemini.google.com" || h.endsWith(".gemini.google.com");
+        } catch {
+          return false;
+        }
+      })();
       const isSorry = /\/sorry\//i.test(url) || /unusual traffic|异常流量/i.test(bodyText);
       const hasComposer = Boolean(
         Array.from(document.querySelectorAll('.ql-editor, [contenteditable="true"][role="textbox"], rich-textarea')).find(isVis)
       );
-      const signInBtn = Array.from(document.querySelectorAll("a, button")).find((el) => {
-        if (!isVis(el)) return false;
-        const t = (el.textContent || "").trim();
-        return t === "Sign in" || t === "登录";
-      });
-      const acctBtn = document.querySelector(
-        'a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]'
-      );
-      const googleAccount = acctBtn ? acctBtn.getAttribute("aria-label") || "" : "";
+      const signInBtn = Array.from(document.querySelectorAll("a, button")).find(isSignInEl);
+      const signInLink = Array.from(
+        document.querySelectorAll('a[href*="accounts.google.com"], a[href*="ServiceLogin"], a[href*="AccountChooser"]')
+      ).find((el) => isVis(el) && !isSignedInAccountEl(el) && isSignInHref(el.getAttribute?.("href")));
+      const acctSelector =
+        'a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]';
+      const acctBtn = Array.from(document.querySelectorAll(acctSelector)).find((el) => isVis(el)) || null;
+      const googleAccount = acctBtn ? (acctBtn.getAttribute("aria-label") || "").trim() : "";
+      const hasAccountButton = Boolean(acctBtn);
+      const hasAuthGateText =
+        /you.?ve been signed out|you have been signed out|sign in to continue|sign in to use gemini|已退出账号|已退出登录|登录已失效|请先登录|使用前请登录/i.test(
+          bodyText
+        );
 
       const hasCaptchaEl = Boolean(
         Array.from(
@@ -539,11 +637,16 @@ export async function inspectLoginPage(page, context) {
 
       return {
         url,
+        title,
         onGemini,
         isSorry,
         hasComposer,
         hasSignInBtn: Boolean(signInBtn),
+        hasSignInButton: Boolean(signInBtn),
+        hasSignInLink: Boolean(signInLink),
+        hasAccountButton,
         googleAccount,
+        hasAuthGateText,
         h1,
         subText,
         errorText,
@@ -561,108 +664,12 @@ export async function inspectLoginPage(page, context) {
     })
     .catch((e) => ({ error: e?.message || String(e), url: typeof page.url === "function" ? page.url() : "" }));
 
-  if (
-    info.onGemini &&
-    !info.isSorry &&
-    hasPsid &&
-    !info.hasSignInBtn &&
-    !info.hasCaptchaEl &&
-    !info.captchaTextMatch &&
-    (info.hasComposer || Boolean(info.googleAccount))
-  ) {
-    return {
-      state: "signed_in",
-      heading: "Google 登录已完成",
-      hint: info.googleAccount || "已登录 Gemini",
-      googleAccount: info.googleAccount || "Google Account Active",
-      url: info.url,
-    };
-  }
-
-  if (info.hasCaptchaEl || info.captchaTextMatch || info.passkeyOnlyMatch) {
-    const reason = info.hasCaptchaEl
-      ? "Google 要求完成图形/人机验证码"
-      : info.passkeyOnlyMatch
-        ? "Google 要求使用通行密钥 / 安全密钥验证"
-        : info.errorText || "Google 触发安全拦截或人机校验";
-    return {
-      state: "captcha_detected",
-      reason,
-      heading: info.h1 || "需要手动人机验证",
-      hint: info.errorText || info.subText || reason,
-      url: info.url,
-    };
-  }
-
-  if (info.hasEmailInput) {
-    return {
-      state: "email",
-      heading: info.h1 || "登录 Google 账号",
-      hint: info.subText || "请输入你的 Google 邮箱或手机号",
-      errorText: info.errorText || "",
-      url: info.url,
-    };
-  }
-
-  if (info.hasPassInput) {
-    return {
-      state: "password",
-      heading: info.h1 || "输入密码",
-      hint: info.subText || "请输入该 Google 账号的密码（仅内存提交，不落盘不记录）",
-      errorText: info.errorText || "",
-      url: info.url,
-    };
-  }
-
-  if (info.promptNumber) {
-    return {
-      state: "prompt_number",
-      number: info.promptNumber,
-      heading: info.h1 || "请在手机上确认登录",
-      hint: info.subText || `请在手机 Google 提示中点击「是」，并选择数字 ${info.promptNumber}`,
-      canTryAnotherWay: info.canTryAnotherWay,
-      url: info.url,
-    };
-  }
-
-  if (info.hasCodeInput) {
-    return {
-      state: "code",
-      heading: info.h1 || "两步验证",
-      hint: info.subText || "请输入收到的 6 位验证码（身份验证器 / 短信 / 邮箱 / 备用码）",
-      errorText: info.errorText || "",
-      canTryAnotherWay: info.canTryAnotherWay,
-      url: info.url,
-    };
-  }
-
-  if (info.challengeOptions && info.challengeOptions.length > 0) {
-    return {
-      state: "choose_method",
-      heading: info.h1 || "选择验证方式",
-      hint: info.subText || "请选择一种方式完成 Google 两步验证",
-      options: info.challengeOptions,
-      url: info.url,
-    };
-  }
-
-  if (info.interstitialActions && info.interstitialActions.length > 0) {
-    return {
-      state: "interstitial",
-      heading: info.h1 || "登录确认",
-      hint: info.subText || "Google 展示了一个确认页，请点击下方按钮继续",
-      actions: info.interstitialActions,
-      url: info.url,
-    };
-  }
-
-  return {
-    state: "waiting",
-    heading: info.h1 || "正在等待 Google 页面响应...",
-    hint: info.subText || info.errorText || "可直接在远程交互浏览器画面中完成登录。",
-    canTryAnotherWay: info.canTryAnotherWay,
-    url: info.url,
-  };
+  return classifyGeminiLoginState({
+    url: info.url || (typeof page.url === "function" ? page.url() : ""),
+    title: info.title || "",
+    cookies,
+    domInfo: info,
+  });
 }
 
 function classifyLoginError(err, fallback = "远程登录浏览器启动失败，请重试") {
@@ -861,11 +868,14 @@ export class SlotLoginManager {
     this._suspendedSlots.add(id);
   }
 
-  async _resumeSlotOnce(slotId, { swallowError = false } = {}) {
+  async _resumeSlotOnce(slotId, { swallowError = false, resumeOptions = undefined } = {}) {
     const id = String(slotId);
     if (!this._suspendedSlots.has(id)) return null;
     this._suspendedSlots.delete(id);
     try {
+      if (resumeOptions !== undefined) {
+        return await this.slotPool.resumeSlotAfterLogin(id, resumeOptions);
+      }
       return await this.slotPool.resumeSlotAfterLogin(id);
     } catch (err) {
       if (swallowError) {
@@ -1387,11 +1397,11 @@ export class SlotLoginManager {
 
       const existingCookies =
         typeof launched.context.cookies === "function"
-          ? await launched.context.cookies(["https://gemini.google.com", "https://google.com"]).catch(() => [])
+          ? await launched.context
+              .cookies(["https://gemini.google.com", "https://google.com", "https://accounts.google.com"])
+              .catch(() => [])
           : [];
-      const hasExistingPsid =
-        Array.isArray(existingCookies) &&
-        existingCookies.some((c) => c.name === "__Secure-1PSID" && String(c.value || "").length > 10);
+      const { hasPsid: hasExistingPsid } = hasValidGeminiAuthCookies(existingCookies);
       const startTargetUrl = hasExistingPsid ? "https://gemini.google.com/app" : GOOGLE_LOGIN_URL;
       if (typeof launched.page.goto === "function") {
         await launched.page.goto(startTargetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
@@ -1407,17 +1417,15 @@ export class SlotLoginManager {
         await this._closeContextOnly(session);
         throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
       }
-      if (hasExistingPsid && typeof launched.page.evaluate === "function") {
+      if (hasExistingPsid) {
+        const preCheck = await this.inspectLoginPageFn(launched.page, launched.context).catch(() => null);
         const cur = typeof launched.page.url === "function" ? launched.page.url() : "";
-        const stillNeedsSignIn = await launched.page
-          .evaluate(() =>
-            Array.from(document.querySelectorAll("a, button")).some((el) => {
-              const t = (el.textContent || "").trim();
-              return (t === "Sign in" || t === "登录") && el.offsetParent !== null;
-            })
-          )
-          .catch(() => false);
-        if (!cur.includes("/sorry/") && stillNeedsSignIn && typeof launched.page.goto === "function") {
+        if (
+          preCheck?.state !== "signed_in" &&
+          !cur.includes("/sorry/") &&
+          !isGoogleAuthUrl(cur) &&
+          typeof launched.page.goto === "function"
+        ) {
           await launched.page.goto(GOOGLE_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
           if (this.postNavigateWaitMs > 0 && typeof launched.page.waitForTimeout === "function") {
             await launched.page.waitForTimeout(Math.min(this.postNavigateWaitMs, 1000)).catch(() => {});
@@ -1458,84 +1466,234 @@ export class SlotLoginManager {
     };
   }
 
-  async _completeLoginAndResume(session, inspected = null) {
+  async _persistSessionStorageState(session) {
+    if (!session?.context || typeof session.context.storageState !== "function" || !session.profileDir) {
+      return false;
+    }
+    const resolvedProf = path.resolve(session.profileDir);
+    const statePath =
+      path.basename(resolvedProf) === "profile"
+        ? path.join(path.dirname(resolvedProf), "storage-state.json")
+        : path.join(resolvedProf, "storage-state.json");
+    const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}`;
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      await session.context.storageState({ path: tmpPath });
+      if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 0) {
+        return false;
+      }
+      fs.renameSync(tmpPath, statePath);
+      try {
+        fs.chmodSync(statePath, 0o600);
+      } catch {}
+      return fs.existsSync(statePath) && fs.statSync(statePath).size > 0;
+    } catch {
+      return false;
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.rmSync(tmpPath, { force: true });
+        }
+      } catch {}
+    }
+  }
+
+  async _finalizeVerifiedLoginUnlocked(session, verified) {
     if (!session) return { ok: true, state: "idle" };
+    if (session._donePayload) {
+      return session._donePayload;
+    }
+    if (
+      this.sessions.get(session.slotId) !== session ||
+      session.stopped ||
+      (session.closed && !session.completing)
+    ) {
+      return { ok: true, slotId: session.slotId, state: "idle", stopped: true };
+    }
     if (session.completing) {
-      return { ok: true, slotId: session.slotId, state: "signed_in", sessionId: session.sessionId };
+      return session._donePayload || { ok: true, slotId: session.slotId, state: "signed_in", sessionId: session.sessionId };
     }
     session.completing = true;
     session.closed = true;
     const slotId = session.slotId;
+    const verifiedUrl =
+      String(verified?.url || "").trim() ||
+      (session.page && typeof session.page.url === "function" ? String(session.page.url() || "") : "");
+    const verifiedAccount = String(verified?.googleAccount || "").trim() || "Google Account Active";
+    const checkedAt = new Date().toISOString();
 
     this._emitEvent(session, {
       type: "signed_in_saving",
       heading: "检测到 Google 登录成功，正在持久化并恢复槽位...",
     });
 
+    const storageRequired = Boolean(
+      session.context && typeof session.context.storageState === "function" && session.profileDir
+    );
+    let storageSaved = !storageRequired;
     let resumeResult = null;
-    await this._withSlotMutex(slotId, async () => {
-      try {
-        // Persist lightweight storage-state.json (cookies + localStorage) for single-browser multi-context auto-login
-        if (session.context && typeof session.context.storageState === "function" && session.profileDir) {
+    try {
+      if (storageRequired) {
+        storageSaved = await this._persistSessionStorageState(session);
+      }
+      await this._closeContextOnly(session, session.profileDir);
+
+      // In shared-browser low-disk mode, prune temporary Chromium profile caches immediately after exporting storage-state.json
+      if (storageSaved && process.env.SHARED_BROWSER === "1" && session.profileDir) {
+        const pruneTargets = [
+          "Default/Cache",
+          "Default/Code Cache",
+          "Default/GPUCache",
+          "Default/Service Worker",
+          "ShaderCache",
+          "GrShaderCache",
+          "GraphiteDawnCache",
+          "Crashpad",
+        ];
+        for (const rel of pruneTargets) {
           try {
-            const resolvedProf = path.resolve(session.profileDir);
-            const statePath =
-              path.basename(resolvedProf) === "profile"
-                ? path.join(path.dirname(resolvedProf), "storage-state.json")
-                : path.join(resolvedProf, "storage-state.json");
-            fs.mkdirSync(path.dirname(statePath), { recursive: true });
-            const tmpPath = `${statePath}.tmp`;
-            await session.context.storageState({ path: tmpPath });
-            fs.renameSync(tmpPath, statePath);
-            try {
-              fs.chmodSync(statePath, 0o600);
-            } catch {}
+            fs.rmSync(path.join(session.profileDir, rel), { recursive: true, force: true });
           } catch {}
         }
+      }
 
-        await this._closeContextOnly(session);
-
-        // In shared-browser low-disk mode, prune temporary Chromium profile caches immediately after exporting storage-state.json
-        if (process.env.SHARED_BROWSER === "1" && session.profileDir) {
-          const pruneTargets = [
-            "Default/Cache",
-            "Default/Code Cache",
-            "Default/GPUCache",
-            "Default/Service Worker",
-            "ShaderCache",
-            "GrShaderCache",
-            "GraphiteDawnCache",
-            "Crashpad",
-          ];
-          for (const rel of pruneTargets) {
-            try {
-              fs.rmSync(path.join(session.profileDir, rel), { recursive: true, force: true });
-            } catch {}
-          }
-        }
-
-        if (this.sessions.get(slotId) === session) {
-          this.sessions.delete(slotId);
-        }
-      } finally {
+      if (this.sessions.get(slotId) === session) {
+        this.sessions.delete(slotId);
+      }
+    } finally {
+      if (storageSaved) {
+        resumeResult = await this._resumeSlotOnce(slotId, {
+          swallowError: true,
+          resumeOptions: {
+            verifiedLogin: {
+              googleSignedIn: true,
+              googleAccount: verifiedAccount,
+              url: verifiedUrl,
+              checkedAt,
+            },
+          },
+        });
+      } else {
         resumeResult = await this._resumeSlotOnce(slotId, { swallowError: true });
       }
-    });
+    }
 
-    const googleAccount = inspected?.googleAccount || resumeResult?.googleAccount || "Google Account Active";
+    if (!storageSaved) {
+      const failPayload = {
+        ok: false,
+        slotId,
+        state: "waiting",
+        sessionId: session.sessionId,
+        remoteMode: false,
+        url: verifiedUrl,
+        heading: "登录态保存失败",
+        hint: "无法写入槽位认证状态文件（storage-state.json），请检查磁盘权限后重试。",
+        error: "登录态持久化失败，请重试",
+      };
+      session._donePayload = failPayload;
+      this._endAllStreams(session, "closed", {
+        type: "closed",
+        reason: "storage_state_persist_failed",
+        state: "idle",
+        error: failPayload.error,
+      });
+      return failPayload;
+    }
+
+    const googleAccount =
+      (verifiedAccount && verifiedAccount !== "Google Account Active" ? verifiedAccount : "") ||
+      resumeResult?.googleAccount ||
+      verifiedAccount ||
+      "Google Account Active";
+    const health =
+      resumeResult && typeof resumeResult === "object"
+        ? {
+            ...resumeResult,
+            googleSignedIn: resumeResult.googleSignedIn ?? true,
+            googleAccount: resumeResult.googleAccount || googleAccount,
+            online: resumeResult.online ?? true,
+          }
+        : { googleSignedIn: true, googleAccount, online: true };
+
     const donePayload = {
       ok: true,
       slotId,
       state: "signed_in",
       sessionId: session.sessionId,
       remoteMode: false,
+      url: verifiedUrl,
+      googleAccount,
       heading: "Google 登录成功并已自动回写",
       hint: `登录态已写入槽位隔离认证目录并恢复后台运行（${googleAccount}）`,
-      health: resumeResult || { googleSignedIn: true, googleAccount },
+      health,
     };
 
+    session._donePayload = donePayload;
     this._endAllStreams(session, "signed_in", { type: "signed_in", ...donePayload });
     return donePayload;
+  }
+
+  async _completeLoginAndResume(session, inspected = null) {
+    if (!session) return { ok: true, state: "idle" };
+    if (session._donePayload) {
+      return session._donePayload;
+    }
+    if (session._completingPromise) {
+      return await session._completingPromise;
+    }
+    if (
+      this.sessions.get(session.slotId) !== session ||
+      session.stopped ||
+      (session.closed && !session.completing)
+    ) {
+      return { ok: true, slotId: session.slotId, state: "idle", stopped: true };
+    }
+    if (session.completing) {
+      return session._donePayload || { ok: true, slotId: session.slotId, state: "signed_in", sessionId: session.sessionId };
+    }
+
+    // Re-verify live page/cookie state BEFORE setting completing/closed or emitting signed_in_saving
+    let verified = inspected;
+    if (session.page && !session.page.isClosed?.() && session.context) {
+      try {
+        verified = await this.inspectLoginPageFn(session.page, session.context);
+      } catch {
+        verified = null;
+      }
+    }
+    if (
+      this.sessions.get(session.slotId) !== session ||
+      session.stopped ||
+      (session.closed && !session.completing)
+    ) {
+      return { ok: true, slotId: session.slotId, state: "idle", stopped: true };
+    }
+    if (verified?.state !== "signed_in") {
+      return {
+        ok: true,
+        slotId: session.slotId,
+        active: !session.closed,
+        state: verified?.state || "waiting",
+        reason: verified?.reason || "",
+        heading: verified?.heading || "正在等待 Google 页面响应...",
+        hint: verified?.hint || "请完成 Google 登录并进入 Gemini 主页。",
+        url: verified?.url || (typeof session.page?.url === "function" ? session.page.url() : ""),
+        sessionId: session.sessionId,
+        remoteMode: Boolean(session.remoteMode),
+      };
+    }
+
+    const runPromise = this._withSlotMutex(session.slotId, async () => {
+      return await this._finalizeVerifiedLoginUnlocked(session, verified);
+    });
+    session._completingPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (session._completingPromise === runPromise) {
+        session._completingPromise = null;
+      }
+    }
   }
 
   /**
@@ -1608,6 +1766,7 @@ export class SlotLoginManager {
 
             const prev = this.sessions.get(id);
             if (prev) {
+              prev.stopped = true;
               prev.closed = true;
               prev.abortController?.abort?.(new Error("replaced_by_new_session"));
               this._endAllStreams(prev, "closed", { type: "closed", reason: "replaced_by_new_session", state: "idle" });
@@ -1644,6 +1803,9 @@ export class SlotLoginManager {
               completing: false,
               closingContext: false,
               closed: false,
+              stopped: false,
+              _donePayload: null,
+              _completingPromise: null,
               abortController,
               context: null,
               page: null,
@@ -1696,29 +1858,21 @@ export class SlotLoginManager {
             if (this.postNavigateWaitMs > 0 && typeof launched.page.waitForTimeout === "function") {
               await launched.page.waitForTimeout(this.postNavigateWaitMs).catch(() => {});
             }
-            if (session.closed || abortController.signal.aborted) {
+            if (session.closed || session.stopped || abortController.signal.aborted) {
               throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
             }
 
             const inspected = await this.inspectLoginPageFn(launched.page, launched.context);
+            if (session.closed || session.stopped || abortController.signal.aborted) {
+              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+            }
             if (inspected?.state === "signed_in") {
-              session.completing = true;
-              session.closed = true;
-              await this._closeContextOnly(session, profileDirForCleanup);
-              if (this.sessions.get(id) === session) {
-                this.sessions.delete(id);
-              }
-              await this._resumeSlotOnce(id, { swallowError: true });
+              const p = this._finalizeVerifiedLoginUnlocked(session, inspected);
+              session._completingPromise = p;
+              const donePayload = await p;
+              if (session._completingPromise === p) session._completingPromise = null;
               startedOk = true;
-              return {
-                ok: true,
-                slotId: id,
-                state: "signed_in",
-                sessionId,
-                remoteMode: false,
-                heading: "Google 登录成功并已自动回写",
-                hint: `登录态已生效（${inspected.googleAccount || "Google Account Active"}）`,
-              };
+              return donePayload;
             }
             if (inspected?.state === "captcha_detected") {
               const res = await this._enterRemoteBrowserMode(session, inspected.reason, abortController.signal);
@@ -1809,15 +1963,19 @@ export class SlotLoginManager {
         };
       }
       if (preSession.completing) {
+        if (preSession._completingPromise) {
+          await preSession._completingPromise.catch(() => {});
+        }
         return {
           ok: true,
           slotId: id,
           stopped: false,
           cancelled: false,
           reason,
-          state: "signed_in",
+          state: preSession._donePayload?.state || "signed_in",
         };
       }
+      preSession.stopped = true;
       preSession.closed = true;
       preSession.abortController?.abort?.(new Error(reason));
       preemptedActive = true;
@@ -1849,7 +2007,7 @@ export class SlotLoginManager {
             stopped: false,
             cancelled: false,
             reason,
-            state: "signed_in",
+            state: session._donePayload?.state || "signed_in",
           };
         }
       }
@@ -1866,6 +2024,7 @@ export class SlotLoginManager {
 
       try {
         if (session) {
+          session.stopped = true;
           session.closed = true;
           this._endAllStreams(session, "closed", {
             type: "closed",
@@ -2232,14 +2391,16 @@ export class SlotLoginManager {
         ok: true,
         slotId: id,
         active: true,
-        state: "remote_browser",
+        state: inspected?.state || "remote_browser",
         sessionId: session.sessionId,
         remoteMode: true,
         engine: session.engine,
         viewport: { width: LOGIN_VIEWPORT.width, height: LOGIN_VIEWPORT.height },
-        reason: session.escalationReason,
-        heading: "远程交互登录浏览器运行中",
-        hint: `当前页面：${inspected?.heading || inspected?.url || "accounts.google.com"}。登录进入 Gemini 后将自动回写保存。`,
+        reason: inspected?.reason || session.escalationReason,
+        heading: inspected?.heading || "远程交互登录浏览器运行中",
+        hint:
+          inspected?.hint ||
+          `当前页面：${inspected?.heading || inspected?.url || "accounts.google.com"}。登录进入 Gemini 后将自动回写保存。`,
         url: inspected?.url || "",
         adminUserId: session.adminUserId,
         startedAt: session.startedAt,
@@ -2285,6 +2446,7 @@ export class SlotLoginManager {
       this._startingAbortControllers.get(slotId)?.abort?.(new Error("server_shutdown"));
       const session = this.sessions.get(slotId);
       if (session) {
+        session.stopped = true;
         session.closed = true;
         session.abortController?.abort?.(new Error("server_shutdown"));
       }

@@ -205,6 +205,7 @@ export function pipeStreamToGoogleResumablePut({
   httpsRequest = https.request,
   store = defaultConfigStore,
   onChunk = null,
+  slotCtx = null,
 }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -399,6 +400,9 @@ export function pipeStreamToGoogleResumablePut({
           const rawText = Buffer.concat(chunks).toString("utf8");
 
           if (status === 401 || status === 403) {
+            try {
+              slotCtx?.markAuthExpired?.("当前绑定账号登录已失效，请联系管理员重新验证");
+            } catch {}
             fail(createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证"));
             return;
           }
@@ -705,9 +709,10 @@ export function createUploadStreamRelay({
     req.once("close", onReqClose);
     res.once("close", onResClose);
 
+    let slotCtx = null;
     try {
       // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
-      const slotCtx = await getSlotContext(slotId, req);
+      slotCtx = await getSlotContext(slotId, req);
       if (!slotCtx) {
         sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: "未找到绑定的账号槽位" });
         return;
@@ -884,6 +889,11 @@ export function createUploadStreamRelay({
         return;
       }
       const mapped = classifyUploadError(err);
+      if (mapped.code === "SLOT_AUTH_EXPIRED") {
+        try {
+          slotCtx?.markAuthExpired?.(mapped.message || "当前绑定账号登录已失效，请联系管理员重新验证");
+        } catch {}
+      }
       if (!res.headersSent) {
         res.setHeader("Connection", "close");
         sendJson(res, mapped.status, {

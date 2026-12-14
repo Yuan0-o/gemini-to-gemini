@@ -28,6 +28,7 @@ import {
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
+import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import {
   BridgeCircuitBreaker,
   extractLocalBridgeCallFromAssistantText,
@@ -648,7 +649,7 @@ async function navigatePageIfNeeded(
   if (/\/sorry\//i.test(currentUrl)) {
     throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
   }
-  if (/accounts\.google\.com/i.test(currentUrl)) {
+  if (isGoogleAuthUrl(currentUrl)) {
     throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
   }
 
@@ -854,7 +855,7 @@ async function navigatePageIfNeeded(
       if (/\/sorry\//i.test(landedUrl)) {
         throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
       }
-      if (/accounts\.google\.com/i.test(landedUrl)) {
+      if (isGoogleAuthUrl(landedUrl)) {
         throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
       }
       if (waitSelector && typeof page.waitForSelector === "function") {

@@ -17,6 +17,7 @@ import {
   resolveInteractiveGenUiFrames,
 } from "./turn-extractor.mjs";
 import { StreamGenerateFrameDecoder } from "./stream-rpc-parser.mjs";
+import { isGeminiAppUrl, isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 
 /**
  * Conversation Pagination, Pinning, Search, Reading, Mutation, Media Token Refresh & Temporary Chat Engine (M03).
@@ -710,7 +711,7 @@ function inspectPageUrlForErrors(pageUrl) {
   if (url.includes("/sorry/")) {
     throw createRelayError(429, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
   }
-  if (/accounts\.google\.com/i.test(url)) {
+  if (isGoogleAuthUrl(url)) {
     throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
   }
 }
@@ -818,7 +819,24 @@ async function executeBatchRpc(
           if (finalUrl.includes("/sorry/")) {
             return { ok: false, status: 429, reason: "captcha" };
           }
-          if (/accounts\.google\.com/i.test(finalUrl)) {
+          const isAuthRedirect = (() => {
+            try {
+              const base = typeof location !== "undefined" && location?.href ? location.href : "https://gemini.google.com";
+              const u = new URL(finalUrl, base);
+              const h = u.hostname.toLowerCase();
+              return (
+                h === "accounts.google.com" ||
+                h.endsWith(".accounts.google.com") ||
+                h === "accounts.youtube.com" ||
+                h === "myaccount.google.com" ||
+                h === "consent.google.com" ||
+                /\b(ServiceLogin|accountchooser|signin\/v[23]|Logout|challenge)\b/i.test(u.pathname || "")
+              );
+            } catch {
+              return false;
+            }
+          })();
+          if (isAuthRedirect) {
             return { ok: false, status: 401, reason: "auth_expired" };
           }
           if (res.status === 401 || res.status === 403) {
@@ -991,7 +1009,24 @@ async function scrapeSidebarDomSnapshot(page) {
         const anchor = el.tagName.toLowerCase() === "a" ? el : el.querySelector('a[href*="/app/"]');
         if (!cid && anchor) {
           const href = String(anchor.getAttribute("href") || "");
-          if (href.includes("accounts.google.com")) continue;
+          const isAuthHref = (() => {
+            try {
+              const base = typeof location !== "undefined" && location?.href ? location.href : "https://gemini.google.com";
+              const u = new URL(href, base);
+              const h = u.hostname.toLowerCase();
+              return (
+                h === "accounts.google.com" ||
+                h.endsWith(".accounts.google.com") ||
+                h === "accounts.youtube.com" ||
+                h === "myaccount.google.com" ||
+                h === "consent.google.com" ||
+                /\b(ServiceLogin|accountchooser|signin\/v[23]|Logout|challenge)\b/i.test(u.pathname || "")
+              );
+            } catch {
+              return false;
+            }
+          })();
+          if (isAuthHref) continue;
           const m = href.match(/\/app\/([a-zA-Z0-9_-]+)/);
           if (m) cid = m[1];
         }
@@ -1182,7 +1217,7 @@ export async function listConversations(
         }
 
         inspectPageUrlForErrors(page.url?.());
-        if (!String(page.url?.() || "").includes("gemini.google.com")) {
+        if (!isGeminiAppUrl(page.url?.())) {
           await page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
           inspectPageUrlForErrors(page.url?.());
         }
