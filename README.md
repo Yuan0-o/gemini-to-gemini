@@ -105,9 +105,9 @@ Download the **GTG** Windows x64 client from [**GitHub Releases**](https://githu
 
 | Format | File | Notes |
 | :--- | :--- | :--- |
-| **Standalone EXE** | `GTG-1.5.4-win-x64-client.exe` | Single file (static WebView2 Loader) — double-click and run, no install or extra DLLs. |
-| **Installer** | `GTG-1.5.4-win-x64-setup-client.exe` | Per-user NSIS wizard (`%LOCALAPPDATA%\GTG`), zero UAC, shortcuts & uninstaller. |
-| **Portable ZIP** | `GTG-1.5.4-win-x64-portable-client.zip` | Extract anywhere and run `GTG-client.exe`. |
+| **Standalone EXE** | `GTG-1.5.5-win-x64-client.exe` | Single file (static WebView2 Loader) — double-click and run, no install or extra DLLs. |
+| **Installer** | `GTG-1.5.5-win-x64-setup-client.exe` | Per-user NSIS wizard (`%LOCALAPPDATA%\GTG`), zero UAC, shortcuts & uninstaller. |
+| **Portable ZIP** | `GTG-1.5.5-win-x64-portable-client.zip` | Extract anywhere and run `GTG-client.exe`. |
 
 ### Basic Usage Walkthrough (5 Steps)
 
@@ -149,9 +149,9 @@ Download the **GTG** Windows x64 client from [**GitHub Releases**](https://githu
 
 ## 4. GTG Android Mobile Client
 
-[`android/`](./android) provides **GTG** (`GTG-1.5.4-android-client.apk`), a lightweight native Android WebView shell (Android 7.0 – 15) wrapping your self-hosted Gemini UI with direct system sharing (`ACTION_SEND` / `ACTION_VIEW` from WeChat, Gallery, or File Managers) and custom server URL switching (long-press the **GTG** icon). Due to non-root mobile OS sandboxing, Android intentionally omits local workspace/shell execution.
+[`android/`](./android) provides **GTG** (`GTG-1.5.5-android-client.apk`), a lightweight native Android WebView shell (Android 7.0 – 15) wrapping your self-hosted Gemini UI with direct system sharing (`ACTION_SEND` / `ACTION_VIEW` from WeChat, Gallery, or File Managers) and custom server URL switching (long-press the **GTG** icon). Due to non-root mobile OS sandboxing, Android intentionally omits local workspace/shell execution.
 
-- **Direct Download**: Grab `GTG-1.5.4-android-client.apk` from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (or click **Get app** at the top-right of the Web UI).
+- **Direct Download**: Grab `GTG-1.5.5-android-client.apk` from [**GitHub Releases**](https://github.com/mumuhaha487/gemini-to-gemini/releases) (or click **Get app** at the top-right of the Web UI).
 - **Build locally**:
   ```bash
   cd android && gradle assembleRelease

@@ -4,7 +4,7 @@ import { overlayManager as defaultOverlayManager, OVERLAY_TYPES } from "../core/
 export const CLIENT_DOWNLOAD_MODAL_ID = "gem-client-download-modal";
 export const DEFAULT_CLIENT_REPO = "mumuhaha487/gemini-to-gemini";
 export const DEFAULT_CLIENT_VERSION =
-  typeof __GTG_APP_VERSION__ === "string" && __GTG_APP_VERSION__ ? __GTG_APP_VERSION__ : "1.5.4";
+  typeof __GTG_APP_VERSION__ === "string" && __GTG_APP_VERSION__ ? __GTG_APP_VERSION__ : "1.5.5";
 
 /**
  * Returns true when running inside either the GTG Windows Desktop client

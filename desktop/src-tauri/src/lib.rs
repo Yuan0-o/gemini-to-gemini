@@ -857,7 +857,7 @@ async fn collect_full_diagnostics(app: &AppHandle, state: &AppState) -> Value {
 fn build_auto_bind_init_script(expected_origin: &str, port: u16, nonce: &str) -> String {
     let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
     let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let ver_json = serde_json::to_string(APP_VERSION).unwrap_or_else(|_| "\"1.5.4\"".to_string());
+    let ver_json = serde_json::to_string(APP_VERSION).unwrap_or_else(|_| "\"1.5.5\"".to_string());
     format!(
         r#"(function(){{
   try {{
