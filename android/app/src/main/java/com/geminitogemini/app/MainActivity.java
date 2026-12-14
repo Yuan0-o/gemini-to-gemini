@@ -234,9 +234,17 @@ public class MainActivity extends Activity {
                 if (uri == null) return false;
                 String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
                 if (!scheme.equals("http") && !scheme.equals("https")) {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                    } catch (Exception ignored) {
+                    if (scheme.equals("mailto")
+                            || scheme.equals("tel")
+                            || scheme.equals("sms")
+                            || scheme.equals("geo")
+                            || scheme.equals("market")
+                            || scheme.equals("weixin")
+                            || scheme.equals("mqqapi")) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                        } catch (Exception ignored) {
+                        }
                     }
                     return true;
                 }
@@ -1006,6 +1014,14 @@ public class MainActivity extends Activity {
         }
         ioExecutor.execute(() -> {
             try {
+                // Reject oversized Base64 strings BEFORE decoding to avoid Dalvik/native heap spikes
+                long maxBase64Len = (MAX_DOWNLOAD_BYTES * 4L) / 3L + 64L;
+                if (base64Data.length() > maxBase64Len) {
+                    String errMsg = "导出文件超过 25MB 上限";
+                    runOnUiThread(() -> Toast.makeText(this, errMsg, Toast.LENGTH_SHORT).show());
+                    dispatchDownloadResult(requestId, false, "", 0L, errMsg, false);
+                    return;
+                }
                 byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
                 if (bytes.length > MAX_DOWNLOAD_BYTES) {
                     String errMsg = "导出文件超过 25MB 上限";

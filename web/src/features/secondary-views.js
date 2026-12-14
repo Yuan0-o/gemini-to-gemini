@@ -3655,7 +3655,17 @@ export function createSecondaryViews(options = {}) {
       skelBox.style.aspectRatio = ratioCss;
       const skelInner = doc.createElement("div");
       skelInner.className = "gem-img-gen-skeleton-inner";
-      skelInner.innerHTML = `<div class="gem-img-gen-spinner"></div><div class="gem-img-gen-label">${studioState.statusText || UI_COPY.streaming.generatingImage}</div><div class="gem-img-gen-meta">${modelLbl} · ${studioState.aspectRatio || "1:1"} · ${studioState.outputFormat === "gif" ? "GIF" : "Image"}</div>`;
+      const skelSpin = doc.createElement("div");
+      skelSpin.className = "gem-img-gen-spinner";
+      const skelLabel = doc.createElement("div");
+      skelLabel.className = "gem-img-gen-label";
+      skelLabel.textContent = String(studioState.statusText || UI_COPY.streaming.generatingImage);
+      const skelMeta = doc.createElement("div");
+      skelMeta.className = "gem-img-gen-meta";
+      skelMeta.textContent = `${modelLbl} · ${studioState.aspectRatio || "1:1"} · ${studioState.outputFormat === "gif" ? "GIF" : "Image"}`;
+      skelInner.appendChild(skelSpin);
+      skelInner.appendChild(skelLabel);
+      skelInner.appendChild(skelMeta);
       skelBox.appendChild(skelInner);
       genStage.appendChild(skelBox);
       stage.appendChild(genStage);

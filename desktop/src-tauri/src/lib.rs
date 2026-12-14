@@ -466,6 +466,7 @@ pub struct AppState {
     pub click_history: Arc<Mutex<VecDeque<ClickDiagEntry>>>,
     pub auto_bind_port: Arc<Mutex<u16>>,
     pub auto_bind_nonce: String,
+    pub wake_token: String,
     pub test_faults: Arc<Mutex<TestFaultState>>,
 }
 
@@ -857,7 +858,7 @@ async fn collect_full_diagnostics(app: &AppHandle, state: &AppState) -> Value {
 fn build_auto_bind_init_script(expected_origin: &str, port: u16, nonce: &str) -> String {
     let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_string());
     let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let ver_json = serde_json::to_string(APP_VERSION).unwrap_or_else(|_| "\"1.5.5\"".to_string());
+    let ver_json = serde_json::to_string(APP_VERSION).unwrap_or_else(|_| "\"1.5.6\"".to_string());
     format!(
         r#"(function(){{
   try {{
@@ -1003,9 +1004,9 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
 
                 let st = ah.state::<AppState>();
 
-                // Local-only second-instance wake endpoint
+                // Local-only second-instance wake endpoint (dedicated wake_token, isolated from auto_bind_nonce)
                 if method.eq_ignore_ascii_case("POST") && path == "/show-window" {
-                    if !constant_time_eq(&req_wake, &st.auto_bind_nonce) {
+                    if !constant_time_eq(&req_wake, &st.wake_token) {
                         write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"unauthorized"}"#).await;
                         return;
                     }
@@ -1016,7 +1017,7 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
 
                 // Local-only diagnostics endpoint (strictly authenticated via wake token)
                 if method.eq_ignore_ascii_case("GET") && path == "/diagnostics" {
-                    if !constant_time_eq(&req_wake, &st.auto_bind_nonce) {
+                    if !constant_time_eq(&req_wake, &st.wake_token) {
                         write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"unauthorized"}"#).await;
                         return;
                     }
@@ -1027,7 +1028,7 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
 
                 // Test-only fault injection & scale relayout endpoint (STRICTLY disabled unless GEMINI_DESKTOP_TEST_MODE=1)
                 if is_test_mode() && method.eq_ignore_ascii_case("POST") && path == "/test/shell-eval" {
-                    if !constant_time_eq(&req_wake, &st.auto_bind_nonce) {
+                    if !constant_time_eq(&req_wake, &st.wake_token) {
                         write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"unauthorized"}"#).await;
                         return;
                     }
@@ -1053,7 +1054,7 @@ fn spawn_auto_bind_loopback_server(app: AppHandle, std_listener: std::net::TcpLi
                 }
 
                 if is_test_mode() && method.eq_ignore_ascii_case("POST") && path == "/test/fault" {
-                    if !constant_time_eq(&req_wake, &st.auto_bind_nonce) {
+                    if !constant_time_eq(&req_wake, &st.wake_token) {
                         write_loopback_http(&mut socket, "403 Forbidden", "", r#"{"ok":false,"error":"unauthorized"}"#).await;
                         return;
                     }
@@ -1937,19 +1938,25 @@ async fn execute_pause_toggle_guarded(
     if should_sync_remote {
         match sync_pause_to_server(&candidate, paused).await {
             Ok(()) => {
-                let mut synced = candidate.clone();
-                synced.pause_sync_pending = false;
-                let _ = persist_config_guarded(
-                    &state.config_path,
-                    &current_status,
-                    &synced,
-                    ConfigWritePolicy::RequireHealthyConfig,
-                );
-                {
+                // Re-read the latest in-memory config so concurrent save_desktop_settings edits
+                // (workspace_dir, device_name, server_url, etc.) are never clobbered by a stale clone.
+                let fresh_synced = {
                     let mut cfg = state.config.lock().await;
                     if cfg.paused == paused {
                         cfg.pause_sync_pending = false;
+                        Some(cfg.clone())
+                    } else {
+                        None
                     }
+                };
+                if let Some(synced) = fresh_synced {
+                    let latest_status = state.config_report.lock().await.status.clone();
+                    let _ = persist_config_guarded(
+                        &state.config_path,
+                        &latest_status,
+                        &synced,
+                        ConfigWritePolicy::RequireHealthyConfig,
+                    );
                 }
                 state.pause_sync_error.lock().await.clear();
                 state.worker.lock().await.push_log(
@@ -2273,6 +2280,7 @@ pub fn run() {
         initial_report.status == ConfigStatus::Ready && initial_cfg.has_server_url();
 
     let bind_nonce = Uuid::new_v4().simple().to_string();
+    let wake_token = Uuid::new_v4().simple().to_string();
     let configured_flag = Arc::new(AtomicBool::new(initially_configured));
     let remote_ready_flag = Arc::new(AtomicBool::new(false));
     let drawer_open_flag = Arc::new(AtomicBool::new(!initially_configured));
@@ -2303,6 +2311,7 @@ pub fn run() {
         click_history: Arc::new(Mutex::new(VecDeque::new())),
         auto_bind_port: Arc::new(Mutex::new(0)),
         auto_bind_nonce: bind_nonce,
+        wake_token,
         test_faults: Arc::new(Mutex::new(TestFaultState::default())),
     };
 
@@ -2366,7 +2375,7 @@ pub fn run() {
                     let info_json = json!({
                         "pid": std::process::id(),
                         "port": port,
-                        "wake_token": st_port.auto_bind_nonce,
+                        "wake_token": st_port.wake_token,
                     })
                     .to_string();
                     let _ = std::fs::write(&lock_path, info_json.as_bytes());
