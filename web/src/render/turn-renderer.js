@@ -36,6 +36,7 @@ import {
   buildMediaDirectDownloadUrl,
 } from "../features/media-gallery.js";
 import { Icons, geminiSparkleSvg } from "../icons.js";
+import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
 import {
   RENDER_EXTENDED_COPY,
   isStartingCurrencyDollar,
@@ -322,7 +323,13 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     },
     stopped: Boolean(src.stopped),
     isStreaming: Boolean(src.isStreaming),
-    ...(src.error ? { error: String(src.error).trim() } : {}),
+    ...(src.error
+      ? {
+          error: String(
+            typeof src.error === "object" ? src.error.message || src.error.error || "" : src.error,
+          ).trim(),
+        }
+      : {}),
   };
 }
 
@@ -457,6 +464,52 @@ export function partitionUserAttachments(userAttachments = []) {
 }
 
 /**
+ * Pull a human-readable failure out of an SSE payload, wherever the server
+ * put it (error/warning/toolError/mediaError, string or {message}).
+ * Returns "" when the payload carries no failure.
+ */
+export function extractStreamErrorMessage(data = {}) {
+  if (!data || typeof data !== "object") return "";
+  for (const key of ["toolError", "mediaError", "error", "warning", "failure"]) {
+    const raw = data[key];
+    if (!raw) continue;
+    const msg = String(typeof raw === "object" ? raw.message || raw.error || "" : raw).trim();
+    if (msg) return msg;
+  }
+  const phase = String(data.phase || data.status || "").trim().toLowerCase();
+  if (phase === "error" || phase === "failed" || phase === "tool_failed" || phase === "media_failed") {
+    return String(data.message || data.statusText || "Generation failed. Please try again.").trim();
+  }
+  return "";
+}
+
+const MEDIA_TOOL_KINDS = Object.freeze({
+  image_gen: "image",
+  video_gen: "video",
+  music_gen: "audio",
+});
+
+/**
+ * A media tool was requested but the finished turn has no media of that kind:
+ * surface it instead of presenting an empty/text-only done as success.
+ * Returns "" when media arrived or no media tool was requested.
+ */
+export function mediaToolFailureMessage(tools = [], turn = {}) {
+  const requested = (Array.isArray(tools) ? tools : []).filter((t) => MEDIA_TOOL_KINDS[t]);
+  if (requested.length === 0) return "";
+  const media = Array.isArray(turn?.media) ? turn.media : [];
+  const kinds = new Set(media.map((m) => String(m?.kind || "").trim().toLowerCase()));
+  // Music may legitimately arrive as a video file with cover art.
+  const satisfied = requested.some((t) => {
+    const kind = MEDIA_TOOL_KINDS[t];
+    return kinds.has(kind) || (t === "music_gen" && kinds.has("video"));
+  });
+  if (satisfied) return "";
+  const kindLabel = requested[0] === "music_gen" ? "music" : MEDIA_TOOL_KINDS[requested[0]];
+  return UI_COPY.feedback.mediaNotGeneratedTemplate.replace("{kind}", kindLabel);
+}
+
+/**
  * Merge an SSE event from the M02 TurnDeltaTracker into a single Turn DTO as a pure function.
  */
 export function applyTurnSseDelta(turn, eventName, data = {}) {
@@ -504,6 +557,8 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     if (payload.phase === "thinking") {
       next.thinking.isThinking = true;
     }
+    const statusError = extractStreamErrorMessage(payload);
+    if (statusError) next.error = statusError;
     return next;
   }
 
@@ -595,7 +650,15 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     return next;
   }
 
+  if (ev === "error") {
+    next.error = extractStreamErrorMessage(payload) || "Generation interrupted";
+    next.thinking.isThinking = false;
+    next.isStreaming = false;
+    return next;
+  }
+
   if (ev === "done") {
+    const doneError = extractStreamErrorMessage(payload);
     if (payload.turn && typeof payload.turn === "object") {
       const merged = cloneTurnSnapshot(
         {
@@ -608,11 +671,13 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       merged.thinking.isThinking = false;
       merged.isStreaming = false;
       merged.stopped = Boolean(payload.stopped);
+      if (doneError && !merged.error) merged.error = doneError;
       return merged;
     }
     next.thinking.isThinking = false;
     next.isStreaming = false;
     next.stopped = Boolean(payload.stopped);
+    if (doneError) next.error = doneError;
     return next;
   }
 
@@ -663,7 +728,7 @@ export function createTtsController({
     }
   }
 
-  function speak(turnKey, markdown, { lang = "en-US" } = {}) {
+  function speak(turnKey, markdown, { lang = "" } = {}) {
     if (!isSupported()) {
       return { ok: false, unsupported: true };
     }
@@ -682,25 +747,31 @@ export function createTtsController({
       // Ignore cancel errors
     }
 
-    const utterance = new SpeechSynthesisUtteranceCtor(text);
-    utterance.lang = lang;
-    utterance.onend = () => {
+    // Queue sentence-sized chunks: one long utterance gets truncated by Chrome.
+    const resolvedLang = resolveSpeechLanguage({ text, lang });
+    const chunks = chunkSpeakableText(text);
+    let remaining = chunks.length;
+    const finishChunk = () => {
       if (sessionToken !== currentToken) return;
-      activeTurnKey = null;
-      notify();
-    };
-    utterance.onerror = () => {
-      if (sessionToken !== currentToken) return;
-      activeTurnKey = null;
-      notify();
+      remaining -= 1;
+      if (remaining <= 0) {
+        activeTurnKey = null;
+        notify();
+      }
     };
 
     activeTurnKey = String(turnKey);
     notify();
 
     try {
-      speechSynthesisImpl.speak(utterance);
-      return { ok: true, speaking: true };
+      for (const chunk of chunks) {
+        const utterance = new SpeechSynthesisUtteranceCtor(chunk);
+        if (resolvedLang) utterance.lang = resolvedLang;
+        utterance.onend = finishChunk;
+        utterance.onerror = finishChunk;
+        speechSynthesisImpl.speak(utterance);
+      }
+      return { ok: true, speaking: true, chunks: chunks.length, lang: resolvedLang };
     } catch {
       if (sessionToken === currentToken) {
         activeTurnKey = null;
@@ -1875,6 +1946,30 @@ export function createTurnRenderer(options = {}) {
       noteEl.className = "gem-elicit-answered-note";
       noteEl.textContent = "Clarification options sent";
       bodyCol.appendChild(noteEl);
+    }
+
+    if (turn.error && !turn.isStreaming) {
+      const errorBanner = doc.createElement("div");
+      errorBanner.className = "gem-stopped-banner gem-turn-error-banner";
+      errorBanner.setAttribute("role", "alert");
+      errorBanner.setAttribute("data-turn-error", "true");
+      const errSpan = doc.createElement("span");
+      errSpan.textContent = turn.error;
+      errorBanner.appendChild(errSpan);
+      const errRetryBtn = doc.createElement("button");
+      errRetryBtn.type = "button";
+      errRetryBtn.className = "gem-stopped-retry-btn";
+      errRetryBtn.setAttribute("data-turn-action", "retry-error");
+      errRetryBtn.textContent = UI_COPY.feedback.clickToRetry;
+      errRetryBtn.addEventListener("click", () => {
+        if (typeof onRetryTurn === "function") {
+          onRetryTurn(turnIdx, cloneTurnSnapshot(turn));
+        } else {
+          regenerateTurn(turnIdx);
+        }
+      });
+      errorBanner.appendChild(errRetryBtn);
+      bodyCol.appendChild(errorBanner);
     }
 
     if (turn.stopped || isEmptyCompletedTurn) {

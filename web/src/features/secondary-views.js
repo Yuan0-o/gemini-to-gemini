@@ -32,6 +32,7 @@ import {
   isSafeMediaStreamUrl,
   normalizeMediaItem,
 } from "./media-gallery.js";
+import { resolveRecognitionLanguage } from "../core/speech.js";
 
 export const SECONDARY_VIEWS = Object.freeze([
   "images",
@@ -359,6 +360,7 @@ export function createSecondaryViews(options = {}) {
   let unsubscribeStore = null;
   let lastConsumedRefSignature = "";
   let promptInputEl = null;
+  let studioUploadInputEl = null;
   let activeStopMarker = null;
 
   function getRole() {
@@ -748,9 +750,10 @@ export function createSecondaryViews(options = {}) {
   }
 
   function collectReferencePickerCandidates() {
-    return dedupeImageList(studioState.items, []).filter((imgItem) =>
-      isSafeMediaStreamUrl(imgItem.streamUrl),
-    );
+    return dedupeImageList(
+      [...studioState.lastGeneratedImages, ...studioState.items],
+      [],
+    ).filter((imgItem) => isSafeMediaStreamUrl(imgItem.streamUrl));
   }
 
   function populateReferencePickerBody(body) {
@@ -760,8 +763,31 @@ export function createSecondaryViews(options = {}) {
     if (candidates.length === 0) {
       const emptyMsg = doc.createElement("p");
       emptyMsg.className = "gem-ws-meta-sub";
-      emptyMsg.textContent = UI_COPY.emptyStates.noImages;
+      emptyMsg.setAttribute("data-ref-picker-empty", "true");
+      emptyMsg.textContent =
+        "No generated images to pick from yet. Upload a reference image instead, or refresh the gallery.";
       body.appendChild(emptyMsg);
+      const uploadBtn = doc.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      uploadBtn.setAttribute("data-ref-picker-upload", "true");
+      uploadBtn.textContent = UI_COPY.composer.uploadImage;
+      uploadBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeReferencePickerModal();
+        studioUploadInputEl?.click?.();
+      });
+      body.appendChild(uploadBtn);
+      const refreshBtn = doc.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      refreshBtn.setAttribute("data-ref-picker-refresh", "true");
+      refreshBtn.textContent = UI_COPY.workspace.refreshNow;
+      refreshBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void loadImagesStudio({ force: true }).then(() => populateReferencePickerBody(body));
+      });
+      body.appendChild(refreshBtn);
       return;
     }
 
@@ -776,6 +802,10 @@ export function createSecondaryViews(options = {}) {
       thumb.src = imgItem.streamUrl;
       thumb.alt = imgItem.alt || UI_COPY.nav.images;
       thumb.className = "gem-ws-picker-thumb";
+      thumb.addEventListener("error", () => {
+        thumb.hidden = true;
+        btn.setAttribute("data-picker-thumb-error", "true");
+      });
       const caption = doc.createElement("span");
       caption.className = "gem-ws-picker-caption";
       caption.textContent = imgItem.prompt || imgItem.title || imgItem.alt || UI_COPY.nav.images;
@@ -875,11 +905,74 @@ export function createSecondaryViews(options = {}) {
     if (studioState.references.some((r) => r.status === "uploading")) {
       return { ok: false, requestId: "", images: [], error: { message: "Please wait for the reference image upload to finish" } };
     }
+    // Never silently drop a selected reference: failed/missing uploads block
+    // generation with a clear message instead of generating without it.
+    const unsendableRefs = studioState.references.filter(
+      (r) =>
+        r.status === "error" ||
+        (r.source === "upload" && !normalizeText(r.uploadPath)) ||
+        (r.source !== "upload" && !normalizeText(r.mediaToken) && !isSafeMediaStreamUrl(r.streamUrl || "")),
+    );
+    if (unsendableRefs.length > 0) {
+      const error = { message: UI_COPY.feedback.referenceNotSent };
+      studioState.generationError = error;
+      render();
+      emitStateChange();
+      return { ok: false, requestId: "", images: [], error };
+    }
+    // Refresh expired remix/reference tokens (cid + mediaId) before sending.
+    if (typeof api.resolveRefreshedMediaUrl === "function") {
+      for (const ref of studioState.references) {
+        if (ref.source === "upload" || !ref.sourceCid || !ref.mediaId) continue;
+        try {
+          const refreshed = await api.resolveRefreshedMediaUrl({
+            cid: ref.sourceCid,
+            mediaId: ref.mediaId,
+            currentUrl: ref.streamUrl || "",
+            attemptedCount: 0,
+            probeFirst: true,
+          });
+          if (refreshed?.ok && isSafeMediaStreamUrl(refreshed.streamUrl || "")) {
+            ref.streamUrl = refreshed.streamUrl;
+            ref.mediaToken = extractMediaToken(refreshed.streamUrl) || ref.mediaToken;
+          } else if (
+            refreshed &&
+            refreshed.ok === false &&
+            (refreshed.error?.code === "MEDIA_TOKEN_EXPIRED" ||
+              Number(refreshed.error?.status) === 410)
+          ) {
+            const error = { message: UI_COPY.feedback.referenceExpired };
+            studioState.generationError = error;
+            render();
+            emitStateChange();
+            return { ok: false, requestId: "", images: [], error };
+          }
+        } catch {
+          // Probe/refresh transport failure: fall through and let the
+          // generation request itself surface any real expiry error.
+        }
+      }
+    }
+
+    const sendPayload = buildStudioGeneratePayload({
+      ...studioState,
+      ...(activeModel ? { model: activeModel } : {}),
+    });
+    if (
+      sendPayload.referenceImages.length + sendPayload.uploads.length !==
+      studioState.references.length
+    ) {
+      const error = { message: UI_COPY.feedback.referenceNotSent };
+      studioState.generationError = error;
+      render();
+      emitStateChange();
+      return { ok: false, requestId: "", images: [], error };
+    }
 
     // 1:1 replica of the upstream Create images flow: submitting goes straight to the live chat page (#/chat/<cid>) instead of stacking duplicate cards in the studio
     if (typeof onSubmitToChat === "function") {
       const handoffPayload = {
-        ...basePayload,
+        ...sendPayload,
         ...(cid ? { cid: normalizeText(cid) } : {}),
         referencesPreview: studioState.references.map((r) => ({
           name: r.name,
@@ -937,7 +1030,7 @@ export function createSecondaryViews(options = {}) {
 
     const streamHandle = api.generateStudioImage(
       {
-        ...basePayload,
+        ...sendPayload,
         requestId,
         ...(boundCid ? { cid: boundCid } : {}),
       },
@@ -993,6 +1086,26 @@ export function createSecondaryViews(options = {}) {
             render();
             emitStateChange();
             return;
+          }
+
+          if (
+            (evName === "status" || evName === "done") &&
+            data &&
+            typeof data === "object" &&
+            (data.error || data.toolError || data.mediaError)
+          ) {
+            const rawErr = data.toolError || data.mediaError || data.error;
+            const msg = normalizeText(
+              typeof rawErr === "object" ? rawErr.message || rawErr.error : rawErr,
+            );
+            if (msg) {
+              streamError = { message: msg };
+              studioState.generationError = streamError;
+              studioState.statusText = "";
+              render();
+              emitStateChange();
+              if (evName === "status") return;
+            }
           }
 
           if (evName === "status" || evName === "thinking") {
@@ -1128,10 +1241,21 @@ export function createSecondaryViews(options = {}) {
       };
     }
 
+    const finalImages = dedupeImageList(receivedImages, []);
+    if (finalImages.length === 0) {
+      const error = {
+        message: UI_COPY.feedback.mediaNotGeneratedTemplate.replace("{kind}", "image"),
+      };
+      studioState.generationError = error;
+      render();
+      emitStateChange();
+      return { ok: false, requestId, images: [], error };
+    }
+
     return {
       ok: true,
       requestId,
-      images: dedupeImageList(receivedImages, []),
+      images: finalImages,
     };
   }
 
@@ -1728,7 +1852,8 @@ export function createSecondaryViews(options = {}) {
       }
       try {
         const rec = new SpeechCtor();
-        rec.lang = "en-US";
+        const recLang = resolveRecognitionLanguage({ win, doc });
+        if (recLang) rec.lang = recLang;
         rec.interimResults = false;
         rec.maxAlternatives = 1;
         activeSpeechRecognition = rec;
@@ -1815,6 +1940,7 @@ export function createSecondaryViews(options = {}) {
       }
       uploadInput.value = "";
     });
+    studioUploadInputEl = uploadInput;
     card.appendChild(uploadInput);
 
     // Middle tool row: + button + desktop Images pill (left) / interactive model selector + send/stop button (right)
@@ -1838,6 +1964,18 @@ export function createSecondaryViews(options = {}) {
     deskPill.className = "gem-img-mode-pill gem-img-mode-pill--desk";
     deskPill.innerHTML = `${NANO_BANANA_SVG.replace(/width="26" height="26"/, 'width="16" height="16"')}<span>Images</span>`;
     midLeft.appendChild(plusBtn);
+    const pickerBtn = doc.createElement("button");
+    pickerBtn.type = "button";
+    pickerBtn.className = "gem-img-icon-btn";
+    pickerBtn.setAttribute("data-studio-open-ref-picker", "true");
+    pickerBtn.setAttribute("aria-label", SECONDARY_EXTENDED_COPY.addReferenceImage);
+    pickerBtn.setAttribute("title", "Choose a reference image from your generated images");
+    setIconHtml(pickerBtn, Icons.images);
+    pickerBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      openReferencePickerModal();
+    });
+    midLeft.appendChild(pickerBtn);
     midLeft.appendChild(deskPill);
 
     const midRight = doc.createElement("div");

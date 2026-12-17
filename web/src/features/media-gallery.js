@@ -295,12 +295,14 @@ export function formatByteSize(bytes) {
 
 export function normalizeMediaItem(raw, fallbackIndex = 0) {
   if (!raw || typeof raw !== "object") return null;
-  const streamUrl = String(raw.streamUrl ?? "").trim();
-  if (!isSafeMediaStreamUrl(streamUrl)) return null;
+  const streamUrl = [raw.streamUrl, raw.url, raw.src, raw.downloadUrl]
+    .map((v) => String(v ?? "").trim())
+    .find((v) => isSafeMediaStreamUrl(v)) || "";
+  if (!streamUrl) return null;
 
   const mimeType = String(raw.mimeType ?? "").trim();
   const kind = normalizeMediaKind(raw.kind, mimeType);
-  const rawPoster = String(raw.posterUrl ?? "").trim();
+  const rawPoster = String(raw.posterUrl ?? raw.poster ?? "").trim();
   const posterUrl = rawPoster && isSafeMediaStreamUrl(rawPoster) ? rawPoster : "";
   const mediaId = String(raw.mediaId ?? "").trim();
   const width = parsePositiveNumber(raw.naturalWidth) || parsePositiveNumber(raw.width);
@@ -769,6 +771,21 @@ export async function copyImageAsPngToClipboard(
   }
 }
 
+/** Same media URL with a cache-busting retry marker (token path unchanged). */
+export function buildMediaRetryUrl(streamUrl, nonce = Date.now()) {
+  const raw = String(streamUrl ?? "").trim();
+  if (!isSafeMediaStreamUrl(raw)) return "";
+  try {
+    const parsed = new URL(raw, "https://gemini.local");
+    parsed.searchParams.set("_retry", String(nonce));
+    return /^https?:\/\//i.test(raw)
+      ? parsed.toString()
+      : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return raw;
+  }
+}
+
 export function createMediaRecoveryController({
   cid = "",
   apiClient = defaultApiClient,
@@ -913,7 +930,7 @@ export function createMediaRecoveryController({
     if (!resolvedCid) {
       record.state = MEDIA_STATES.ERROR;
       record.retryExhausted = true;
-      record.errorMessage = UI_COPY.feedback.mediaLoadFailed;
+      record.errorMessage = UI_COPY.feedback.mediaExpired;
       emitState(record);
       return {
         ok: false,
@@ -1048,11 +1065,13 @@ export function createMediaRecoveryController({
       return record.inFlight;
     }
 
-    // No renewable mediaId or auto-renewal budget exhausted: stop immediately to prevent loops
-    if (!record.mediaId || record.autoAttemptCount >= maxAttempts) {
+    // No renewable mediaId/cid (e.g. studio gallery items) or auto-renewal
+    // budget exhausted: show the error state with a manual retry instead of
+    // calling a refresh endpoint that cannot succeed without a cid.
+    if (!record.mediaId || !(record.cid || cid) || record.autoAttemptCount >= maxAttempts) {
       record.state = MEDIA_STATES.ERROR;
       record.retryExhausted = true;
-      record.errorMessage = UI_COPY.feedback.mediaLoadFailed;
+      record.errorMessage = UI_COPY.feedback.mediaExpired;
       emitState(record);
       return {
         ok: false,
@@ -1100,7 +1119,11 @@ export function createMediaRecoveryController({
       return record.inFlight;
     }
 
-    if (!record.mediaId) {
+    if (!record.mediaId || !(record.cid || cid)) {
+      // Nothing to refresh against: reload the same URL cache-busted so a
+      // transient/expired response is not served again from browser cache.
+      const retryUrl = buildMediaRetryUrl(record.streamUrl) || record.streamUrl;
+      record.streamUrl = retryUrl;
       record.state = MEDIA_STATES.RETRYING;
       record.retryExhausted = false;
       record.errorMessage = "";
@@ -1108,7 +1131,7 @@ export function createMediaRecoveryController({
       onUrlUpdated?.({
         mediaId: record.mediaId,
         itemKey: record.key,
-        streamUrl: record.streamUrl,
+        streamUrl: retryUrl,
         posterUrl: record.posterUrl,
         refreshed: false,
         isManual: true,
@@ -1582,7 +1605,7 @@ export function createMediaGallery({
     });
   }
 
-  function buildErrorAndRefreshingNodes(itemKey) {
+  function buildErrorAndRefreshingNodes(itemKey, item = null) {
     const refreshBadgeEl = doc.createElement("div");
     refreshBadgeEl.className = "gem-mg-refreshing-badge";
     refreshBadgeEl.hidden = true;
@@ -1597,6 +1620,8 @@ export function createMediaGallery({
     const errorOverlayEl = doc.createElement("div");
     errorOverlayEl.className = "gem-mg-error-overlay";
     errorOverlayEl.hidden = true;
+    errorOverlayEl.setAttribute("role", "alert");
+    errorOverlayEl.setAttribute("data-media-error-overlay", "true");
     const retryBtn = doc.createElement("button");
     retryBtn.type = "button";
     retryBtn.className = "gem-mg-retry-btn";
@@ -1612,6 +1637,23 @@ export function createMediaGallery({
       void recovery.manualRetry(itemKey);
     });
     errorOverlayEl.appendChild(retryBtn);
+    const downloadHref = item ? buildMediaDirectDownloadUrl(item.streamUrl) : "";
+    if (downloadHref) {
+      errorOverlayEl.appendChild(
+        createDownloadAnchor(doc, {
+          className: "gem-mg-retry-btn gem-mg-error-download",
+          iconSvg: Icons.download,
+          label:
+            item.kind === MEDIA_KINDS.VIDEO
+              ? UI_COPY.canvasMedia.downloadVideo
+              : item.kind === MEDIA_KINDS.AUDIO
+                ? UI_COPY.canvasMedia.downloadAudio
+                : UI_COPY.canvasMedia.downloadOriginalImage,
+          href: downloadHref,
+          filename: item.filename || "",
+        }),
+      );
+    }
 
     return { refreshBadgeEl, errorOverlayEl, retryTextEl };
   }
@@ -1681,7 +1723,7 @@ export function createMediaGallery({
         });
 
         const { refreshBadgeEl, errorOverlayEl, retryTextEl } =
-          buildErrorAndRefreshingNodes(item.itemKey);
+          buildErrorAndRefreshingNodes(item.itemKey, item);
 
         const actionsEl = doc.createElement("div");
         actionsEl.className = "gem-mg-actions";
@@ -1814,7 +1856,7 @@ export function createMediaGallery({
       });
 
       const { refreshBadgeEl, errorOverlayEl, retryTextEl } =
-        buildErrorAndRefreshingNodes(item.itemKey);
+        buildErrorAndRefreshingNodes(item.itemKey, item);
 
       stageEl.appendChild(skeletonEl);
       stageEl.appendChild(videoEl);
@@ -1984,7 +2026,7 @@ export function createMediaGallery({
       });
 
       const { refreshBadgeEl, errorOverlayEl, retryTextEl } =
-        buildErrorAndRefreshingNodes(item.itemKey);
+        buildErrorAndRefreshingNodes(item.itemKey, item);
       errorOverlayEl.classList?.add?.("gem-mg-error-overlay--inline");
 
       cardEl.appendChild(headerEl);

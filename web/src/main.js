@@ -17,7 +17,11 @@ import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
 import { createApiClient, generateRequestId, translateError } from "./core/api-client.js";
 import { registerDefaultLightbox } from "./features/media-gallery.js";
 import { renderMarkdownPipeline } from "./render/markdown-katex.js";
-import { createTurnRenderer } from "./render/turn-renderer.js";
+import {
+  createTurnRenderer,
+  extractStreamErrorMessage,
+  mediaToolFailureMessage,
+} from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels } from "./features/composer.js";
 import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
@@ -2638,6 +2642,40 @@ function createAppController() {
   }
 
   // ==================== CHAT STREAMING ====================
+  // A finished turn that was asked to create media but produced none (or that
+  // carries a server tool/media failure) must not read as success: mark the
+  // turn and show the retryable error bar. Returns true when surfaced.
+  function surfaceMediaToolFailure({ tools = [], modelTurnIndex, data = {} } = {}) {
+    const serverError = extractStreamErrorMessage(data);
+    const turn = (turnRenderer?.getTurns?.() || []).find(
+      (t) => Number(t.turnIndex) === Number(modelTurnIndex),
+    );
+    const failure =
+      serverError || mediaToolFailureMessage(tools, turn || data?.turn || {});
+    if (!failure) return false;
+    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
+      ...prev,
+      isStreaming: false,
+      error: failure,
+      thinking: { ...(prev.thinking || {}), isThinking: false },
+    }));
+    chatErrorState = {
+      message: failure,
+      canRetry: Boolean(lastFailedSubmitPayload),
+      retryAction: () => {
+        if (!lastFailedSubmitPayload) return;
+        const retryPayload = {
+          ...lastFailedSubmitPayload,
+          cid: appStore.getState().cid || lastFailedSubmitPayload.cid || "",
+          requestId: generateRequestId(),
+        };
+        void handleChatSubmit(retryPayload);
+      },
+    };
+    renderChatErrorBar();
+    return true;
+  }
+
   async function handleChatSubmit(payload) {
     if (!payload || !turnRenderer) return false;
     payload = {
@@ -2927,6 +2965,13 @@ function createAppController() {
                 pendingConfirmation: hasPending && !data?.stopped,
               };
               syncViewVisibility(appStore.getState());
+            }
+            if (!data?.stopped) {
+              surfaceMediaToolFailure({
+                tools: payload.useStudioImageEndpoint ? ["image_gen"] : payload.tools || [],
+                modelTurnIndex,
+                data,
+              });
             }
             if (!isTemporary && currentStreamCid) {
               appStore.recordConversationPrefs?.(currentStreamCid, {

@@ -18,6 +18,8 @@ export const SUPPORTED_TOOLS = Object.freeze([
   "music_gen",
   "guided_learning",
 ]);
+/** Upstream composer tools are single-select: selecting one clears the rest. */
+export const EXCLUSIVE_TOOLS = SUPPORTED_TOOLS;
 export const WORKSPACE_VIEWS = Object.freeze([
   "chat",
   "images",
@@ -355,7 +357,7 @@ export function createAppStore(options = {}) {
     models: Array.isArray(initial.models) ? initial.models.filter((m) => String(m?.id ?? m ?? "").trim().toLowerCase() !== "carbon") : [],
     thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
     tools: Array.isArray(initial.tools)
-      ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t))
+      ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t)).slice(-1)
       : [],
     activeGemId: initial.activeGemId ? normalizeId(initial.activeGemId) : null,
     activePanel: PANEL_MODES.NONE,
@@ -971,9 +973,9 @@ export function createAppStore(options = {}) {
       throw new RangeError(`Unsupported tool toggle: ${normalized}`);
     }
     const exists = state.tools.includes(normalized);
-    const nextTools = exists
-      ? state.tools.filter((t) => t !== normalized)
-      : [...state.tools, normalized];
+    // Mutually exclusive: turning a tool on turns every other tool off, so the
+    // chip shown here always matches the single tool sent upstream.
+    const nextTools = exists ? [] : [normalized];
     commit({ tools: nextTools });
     return [...nextTools];
   }
@@ -988,6 +990,8 @@ export function createAppStore(options = {}) {
         }
       }
     }
+    // Keep only the last requested tool (single-select upstream).
+    if (unique.length > 1) unique.splice(0, unique.length - 1);
     commit({ tools: unique });
     return [...unique];
   }

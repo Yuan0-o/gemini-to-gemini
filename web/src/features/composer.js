@@ -26,6 +26,7 @@ import {
   translateError,
 } from "../core/api-client.js";
 import { Icons } from "../icons.js";
+import { resolveRecognitionLanguage } from "../core/speech.js";
 
 export const COMPOSER_PLUS_OVERLAY_ID = "gem-composer-plus-popover";
 export const COMPOSER_MODEL_OVERLAY_ID = "gem-composer-model-popover";
@@ -574,6 +575,7 @@ export function createComposer(options = {}) {
   let textareaEl = null;
   let actionBtnEl = null;
   let micBtnEl = null;
+  let activeSpeechRec = null;
   let pillEl = null;
   let modelNameEl = null;
   let rootEl = null;
@@ -1351,6 +1353,8 @@ export function createComposer(options = {}) {
         btn.type = "button";
         btn.className = `gem-popover-item${isActive ? " is-active" : ""}`;
         btn.setAttribute("data-tool-id", tool.id);
+        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("aria-checked", String(isActive));
         btn.setAttribute("aria-pressed", String(isActive));
         btn.appendChild(createIconSpan(doc, "gem-popover-ico", Icons[tool.icon] || Icons.sparkleOutline));
         btn.appendChild(createTextSpan(doc, "gem-popover-label", tool.label));
@@ -2022,7 +2026,7 @@ export function createComposer(options = {}) {
     const snap = computeSnapshot();
     const isStopState = snap.isStreaming || awaitingConfirmation;
     if (micBtnEl) {
-      micBtnEl.hidden = isStopState || snap.canSubmit;
+      micBtnEl.hidden = isStopState || (snap.canSubmit && !activeSpeechRec);
     }
     if (isStopState) {
       actionBtnEl.disabled = false;
@@ -2330,9 +2334,13 @@ export function createComposer(options = {}) {
     ta.value = text;
     ta.placeholder = snap.isImageMode
       ? "Describe the image you want to create..."
-      : hasMessages
-        ? "Ask a follow-up..."
-        : UI_COPY.composer.askGemini;
+      : snap.tools.includes("video_gen")
+        ? "Describe the video you want to create..."
+        : snap.tools.includes("music_gen")
+          ? "Describe the music you want to create..."
+          : hasMessages
+            ? "Ask a follow-up..."
+            : UI_COPY.composer.askGemini;
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
     ta.addEventListener("input", () => {
       setText(ta.value, { syncDraft: true, immediateDraft: false });
@@ -2379,6 +2387,13 @@ export function createComposer(options = {}) {
     micBtn.innerHTML = Icons.mic;
     micBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
+      if (activeSpeechRec) {
+        try { activeSpeechRec.stop?.(); } catch { /* already stopped */ }
+        activeSpeechRec = null;
+        micBtn.classList.remove("is-listening");
+        render();
+        return;
+      }
       const SpeechRec = win?.SpeechRecognition || win?.webkitSpeechRecognition;
       if (typeof SpeechRec !== "function") {
         overlays.toast("Voice dictation is not supported in this browser", { type: "info" });
@@ -2386,25 +2401,42 @@ export function createComposer(options = {}) {
       }
       try {
         const rec = new SpeechRec();
-        rec.lang = "en-US";
+        const recLang = resolveRecognitionLanguage({ win, doc });
+        if (recLang) rec.lang = recLang;
         rec.interimResults = false;
+        activeSpeechRec = rec;
         micBtn.classList.add("is-listening");
+        micBtn.setAttribute("aria-label", "Stop voice input");
         rec.onresult = (resEv) => {
-          const transcript = resEv?.results?.[0]?.[0]?.transcript || "";
+          let transcript = "";
+          const results = resEv?.results;
+          if (results && typeof results.length === "number") {
+            for (let i = 0; i < results.length; i += 1) {
+              transcript += String(results[i]?.[0]?.transcript || "");
+            }
+          }
+          transcript = transcript.trim();
           if (transcript) {
             setText(text ? `${text} ${transcript}` : transcript, { syncDraft: true });
           }
         };
-        rec.onend = () => micBtn.classList.remove("is-listening");
-        rec.onerror = () => micBtn.classList.remove("is-listening");
+        rec.onend = () => {
+          if (activeSpeechRec === rec) activeSpeechRec = null;
+          micBtn.classList.remove("is-listening");
+        };
+        rec.onerror = () => {
+          if (activeSpeechRec === rec) activeSpeechRec = null;
+          micBtn.classList.remove("is-listening");
+        };
         rec.start();
       } catch {
+        activeSpeechRec = null;
         micBtn.classList.remove("is-listening");
       }
     });
 
     const isStopState = snap.isStreaming || awaitingConfirmation;
-    micBtn.hidden = isStopState || snap.canSubmit;
+    micBtn.hidden = isStopState || (snap.canSubmit && !activeSpeechRec);
     micBtnEl = micBtn;
 
     const actionBtn = doc.createElement("button");

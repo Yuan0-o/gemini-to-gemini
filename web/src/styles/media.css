@@ -168,7 +168,10 @@ html.dark .gem-mg-skeleton {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 16px;
+  text-align: center;
   background: var(--surface-container, #f0f0f0);
 }
 

@@ -478,11 +478,16 @@ test("buildMediaDirectDownloadUrl 与音视频原生流式卡片渲染校验", (
   assert.equal(audioEl.src, "/api/gemini/media/tok_aud_1");
 
   const anchors = gallery.element.querySelectorAll("a");
-  assert.equal(anchors.length, 2);
+  // Footer download + error-overlay download for each of video/audio.
+  assert.equal(anchors.length, 4);
   assert.equal(anchors[0].href, "/api/gemini/media/tok_vid_1?download=1");
-  assert.equal(anchors[1].href, "/api/gemini/media/tok_aud_1?download=1");
+  assert.ok(anchors.some((a) => a.href === "/api/gemini/media/tok_aud_1?download=1"));
   assert.ok(anchors[0].children.some((c) => c.textContent === UI_COPY.canvasMedia.downloadVideo));
-  assert.ok(anchors[1].children.some((c) => c.textContent === UI_COPY.canvasMedia.downloadAudio));
+  assert.ok(
+    anchors.some((a) =>
+      a.children.some((c) => c.textContent === UI_COPY.canvasMedia.downloadAudio),
+    ),
+  );
 
   // 卸载清理释放音视频流
   gallery.destroy();
@@ -552,7 +557,7 @@ test("createMediaRecoveryController：410/403 单次无感续签、并发合流�
   assert.equal(resExhausted.ok, false);
   assert.equal(resExhausted.retryExhausted, true);
   assert.equal(resExhausted.state, MEDIA_STATES.ERROR);
-  assert.equal(controller.getState("m_410").errorMessage, UI_COPY.feedback.mediaLoadFailed);
+  assert.equal(controller.getState("m_410").errorMessage, UI_COPY.feedback.mediaExpired);
   assert.equal(refreshCalls, 1);
   assert.equal(headCalls, 1);
 
