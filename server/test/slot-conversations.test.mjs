@@ -54,7 +54,6 @@ function buildMockRuntime(page, { slotId = "slot-m03-test", allowedUserIds = nul
   const signCalls = [];
   const convCache = new Map();
   let loginLocked = false;
-  let taskLease = null;
   let queueTail = Promise.resolve();
 
   const runtime = {
@@ -100,15 +99,6 @@ function buildMockRuntime(page, { slotId = "slot-m03-test", allowedUserIds = nul
     setLoginLocked: (v) => {
       loginLocked = Boolean(v);
     },
-    acquireTaskLease: (userId, cid, ttlMs = 60_000) => {
-      taskLease = { userId, cid, active: true, expiresAt: Date.now() + ttlMs };
-      return taskLease;
-    },
-    releaseTaskLease: () => {
-      taskLease = null;
-      return true;
-    },
-    getTaskLease: () => taskLease,
   };
 
   return runtime;
@@ -1135,15 +1125,7 @@ describe("M03 slot-conversations engine", () => {
       );
       runtime.setLoginLocked(false);
 
-      // 3. Conflicting Task lease held by another conversation rejects with 409 UPSTREAM_BUSY
-      runtime.acquireTaskLease("user-one", "conv_task_busy", 60_000);
-      await assert.rejects(
-        () => conv.getConversation(runtime, { userId: "user-one", cid: "conv_other_nav", force: true }),
-        (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-      );
-      runtime.releaseTaskLease();
-
-      // 4. Upstream RPC auth expiry (error code 16) maps to 401 SLOT_AUTH_EXPIRED
+      // 3. Upstream RPC auth expiry (error code 16) maps to 401 SLOT_AUTH_EXPIRED
       authExpired = true;
       await assert.rejects(
         () => conv.listConversations(runtime),
@@ -1153,7 +1135,7 @@ describe("M03 slot-conversations engine", () => {
       await context.close();
     }
 
-    // 5. Static compliance & strict decoupling scan on server/src/slot-conversations.mjs
+    // 4. Static compliance & strict decoupling scan on server/src/slot-conversations.mjs
     const sourcePath = path.join(serverRoot, "src", "slot-conversations.mjs");
     const source = fs.readFileSync(sourcePath, "utf8");
 
@@ -1161,7 +1143,7 @@ describe("M03 slot-conversations engine", () => {
     assert.equal(/node:fs|\bfs\./.test(source), false, "Must NEVER touch local filesystem");
     assert.equal(/\.text\s*\(/.test(source), false, "Must NEVER use whole-response .text() buffering");
     assert.equal(
-      /slot-pool|slot-chat-actions|slot-workspace-features|slot-task-browser|slot-login-wizard|admin-routes|workspace-routes|server\.mjs|db\.mjs/.test(
+      /slot-pool|slot-chat-actions|slot-workspace-features|slot-login-wizard|admin-routes|workspace-routes|server\.mjs|db\.mjs/.test(
         source
       ),
       false,

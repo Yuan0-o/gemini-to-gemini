@@ -190,12 +190,11 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
   const expectedLexiconStrings = [
     // 顶部与侧边栏 (26)
     "发起新对话", "临时对话", "搜索对话", "展开侧边栏", "收起侧边栏",
-    "我的内容", "图像创作", "Gems 助手", "笔记本", "定时任务",
-    "每日简报", "扩展应用", "个性化定制", "已保存的信息", "管理控制台",
+    "图像创作", "Gems 助手", "每日简报", "扩展应用", "个性化定制", "已保存的信息", "管理控制台",
     "已置顶", "近期对话", "加载更多对话", "重命名", "置顶",
     "取消置顶", "删除对话", "浅色模式", "深色模式", "跟随系统", "退出登录",
     // 输入区与流式上传 (22)
-    "问问 Gemini", "输入你的问题，或拖入图片与文件…", "对话模式", "任务模式", "选择模型",
+    "问问 Gemini", "输入你的问题，或拖入图片与文件…", "选择模型",
     "思考深度：快速 / 均衡 / 深度思考", "添加文件与工具", "上传本地文件", "上传图片",
     "导入代码文件夹", "深度研究", "画布协作", "生成图像", "生成视频", "生成音乐",
     "引导式学习", "发送", "停止生成", "正在流式上传（{progress}%）",
@@ -216,10 +215,8 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
     "导出文件", "同步修改到对话", "放弃未同步修改", "已暂存未提交修改",
     "以此图为参考继续创作", "跳转原对话",
     "当前预览在安全沙箱中受限，可切换至源代码查看",
-    "任务远程画面", "接管操作", "交还 AI 继续", "暂停任务",
     // 二级工作区操作 (11)
-    "新建定时任务", "立即刷新", "创建 Gem 助手", "新增偏好信息", "新建笔记本",
-    "已启用", "已停用", "编辑", "保存", "返回", "关闭",
+    "立即刷新", "创建 Gem 助手", "新增偏好信息", "已启用", "已停用", "编辑", "保存", "返回", "关闭",
     // 空态与场景引导 (12)
     "你好，今天想聊点什么？",
     "暂无历史对话，发送第一条消息开始交流吧",
@@ -227,12 +224,9 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
     "当前为临时对话：记录不会保存至历史列表，离开后自动清除",
     "还没有生成的图像，试试描述你想看到的画面",
     "暂无可展示的画布内容",
-    "暂无定时任务，点击新建让 Gemini 按计划自动执行",
     "今日简报暂未生成，点击立即刷新获取摘要",
     "暂无自定义 Gems，点击创建你的专属助手",
     "暂无已保存的偏好信息",
-    "暂无笔记本，点击新建整理灵感与资料",
-    "暂无可展示的我的内容",
     // 排队与异常反馈 (12)
     "当前使用人数较多，正在排队处理（前方还有 {count} 位），可随时取消",
     "取消排队",
@@ -248,7 +242,6 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
     "点击重试",
     // 高危确认与轻提示 (12)
     "确认删除该对话？删除后将无法恢复",
-    "确认删除该定时任务？",
     "确认删除该 Gem 助手？",
     "确认删除该用户？删除后将立即断开其会话",
     "确认重置该槽位登录状态？",
@@ -269,8 +262,8 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
     assert.ok(allCopy.has(phrase), `UI_COPY 缺少既定中文词条: ${phrase}`);
   }
 
-  assert.equal(Object.keys(UI_COPY.emptyStates).length, 12);
-  assert.equal(HIGH_RISK_ACTION_KEYS.length, 6);
+  assert.equal(Object.keys(UI_COPY.emptyStates).length, 9);
+  assert.equal(HIGH_RISK_ACTION_KEYS.length, 5);
   assert.equal(ERROR_CODES.length, 8);
   assert.equal(Object.isFrozen(UI_COPY), true);
   assert.equal(Object.isFrozen(UI_COPY.nav), true);
@@ -282,7 +275,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
   }
 });
 
-test("ui-copy: 模板格式化边界值与 6 项高危确认规范校验", () => {
+test("ui-copy: 模板格式化边界值与 5 项高危确认规范校验", () => {
   assert.equal(formatUploadProgress(-5), "正在流式上传（0%）");
   assert.equal(formatUploadProgress(0), "正在流式上传（0%）");
   assert.equal(formatUploadProgress(53.6), "正在流式上传（54%）");
@@ -369,55 +362,39 @@ test("app-store: 防串台三元组 isActiveStreamValid 严格拦截 userId/cid/
   store.destroy();
 });
 
-test("app-store: 画布与 Task 面板严格互斥切换、切离路由自动释放接管锁及三态主题同步", () => {
+test("app-store: 画布面板开关、切离路由自动收起及三态主题同步", () => {
   const mockEnv = createMockDocumentAndWindow({ systemDark: false });
   const themeStorage = createMockStorage();
   const canvasClosedEvents = [];
-  const taskClosedEvents = [];
 
   const store = createAppStore({
     doc: mockEnv.doc,
     win: mockEnv.win,
     themeStorage,
     onBeforeCloseCanvas: (ev) => canvasClosedEvents.push(ev),
-    onBeforeCloseTask: (ev) => taskClosedEvents.push(ev),
   });
 
   store.setActiveConversation("cid-panel");
 
-  // 1) 打开画布 -> 再打开 Task -> 画布自动关闭并触发暂存钩子
+  // 1) 打开画布 -> 关闭触发暂存钩子
   store.openCanvasPanel({ canvasId: "cv-1", title: "Demo", content: "v1", upstreamContent: "v0" });
   assert.equal(store.getState().activePanel, PANEL_MODES.CANVAS);
   assert.equal(store.getState().canvasState.open, true);
-  assert.equal(store.getState().taskPanelState.open, false);
-
-  store.openTaskPanel({ cid: "cid-panel", takeoverActive: true });
-  assert.equal(store.getState().activePanel, PANEL_MODES.TASK);
+  store.closeCanvasPanel({ reason: "user" });
   assert.equal(store.getState().canvasState.open, false);
-  assert.equal(store.getState().taskPanelState.open, true);
+  assert.equal(store.getState().activePanel, PANEL_MODES.NONE);
   assert.equal(canvasClosedEvents.length, 1);
-  assert.equal(canvasClosedEvents[0].reason, "task_opened");
+  assert.equal(canvasClosedEvents[0].reason, "user");
 
-  // 2) 从 Task 切回画布 -> Task 自动关闭并触发释放接管锁钩子
+  // 2) 再次打开画布 -> 切离 chat 路由到 images 自动收起
   store.openCanvasPanel({ canvasId: "cv-2", title: "Demo 2", content: "x" });
-  assert.equal(store.getState().canvasState.open, true);
-  assert.equal(store.getState().taskPanelState.open, false);
-  assert.equal(taskClosedEvents.length, 1);
-  assert.equal(taskClosedEvents[0].takeoverActive, true);
-  assert.equal(taskClosedEvents[0].reason, "canvas_opened");
+  store.setView("images");
+  assert.equal(store.getState().view, "images");
+  assert.equal(store.getState().canvasState.open, false);
+  assert.equal(canvasClosedEvents.length, 2);
+  assert.equal(canvasClosedEvents[1].reason, "route_change");
 
-  // 3) 再次打开 Task 并接管 -> 切离 chat 路由到 library 自动释放接管锁
-  store.openTaskPanel({ cid: "cid-panel", takeoverActive: false });
-  store.setTaskTakeover(true, "user-1");
-  store.setView("library");
-  assert.equal(store.getState().view, "library");
-  assert.equal(store.getState().taskPanelState.open, false);
-  assert.equal(store.getState().taskPanelState.takeoverActive, false);
-  assert.equal(taskClosedEvents.length, 2);
-  assert.equal(taskClosedEvents[1].reason, "route_change");
-  assert.equal(taskClosedEvents[1].takeoverActive, true);
-
-  // 4) 三态主题（light / dark / system）+ matchMedia 动态联动
+  // 3) 三态主题（light / dark / system）+ matchMedia 动态联动
   assert.deepEqual(THEME_MODES, ["light", "dark", "system"]);
   store.setThemeMode("dark");
   assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "dark");
@@ -735,16 +712,16 @@ test("api-client: 变更型 POST SSE 绝对禁止自动重放写请求且保留�
   assert.equal(eofErrors[0].tr.message, UI_COPY.feedback.responseTimeout);
 });
 
-test("api-client: 只读 GET SSE (task/stream & login/stream) 支持瞬断自动重连提示与 abort 停连", async () => {
-  let taskCalls = 0;
+test("api-client: 只读 GET SSE (login/stream) 支持瞬断自动重连提示与 abort 停连", async () => {
+  let resumeCalls = 0;
   const notices = [];
   const frames = [];
 
   const client = createApiClient({
     fetchImpl: async (url, init) => {
       assert.equal(init.method, "GET");
-      taskCalls += 1;
-      if (taskCalls === 1) {
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
         return new Response(
           makeSseStream(['event: frame\ndata: {"seq":1}\n\n'], {
             errorAfterChunks: new Error("transient drop"),
@@ -752,7 +729,7 @@ test("api-client: 只读 GET SSE (task/stream & login/stream) 支持瞬断自动
           { status: 200, headers: { "Content-Type": "text/event-stream" } },
         );
       }
-      assert.match(url, /\/api\/gemini\/task\/stream\?cid=cid-task/);
+      assert.match(url, /\/stream$/);
       return new Response(
         makeSseStream(['event: frame\ndata: {"seq":2}\n\nevent: done\ndata: {"ok":true}\n\n']),
         { status: 200, headers: { "Content-Type": "text/event-stream" } },
@@ -761,14 +738,14 @@ test("api-client: 只读 GET SSE (task/stream & login/stream) 支持瞬断自动
     sleepImpl: async () => {},
   });
 
-  const taskStream = client.openTaskStream("cid-task", {
+  const resumeStream = client.openSlotLoginStream("slot-1", {
     onEvent: (f) => frames.push(f),
     onReconnectNotice: (attempt, msg) => notices.push({ attempt, msg }),
   });
-  await taskStream.done;
+  await resumeStream.done;
 
-  assert.equal(taskCalls, 2);
-  assert.equal(taskStream.getReconnectCount(), 1);
+  assert.equal(resumeCalls, 2);
+  assert.equal(resumeStream.getReconnectCount(), 1);
   assert.equal(notices.length, 1);
   assert.equal(notices[0].msg, UI_COPY.feedback.reconnecting);
   assert.equal(frames.length, 3);
@@ -825,7 +802,7 @@ test("api-client: 只读 GET SSE (task/stream & login/stream) 支持瞬断自动
         }
       }),
   });
-  streamHandle = abortClient.openTaskStream("cid-abort", { maxReconnectAttempts: 5 });
+  streamHandle = abortClient.openSlotLoginStream("slot-1", { maxReconnectAttempts: 5 });
   await streamHandle.done;
   assert.equal(abortTestCalls, 1);
 });

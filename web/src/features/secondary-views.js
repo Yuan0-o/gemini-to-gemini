@@ -1,9 +1,7 @@
 /**
  * 全站四大高频二级工作区视图控制器（M12 Frontend-Workspace）。
- * - 我的内容（library）：6 类筛选，接入 M08 媒体画廊与灯箱，支持“跳转原对话”、“打开画布”与“以此图为参考继续创作”。
  * - 图像创作台（images）：提示词、画幅比例、画面风格、既有媒体令牌参考图与流式上传（进度/取消/重试），
  *   经 POST SSE 实时生图（严禁自动重放与串台），作品集支持“以此图为参考继续创作”。
- * - 定时任务（scheduled）：全部/进行中/已暂停筛选、模态框新建编辑、启停原子回滚与高危二次确认删除。
  * - 每日简报（daily-brief）：真实摘要卡片、空态引导与“立即刷新”（失败完整保留既有简报并提供原地重试）。
  */
 
@@ -36,22 +34,9 @@ import {
 } from "./media-gallery.js";
 
 export const SECONDARY_VIEWS = Object.freeze([
-  "library",
   "images",
-  "scheduled",
   "daily-brief",
 ]);
-
-export const LIBRARY_FILTERS = Object.freeze([
-  "all",
-  "image",
-  "video",
-  "audio",
-  "document",
-  "canvas",
-]);
-
-export const SCHEDULED_FILTERS = Object.freeze(["all", "active", "paused"]);
 
 export const IMAGE_STUDIO_ASPECT_RATIOS = Object.freeze([
   "1:1",
@@ -79,40 +64,14 @@ export const IMAGE_STUDIO_STYLES = Object.freeze([
 ]);
 
 export const IMAGE_STUDIO_MAX_REFERENCES = 8;
-export const SCHEDULED_MODAL_OVERLAY_ID = "gem-scheduled-task-modal";
 export const STUDIO_REF_PICKER_OVERLAY_ID = "gem-studio-ref-picker-modal";
 
 export const SECONDARY_EXTENDED_COPY = Object.freeze({
-  filterAll: "全部",
-  filterImage: "图片",
-  filterVideo: "视频",
-  filterAudio: "音频",
-  filterDocument: "文档",
-  filterCanvas: "画布",
   aspectRatio: "画幅比例",
   imageStyle: "画面风格",
   addReferenceImage: "添加参考图",
   startGenerate: "开始生成",
-  statusAll: "全部",
-  statusActive: "进行中",
-  statusPaused: "已暂停",
   refreshingBrief: "正在刷新简报…",
-  editScheduledTask: "编辑定时任务",
-});
-
-const LIBRARY_FILTER_LABELS = Object.freeze({
-  all: SECONDARY_EXTENDED_COPY.filterAll,
-  image: SECONDARY_EXTENDED_COPY.filterImage,
-  video: SECONDARY_EXTENDED_COPY.filterVideo,
-  audio: SECONDARY_EXTENDED_COPY.filterAudio,
-  document: SECONDARY_EXTENDED_COPY.filterDocument,
-  canvas: SECONDARY_EXTENDED_COPY.filterCanvas,
-});
-
-const SCHEDULED_FILTER_LABELS = Object.freeze({
-  all: SECONDARY_EXTENDED_COPY.statusAll,
-  active: SECONDARY_EXTENDED_COPY.statusActive,
-  paused: SECONDARY_EXTENDED_COPY.statusPaused,
 });
 
 const VALID_STYLE_KEYS = new Set(IMAGE_STUDIO_STYLES.map((s) => s.key));
@@ -139,15 +98,7 @@ function generateLocalId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function normalizeLibraryFilter(filter = "all") {
-  const key = normalizeText(filter).toLowerCase();
-  return LIBRARY_FILTERS.includes(key) ? key : "all";
-}
 
-export function normalizeScheduledFilter(status = "all") {
-  const key = normalizeText(status).toLowerCase();
-  return SCHEDULED_FILTERS.includes(key) ? key : "all";
-}
 
 export function sanitizeExternalHttpUrl(rawUrl) {
   const text = normalizeText(rawUrl);
@@ -161,58 +112,6 @@ export function sanitizeExternalHttpUrl(rawUrl) {
   } catch {
     return "";
   }
-}
-
-export function partitionLibraryItems(items = []) {
-  const mediaItems = [];
-  const documentItems = [];
-  const canvasItems = [];
-
-  if (!Array.isArray(items)) {
-    return { mediaItems, documentItems, canvasItems };
-  }
-
-  for (let i = 0; i < items.length; i += 1) {
-    const raw = items[i];
-    if (!raw || typeof raw !== "object") continue;
-    const kind = normalizeText(raw.kind).toLowerCase();
-    if (
-      kind === MEDIA_KINDS.IMAGE ||
-      kind === MEDIA_KINDS.VIDEO ||
-      kind === MEDIA_KINDS.AUDIO
-    ) {
-      const normalized = normalizeMediaItem(raw, i);
-      if (normalized) {
-        mediaItems.push({
-          ...raw,
-          ...normalized,
-          itemId: normalizeText(raw.itemId || raw.id || normalized.itemKey),
-        });
-      }
-    } else if (kind === "canvas" || raw.canvasId) {
-      canvasItems.push({
-        ...raw,
-        kind: "canvas",
-        itemId: normalizeText(raw.itemId || raw.id || raw.canvasId) || `canvas_${i}`,
-        canvasId: normalizeText(raw.canvasId || raw.id || raw.itemId) || `canvas_${i}`,
-        title: normalizeText(raw.title || raw.name) || "画布文档",
-        language: normalizeText(raw.language),
-        cid: normalizeText(raw.cid || raw.conversationId || raw.sourceCid),
-      });
-    } else {
-      documentItems.push({
-        ...raw,
-        kind: "document",
-        itemId: normalizeText(raw.itemId || raw.id) || `doc_${i}`,
-        title: normalizeText(raw.title || raw.name) || "未命名文档",
-        subtitle: normalizeText(raw.subtitle || raw.description || raw.snippet),
-        mimeType: normalizeText(raw.mimeType),
-        cid: normalizeText(raw.cid || raw.conversationId || raw.sourceCid),
-      });
-    }
-  }
-
-  return { mediaItems, documentItems, canvasItems };
 }
 
 export function validateStudioSseEvent(
@@ -297,200 +196,6 @@ export function buildStudioGeneratePayload(studioState = {}) {
     ...(templateLabel ? { templateLabel } : {}),
     referenceImages,
     uploads,
-  };
-}
-
-const SCHEDULED_REPEAT_OPTIONS = Object.freeze([
-  Object.freeze({ value: "daily", label: "每天" }),
-  Object.freeze({ value: "once", label: "一次性" }),
-  Object.freeze({ value: "hourly", label: "每小时" }),
-  Object.freeze({ value: "weekly", label: "每周" }),
-  Object.freeze({ value: "monthly", label: "每月" }),
-  Object.freeze({ value: "yearly", label: "每年" }),
-]);
-
-const SCHEDULED_WEEKDAY_OPTIONS = Object.freeze([
-  Object.freeze({ value: "Monday", label: "周一", short: "一" }),
-  Object.freeze({ value: "Tuesday", label: "周二", short: "二" }),
-  Object.freeze({ value: "Wednesday", label: "周三", short: "三" }),
-  Object.freeze({ value: "Thursday", label: "周四", short: "四" }),
-  Object.freeze({ value: "Friday", label: "周五", short: "五" }),
-  Object.freeze({ value: "Saturday", label: "周六", short: "六" }),
-  Object.freeze({ value: "Sunday", label: "周日", short: "日" }),
-]);
-
-function formatLocalDateYmd(date = new Date()) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function formatShortTimestamp(value) {
-  if (!value) return "";
-  const ms = typeof value === "number" ? value : Date.parse(String(value));
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  const dt = new Date(ms);
-  const m = String(dt.getMonth() + 1).padStart(2, "0");
-  const d = String(dt.getDate()).padStart(2, "0");
-  const hh = String(dt.getHours()).padStart(2, "0");
-  const mm = String(dt.getMinutes()).padStart(2, "0");
-  return `${m}-${d} ${hh}:${mm}`;
-}
-
-function buildScheduleDisplayText({ repeatMode = "daily", runTime = "08:30", runDays = [], runDate = "" } = {}) {
-  const mode = normalizeText(repeatMode).toLowerCase() || "daily";
-  const timeStr = /^\d{1,2}:\d{2}$/.test(normalizeText(runTime))
-    ? normalizeText(runTime)
-        .split(":")
-        .map((p) => p.padStart(2, "0"))
-        .join(":")
-    : "08:30";
-  if (mode === "hourly") return "每小时";
-  if (mode === "once") {
-    const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(normalizeText(runDate))
-      ? normalizeText(runDate)
-      : formatLocalDateYmd();
-    return `一次性 ${dateStr} ${timeStr}`;
-  }
-  if (mode === "weekly") {
-    const days = Array.isArray(runDays) && runDays.length > 0 ? runDays : ["Monday"];
-    const labels = days
-      .map((d) => SCHEDULED_WEEKDAY_OPTIONS.find((opt) => opt.value.toLowerCase() === String(d).toLowerCase())?.label)
-      .filter(Boolean);
-    const dayPart = labels.length > 0 ? labels.join("、") : "周一";
-    return `每${dayPart} ${timeStr}`;
-  }
-  if (mode === "monthly") return `每月 ${timeStr}`;
-  if (mode === "yearly") return `每年 ${timeStr}`;
-  return `每天 ${timeStr}`;
-}
-
-function inferScheduleFields(task = null) {
-  const today = formatLocalDateYmd();
-  if (!task || typeof task !== "object") {
-    return {
-      repeatMode: "daily",
-      runTime: "08:30",
-      runDays: ["Monday"],
-      runDate: today,
-      scheduleText: "每天 08:30",
-    };
-  }
-  const rawText = normalizeText(task.schedule || task.cadence || "");
-  let repeatMode = normalizeText(task.repeatMode).toLowerCase();
-  if (!["once", "hourly", "daily", "weekly", "monthly", "yearly"].includes(repeatMode)) {
-    if (/一次性|单次|\bonce\b|\d{4}-\d{2}-\d{2}/i.test(rawText)) repeatMode = "once";
-    else if (/每小时|hourly/i.test(rawText)) repeatMode = "hourly";
-    else if (/每周|星期|礼拜|周[一二三四五六日天]|weekly/i.test(rawText)) repeatMode = "weekly";
-    else if (/每月|monthly/i.test(rawText)) repeatMode = "monthly";
-    else if (/每年|yearly/i.test(rawText)) repeatMode = "yearly";
-    else repeatMode = "daily";
-  }
-
-  let runTime = normalizeText(task.runTime);
-  if (!/^\d{1,2}:\d{2}$/.test(runTime)) {
-    const m24 = rawText.match(/\b(\d{1,2}):(\d{2})\b/);
-    if (m24) {
-      runTime = `${m24[1].padStart(2, "0")}:${m24[2]}`;
-    } else {
-      runTime = "08:30";
-    }
-  } else {
-    runTime = runTime
-      .split(":")
-      .map((p) => p.padStart(2, "0"))
-      .join(":");
-  }
-
-  let runDays = Array.isArray(task.runDays)
-    ? task.runDays.map((d) => normalizeText(d)).filter(Boolean)
-    : [];
-  if (runDays.length === 0 && repeatMode === "weekly") {
-    const map = [
-      [/周一|星期一|礼拜一|\bmon/i, "Monday"],
-      [/周二|星期二|礼拜二|\btue/i, "Tuesday"],
-      [/周三|星期三|礼拜三|\bwed/i, "Wednesday"],
-      [/周四|星期四|礼拜四|\bthu/i, "Thursday"],
-      [/周五|星期五|礼拜五|\bfri/i, "Friday"],
-      [/周六|星期六|礼拜六|\bsat/i, "Saturday"],
-      [/周日|周天|星期日|星期天|礼拜日|礼拜天|\bsun/i, "Sunday"],
-    ];
-    for (const [re, en] of map) {
-      if (re.test(rawText)) runDays.push(en);
-    }
-  }
-  if (runDays.length === 0) runDays = ["Monday"];
-
-  let runDate = normalizeText(task.runDate);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
-    const dm = rawText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
-    runDate = dm ? dm[1] : today;
-  }
-
-  return {
-    repeatMode,
-    runTime,
-    runDays,
-    runDate,
-    scheduleText: rawText || buildScheduleDisplayText({ repeatMode, runTime, runDays, runDate }),
-  };
-}
-
-function normalizeScheduledTask(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const id = normalizeText(raw.id ?? raw.taskId);
-  if (!id) return null;
-  const enabled =
-    typeof raw.enabled === "boolean"
-      ? raw.enabled
-      : normalizeText(raw.status).toLowerCase() !== "paused";
-  const status = enabled ? "active" : "paused";
-  const title = normalizeText(raw.title ?? raw.name) || "定时任务";
-  const promptText = normalizeText(raw.prompt ?? raw.instruction ?? raw.description) || title;
-  const schedule = normalizeText(raw.schedule ?? raw.cadence ?? raw.cron ?? raw.frequency);
-  const runDays = Array.isArray(raw.runDays)
-    ? raw.runDays.map((d) => normalizeText(d)).filter(Boolean)
-    : [];
-  const runHistory = Array.isArray(raw.runHistory)
-    ? raw.runHistory
-        .filter((h) => h && normalizeText(h.cid))
-        .map((h) => ({
-          cid: normalizeText(h.cid),
-          triggeredAt: h.triggeredAt || "",
-          source: normalizeText(h.source || "scheduled"),
-        }))
-    : [];
-  const lastRunCid = normalizeText(raw.lastRunCid || raw.cid || raw.threadCid);
-  const autoDispatchAt =
-    Number.isFinite(Number(raw.autoDispatchAt)) && Number(raw.autoDispatchAt) > 0
-      ? Number(raw.autoDispatchAt)
-      : null;
-  return {
-    ...raw,
-    id,
-    title,
-    prompt: promptText,
-    schedule,
-    cadence: normalizeText(raw.cadence ?? schedule),
-    subtitle: normalizeText(raw.subtitle),
-    completed: Boolean(raw.completed),
-    repeatMode: normalizeText(raw.repeatMode).toLowerCase(),
-    runTime: normalizeText(raw.runTime),
-    runDays,
-    runDate: normalizeText(raw.runDate),
-    timezone: normalizeText(raw.timezone) || "Asia/Shanghai",
-    cid: lastRunCid,
-    threadCid: normalizeText(raw.threadCid || raw.cid),
-    lastRunCid,
-    lastRunAt: raw.lastRunAt || null,
-    nextRunAt: raw.nextRunAt || null,
-    autoDispatchAt,
-    exactMinute: Boolean(raw.exactMinute || autoDispatchAt),
-    hasUnreadRun: Boolean(raw.hasUnreadRun),
-    runHistory,
-    status,
-    enabled,
   };
 }
 
@@ -590,41 +295,26 @@ export function createSecondaryViews(options = {}) {
     lightbox = null,
     doc = globalThis.document ?? null,
     win = globalThis.window ?? null,
-    initialView = "library",
+    initialView = "images",
     autoLoad = true,
     onJumpToChat = null,
-    onScheduledRunStarted = null,
     onSubmitToChat = null,
-    onOpenCanvas = null,
     onNewChat = null,
     onBack = null,
     onStateChange = null,
   } = options || {};
 
   let containerEl = initialContainer || null;
-  let activeView = SECONDARY_VIEWS.includes(initialView) ? initialView : "library";
+  let activeView = SECONDARY_VIEWS.includes(initialView) ? initialView : "images";
   let destroyed = false;
   let mounted = false;
 
   const viewSeq = {
-    library: 0,
     images: 0,
-    scheduled: 0,
     "daily-brief": 0,
   };
 
   const SECONDARY_CACHE_TTL_MS = 90_000;
-
-  const libraryState = {
-    filter: "all",
-    pendingFilter: "",
-    lastFailedFilter: "",
-    items: [],
-    loaded: false,
-    loadedAt: 0,
-    loading: false,
-    error: null,
-  };
 
   const studioState = {
     prompt: "",
@@ -654,62 +344,6 @@ export function createSecondaryViews(options = {}) {
   };
   let activeSpeechRecognition = null;
 
-  const scheduledState = {
-    filter: "all",
-    pendingFilter: "",
-    lastFailedFilter: "",
-    items: [],
-    counts: null,
-    unreadCount: 0,
-    loaded: false,
-    loading: false,
-    error: null,
-  };
-  const runningScheduledIds = new Set();
-  let scheduledModalGen = 0;
-  let scheduledEditingId = "";
-  let scheduledFilterMenuOpen = false;
-  let scheduledOpenRowMenuId = "";
-  let scheduledQuickDraft = "";
-  let scheduledOutsideClickBound = false;
-
-  const handleScheduledDocClick = () => {
-    if (!scheduledFilterMenuOpen && !scheduledOpenRowMenuId) return;
-    scheduledFilterMenuOpen = false;
-    scheduledOpenRowMenuId = "";
-    syncScheduledMenusDom();
-  };
-
-  function syncScheduledMenusDom() {
-    if (!containerEl || typeof containerEl.querySelectorAll !== "function") return;
-    const filterMenu = containerEl.querySelector(".gem-sched-filter-menu");
-    if (filterMenu) {
-      filterMenu.classList?.toggle?.("is-open", scheduledFilterMenuOpen);
-    }
-    const filterBtn = containerEl.querySelector(".gem-sched-filter-btn");
-    if (filterBtn) {
-      filterBtn.setAttribute?.("aria-expanded", scheduledFilterMenuOpen ? "true" : "false");
-    }
-    const rowMenus = containerEl.querySelectorAll(".gem-sched-row-menu");
-    for (const m of rowMenus) {
-      const id = m.getAttribute?.("data-scheduled-row-menu") || "";
-      m.classList?.toggle?.("is-open", Boolean(id && id === scheduledOpenRowMenuId));
-    }
-  }
-
-  function syncScheduledPaneLayoutClass() {
-    if (!containerEl) return;
-    const isOpen = activeModalOverlayId === SCHEDULED_MODAL_OVERLAY_ID;
-    containerEl.classList?.toggle?.("has-sched-pane", isOpen);
-    const shell = containerEl.querySelector?.('.gem-ws-view-shell[data-secondary-view="scheduled"]');
-    shell?.classList?.toggle?.("has-sched-pane", isOpen);
-    const rows = containerEl.querySelectorAll?.(".gem-sched-row") || [];
-    for (const r of rows) {
-      const rid = r.getAttribute?.("data-scheduled-id") || "";
-      r.classList?.toggle?.("is-selected", Boolean(isOpen && scheduledEditingId && rid === scheduledEditingId));
-    }
-  }
-
   const dailyBriefState = {
     brief: null,
     loaded: false,
@@ -719,8 +353,6 @@ export function createSecondaryViews(options = {}) {
     error: null,
   };
 
-  const pendingScheduledIds = new Set();
-  let libraryGallery = null;
   let studioGallery = null;
   let activeModalBackdropEl = null;
   let activeModalOverlayId = "";
@@ -728,9 +360,6 @@ export function createSecondaryViews(options = {}) {
   let lastConsumedRefSignature = "";
   let promptInputEl = null;
   let activeStopMarker = null;
-  let pickerLibraryImages = [];
-  let pickerLibraryLoaded = false;
-  let pickerLibraryLoading = false;
 
   function getRole() {
     return store.getState().user?.role === "admin" ? "admin" : "user";
@@ -751,10 +380,6 @@ export function createSecondaryViews(options = {}) {
   }
 
   function destroyGalleries() {
-    if (libraryGallery) {
-      libraryGallery.destroy();
-      libraryGallery = null;
-    }
     if (studioGallery) {
       studioGallery.destroy();
       studioGallery = null;
@@ -767,9 +392,6 @@ export function createSecondaryViews(options = {}) {
     }
     const idToClose = activeModalOverlayId;
     activeModalOverlayId = "";
-    if (idToClose === SCHEDULED_MODAL_OVERLAY_ID) {
-      scheduledEditingId = "";
-    }
     if (activeModalBackdropEl) {
       activeModalBackdropEl.remove?.();
       activeModalBackdropEl = null;
@@ -777,14 +399,8 @@ export function createSecondaryViews(options = {}) {
     if (idToClose && overlays?.has?.(idToClose)) {
       overlays.unregister(idToClose);
     }
-    if (idToClose === SCHEDULED_MODAL_OVERLAY_ID) {
-      syncScheduledPaneLayoutClass();
-    }
   }
 
-  function closeScheduledModal() {
-    closeActiveModal(SCHEDULED_MODAL_OVERLAY_ID);
-  }
 
   function closeReferencePickerModal() {
     closeActiveModal(STUDIO_REF_PICKER_OVERLAY_ID);
@@ -801,102 +417,12 @@ export function createSecondaryViews(options = {}) {
     store.setActiveConversation(targetCid, { isTemporary: false });
   }
 
-  function handleOpenCanvas(item) {
-    if (!item || typeof item !== "object") return;
-    const cid = normalizeText(item.cid);
-    const canvasPayload = {
-      canvasId: normalizeText(item.canvasId || item.itemId || item.id),
-      title: normalizeText(item.title),
-      language: normalizeText(item.language),
-      kind: "document",
-      content: String(item.content ?? item.subtitle ?? ""),
-      isInteractive: Boolean(item.isInteractive),
-    };
-    if (typeof onOpenCanvas === "function") {
-      onOpenCanvas({ cid, canvas: canvasPayload, item });
-      return;
-    }
-    store.setView("chat");
-    if (cid) {
-      store.setActiveConversation(cid, { isTemporary: false });
-    }
-    store.openCanvasPanel(canvasPayload);
-  }
 
-  function invalidateCaches({ library = true, images = true } = {}) {
-    if (library) {
-      libraryState.loaded = false;
-      libraryState.loadedAt = 0;
-    }
+  function invalidateCaches({ images = true } = {}) {
     if (images) {
       studioState.loaded = false;
       studioState.loadedAt = 0;
-      pickerLibraryLoaded = false;
     }
-  }
-
-  // ===== 1. 我的内容（library） =====
-  async function loadLibrary({ filter, force = false } = {}) {
-    if (destroyed) return { ok: false, items: [] };
-    const prevFilter = libraryState.filter;
-    const nextFilter =
-      filter !== undefined ? normalizeLibraryFilter(filter) : prevFilter;
-    const filterChanged = nextFilter !== prevFilter;
-    const cacheFresh =
-      libraryState.loaded &&
-      libraryState.loadedAt > 0 &&
-      Date.now() - libraryState.loadedAt < SECONDARY_CACHE_TTL_MS;
-
-    if (cacheFresh && !force && !filterChanged && !libraryState.error) {
-      return { ok: true, items: cloneList(libraryState.items) };
-    }
-
-    const seq = ++viewSeq.library;
-    libraryState.loading = true;
-    libraryState.pendingFilter = nextFilter;
-    libraryState.error = null;
-    render();
-
-    try {
-      const res = await api.getLibrary({ filter: nextFilter });
-      if (destroyed || seq !== viewSeq.library) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const rawItems = Array.isArray(res?.items)
-        ? res.items
-        : Array.isArray(res)
-          ? res
-          : [];
-      libraryState.filter = nextFilter;
-      libraryState.pendingFilter = "";
-      libraryState.lastFailedFilter = "";
-      libraryState.items = rawItems.map((it) => ({ ...it }));
-      libraryState.loaded = true;
-      libraryState.loadedAt = Date.now();
-      libraryState.loading = false;
-      libraryState.error = null;
-      render();
-      emitStateChange();
-      return { ok: true, items: cloneList(libraryState.items) };
-    } catch (err) {
-      if (destroyed || seq !== viewSeq.library) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const translated = translateLocalError(err, "library");
-      libraryState.loading = false;
-      libraryState.pendingFilter = "";
-      libraryState.lastFailedFilter = nextFilter;
-      libraryState.error = translated;
-      // 加载/切换筛选失败完整保留原 filter 与既有已加载内容，绝不清空列表
-      render();
-      emitStateChange();
-      return { ok: false, items: cloneList(libraryState.items), error: translated };
-    }
-  }
-
-  async function setLibraryFilter(filter) {
-    const normalized = normalizeLibraryFilter(filter);
-    return loadLibrary({ filter: normalized, force: true });
   }
 
   // ===== 2. 图像创作台（images） =====
@@ -1222,14 +748,9 @@ export function createSecondaryViews(options = {}) {
   }
 
   function collectReferencePickerCandidates() {
-    const libraryImages = partitionLibraryItems(libraryState.items).mediaItems.filter(
-      (it) => it.kind === MEDIA_KINDS.IMAGE,
+    return dedupeImageList(studioState.items, []).filter((imgItem) =>
+      isSafeMediaStreamUrl(imgItem.streamUrl),
     );
-    const merged = dedupeImageList(
-      studioState.items,
-      dedupeImageList(libraryImages, pickerLibraryImages),
-    );
-    return merged.filter((imgItem) => isSafeMediaStreamUrl(imgItem.streamUrl));
   }
 
   function populateReferencePickerBody(body) {
@@ -1333,35 +854,6 @@ export function createSecondaryViews(options = {}) {
       },
     });
 
-    // 若我的内容尚未拉取，非阻塞懒加载图片令牌并合并呈现
-    if (
-      !libraryState.loaded &&
-      !pickerLibraryLoaded &&
-      !pickerLibraryLoading &&
-      typeof api.getLibrary === "function"
-    ) {
-      pickerLibraryLoading = true;
-      void Promise.resolve(api.getLibrary({ filter: "image" }))
-        .then((res) => {
-          pickerLibraryLoading = false;
-          pickerLibraryLoaded = true;
-          if (destroyed) return;
-          const rawItems = Array.isArray(res?.items)
-            ? res.items
-            : Array.isArray(res)
-              ? res
-              : [];
-          pickerLibraryImages = partitionLibraryItems(rawItems).mediaItems.filter(
-            (it) => it.kind === MEDIA_KINDS.IMAGE && isSafeMediaStreamUrl(it.streamUrl),
-          );
-          if (activeModalOverlayId === STUDIO_REF_PICKER_OVERLAY_ID && bodyEl) {
-            populateReferencePickerBody(bodyEl);
-          }
-        })
-        .catch(() => {
-          pickerLibraryLoading = false;
-        });
-    }
   }
 
   async function generateImage({ cid = "" } = {}) {
@@ -1371,7 +863,8 @@ export function createSecondaryViews(options = {}) {
     if (studioState.generating) {
       return { ok: false, busy: true, requestId: studioState.activeRequestId, images: [] };
     }
-    const activeModel = normalizeText(store.getState().model);
+    const rawActiveModel = normalizeText(store.getState().model);
+    const activeModel = rawActiveModel.toLowerCase() === "carbon" ? "auto" : rawActiveModel;
     const basePayload = buildStudioGeneratePayload({
       ...studioState,
       ...(activeModel ? { model: activeModel } : {}),
@@ -1402,7 +895,7 @@ export function createSecondaryViews(options = {}) {
         studioState.selectedTemplateLabel = "";
         studioState.generationError = null;
         studioState.statusText = "";
-        invalidateCaches({ library: true, images: true });
+        invalidateCaches({ images: true });
         render();
         emitStateChange();
       }
@@ -1677,979 +1170,6 @@ export function createSecondaryViews(options = {}) {
     emitStateChange();
   }
 
-  function insertItemAt(list, item, index) {
-    const copy = cloneList(list);
-    const pos = Number.isInteger(index) && index >= 0 ? Math.min(index, copy.length) : 0;
-    copy.splice(pos, 0, { ...item });
-    return copy;
-  }
-
-  // ===== 3. 定时任务（scheduled） =====
-  function syncScheduledUnreadCount(explicitCount = undefined) {
-    const next =
-      typeof explicitCount === "number" && Number.isFinite(explicitCount)
-        ? Math.max(0, Math.floor(explicitCount))
-        : scheduledState.items.filter((t) => t?.hasUnreadRun).length;
-    scheduledState.unreadCount = next;
-    store?.setUnreadScheduledCount?.(next);
-  }
-
-  function recomputeScheduledCounts(explicitCounts = null) {
-    if (explicitCounts && typeof explicitCounts === "object") {
-      scheduledState.counts = {
-        all: Math.max(0, Number(explicitCounts.all) || 0),
-        active: Math.max(0, Number(explicitCounts.active) || 0),
-        paused: Math.max(0, Number(explicitCounts.paused) || 0),
-      };
-      return;
-    }
-    if (scheduledState.filter === "all") {
-      scheduledState.counts = {
-        all: scheduledState.items.length,
-        active: scheduledState.items.filter((t) => t.enabled).length,
-        paused: scheduledState.items.filter((t) => !t.enabled).length,
-      };
-    }
-  }
-
-  async function loadScheduledTasks({ status, force = false, refresh = false } = {}) {
-    if (destroyed) return { ok: false, items: [] };
-    const prevFilter = scheduledState.filter;
-    const nextFilter =
-      status !== undefined ? normalizeScheduledFilter(status) : prevFilter;
-    const filterChanged = nextFilter !== prevFilter;
-
-    if (scheduledState.loaded && !force && !refresh && !filterChanged && !scheduledState.error) {
-      return { ok: true, items: cloneList(scheduledState.items) };
-    }
-
-    const seq = ++viewSeq.scheduled;
-    scheduledState.loading = true;
-    scheduledState.pendingFilter = nextFilter;
-    scheduledState.error = null;
-    render();
-
-    try {
-      const res = await api.listScheduledTasks({
-        status: nextFilter,
-        ...(refresh ? { refresh: true } : {}),
-      });
-      if (destroyed || seq !== viewSeq.scheduled) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const rawItems = Array.isArray(res?.items)
-        ? res.items
-        : Array.isArray(res?.tasks)
-          ? res.tasks
-          : Array.isArray(res)
-            ? res
-            : [];
-      scheduledState.filter = nextFilter;
-      scheduledState.pendingFilter = "";
-      scheduledState.lastFailedFilter = "";
-      scheduledState.items = rawItems.map(normalizeScheduledTask).filter(Boolean);
-      recomputeScheduledCounts(res?.counts || null);
-      syncScheduledUnreadCount(typeof res?.unreadCount === "number" ? res.unreadCount : undefined);
-      scheduledState.loaded = true;
-      scheduledState.loading = false;
-      scheduledState.error = null;
-      render();
-      emitStateChange();
-      return { ok: true, items: cloneList(scheduledState.items) };
-    } catch (err) {
-      if (destroyed || seq !== viewSeq.scheduled) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const translated = translateLocalError(err, "scheduled");
-      scheduledState.loading = false;
-      scheduledState.pendingFilter = "";
-      scheduledState.lastFailedFilter = nextFilter;
-      scheduledState.error = translated;
-      // 加载/切换筛选失败完整保留原 filter 与既有列表
-      render();
-      emitStateChange();
-      return { ok: false, items: cloneList(scheduledState.items), error: translated };
-    }
-  }
-
-  async function setScheduledFilter(status) {
-    const normalized = normalizeScheduledFilter(status);
-    return loadScheduledTasks({ status: normalized, force: true });
-  }
-
-  function openScheduledModal(taskOrNull = null) {
-    closeActiveModal();
-    scheduledFilterMenuOpen = false;
-    scheduledOpenRowMenuId = "";
-    syncScheduledMenusDom();
-
-    const seed = taskOrNull && typeof taskOrNull === "object" ? taskOrNull : null;
-    const editing = seed && normalizeText(seed.id) ? seed : null;
-    const modalGen = ++scheduledModalGen;
-    activeModalOverlayId = SCHEDULED_MODAL_OVERLAY_ID;
-    scheduledEditingId = editing ? editing.id : "__create__";
-
-    let backdropEl = null;
-    if (doc && typeof doc.createElement === "function") {
-      const initialFields = inferScheduleFields(seed);
-      let currentRepeat = initialFields.repeatMode;
-      let currentDays = [...initialFields.runDays];
-      let manualScheduleDirty = false;
-      let promptDirty = false;
-      let formDirty = !editing;
-      let paneMenuOpen = false;
-
-      // 1:1 复刻官网 Scheduled 右侧滑出侧栏（01c / 01d / 01e），零厚重居中灰黑弹窗
-      const backdrop = doc.createElement("div");
-      backdrop.className = "gem-sched-drawer-host";
-      backdrop.setAttribute("data-overlay-backdrop", SCHEDULED_MODAL_OVERLAY_ID);
-      backdrop.setAttribute("data-scheduled-modal", editing ? "edit" : "create");
-
-      // 移动端点击遮罩可收起右侧抽屉
-      const mobileScrim = doc.createElement("div");
-      mobileScrim.className = "gem-sched-drawer-scrim";
-      mobileScrim.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeScheduledModal();
-      });
-      backdrop.appendChild(mobileScrim);
-
-      const card = doc.createElement("aside");
-      card.className = "gem-sched-drawer-card";
-      card.setAttribute("role", "dialog");
-      card.setAttribute("aria-modal", "false");
-
-      // 顶栏：隐藏语义标题（兼容无障碍与单测）+ 右侧 ⋮ 更多菜单（编辑态）与 × 关闭按钮
-      const header = doc.createElement("div");
-      header.className = "gem-sched-pane-top";
-
-      const titleEl = doc.createElement("h3");
-      titleEl.className = "gem-ws-modal-title gem-ws-sr-only";
-      titleEl.textContent = editing
-        ? SECONDARY_EXTENDED_COPY.editScheduledTask
-        : UI_COPY.workspace.newScheduledTask;
-      header.appendChild(titleEl);
-
-      const topActions = doc.createElement("div");
-      topActions.className = "gem-sched-pane-top-actions";
-
-      let paneMenuEl = null;
-      if (editing) {
-        const overflowWrap = doc.createElement("div");
-        overflowWrap.className = "gem-sched-menu-wrap";
-
-        const moreBtn = doc.createElement("button");
-        moreBtn.type = "button";
-        moreBtn.className = "gem-sched-pane-ico-btn";
-        moreBtn.setAttribute("aria-label", "更多操作");
-        moreBtn.setAttribute("data-scheduled-pane-more", editing.id);
-        setIconHtml(moreBtn, Icons.dotsVertical);
-
-        paneMenuEl = doc.createElement("div");
-        paneMenuEl.className = "gem-sched-pane-menu";
-        paneMenuEl.setAttribute("role", "menu");
-
-        const toggleItem = doc.createElement("button");
-        toggleItem.type = "button";
-        toggleItem.className = "gem-sched-menu-item";
-        toggleItem.setAttribute("role", "menuitem");
-        toggleItem.innerHTML = `<span class="gem-ws-icon">${editing.enabled ? Icons.pauseOutline : Icons.playOutline}</span><span>${editing.enabled ? "暂停" : "恢复"}</span>`;
-        toggleItem.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          paneMenuOpen = false;
-          paneMenuEl?.classList?.remove?.("is-open");
-          closeScheduledModal();
-          void toggleScheduledTask(editing.id);
-        });
-
-        const runItem = doc.createElement("button");
-        runItem.type = "button";
-        runItem.className = "gem-sched-menu-item";
-        runItem.setAttribute("role", "menuitem");
-        runItem.innerHTML = `<span class="gem-ws-icon">${Icons.playOutline}</span><span>立即执行</span>`;
-        runItem.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          paneMenuOpen = false;
-          paneMenuEl?.classList?.remove?.("is-open");
-          closeScheduledModal();
-          void runScheduledTaskNow(editing.id);
-        });
-
-        const delItem = doc.createElement("button");
-        delItem.type = "button";
-        delItem.className = "gem-sched-menu-item is-danger";
-        delItem.setAttribute("role", "menuitem");
-        delItem.innerHTML = `<span class="gem-ws-icon">${Icons.trash}</span><span>删除</span>`;
-        delItem.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          paneMenuOpen = false;
-          paneMenuEl?.classList?.remove?.("is-open");
-          closeScheduledModal();
-          void deleteScheduledTask(editing.id);
-        });
-
-        paneMenuEl.appendChild(toggleItem);
-        paneMenuEl.appendChild(runItem);
-        paneMenuEl.appendChild(delItem);
-
-        moreBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          paneMenuOpen = !paneMenuOpen;
-          paneMenuEl?.classList?.toggle?.("is-open", paneMenuOpen);
-        });
-
-        overflowWrap.appendChild(moreBtn);
-        overflowWrap.appendChild(paneMenuEl);
-        topActions.appendChild(overflowWrap);
-      }
-
-      const closeBtn = doc.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.className = "gem-sched-pane-ico-btn";
-      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
-      setIconHtml(closeBtn, Icons.close);
-      closeBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeScheduledModal();
-      });
-      topActions.appendChild(closeBtn);
-      header.appendChild(topActions);
-
-      const form = doc.createElement("form");
-      form.className = "gem-sched-pane-form";
-      form.addEventListener("click", () => {
-        if (paneMenuOpen) {
-          paneMenuOpen = false;
-          paneMenuEl?.classList?.remove?.("is-open");
-        }
-      });
-
-      const bodyScroll = doc.createElement("div");
-      bodyScroll.className = "gem-sched-pane-body";
-
-      // 1. 胶囊标题输入框（Name your schedule）
-      const titleInput = doc.createElement("input");
-      titleInput.type = "text";
-      titleInput.name = "title";
-      titleInput.className = "gem-sched-pane-title-input";
-      titleInput.value = seed?.title || "";
-      titleInput.setAttribute("placeholder", "给定时任务起个名字");
-      titleInput.setAttribute("data-scheduled-title-input", "true");
-      bodyScroll.appendChild(titleInput);
-
-      // 2. Plan 执行计划文本域
-      const planGroup = doc.createElement("div");
-      planGroup.className = "gem-sched-pane-group";
-      const promptLabel = doc.createElement("label");
-      promptLabel.className = "gem-sched-pane-label";
-      promptLabel.textContent = "计划";
-      const promptTextarea = doc.createElement("textarea");
-      promptTextarea.name = "prompt";
-      promptTextarea.className = "gem-sched-pane-textarea";
-      promptTextarea.value = seed?.prompt || "";
-      promptTextarea.setAttribute("rows", "4");
-      promptTextarea.setAttribute("placeholder", "描述执行计划");
-      promptTextarea.setAttribute("data-scheduled-prompt-input", "true");
-      planGroup.appendChild(promptLabel);
-      planGroup.appendChild(promptTextarea);
-      bodyScroll.appendChild(planGroup);
-
-      // 3. Frequency 分组浅灰圆角卡（Repeat / Days / Date / Time）
-      const freqGroup = doc.createElement("div");
-      freqGroup.className = "gem-sched-pane-group";
-      const freqLabel = doc.createElement("div");
-      freqLabel.className = "gem-sched-pane-label";
-      freqLabel.textContent = "频率";
-
-      const freqCard = doc.createElement("div");
-      freqCard.className = "gem-sched-freq-card";
-
-      const repeatRow = doc.createElement("div");
-      repeatRow.className = "gem-sched-freq-row";
-      const repeatLabel = doc.createElement("label");
-      repeatLabel.className = "gem-sched-freq-key";
-      repeatLabel.textContent = "重复";
-      const repeatSelect = doc.createElement("select");
-      repeatSelect.name = "repeatMode";
-      repeatSelect.className = "gem-sched-inline-control";
-      repeatSelect.setAttribute("data-scheduled-repeat-select", "true");
-      for (const optDef of SCHEDULED_REPEAT_OPTIONS) {
-        const opt = doc.createElement("option");
-        opt.value = optDef.value;
-        opt.textContent = optDef.label;
-        if (optDef.value === currentRepeat) {
-          opt.selected = true;
-        }
-        repeatSelect.appendChild(opt);
-      }
-      repeatSelect.value = currentRepeat;
-      repeatRow.appendChild(repeatLabel);
-      repeatRow.appendChild(repeatSelect);
-
-      const weekdaysField = doc.createElement("div");
-      weekdaysField.className = "gem-sched-freq-row gem-sched-freq-row--stack";
-      const weekdaysLabel = doc.createElement("label");
-      weekdaysLabel.className = "gem-sched-freq-key";
-      weekdaysLabel.textContent = "星期";
-      const weekdaysRow = doc.createElement("div");
-      weekdaysRow.className = "gem-ws-sched-weekdays";
-      const dayButtons = new Map();
-      for (const wd of SCHEDULED_WEEKDAY_OPTIONS) {
-        const dBtn = doc.createElement("button");
-        dBtn.type = "button";
-        const active = currentDays.includes(wd.value);
-        dBtn.className = active ? "gem-ws-sched-day-btn is-active" : "gem-ws-sched-day-btn";
-        dBtn.setAttribute("data-scheduled-weekday", wd.value);
-        dBtn.setAttribute("aria-pressed", active ? "true" : "false");
-        dBtn.textContent = wd.label;
-        dBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          if (currentDays.includes(wd.value)) {
-            if (currentDays.length > 1) {
-              currentDays = currentDays.filter((x) => x !== wd.value);
-            }
-          } else {
-            currentDays = SCHEDULED_WEEKDAY_OPTIONS.map((o) => o.value).filter(
-              (v) => currentDays.includes(v) || v === wd.value,
-            );
-          }
-          manualScheduleDirty = false;
-          markFormDirty();
-          syncPickerVisibilityAndText(true);
-        });
-        dayButtons.set(wd.value, dBtn);
-        weekdaysRow.appendChild(dBtn);
-      }
-      weekdaysField.appendChild(weekdaysLabel);
-      weekdaysField.appendChild(weekdaysRow);
-
-      const dateField = doc.createElement("div");
-      dateField.className = "gem-sched-freq-row";
-      const dateLabel = doc.createElement("label");
-      dateLabel.className = "gem-sched-freq-key";
-      dateLabel.textContent = "日期";
-      const dateInput = doc.createElement("input");
-      dateInput.type = "date";
-      dateInput.name = "runDate";
-      dateInput.className = "gem-sched-inline-control";
-      dateInput.value = initialFields.runDate;
-      dateInput.setAttribute("data-scheduled-date-input", "true");
-      dateField.appendChild(dateLabel);
-      dateField.appendChild(dateInput);
-
-      const timeField = doc.createElement("div");
-      timeField.className = "gem-sched-freq-row";
-      const timeLabel = doc.createElement("label");
-      timeLabel.className = "gem-sched-freq-key";
-      timeLabel.textContent = "时间";
-      const timeInput = doc.createElement("input");
-      timeInput.type = "time";
-      timeInput.name = "runTime";
-      timeInput.className = "gem-sched-inline-control";
-      timeInput.value = initialFields.runTime;
-      timeInput.setAttribute("data-scheduled-time-input", "true");
-      timeField.appendChild(timeLabel);
-      timeField.appendChild(timeInput);
-
-      freqCard.appendChild(repeatRow);
-      freqCard.appendChild(weekdaysField);
-      freqCard.appendChild(dateField);
-      freqCard.appendChild(timeField);
-      freqGroup.appendChild(freqLabel);
-      freqGroup.appendChild(freqCard);
-      bodyScroll.appendChild(freqGroup);
-
-      // 4. 独立浅灰计划描述行（自动同步且支持自然语言微调）
-      const endsCard = doc.createElement("div");
-      endsCard.className = "gem-sched-ends-card";
-      const scheduleLabel = doc.createElement("label");
-      scheduleLabel.className = "gem-sched-freq-key";
-      scheduleLabel.textContent = "周期描述";
-      const scheduleInput = doc.createElement("input");
-      scheduleInput.type = "text";
-      scheduleInput.name = "schedule";
-      scheduleInput.className = "gem-sched-inline-control gem-sched-inline-control--text";
-      scheduleInput.value = initialFields.scheduleText;
-      scheduleInput.setAttribute("placeholder", "每天 08:30 或 2分钟后");
-      scheduleInput.setAttribute("data-scheduled-cadence-input", "true");
-      endsCard.appendChild(scheduleLabel);
-      endsCard.appendChild(scheduleInput);
-      bodyScroll.appendChild(endsCard);
-
-      // 5. 编辑态近期送达历史快捷入口（仅超过 1 条时低调展示）
-      if (editing && Array.isArray(editing.runHistory) && editing.runHistory.length > 1) {
-        const histRow = doc.createElement("div");
-        histRow.className = "gem-ws-scheduled-history";
-        const hLabel = doc.createElement("span");
-        hLabel.className = "gem-ws-scheduled-history-label";
-        hLabel.textContent = "最近送达：";
-        histRow.appendChild(hLabel);
-        for (const entry of editing.runHistory.slice(0, 3)) {
-          const hBtn = doc.createElement("button");
-          hBtn.type = "button";
-          hBtn.className = "gem-ws-scheduled-history-link";
-          hBtn.setAttribute("data-scheduled-history-cid", entry.cid);
-          hBtn.textContent = formatShortTimestamp(entry.triggeredAt) || entry.cid.slice(0, 8);
-          hBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation?.();
-            closeScheduledModal();
-            openScheduledTaskResult(editing, entry.cid);
-          });
-          histRow.appendChild(hBtn);
-        }
-        bodyScroll.appendChild(histRow);
-      }
-
-      const hintP = doc.createElement("p");
-      hintP.className = "gem-sched-pane-note";
-      hintP.textContent = "定时任务支持精确到分钟自动触发，执行结果仅发送至当前创建账号。";
-      bodyScroll.appendChild(hintP);
-
-      // 底部按钮栏：新建态 Cancel + Create；编辑态未改且有会话时优先全宽“前往对话”，修改后切换为 Cancel + Save
-      const footer = doc.createElement("div");
-      footer.className = "gem-sched-pane-footer";
-
-      const editResultCid = editing ? normalizeText(editing.lastRunCid || editing.cid || editing.threadCid) : "";
-      const goChatBtn = editing && editResultCid ? doc.createElement("button") : null;
-      if (goChatBtn) {
-        goChatBtn.type = "button";
-        goChatBtn.className = "gem-sched-go-chat-btn";
-        goChatBtn.setAttribute("data-scheduled-pane-go-chat", editResultCid);
-        goChatBtn.textContent = "前往对话";
-        goChatBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          closeScheduledModal();
-          openScheduledTaskResult(editing, editResultCid);
-        });
-      }
-
-      const editActionsRow = doc.createElement("div");
-      editActionsRow.className = "gem-sched-footer-actions";
-
-      const cancelBtn = doc.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "gem-sched-text-btn";
-      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
-      cancelBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeScheduledModal();
-      });
-
-      const saveBtn = doc.createElement("button");
-      saveBtn.type = "submit";
-      saveBtn.className = "gem-sched-submit-btn";
-      saveBtn.setAttribute("data-scheduled-save", "true");
-      saveBtn.textContent = editing ? UI_COPY.workspace.save : "创建";
-
-      editActionsRow.appendChild(cancelBtn);
-      editActionsRow.appendChild(saveBtn);
-      if (goChatBtn) footer.appendChild(goChatBtn);
-      footer.appendChild(editActionsRow);
-
-      const syncFooterState = () => {
-        const hasCore = Boolean(normalizeText(titleInput.value) && normalizeText(promptTextarea.value));
-        saveBtn.disabled = !hasCore;
-        if (goChatBtn) {
-          const showGoChatOnly = Boolean(editing && !formDirty);
-          goChatBtn.style.display = showGoChatOnly ? "" : "none";
-          editActionsRow.style.display = showGoChatOnly ? "none" : "flex";
-        }
-      };
-
-      const markFormDirty = () => {
-        formDirty = true;
-        syncFooterState();
-      };
-
-      titleInput.addEventListener("input", markFormDirty);
-      promptTextarea.addEventListener("input", () => {
-        promptDirty = true;
-        markFormDirty();
-      });
-      scheduleInput.addEventListener("input", () => {
-        manualScheduleDirty = true;
-        markFormDirty();
-      });
-
-      const setFieldVisible = (el, visible) => {
-        if (!el) return;
-        if (el.style) el.style.display = visible ? "" : "none";
-        if (visible) el.removeAttribute?.("hidden");
-        else el.setAttribute?.("hidden", "true");
-      };
-
-      const syncPickerVisibilityAndText = (updateText = false) => {
-        setFieldVisible(dateField, currentRepeat === "once");
-        setFieldVisible(timeField, currentRepeat !== "hourly");
-        setFieldVisible(weekdaysField, currentRepeat === "weekly");
-        for (const [val, btn] of dayButtons.entries()) {
-          const active = currentDays.includes(val);
-          btn.className = active ? "gem-ws-sched-day-btn is-active" : "gem-ws-sched-day-btn";
-          btn.setAttribute("aria-pressed", active ? "true" : "false");
-        }
-        if (updateText && !manualScheduleDirty) {
-          scheduleInput.value = buildScheduleDisplayText({
-            repeatMode: currentRepeat,
-            runTime: timeInput.value,
-            runDays: currentDays,
-            runDate: dateInput.value,
-          });
-        }
-      };
-
-      repeatSelect.addEventListener("change", () => {
-        currentRepeat = normalizeText(repeatSelect.value).toLowerCase() || "daily";
-        manualScheduleDirty = false;
-        markFormDirty();
-        syncPickerVisibilityAndText(true);
-      });
-      dateInput.addEventListener("change", () => {
-        manualScheduleDirty = false;
-        markFormDirty();
-        syncPickerVisibilityAndText(true);
-      });
-      timeInput.addEventListener("change", () => {
-        manualScheduleDirty = false;
-        markFormDirty();
-        syncPickerVisibilityAndText(true);
-      });
-      syncPickerVisibilityAndText(false);
-      syncFooterState();
-
-      form.appendChild(bodyScroll);
-      form.appendChild(footer);
-
-      const initialScheduleSig = JSON.stringify({
-        repeat: initialFields.repeatMode,
-        date: initialFields.runDate,
-        time: initialFields.runTime,
-        days: [...initialFields.runDays],
-        text: initialFields.scheduleText,
-      });
-
-      form.addEventListener("submit", (ev) => {
-        ev.preventDefault?.();
-        const timezone =
-          (typeof Intl !== "undefined" && Intl.DateTimeFormat?.().resolvedOptions?.().timeZone) ||
-          editing?.timezone ||
-          "Asia/Shanghai";
-        const curScheduleSig = JSON.stringify({
-          repeat: currentRepeat,
-          date: dateInput.value,
-          time: timeInput.value,
-          days: [...currentDays],
-          text: normalizeText(scheduleInput.value),
-        });
-        const scheduleChanged = !editing || manualScheduleDirty || curScheduleSig !== initialScheduleSig;
-        const formPayload = {
-          title: titleInput.value,
-          prompt: promptTextarea.value,
-          schedule: scheduleInput.value,
-          scheduleChanged,
-          timezone,
-          enabled: editing ? editing.enabled : true,
-        };
-        if (scheduleChanged && !manualScheduleDirty) {
-          formPayload.repeatMode = currentRepeat;
-          if (currentRepeat !== "hourly") formPayload.runTime = timeInput.value;
-          if (currentRepeat === "weekly") formPayload.runDays = [...currentDays];
-          if (currentRepeat === "once") formPayload.runDate = dateInput.value;
-        }
-        saveBtn.disabled = true;
-        saveBtn.textContent = "保存中…";
-        void submitScheduledTask(formPayload, { id: editing?.id || null }).finally(() => {
-          if (modalGen === scheduledModalGen) {
-            saveBtn.textContent = editing ? UI_COPY.workspace.save : "创建";
-            syncFooterState();
-          }
-        });
-      });
-
-      card.appendChild(header);
-      card.appendChild(form);
-      backdrop.appendChild(card);
-      const host = doc.body || containerEl;
-      host?.appendChild?.(backdrop);
-      activeModalBackdropEl = backdrop;
-      backdropEl = backdrop;
-      syncScheduledPaneLayoutClass();
-      if (!editing) {
-        titleInput.focus?.();
-      }
-
-      // 编辑已有任务时，若列表态尚未包含完整 Prompt，静默拉取官方侧边栏详情回填
-      if (
-        editing &&
-        typeof api.getScheduledTaskDetail === "function" &&
-        (!normalizeText(editing.prompt) || normalizeText(editing.prompt) === normalizeText(editing.title))
-      ) {
-        void api
-          .getScheduledTaskDetail(editing.id)
-          .then((res) => {
-            if (destroyed || modalGen !== scheduledModalGen || activeModalOverlayId !== SCHEDULED_MODAL_OVERLAY_ID) {
-              return;
-            }
-            const detail = res?.task || null;
-            if (!detail) return;
-            if (!promptDirty && normalizeText(detail.prompt)) {
-              promptTextarea.value = detail.prompt;
-            }
-            if (!manualScheduleDirty) {
-              const inferred = inferScheduleFields(detail);
-              currentRepeat = inferred.repeatMode;
-              currentDays = [...inferred.runDays];
-              repeatSelect.value = currentRepeat;
-              dateInput.value = inferred.runDate;
-              timeInput.value = inferred.runTime;
-              scheduleInput.value = inferred.scheduleText;
-              syncPickerVisibilityAndText(false);
-            }
-            syncFooterState();
-            scheduledState.items = scheduledState.items.map((t) =>
-              t.id === editing.id ? normalizeScheduledTask({ ...t, ...detail }) : t,
-            );
-          })
-          .catch(() => {});
-      }
-    }
-
-    overlays?.register?.({
-      id: SCHEDULED_MODAL_OVERLAY_ID,
-      type: OVERLAY_TYPES.MODAL,
-      closeOnEsc: true,
-      closeOnBackdrop: false,
-      backdropEl,
-      onClose: () => {
-        scheduledModalGen += 1;
-        activeModalOverlayId = "";
-        scheduledEditingId = "";
-        if (activeModalBackdropEl) {
-          activeModalBackdropEl.remove?.();
-          activeModalBackdropEl = null;
-        }
-        syncScheduledPaneLayoutClass();
-      },
-    });
-  }
-
-  async function submitScheduledTask(formData = {}, { id = null } = {}) {
-    const title = normalizeText(formData.title);
-    const promptText = normalizeText(formData.prompt ?? title);
-    const schedule = normalizeText(formData.schedule ?? formData.cadence);
-    if (!title || !promptText || !schedule) {
-      overlays?.toast?.("请填写任务名称、执行内容与计划周期", { type: "warning" });
-      return { ok: false, error: { message: "请填写任务名称、执行内容与计划周期" } };
-    }
-
-    const targetId = normalizeText(id);
-    const lockKey = targetId || "__create_scheduled__";
-    if (pendingScheduledIds.has(lockKey)) return { ok: false, busy: true };
-
-    const enabled = formData.enabled === undefined ? true : Boolean(formData.enabled);
-    const status = enabled ? "active" : "paused";
-    const includeSchedule = !targetId || formData.scheduleChanged !== false;
-    const optimisticPatch = {
-      title,
-      prompt: promptText,
-      schedule,
-      cadence: schedule,
-      timezone: normalizeText(formData.timezone) || "Asia/Shanghai",
-      enabled,
-      status,
-      ...(formData.repeatMode ? { repeatMode: normalizeText(formData.repeatMode).toLowerCase() } : {}),
-      ...(formData.runTime ? { runTime: normalizeText(formData.runTime) } : {}),
-      ...(Array.isArray(formData.runDays) && formData.runDays.length > 0 ? { runDays: [...formData.runDays] } : {}),
-      ...(formData.runDate ? { runDate: normalizeText(formData.runDate) } : {}),
-    };
-    const payload = includeSchedule
-      ? optimisticPatch
-      : {
-          title,
-          prompt: promptText,
-          timezone: normalizeText(formData.timezone) || "Asia/Shanghai",
-          enabled,
-          status,
-        };
-
-    const prevIndex = targetId
-      ? scheduledState.items.findIndex((t) => t.id === targetId)
-      : -1;
-    const prevItem = prevIndex >= 0 ? { ...scheduledState.items[prevIndex] } : null;
-    const tempId = targetId ? "" : generateLocalId("sched_tmp");
-    pendingScheduledIds.add(lockKey);
-
-    if (targetId) {
-      scheduledState.items = scheduledState.items.map((t) =>
-        t.id === targetId ? { ...t, ...payload } : t,
-      );
-    } else {
-      scheduledState.items = [{ id: tempId, ...payload }, ...scheduledState.items];
-    }
-    recomputeScheduledCounts(null);
-    render();
-
-    try {
-      const res = targetId
-        ? await api.updateScheduledTask(targetId, payload)
-        : await api.createScheduledTask(payload);
-      const raw = res?.task || res?.item || res;
-      const saved = normalizeScheduledTask({
-        id: raw?.id || targetId || generateLocalId("sched"),
-        ...(prevItem || {}),
-        ...optimisticPatch,
-        ...(raw && typeof raw === "object" ? raw : {}),
-      });
-
-      if (targetId) {
-        const existsNow = scheduledState.items.some((t) => t.id === targetId);
-        scheduledState.items = existsNow
-          ? scheduledState.items.map((t) => (t.id === targetId ? saved : t))
-          : insertItemAt(scheduledState.items, saved, prevIndex);
-      } else {
-        const hasTemp = scheduledState.items.some((t) => t.id === tempId);
-        scheduledState.items = hasTemp
-          ? scheduledState.items.map((t) => (t.id === tempId ? saved : t))
-          : [saved, ...scheduledState.items];
-      }
-      recomputeScheduledCounts(null);
-      closeScheduledModal();
-      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
-      render();
-      emitStateChange();
-      return { ok: true, task: saved };
-    } catch (err) {
-      // 条目级原子回滚：仅还原目标任务，保留其他并发成功写入
-      if (targetId) {
-        if (prevItem) {
-          const existsNow = scheduledState.items.some((t) => t.id === targetId);
-          scheduledState.items = existsNow
-            ? scheduledState.items.map((t) => (t.id === targetId ? prevItem : t))
-            : insertItemAt(scheduledState.items, prevItem, prevIndex);
-        }
-      } else {
-        scheduledState.items = scheduledState.items.filter((t) => t.id !== tempId);
-      }
-      recomputeScheduledCounts(null);
-      const translated = translateLocalError(err, "mutation");
-      const toastMsg =
-        Number(err?.status) === 400 && normalizeText(err?.userMessage || translated?.message)
-          ? normalizeText(err?.userMessage || translated?.message)
-          : UI_COPY.feedback.actionRollback;
-      overlays?.toast?.(toastMsg, { type: "error" });
-      render();
-      emitStateChange();
-      return { ok: false, rolledBack: true, error: translated };
-    } finally {
-      pendingScheduledIds.delete(lockKey);
-      render();
-    }
-  }
-
-  async function toggleScheduledTask(id) {
-    const targetId = normalizeText(id);
-    if (!targetId || pendingScheduledIds.has(targetId)) {
-      return { ok: false, busy: pendingScheduledIds.has(targetId) };
-    }
-    const existing = scheduledState.items.find((t) => t.id === targetId);
-    if (!existing) return { ok: false };
-
-    const prevEnabled = existing.enabled;
-    const prevStatus = existing.status;
-    const nextEnabled = !prevEnabled;
-    const nextStatus = nextEnabled ? "active" : "paused";
-
-    pendingScheduledIds.add(targetId);
-    scheduledState.items = scheduledState.items.map((t) =>
-      t.id === targetId ? { ...t, enabled: nextEnabled, status: nextStatus } : t,
-    );
-    recomputeScheduledCounts(null);
-    render();
-
-    try {
-      const res = await api.updateScheduledTask(targetId, {
-        enabled: nextEnabled,
-        status: nextStatus,
-      });
-      const raw = res?.task || res?.item || res;
-      const resolvedEnabled =
-        raw && typeof raw.enabled === "boolean" ? raw.enabled : nextEnabled;
-      scheduledState.items = scheduledState.items.map((t) =>
-        t.id === targetId
-          ? normalizeScheduledTask({
-              ...t,
-              ...(raw && typeof raw === "object" ? raw : {}),
-              enabled: resolvedEnabled,
-              status: resolvedEnabled ? "active" : "paused",
-            })
-          : t,
-      );
-      recomputeScheduledCounts(null);
-      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
-      render();
-      emitStateChange();
-      return { ok: true, enabled: resolvedEnabled };
-    } catch (err) {
-      // 条目级原子回滚：仅恢复目标任务状态，不覆盖并发变更
-      scheduledState.items = scheduledState.items.map((t) =>
-        t.id === targetId ? { ...t, enabled: prevEnabled, status: prevStatus } : t,
-      );
-      recomputeScheduledCounts(null);
-      const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
-      render();
-      emitStateChange();
-      return { ok: false, enabled: prevEnabled, rolledBack: true, error: translated };
-    } finally {
-      pendingScheduledIds.delete(targetId);
-      render();
-    }
-  }
-
-  async function runScheduledTaskNow(id) {
-    const targetId = normalizeText(id);
-    if (!targetId || runningScheduledIds.has(targetId) || pendingScheduledIds.has(targetId)) {
-      return { ok: false, busy: true };
-    }
-    const existing = scheduledState.items.find((t) => t.id === targetId);
-    if (!existing) return { ok: false };
-    if (typeof api.runScheduledTaskNow !== "function") {
-      return { ok: false, error: { message: "当前版本暂不支持立即执行" } };
-    }
-
-    runningScheduledIds.add(targetId);
-    render();
-
-    try {
-      const res = await api.runScheduledTaskNow(targetId);
-      const runCid = normalizeText(res?.cid);
-      const triggeredAt = res?.triggeredAt || new Date().toISOString();
-      if (runCid) {
-        store?.recordOwnedCid?.(runCid);
-        scheduledState.items = scheduledState.items.map((t) => {
-          if (t.id !== targetId) return t;
-          const nextHistory = [
-            { cid: runCid, triggeredAt, source: "manual_run" },
-            ...(Array.isArray(t.runHistory) ? t.runHistory.filter((h) => h.cid !== runCid) : []),
-          ].slice(0, 20);
-          return {
-            ...t,
-            cid: runCid,
-            threadCid: t.threadCid || runCid,
-            lastRunCid: runCid,
-            lastRunAt: triggeredAt,
-            hasUnreadRun: false,
-            runHistory: nextHistory,
-          };
-        });
-        syncScheduledUnreadCount();
-      }
-      overlays?.toast?.("已触发定时任务执行，正在打开结果对话…", { type: "success" });
-      render();
-      emitStateChange();
-      if (runCid) {
-        if (typeof onScheduledRunStarted === "function") {
-          onScheduledRunStarted({
-            id: targetId,
-            cid: runCid,
-            requestId: normalizeText(res?.requestId),
-            task: existing,
-          });
-        } else {
-          onJumpToChat?.({ cid: runCid, source: "scheduled_run" });
-        }
-      }
-      return { ok: true, id: targetId, cid: runCid, requestId: normalizeText(res?.requestId) };
-    } catch (err) {
-      const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(translated?.message || "立即执行失败，请稍后重试", { type: "error" });
-      render();
-      emitStateChange();
-      return { ok: false, error: translated };
-    } finally {
-      runningScheduledIds.delete(targetId);
-      render();
-    }
-  }
-
-  function openScheduledTaskResult(task, explicitCid = "") {
-    if (!task || typeof task !== "object") return false;
-    const targetCid = normalizeText(explicitCid || task.lastRunCid || task.cid || task.threadCid);
-    if (!targetCid) return false;
-    if (task.hasUnreadRun) {
-      scheduledState.items = scheduledState.items.map((t) =>
-        t.id === task.id ? { ...t, hasUnreadRun: false } : t,
-      );
-      syncScheduledUnreadCount();
-      if (typeof api.markScheduledTaskRead === "function") {
-        void api
-          .markScheduledTaskRead(task.id)
-          .then((res) => {
-            if (typeof res?.unreadCount === "number") {
-              syncScheduledUnreadCount(res.unreadCount);
-            }
-          })
-          .catch(() => {});
-      }
-      render();
-    }
-    store?.recordOwnedCid?.(targetCid);
-    onJumpToChat?.({ cid: targetCid, source: "scheduled_result" });
-    return true;
-  }
-
-  async function deleteScheduledTask(id) {
-    const targetId = normalizeText(id);
-    if (!targetId || pendingScheduledIds.has(targetId)) {
-      return { confirmed: false, ok: false, busy: pendingScheduledIds.has(targetId) };
-    }
-    const existing = scheduledState.items.find((t) => t.id === targetId);
-    if (!existing) return { confirmed: false, ok: false };
-
-    pendingScheduledIds.add(targetId);
-
-    let confirmed = false;
-    try {
-      confirmed = Boolean(await overlays.confirmHighRiskAction("deleteScheduledTask"));
-    } catch {
-      confirmed = false;
-    }
-
-    if (!confirmed) {
-      pendingScheduledIds.delete(targetId);
-      return { confirmed: false, ok: false };
-    }
-
-    const prevIndex = scheduledState.items.findIndex((t) => t.id === targetId);
-    const prevItem = prevIndex >= 0 ? { ...scheduledState.items[prevIndex] } : { ...existing };
-    scheduledState.items = scheduledState.items.filter((t) => t.id !== targetId);
-    recomputeScheduledCounts(null);
-    syncScheduledUnreadCount();
-    render();
-
-    try {
-      await api.deleteScheduledTask(targetId);
-      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
-      render();
-      emitStateChange();
-      return { confirmed: true, ok: true };
-    } catch (err) {
-      if (!scheduledState.items.some((t) => t.id === targetId)) {
-        scheduledState.items = insertItemAt(scheduledState.items, prevItem, prevIndex);
-      }
-      recomputeScheduledCounts(null);
-      syncScheduledUnreadCount();
-      const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
-      render();
-      emitStateChange();
-      return { confirmed: true, ok: false, rolledBack: true, error: translated };
-    } finally {
-      pendingScheduledIds.delete(targetId);
-      render();
-    }
-  }
-
-  // ===== 4. 每日简报（daily-brief） =====
   async function loadDailyBrief({ force = false } = {}) {
     if (destroyed) return { ok: false, brief: null };
     if (dailyBriefState.loaded && !force && !dailyBriefState.error) {
@@ -2843,7 +1363,7 @@ export function createSecondaryViews(options = {}) {
 
     const msg = doc.createElement("p");
     msg.className = "gem-ws-empty-message";
-    msg.textContent = UI_COPY.emptyStates[emptyKey] || UI_COPY.emptyStates.noLibraryItems;
+    msg.textContent = UI_COPY.emptyStates[emptyKey] || UI_COPY.emptyStates.noImages;
 
     card.appendChild(iconEl);
     card.appendChild(msg);
@@ -2936,15 +1456,15 @@ export function createSecondaryViews(options = {}) {
         { id: "auto", label: "Auto" },
         { id: "hydrogen", label: "Hydrogen" },
         { id: "neon", label: "Neon" },
-        { id: "carbon", label: "Carbon" },
       ];
       const modelOptions = rawModels.length > 0
         ? rawModels.map((m) => ({
             id: normalizeText(m?.id || m?.value || m),
             label: normalizeText(m?.triggerLabel || m?.label || m?.name || m?.id || m),
-          })).filter((m) => m.id)
+          })).filter((m) => m.id && m.id.toLowerCase() !== "carbon")
         : fallbackModels;
-      const currentModel = normalizeText(store.getState().model || "auto").toLowerCase();
+      const rawCurrentModel = normalizeText(store.getState().model || "auto").toLowerCase();
+      const currentModel = rawCurrentModel === "carbon" ? "auto" : rawCurrentModel;
       for (const mObj of modelOptions) {
         const btn = doc.createElement("button");
         btn.type = "button";
@@ -3051,165 +1571,6 @@ export function createSecondaryViews(options = {}) {
         }
       },
     });
-  }
-
-  function renderLibraryView(shell) {
-    // 1:1 复刻官网 Library（off_desk_library.png & off_mob_library.png）：极简居中布局、无多余“立即刷新”与 6 筛选条，分为 Documents 与 Media 两区
-    shell.classList.add("gem-ws-library-official");
-
-    const titleEl = doc.createElement("h1");
-    titleEl.className = "gem-lib-page-title";
-    titleEl.textContent = UI_COPY.nav.library;
-    shell.appendChild(titleEl);
-
-    const errStrip = createErrorStrip(
-      libraryState.error,
-      () =>
-        void loadLibrary({
-          filter: libraryState.lastFailedFilter || libraryState.filter,
-          force: true,
-        }),
-    );
-    if (errStrip) shell.appendChild(errStrip);
-
-    const partitionedAll = partitionLibraryItems(libraryState.items);
-    const docsCombined = [...partitionedAll.canvasItems, ...partitionedAll.documentItems];
-    const mediaItems = partitionedAll.mediaItems;
-    const hasAny = docsCombined.length > 0 || mediaItems.length > 0;
-
-    if (!hasAny && libraryState.loading) {
-      const skel = doc.createElement("div");
-      skel.className = "gem-lib-loading-skeleton";
-      skel.setAttribute("aria-busy", "true");
-      for (let i = 0; i < 3; i += 1) {
-        const bar = doc.createElement("div");
-        bar.className = "gem-lib-skel-row";
-        skel.appendChild(bar);
-      }
-      shell.appendChild(skel);
-      return;
-    }
-
-    if (!hasAny && !libraryState.loading) {
-      const emptyKey = libraryState.filter === "canvas" ? "noCanvas" : "noLibraryItems";
-      shell.appendChild(
-        createEmptyCard(
-          emptyKey,
-          libraryState.filter === "canvas" ? Icons.canvas : Icons.library,
-          UI_COPY.nav.newChat,
-          () => {
-            if (typeof onNewChat === "function") {
-              try {
-                onNewChat({ reason: "empty_new_chat" });
-              } catch {
-                // 忽略回调异常
-              }
-              return;
-            }
-            store.startNewConversation({ temporary: false });
-            try {
-              onBack?.({ reason: "empty_new_chat" });
-            } catch {
-              // 忽略回调异常
-            }
-          },
-        ),
-      );
-      return;
-    }
-
-    // 1. Documents 分区（1:1 官网浅灰圆角行列表）
-    if (docsCombined.length > 0) {
-      const docSec = doc.createElement("section");
-      docSec.className = "gem-lib-section";
-      docSec.setAttribute("data-library-documents", "true");
-
-      const secHead = doc.createElement("div");
-      secHead.className = "gem-lib-section-head";
-      const secTitle = doc.createElement("h2");
-      secTitle.className = "gem-lib-section-title";
-      secTitle.textContent = "Documents";
-      secHead.appendChild(secTitle);
-      docSec.appendChild(secHead);
-
-      const list = doc.createElement("div");
-      list.className = "gem-lib-doc-list";
-      for (const item of docsCombined) {
-        const row = doc.createElement("button");
-        row.type = "button";
-        row.className = "gem-lib-doc-row";
-        if (item.canvasId) {
-          row.setAttribute("data-canvas-id", item.canvasId);
-          row.setAttribute("data-library-open-canvas", item.canvasId);
-        } else {
-          row.setAttribute("data-doc-id", item.itemId || "");
-        }
-        if (item.cid) {
-          row.setAttribute("data-library-jump-cid", item.cid);
-        }
-
-        const ico = doc.createElement("span");
-        ico.className = "gem-lib-doc-ico";
-        setIconHtml(ico, Icons.canvas || Icons.library);
-        const meta = doc.createElement("span");
-        meta.className = "gem-lib-doc-meta";
-        const t = doc.createElement("span");
-        t.className = "gem-lib-doc-title";
-        t.textContent = item.title || "未命名文档";
-        meta.appendChild(t);
-        if (item.subtitle || item.updatedAt) {
-          const sub = doc.createElement("span");
-          sub.className = "gem-lib-doc-sub";
-          sub.textContent = item.subtitle || item.updatedAt;
-          meta.appendChild(sub);
-        }
-        row.appendChild(ico);
-        row.appendChild(meta);
-        row.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          if (item.canvasId) handleOpenCanvas(item);
-          else if (item.cid) handleJumpToChat({ cid: item.cid, item });
-        });
-        list.appendChild(row);
-      }
-      docSec.appendChild(list);
-      shell.appendChild(docSec);
-    }
-
-    // 2. Media 分区（1:1 官网紧凑正方形圆角网格，无杂乱底部文字条）
-    if (mediaItems.length > 0) {
-      const mediaSec = doc.createElement("section");
-      mediaSec.className = "gem-lib-section";
-      const secHead = doc.createElement("div");
-      secHead.className = "gem-lib-section-head";
-      const secTitle = doc.createElement("h2");
-      secTitle.className = "gem-lib-section-title";
-      secTitle.textContent = "Media";
-      secHead.appendChild(secTitle);
-      mediaSec.appendChild(secHead);
-
-      const mediaHost = doc.createElement("div");
-      mediaHost.className = "gem-ws-library-media-host gem-lib-media-grid-wrap";
-      mediaHost.setAttribute("data-library-media-host", "true");
-      libraryGallery = createMediaGallery({
-        items: mediaItems,
-        doc,
-        apiClient: api,
-        overlayManager: overlays,
-        lightbox,
-        appStore: store,
-        draftStore: drafts,
-        onJumpToChat: (payload) => handleJumpToChat(payload),
-        onRemixImage: (payload) => {
-          addReferenceFromMedia(payload);
-        },
-      });
-      if (libraryGallery?.element) {
-        mediaHost.appendChild(libraryGallery.element);
-      }
-      mediaSec.appendChild(mediaHost);
-      shell.appendChild(mediaSec);
-    }
   }
 
   function renderImagesStudioView(shell) {
@@ -3481,7 +1842,8 @@ export function createSecondaryViews(options = {}) {
 
     const midRight = doc.createElement("div");
     midRight.className = "gem-img-mid-right";
-    const activeModelId = store.getState().model || "auto";
+    const rawActiveModelId = store.getState().model || "auto";
+    const activeModelId = String(rawActiveModelId).toLowerCase() === "carbon" ? "auto" : rawActiveModelId;
     const modelLbl = activeModelId.charAt(0).toUpperCase() + activeModelId.slice(1);
     const deskModelBtn = doc.createElement("button");
     deskModelBtn.type = "button";
@@ -3774,521 +2136,6 @@ export function createSecondaryViews(options = {}) {
     }
   }
 
-  function renderScheduledView(shell) {
-    // 1:1 复刻官网 Scheduled（01_scheduled_list.png & 用户图 1/2）：极简居中单列、中性筛选下拉、输入胶囊 + 右侧新建圆钮、单卡分组列表 + 右侧滑出抽屉
-    shell.classList.add("gem-ws-scheduled-official");
-    if (activeModalOverlayId === SCHEDULED_MODAL_OVERLAY_ID) {
-      shell.classList.add("has-sched-pane");
-    }
-
-    if (doc && typeof doc.addEventListener === "function" && !scheduledOutsideClickBound) {
-      doc.addEventListener("click", handleScheduledDocClick);
-      scheduledOutsideClickBound = true;
-    }
-
-    // 1. 顶栏：左侧“定时任务”标题 + 右侧单个浅灰筛选下拉胶囊 [ ▽ 全部 ]
-    const header = doc.createElement("div");
-    header.className = "gem-sched-header";
-
-    const titleEl = doc.createElement("h1");
-    titleEl.className = "gem-sched-title";
-    titleEl.textContent = UI_COPY.nav.scheduled;
-
-    const filterWrap = doc.createElement("div");
-    filterWrap.className = "gem-sched-filter-wrap";
-
-    const filterBtn = doc.createElement("button");
-    filterBtn.type = "button";
-    filterBtn.className = "gem-sched-filter-btn";
-    filterBtn.setAttribute("aria-haspopup", "menu");
-    filterBtn.setAttribute("aria-expanded", scheduledFilterMenuOpen ? "true" : "false");
-    filterBtn.setAttribute("data-scheduled-filter-trigger", "true");
-    filterBtn.innerHTML = `<span class="gem-ws-icon">${Icons.filter}</span><span>${SCHEDULED_FILTER_LABELS[scheduledState.filter] || "全部"}</span>`;
-    filterBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      scheduledOpenRowMenuId = "";
-      scheduledFilterMenuOpen = !scheduledFilterMenuOpen;
-      syncScheduledMenusDom();
-    });
-
-    const filterMenu = doc.createElement("div");
-    filterMenu.className = scheduledFilterMenuOpen
-      ? "gem-sched-filter-menu is-open"
-      : "gem-sched-filter-menu";
-    filterMenu.setAttribute("role", "menu");
-    for (const status of SCHEDULED_FILTERS) {
-      const opt = doc.createElement("button");
-      opt.type = "button";
-      opt.className =
-        scheduledState.filter === status
-          ? "gem-sched-menu-item is-active"
-          : "gem-sched-menu-item";
-      opt.setAttribute("role", "menuitemradio");
-      opt.setAttribute("aria-checked", scheduledState.filter === status ? "true" : "false");
-      opt.setAttribute("data-scheduled-filter", status);
-
-      const labelSpan = doc.createElement("span");
-      labelSpan.textContent = SCHEDULED_FILTER_LABELS[status];
-      opt.appendChild(labelSpan);
-
-      const cnt = scheduledState.counts?.[status];
-      if (typeof cnt === "number" && scheduledState.loaded) {
-        const cntSpan = doc.createElement("span");
-        cntSpan.className = "gem-sched-menu-count";
-        cntSpan.textContent = String(cnt);
-        opt.appendChild(cntSpan);
-      }
-
-      opt.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        scheduledFilterMenuOpen = false;
-        syncScheduledMenusDom();
-        void setScheduledFilter(status);
-      });
-      filterMenu.appendChild(opt);
-    }
-
-    filterWrap.appendChild(filterBtn);
-    filterWrap.appendChild(filterMenu);
-    header.appendChild(titleEl);
-    header.appendChild(filterWrap);
-    shell.appendChild(header);
-
-    // 2. 简洁副标题（1:1 官网单行灰色说明，无多余横幅/蓝色按钮）
-    const subP = doc.createElement("p");
-    subP.className = "gem-sched-subtitle";
-    subP.textContent = "让 Gemini 自动处理例行任务、追踪更新并为你采取行动。";
-    shell.appendChild(subP);
-
-    // 3. 输入胶囊行：左侧白底“描述一项任务”胶囊输入框（带麦克风）+ 右侧独立浅灰圆形新建按钮 [ ✎ ]
-    const composerRow = doc.createElement("div");
-    composerRow.className = "gem-sched-composer-row";
-
-    const pillWrap = doc.createElement("div");
-    pillWrap.className = "gem-sched-composer-pill";
-
-    const quickInput = doc.createElement("input");
-    quickInput.type = "text";
-    quickInput.className = "gem-sched-composer-input";
-    quickInput.value = scheduledQuickDraft;
-    quickInput.setAttribute("placeholder", "描述一项任务");
-    quickInput.setAttribute("data-scheduled-quick-input", "true");
-    quickInput.addEventListener("input", (ev) => {
-      scheduledQuickDraft = ev?.target?.value ?? quickInput.value ?? "";
-    });
-    quickInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.isComposing) {
-        ev.preventDefault?.();
-        const text = normalizeText(scheduledQuickDraft || quickInput.value);
-        scheduledQuickDraft = "";
-        quickInput.value = "";
-        if (text) {
-          openScheduledModal({
-            title: text.length > 28 ? text.slice(0, 28) : text,
-            prompt: text,
-            enabled: true,
-          });
-        } else {
-          openScheduledModal(null);
-        }
-      }
-    });
-
-    const micBtn = doc.createElement("button");
-    micBtn.type = "button";
-    micBtn.className = "gem-sched-pill-mic-btn";
-    micBtn.setAttribute("aria-label", "语音描述任务");
-    micBtn.setAttribute("title", "描述任务");
-    setIconHtml(micBtn, Icons.mic);
-    micBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      const text = normalizeText(scheduledQuickDraft || quickInput.value);
-      if (text) {
-        scheduledQuickDraft = "";
-        quickInput.value = "";
-        openScheduledModal({
-          title: text.length > 28 ? text.slice(0, 28) : text,
-          prompt: text,
-          enabled: true,
-        });
-      } else {
-        quickInput.focus?.();
-      }
-    });
-
-    pillWrap.appendChild(quickInput);
-    pillWrap.appendChild(micBtn);
-
-    const createBtn = doc.createElement("button");
-    createBtn.type = "button";
-    createBtn.className = "gem-sched-compose-btn";
-    createBtn.setAttribute("data-scheduled-create", "true");
-    createBtn.setAttribute("aria-label", UI_COPY.workspace.newScheduledTask);
-    createBtn.setAttribute("title", UI_COPY.workspace.newScheduledTask);
-    setIconHtml(createBtn, Icons.newChat);
-    createBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      const text = normalizeText(scheduledQuickDraft || quickInput.value);
-      scheduledQuickDraft = "";
-      quickInput.value = "";
-      openScheduledModal(
-        text
-          ? { title: text.length > 28 ? text.slice(0, 28) : text, prompt: text, enabled: true }
-          : null,
-      );
-    });
-
-    composerRow.appendChild(pillWrap);
-    composerRow.appendChild(createBtn);
-    shell.appendChild(composerRow);
-
-    const errStrip = createErrorStrip(
-      scheduledState.error,
-      () =>
-        void loadScheduledTasks({
-          status: scheduledState.lastFailedFilter || scheduledState.filter,
-          force: true,
-          refresh: true,
-        }),
-    );
-    if (errStrip) shell.appendChild(errStrip);
-
-    const visibleTasks =
-      scheduledState.filter === "all"
-        ? scheduledState.items
-        : scheduledState.items.filter((t) => t.status === scheduledState.filter);
-
-    if (scheduledState.loading && visibleTasks.length === 0) {
-      const skel = doc.createElement("div");
-      skel.className = "gem-lib-loading-skeleton";
-      skel.setAttribute("aria-busy", "true");
-      for (let i = 0; i < 3; i += 1) {
-        const bar = doc.createElement("div");
-        bar.className = "gem-lib-skel-row";
-        skel.appendChild(bar);
-      }
-      shell.appendChild(skel);
-      return;
-    }
-
-    const buildTaskSection = (sectionTitle, tasks) => {
-      if (!tasks.length) return null;
-      const sec = doc.createElement("section");
-      sec.className = "gem-sched-section";
-
-      const heading = doc.createElement("h2");
-      heading.className = "gem-sched-sec-title";
-      heading.textContent = sectionTitle;
-      sec.appendChild(heading);
-
-      const groupCard = doc.createElement("div");
-      groupCard.className = "gem-sched-group-card";
-
-      for (const task of tasks) {
-        const isRunning = runningScheduledIds.has(task.id);
-        const isBusy = pendingScheduledIds.has(task.id) || isRunning;
-        const resultCid = normalizeText(task.lastRunCid || task.cid || task.threadCid);
-        const isSelected =
-          activeModalOverlayId === SCHEDULED_MODAL_OVERLAY_ID && scheduledEditingId === task.id;
-
-        const rowClasses = ["gem-sched-row"];
-        if (!task.enabled) rowClasses.push("is-paused");
-        if (isSelected) rowClasses.push("is-selected");
-        if (task.hasUnreadRun) rowClasses.push("has-unread");
-
-        const row = doc.createElement("article");
-        row.className = rowClasses.join(" ");
-        row.setAttribute("data-scheduled-id", task.id);
-        row.setAttribute("data-scheduled-status", task.status);
-        if (task.hasUnreadRun) row.setAttribute("data-scheduled-unread", "true");
-
-        row.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledFilterMenuOpen = false;
-          scheduledOpenRowMenuId = "";
-          syncScheduledMenusDom();
-          openScheduledModal(task);
-        });
-
-        const copy = doc.createElement("div");
-        copy.className = "gem-sched-row-copy";
-
-        const titleRow = doc.createElement("div");
-        titleRow.className = "gem-sched-row-title-line";
-        const titleSpan = doc.createElement("span");
-        titleSpan.className = "gem-sched-row-title";
-        titleSpan.textContent = task.title;
-        titleRow.appendChild(titleSpan);
-
-        if (task.hasUnreadRun) {
-          const unreadDot = doc.createElement("span");
-          unreadDot.className = "gem-sched-unread-pill";
-          unreadDot.setAttribute("data-scheduled-unread-pill", task.id);
-          unreadDot.textContent = "新结果";
-          titleRow.appendChild(unreadDot);
-        }
-
-        const metaParts = [];
-        const primarySchedule = normalizeText(task.schedule || task.cadence);
-        const subtitleText = normalizeText(task.subtitle);
-        if (primarySchedule && subtitleText && subtitleText.toLowerCase().startsWith(primarySchedule.toLowerCase())) {
-          metaParts.push(subtitleText);
-        } else {
-          if (primarySchedule) metaParts.push(primarySchedule);
-          if (subtitleText && subtitleText !== primarySchedule) {
-            metaParts.push(subtitleText);
-          }
-        }
-        if (isRunning) {
-          metaParts.push("执行中…");
-        } else if (task.enabled && task.autoDispatchAt) {
-          const nextStr = formatShortTimestamp(task.autoDispatchAt);
-          if (nextStr) metaParts.push(`预计触发 ${nextStr}`);
-        } else if (task.lastRunAt) {
-          const lastStr = formatShortTimestamp(task.lastRunAt);
-          if (lastStr) metaParts.push(`上次运行 ${lastStr}`);
-        }
-
-        const subSpan = doc.createElement("div");
-        subSpan.className = "gem-sched-row-sub";
-        subSpan.textContent = metaParts.join(" · ") || (task.enabled ? "等待运行" : "已暂停");
-
-        copy.appendChild(titleRow);
-        copy.appendChild(subSpan);
-
-        // 右侧悬停动作图标（1:1 官网：前往对话气泡 + ⋮ 更多菜单，零杂乱平铺蓝色按钮）
-        const rowActions = doc.createElement("div");
-        rowActions.className = "gem-sched-row-actions";
-
-        if (resultCid) {
-          const openBtn = doc.createElement("button");
-          openBtn.type = "button";
-          openBtn.className = "gem-sched-row-ico-btn";
-          openBtn.setAttribute("data-scheduled-open-chat", resultCid);
-          openBtn.setAttribute("aria-label", "前往对话");
-          openBtn.setAttribute("title", "前往对话");
-          setIconHtml(openBtn, Icons.chatBubble);
-          openBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation?.();
-            openScheduledTaskResult(task, resultCid);
-          });
-          rowActions.appendChild(openBtn);
-        }
-
-        const menuWrap = doc.createElement("div");
-        menuWrap.className = "gem-sched-menu-wrap";
-
-        const moreBtn = doc.createElement("button");
-        moreBtn.type = "button";
-        moreBtn.className = "gem-sched-row-ico-btn";
-        moreBtn.setAttribute("aria-label", "更多操作");
-        moreBtn.setAttribute("title", "更多操作");
-        moreBtn.disabled = isBusy;
-        setIconHtml(moreBtn, Icons.dotsVertical);
-        moreBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledFilterMenuOpen = false;
-          scheduledOpenRowMenuId = scheduledOpenRowMenuId === task.id ? "" : task.id;
-          syncScheduledMenusDom();
-        });
-
-        const rowMenu = doc.createElement("div");
-        rowMenu.className =
-          scheduledOpenRowMenuId === task.id
-            ? "gem-sched-row-menu is-open"
-            : "gem-sched-row-menu";
-        rowMenu.setAttribute("role", "menu");
-        rowMenu.setAttribute("data-scheduled-row-menu", task.id);
-
-        const toggleBtn = doc.createElement("button");
-        toggleBtn.type = "button";
-        toggleBtn.className = "gem-sched-menu-item";
-        toggleBtn.setAttribute("role", "menuitem");
-        toggleBtn.setAttribute("data-scheduled-toggle", task.id);
-        toggleBtn.disabled = isBusy;
-        toggleBtn.innerHTML = `<span class="gem-ws-icon">${task.enabled ? Icons.pauseOutline : Icons.playOutline}</span><span>${task.enabled ? "暂停" : "恢复"}</span>`;
-        toggleBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledOpenRowMenuId = "";
-          syncScheduledMenusDom();
-          void toggleScheduledTask(task.id);
-        });
-
-        const runBtn = doc.createElement("button");
-        runBtn.type = "button";
-        runBtn.className = "gem-sched-menu-item";
-        runBtn.setAttribute("role", "menuitem");
-        runBtn.setAttribute("data-scheduled-run", task.id);
-        runBtn.disabled = isBusy;
-        runBtn.innerHTML = `<span class="gem-ws-icon">${Icons.playOutline}</span><span>${isRunning ? "执行中…" : "立即执行"}</span>`;
-        runBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledOpenRowMenuId = "";
-          syncScheduledMenusDom();
-          void runScheduledTaskNow(task.id);
-        });
-
-        const editBtn = doc.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "gem-sched-menu-item";
-        editBtn.setAttribute("role", "menuitem");
-        editBtn.setAttribute("data-scheduled-edit", task.id);
-        editBtn.disabled = isBusy;
-        editBtn.innerHTML = `<span class="gem-ws-icon">${Icons.pencil}</span><span>${UI_COPY.workspace.edit}</span>`;
-        editBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledOpenRowMenuId = "";
-          syncScheduledMenusDom();
-          openScheduledModal(task);
-        });
-
-        const delBtn = doc.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "gem-sched-menu-item is-danger";
-        delBtn.setAttribute("role", "menuitem");
-        delBtn.setAttribute("data-scheduled-delete", task.id);
-        delBtn.setAttribute("aria-label", `删除 ${task.title}`);
-        delBtn.disabled = isBusy;
-        delBtn.innerHTML = `<span class="gem-ws-icon">${Icons.trash}</span><span>删除</span>`;
-        delBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          scheduledOpenRowMenuId = "";
-          syncScheduledMenusDom();
-          void deleteScheduledTask(task.id);
-        });
-
-        rowMenu.appendChild(toggleBtn);
-        rowMenu.appendChild(runBtn);
-        rowMenu.appendChild(editBtn);
-        rowMenu.appendChild(delBtn);
-
-        menuWrap.appendChild(moreBtn);
-        menuWrap.appendChild(rowMenu);
-        rowActions.appendChild(menuWrap);
-
-        row.appendChild(copy);
-        row.appendChild(rowActions);
-        groupCard.appendChild(row);
-      }
-
-      sec.appendChild(groupCard);
-      return sec;
-    };
-
-    if (visibleTasks.length === 0 && !scheduledState.loading) {
-      const emptyNote = doc.createElement("div");
-      emptyNote.className = "gem-sched-empty-note";
-      emptyNote.setAttribute("data-empty-state", "noScheduledTasks");
-      const msg = doc.createElement("p");
-      msg.className = "gem-ws-empty-message";
-      msg.textContent = UI_COPY.emptyStates.noScheduledTasks;
-      emptyNote.appendChild(msg);
-      shell.appendChild(emptyNote);
-    } else if (scheduledState.filter === "all") {
-      const activeTasks = visibleTasks.filter((t) => t.enabled);
-      const pausedTasks = visibleTasks.filter((t) => !t.enabled);
-      const activeSec = buildTaskSection("进行中", activeTasks);
-      const pausedSec = buildTaskSection("已暂停", pausedTasks);
-      if (activeSec) shell.appendChild(activeSec);
-      if (pausedSec) shell.appendChild(pausedSec);
-    } else {
-      const sec = buildTaskSection(
-        scheduledState.filter === "paused" ? "已暂停" : "进行中",
-        visibleTasks,
-      );
-      if (sec) shell.appendChild(sec);
-    }
-
-    // 4. 推荐区（1:1 官网 Suggested 单卡细分割线列表，点击右侧滑出新建抽屉并预填）
-    const sugSec = doc.createElement("section");
-    sugSec.className = "gem-sched-section";
-    const sugHeading = doc.createElement("h2");
-    sugHeading.className = "gem-sched-sec-title";
-    sugHeading.textContent = "推荐";
-    sugSec.appendChild(sugHeading);
-
-    const sugCard = doc.createElement("div");
-    sugCard.className = "gem-sched-group-card";
-    const suggestedTemplates = [
-      {
-        title: "整理我的订阅",
-        desc: "每周梳理近期重点订阅与续费提醒，列出可精简项目。",
-        prompt: "每周梳理近期重点待办事项、订阅续费节点与效率优化建议。",
-        schedule: "每周一 09:00",
-        repeatMode: "weekly",
-        runDays: ["Monday"],
-        runTime: "09:00",
-      },
-      {
-        title: "每日早间科技简报",
-        desc: "每天早上汇总过去 24 小时 AI 与科技行业的关键进展。",
-        prompt: "每天早上汇总过去 24 小时 AI 与科技行业的关键进展与深度解读。",
-        schedule: "每天 08:30",
-        repeatMode: "daily",
-        runTime: "08:30",
-      },
-      {
-        title: "每周代码与学习复盘",
-        desc: "结合本周重点技术主题生成结构化复习提纲与实践清单。",
-        prompt: "结合本周重点技术主题生成结构化复习提纲与实践清单。",
-        schedule: "每周五 18:00",
-        repeatMode: "weekly",
-        runDays: ["Friday"],
-        runTime: "18:00",
-      },
-      {
-        title: "起草工作进度周报",
-        desc: "根据近期项目进展与里程碑整理一份清晰的工作总结。",
-        prompt: "根据近期核心项目进展，帮我整理一份结构化的工作进度周报与下周计划。",
-        schedule: "每周五 17:00",
-        repeatMode: "weekly",
-        runDays: ["Friday"],
-        runTime: "17:00",
-      },
-      {
-        title: "追踪前沿研究与开源动态",
-        desc: "检索最新大模型论文与热门开源仓库更新并提炼亮点。",
-        prompt: "检索最新大模型论文与热门开源仓库更新并提炼核心亮点。",
-        schedule: "每天 20:00",
-        repeatMode: "daily",
-        runTime: "20:00",
-      },
-    ];
-
-    for (const tpl of suggestedTemplates) {
-      const sRow = doc.createElement("button");
-      sRow.type = "button";
-      sRow.className = "gem-sched-row gem-sched-row--suggested";
-      const copy = doc.createElement("div");
-      copy.className = "gem-sched-row-copy";
-      const tEl = doc.createElement("span");
-      tEl.className = "gem-sched-row-title";
-      tEl.textContent = tpl.title;
-      const dEl = doc.createElement("span");
-      dEl.className = "gem-sched-row-sub";
-      dEl.textContent = tpl.desc;
-      copy.appendChild(tEl);
-      copy.appendChild(dEl);
-      sRow.appendChild(copy);
-      sRow.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        openScheduledModal({
-          title: tpl.title,
-          prompt: tpl.prompt,
-          schedule: tpl.schedule,
-          repeatMode: tpl.repeatMode,
-          runDays: tpl.runDays,
-          runTime: tpl.runTime,
-          enabled: true,
-        });
-      });
-      sugCard.appendChild(sRow);
-    }
-
-    sugSec.appendChild(sugCard);
-    shell.appendChild(sugSec);
-  }
-
   function renderDailyBriefView(shell) {
     shell.appendChild(
       createHeader(UI_COPY.nav.dailyBrief, {
@@ -4502,9 +2349,7 @@ export function createSecondaryViews(options = {}) {
     shell.className = "gem-ws-view-shell";
     shell.setAttribute("data-secondary-view", activeView);
 
-    if (activeView === "library") renderLibraryView(shell);
-    else if (activeView === "images") renderImagesStudioView(shell);
-    else if (activeView === "scheduled") renderScheduledView(shell);
+    if (activeView === "images") renderImagesStudioView(shell);
     else if (activeView === "daily-brief") renderDailyBriefView(shell);
 
     containerEl.appendChild(shell);
@@ -4547,9 +2392,7 @@ export function createSecondaryViews(options = {}) {
   }
 
   async function loadCurrentView({ force = false } = {}) {
-    if (activeView === "library") return loadLibrary({ force });
     if (activeView === "images") return loadImagesStudio({ force });
-    if (activeView === "scheduled") return loadScheduledTasks({ force });
     if (activeView === "daily-brief") return loadDailyBrief({ force });
     return { ok: true };
   }
@@ -4557,9 +2400,6 @@ export function createSecondaryViews(options = {}) {
   async function setView(view, params = {}) {
     if (destroyed) return;
     if (!SECONDARY_VIEWS.includes(view)) return;
-    if (view !== "scheduled") {
-      closeScheduledModal();
-    }
     activeView = view;
     if (activeView === "images") {
       consumePendingReferenceParams(params);
@@ -4586,9 +2426,6 @@ export function createSecondaryViews(options = {}) {
     if (!unsubscribeStore) {
       unsubscribeStore = store.subscribe((nextState) => {
         if (destroyed) return;
-        if (nextState.view !== "scheduled") {
-          closeScheduledModal();
-        }
         if (SECONDARY_VIEWS.includes(nextState.view)) {
           const changed = nextState.view !== activeView;
           activeView = nextState.view;
@@ -4615,13 +2452,6 @@ export function createSecondaryViews(options = {}) {
       mounted,
       destroyed,
       view: activeView,
-      library: Object.freeze({
-        filter: libraryState.filter,
-        items: cloneList(libraryState.items),
-        loading: libraryState.loading,
-        loaded: libraryState.loaded,
-        error: libraryState.error ? { ...libraryState.error } : null,
-      }),
       images: Object.freeze({
         prompt: studioState.prompt,
         aspectRatio: studioState.aspectRatio,
@@ -4652,13 +2482,6 @@ export function createSecondaryViews(options = {}) {
         generationError: studioState.generationError ? { ...studioState.generationError } : null,
         lastGeneratedImages: cloneList(studioState.lastGeneratedImages),
       }),
-      scheduled: Object.freeze({
-        filter: scheduledState.filter,
-        items: cloneList(scheduledState.items),
-        loading: scheduledState.loading,
-        loaded: scheduledState.loaded,
-        error: scheduledState.error ? { ...scheduledState.error } : null,
-      }),
       dailyBrief: Object.freeze({
         brief: dailyBriefState.brief ? { ...dailyBriefState.brief } : null,
         loading: dailyBriefState.loading,
@@ -4672,9 +2495,7 @@ export function createSecondaryViews(options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    viewSeq.library += 1;
     viewSeq.images += 1;
-    viewSeq.scheduled += 1;
     viewSeq["daily-brief"] += 1;
 
     try {
@@ -4705,10 +2526,6 @@ export function createSecondaryViews(options = {}) {
 
     destroyGalleries();
     closeActiveModal();
-    if (scheduledOutsideClickBound && doc && typeof doc.removeEventListener === "function") {
-      doc.removeEventListener("click", handleScheduledDocClick);
-      scheduledOutsideClickBound = false;
-    }
     if (unsubscribeStore) {
       unsubscribeStore();
       unsubscribeStore = null;
@@ -4723,8 +2540,6 @@ export function createSecondaryViews(options = {}) {
     setView,
     render,
     invalidateCaches,
-    loadLibrary,
-    setLibraryFilter,
     loadImagesStudio,
     setStudioPrompt,
     setStudioAspectRatio,
@@ -4739,15 +2554,6 @@ export function createSecondaryViews(options = {}) {
     closeReferencePickerModal,
     generateImage,
     stopImageGeneration,
-    loadScheduledTasks,
-    setScheduledFilter,
-    openScheduledModal,
-    closeScheduledModal,
-    submitScheduledTask,
-    toggleScheduledTask,
-    runScheduledTaskNow,
-    openScheduledTaskResult,
-    deleteScheduledTask,
     loadDailyBrief,
     refreshDailyBrief,
     getState,

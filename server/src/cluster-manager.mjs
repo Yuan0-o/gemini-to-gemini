@@ -801,7 +801,7 @@ export function createClusterManager({
       }
     );
 
-    // Unlimited timeout so long SSE Chat/Task/Remote-Login streams never drop
+    // Unlimited timeout so long SSE Chat/Remote-Login streams never drop
     upstreamReq.setTimeout(0);
 
     upstreamReq.on("error", (err) => {

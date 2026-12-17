@@ -6,7 +6,6 @@ import { createDraftStore } from "../src/core/draft-store.js";
 import { createOverlayManager } from "../src/core/overlay-manager.js";
 import { createApiClient, translateError } from "../src/core/api-client.js";
 import { createComposer } from "../src/features/composer.js";
-import { createTaskPanel } from "../src/features/task-panel.js";
 import { createSidebar } from "../src/features/sidebar.js";
 import { createSecondaryViews } from "../src/features/secondary-views.js";
 import { createTurnRenderer } from "../src/render/turn-renderer.js";
@@ -247,7 +246,7 @@ function createMinimalDom() {
   return { doc, win };
 }
 
-test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，刷新后不回落 Hydrogen", () => {
+test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/carbon 值消毒为 chat/auto", () => {
   const { doc, win } = createMinimalDom();
   const storage = createMemoryStorage();
 
@@ -270,11 +269,11 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，刷新后
     themeStorage: storage,
     initialState: { user: { id: "u1", role: "user" } },
   });
-  assert.equal(store2.getState().mode, "task");
+  assert.equal(store2.getState().mode, "chat", "旧 task 模式必须强制回落 chat");
   assert.equal(store2.getState().model, "neon");
-  assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "task", model: "neon" });
+  assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "chat", model: "neon" });
 
-  // 验证当模型列表为 3 项 Task 列表（无 auto）且当前值为 "auto" 时，Composer 默认命中 Neon 而非 Hydrogen
+  // 验证模型列表含 Carbon（须过滤）且无 auto、当前值为 "auto" 时，Composer 默认命中 Neon 而非 Hydrogen
   const drafts = createDraftStore({ storage: createMemoryStorage() });
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
   const container = doc.createElement("div");
@@ -298,18 +297,26 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，刷新后
   });
   assert.equal(composer.getState().modelMeta.id, "neon", "无 auto 项时不得误回退为 Hydrogen");
 
-  // 切换到 Task 模式自动清空 Chat 专用工具
+  // Carbon 必须被过滤/消毒：setModel("carbon") 回落 auto，模型列表不含 carbon
+  assert.ok(!store2.getState().models.some((m) => m.id === "carbon"), "setModels 必须过滤 Carbon");
+  store2.setModel("carbon");
+  assert.equal(store2.getState().model, "auto");
+  composer.setModel("carbon");
+  assert.equal(composer.getState().model, "auto");
+
+  // 旧 task 模式强制回落 chat，Chat 工具保留
   store2.toggleTool("deep_research");
   assert.deepEqual(store2.getState().tools, ["deep_research"]);
   composer.setMode("task");
-  assert.deepEqual(store2.getState().tools, []);
+  assert.equal(composer.getState().mode, "chat");
+  assert.deepEqual(store2.getState().tools, ["deep_research"]);
 
   composer.destroy();
   overlays.destroy();
   store2.destroy();
 });
 
-test("Bug #2: 2-arg updateStreamPhase 与停止后 TaskPanel 实时同步 paused 且不重复调 /chat/stop", async () => {
+test("Bug #2: 2-arg updateStreamPhase 与停止时不重复调 /chat/stop", async () => {
   const { doc, win } = createMinimalDom();
   const store = createAppStore({
     doc,
@@ -325,29 +332,6 @@ test("Bug #2: 2-arg updateStreamPhase 与停止后 TaskPanel 实时同步 paused
   assert.equal(ok2Arg, true);
   assert.equal(store.getState().activeStream.phase, "streaming");
   assert.equal(store.getState().activeStream.statusText, "正在执行任务…");
-
-  // TaskPanel 订阅 store.taskPanelState.paused：外部停止生成时无需 F5 立即显示已暂停
-  const taskHost = doc.createElement("div");
-  doc.body.appendChild(taskHost);
-  const taskPanel = createTaskPanel({
-    container: taskHost,
-    store,
-    overlays,
-    api: {
-      openTaskStream(_cid, opts) {
-        opts.onStatus?.("open", {});
-        return { abort() {}, done: Promise.resolve() };
-      },
-      releaseTask: async () => ({ ok: true }),
-      stopGeneration: async () => ({ ok: true }),
-    },
-    doc,
-    win,
-  });
-  taskPanel.open({ cid: "conv-stop-1" });
-  assert.equal(taskPanel.getState().paused, false);
-  store.setTaskPaused(true);
-  assert.equal(taskPanel.getState().paused, true);
 
   // Composer stopGeneration 若 onStop 成功则不重复触发第二次 api.stopGeneration
   let apiStopCalls = 0;
@@ -376,7 +360,6 @@ test("Bug #2: 2-arg updateStreamPhase 与停止后 TaskPanel 实时同步 paused
   assert.equal(apiStopCalls, 0, "onStop 已处理时不应重复发送第二次 /chat/stop");
 
   composer.destroy();
-  taskPanel.destroy();
   overlays.destroy();
   store.destroy();
 });
@@ -987,99 +970,7 @@ test("Audit #16: Android WebView 下 CSV 导出优先通过原生 __geminiAndroi
   assert.ok(saved[0].text.includes("项目"));
 });
 
-test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 release 回传 watchRequestId", async () => {
-  const { doc, win } = createMinimalDom();
-  const store = createAppStore({
-    doc,
-    win,
-    themeStorage: createMemoryStorage(),
-    initialState: { user: { id: "u-sync", role: "user" }, cid: "cid-task-live-1" },
-  });
-  const overlays = createOverlayManager({ doc, win, autoAttach: false });
-  const host = doc.createElement("div");
-  doc.body.appendChild(host);
-
-  let streamOpts = null;
-  const syncEvents = [];
-  const releaseEvents = [];
-
-  const taskPanel = createTaskPanel({
-    container: host,
-    store,
-    overlays,
-    api: {
-      openTaskStream(_cid, opts) {
-        streamOpts = opts;
-        opts.onStatus?.("open", {});
-        return { abort() {}, done: Promise.resolve() };
-      },
-      takeoverTask: async ({ cid }) => ({ ok: true, cid, leaseOwner: "u-sync", nativeTakeover: true }),
-      releaseTask: async ({ cid }) => ({
-        ok: true,
-        cid,
-        released: true,
-        relinquishedNative: true,
-        watchRequestId: "watch_resumed_1",
-        isUpstreamGenerating: true,
-      }),
-      stopGeneration: async () => ({ ok: true }),
-    },
-    onConversationSync: (payload) => syncEvents.push(payload),
-    onRelease: (info) => releaseEvents.push(info),
-    doc,
-    win,
-  });
-
-  taskPanel.open({ cid: "cid-task-live-1" });
-  streamOpts.onEvent({
-    event: "frame",
-    data: {
-      dataUrl: "data:image/jpeg;base64,CLOUD_CHROME",
-      width: 936,
-      height: 749,
-      cropMode: "remote_browser",
-    },
-  });
-  assert.deepEqual(taskPanel.getState().viewport, { width: 936, height: 749 });
-
-  streamOpts.onEvent({
-    event: "conversation_sync",
-    data: {
-      cid: "cid-task-live-1",
-      isUpstreamGenerating: true,
-      turns: [
-        { turnIndex: 0, role: "user", markdown: "Resume" },
-        { turnIndex: 1, role: "model", markdown: "继续分析公众号文章样式…", isStreaming: true },
-      ],
-    },
-  });
-  assert.equal(syncEvents.length, 1);
-  assert.equal(syncEvents[0].cid, "cid-task-live-1");
-  assert.equal(syncEvents[0].isUpstreamGenerating, true);
-  assert.equal(syncEvents[0].turns.length, 2);
-
-  await taskPanel.takeover();
-  const relRes = await taskPanel.release({ reason: "user" });
-  assert.equal(relRes.ok, true);
-  assert.equal(relRes.watchRequestId, "watch_resumed_1");
-  assert.equal(relRes.relinquishedNative, true);
-  assert.equal(releaseEvents.length, 1);
-  assert.equal(releaseEvents[0].response.watchRequestId, "watch_resumed_1");
-
-  // Security isolation: waiting_remote_browser / clearFrame must clear frameUrl immediately!
-  streamOpts.onEvent({
-    event: "status",
-    data: {
-      mode: "waiting_remote_browser",
-      clearFrame: true,
-      connected: true,
-      statusText: "正在等待官方云端浏览器启动，就绪后将自动直连…",
-    },
-  });
-  assert.equal(taskPanel.getState().frameUrl, "", "进入 waiting_remote_browser 时必须立即清空旧画面");
-  assert.equal(taskPanel.getState().connectionState, "connected");
-
-  // Clearing interactive_cards must clear both waitingForUser AND goalStatus back to null!
+test("Live Sync: Clearing interactive_cards must clear waitingForUser AND goalStatus", async () => {
   const { applyTurnSseDelta } = await import("../src/render/turn-renderer.js");
   let liveTurn = { turnIndex: 1, role: "model", isStreaming: true, thinking: { isThinking: true } };
   liveTurn = applyTurnSseDelta(liveTurn, "interactive_cards", {
@@ -1095,30 +986,17 @@ test("Native Remote Browser & Live Sync: taskPanel 透传 conversation_sync 且 
   });
   assert.equal(liveTurn.waitingForUser, null, "恢复运行后 waitingForUser 必须清空");
   assert.equal(liveTurn.goalStatus, null, "恢复运行后 goalStatus 必须清空，不再残留 Waiting for your input");
-
-  // Task control 409/403 must preserve explicit security isolation message instead of overwriting with generic busy toast
-  const trBlock = translateError(
-    { status: 409, code: "UPSTREAM_BUSY", error: "官方云端浏览器尚未启动，为防止越权操作宿主机谷歌账号，暂不允许接管" },
-    { role: "user", context: "task_control" },
-  );
-  assert.equal(trBlock.message, "官方云端浏览器尚未启动，为防止越权操作宿主机谷歌账号，暂不允许接管");
-
-  taskPanel.destroy();
-  overlays.destroy();
-  store.destroy();
 });
 
-test("Computer button strictly follows official real hasComputerUse while preserving Task mode & Complete pill", async () => {
+test("hasComputerUse strictly follows official real signal; no Task panel/mode remnants in main", async () => {
   const { readFileSync } = await import("node:fs");
   const mainSrc = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
   assert.ok(
     mainSrc.includes("const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse);"),
     "openConversation 不得凭空将 hasTaskSteps/lastGoalLabel 伪造为 hasComputerUse: true",
   );
-  assert.ok(
-    mainSrc.includes('data?.mode === "task" || data?.taskMeta?.mode === "task" || hasTaskSignals'),
-    "无云端浏览器的任务会话刷新后仍须恢复 Task 模式",
-  );
+  assert.ok(!mainSrc.includes("createTaskPanel"), "main 不得再引用 Task 面板");
+  assert.ok(!mainSrc.includes("#/scheduled"), "main 不得再跳转定时任务页");
   assert.ok(
     !mainSrc.includes("hasComputerUse: Boolean(data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskStream)"),
     "流结束时不得对无云端浏览器的任务强行写入 hasComputerUse: true",
@@ -1209,7 +1087,7 @@ test("Admin-only top-left yellow version badge: visible ONLY for admin with hasU
   adminStore.destroy();
 });
 
-test("Task 模式全量组件透传：remy-elicitation-card 单选/多选/多步/自定义回答/关闭、scheduled_task 徽章、follow_up 与 CSV 表格预览", () => {
+test("交互组件透传：remy-elicitation-card 单选/多选/多步/自定义回答/关闭、scheduled_task 徽章、follow_up 与 CSV 表格预览", () => {
   const { doc } = createMinimalDom();
   const triggered = [];
 
@@ -1341,6 +1219,7 @@ test("Task 模式全量组件透传：remy-elicitation-card 单选/多选/多步
   const schedEl = strip.element.querySelector(".gem-scheduled-task-chip");
   assert.ok(schedEl?.textContent.includes("总结全球AI行业头条新闻"));
   assert.ok(schedEl?.textContent.includes("每天"));
+  assert.ok(!schedEl.classList.contains("is-clickable"), "历史 scheduled_task 徽章必须不可点击导航");
 
   const fuBtn = strip.element.querySelector(".gem-followup-btn");
   assert.ok(fuBtn);

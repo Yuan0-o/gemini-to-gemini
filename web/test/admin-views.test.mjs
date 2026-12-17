@@ -1384,7 +1384,7 @@ test("8. M13 全量源码静态安全与合规校验（零 Stub、零离开拦�
     ].join("|"),
   );
   const forbiddenSiblingImportRe =
-    /from\s+["'][^"']*(?:media-gallery|lightbox|genui-sandbox|canvas-drawer|composer|task-panel|sidebar|secondary-views|personalization-views|markdown-katex|rich-cards|turn-renderer)/;
+    /from\s+["'][^"']*(?:media-gallery|lightbox|genui-sandbox|canvas-drawer|composer|sidebar|secondary-views|personalization-views|markdown-katex|rich-cards|turn-renderer)/;
 
   for (const filePath of allM13Files) {
     const content = fs.readFileSync(filePath, "utf8");

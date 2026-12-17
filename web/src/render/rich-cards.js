@@ -1745,30 +1745,13 @@ export function createInteractiveCardsStrip({
 
   function renderScheduledTaskChip(card) {
     const chip = doc.createElement("div");
-    chip.className = "gem-scheduled-task-chip is-clickable";
-    chip.setAttribute("role", "button");
-    chip.setAttribute("tabindex", "0");
-    chip.setAttribute("title", "点击查看与管理定时任务");
+    chip.className = "gem-scheduled-task-chip";
     chip.setAttribute("data-interactive-card-id", card.cardId);
     chip.setAttribute("data-interactive-kind", "scheduled_task");
     chip.setAttribute("data-interactive-status", "resolved");
     if (card.scheduledTaskId) {
       chip.setAttribute("data-scheduled-task-id", String(card.scheduledTaskId));
     }
-    const openScheduled = (ev) => {
-      ev?.stopPropagation?.();
-      const targetWin = doc?.defaultView || globalThis.window;
-      if (targetWin && targetWin.location) {
-        targetWin.location.hash = "#/scheduled";
-      }
-    };
-    chip.addEventListener?.("click", openScheduled);
-    chip.addEventListener?.("keydown", (ev) => {
-      if (ev?.key === "Enter" || ev?.key === " ") {
-        ev.preventDefault?.();
-        openScheduled(ev);
-      }
-    });
 
     const left = doc.createElement("div");
     left.className = "gem-scheduled-task-left";

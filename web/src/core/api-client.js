@@ -2,7 +2,7 @@
  * 纯流式前端 API 与 SSE 客户端（M07 Frontend-Core）。
  * - 统一封装全站 REST 请求与 SSE 流式读取器（带 AbortController 与空闲超时守卫）。
  * - 不可绕过安全约束：变更型非 GET SSE（chat/stream、edit、regenerate、modify、canvas/sync、
- *   research/approve、images/generate）严禁自动重放写请求；仅只读 GET SSE（task/stream、login/stream）
+ *   research/approve、images/generate）严禁自动重放写请求；仅只读 GET SSE（login/stream、chat/stream resume）
  *   允许瞬断指数退避重连并提示温和中文文案。
  * - 纯二进制流式上传（POST /api/gemini/upload/stream 与 DELETE /api/gemini/upload/:uploadId），
  *   带真实上传进度与 2 GiB 上限守卫，彻底废除内联 base64 与外部 Worker 上传。
@@ -187,24 +187,6 @@ export function translateError(error, { role = "user", context = "" } = {}) {
       showRetry = false;
     } else {
       message = UI_COPY.feedback.serviceUnavailable;
-      showRetry = true;
-    }
-  } else if (context === "task_control") {
-    const cleanTaskMsg = redactDiagnosticText(rawMessage);
-    if (
-      (status === 403 || status === 409) &&
-      cleanTaskMsg &&
-      cleanTaskMsg.length <= 140 &&
-      /[\u4e00-\u9fa5]/.test(cleanTaskMsg) &&
-      !/\[REDACTED|stack|syntaxerror|typeerror/i.test(cleanTaskMsg)
-    ) {
-      message = cleanTaskMsg;
-      showRetry = false;
-    } else if (code === "UPSTREAM_BUSY") {
-      message = UI_COPY.feedback.upstreamBusy;
-      showRetry = true;
-    } else {
-      message = UI_COPY.feedback.actionRollback;
       showRetry = true;
     }
   } else {
@@ -2089,8 +2071,6 @@ export function createApiClient({
     });
 
   // ===== 二级工作区功能接口 =====
-  const getLibrary = ({ filter = "all" } = {}) =>
-    requestJson(`/api/gemini/nav/library${buildQuery({ filter })}`);
   const getImagesStudio = () => requestJson("/api/gemini/nav/images");
   const generateStudioImage = (payload = {}, streamOpts = {}) => {
     const resolvedReqId = String(payload?.requestId || generateRequestId());
@@ -2106,35 +2086,6 @@ export function createApiClient({
       },
     });
   };
-
-  const listScheduledTasks = ({ status = "", refresh = false } = {}) =>
-    requestJson(`/api/gemini/scheduled${buildQuery({ status, ...(refresh ? { refresh: "1" } : {}) })}`);
-  const getScheduledUnreadCount = () => requestJson("/api/gemini/scheduled/unread-count");
-  const getScheduledTaskDetail = (id) =>
-    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}`);
-  const createScheduledTask = (payload = {}) =>
-    requestJson("/api/gemini/scheduled", { method: "POST", body: payload, context: "mutation" });
-  const updateScheduledTask = (id, patch = {}) =>
-    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}`, {
-      method: "PATCH",
-      body: patch,
-      context: "mutation",
-    });
-  const runScheduledTaskNow = (id) =>
-    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}/run`, {
-      method: "POST",
-      context: "mutation",
-    });
-  const markScheduledTaskRead = (id) =>
-    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}/read`, {
-      method: "POST",
-      context: "mutation",
-    });
-  const deleteScheduledTask = (id) =>
-    requestJson(`/api/gemini/scheduled/${encodeURIComponent(String(id ?? ""))}`, {
-      method: "DELETE",
-      context: "mutation",
-    });
 
   const getDailyBrief = () => requestJson("/api/gemini/daily-brief");
   const refreshDailyBrief = () =>
@@ -2175,50 +2126,6 @@ export function createApiClient({
     requestJson(`/api/gemini/extensions/${encodeURIComponent(String(id ?? ""))}`, {
       method: "PATCH",
       body: { enabled: Boolean(enabled) },
-      context: "mutation",
-    });
-
-  const listNotebooks = () => requestJson("/api/gemini/notebooks");
-  const createNotebook = (payload = {}) =>
-    requestJson("/api/gemini/notebooks", { method: "POST", body: payload, context: "mutation" });
-  const attachNotebookSource = (id, payload = {}) =>
-    requestJson(`/api/gemini/notebooks/${encodeURIComponent(String(id ?? ""))}/attach`, {
-      method: "POST",
-      body: payload,
-      context: "mutation",
-    });
-
-  // ===== Task 远程浏览器控制接口 =====
-  const openTaskStream = (cid, streamOpts = {}) =>
-    openSseStream(`/api/gemini/task/stream${buildQuery({ cid })}`, {
-      allowReconnect: true,
-      ...streamOpts,
-      method: "GET",
-    });
-  const takeoverTask = ({ cid = "" } = {}) =>
-    requestJson("/api/gemini/task/takeover", {
-      method: "POST",
-      body: { cid: String(cid ?? "") },
-      context: "mutation",
-    });
-  const releaseTask = ({ cid = "", reason = "" } = {}) =>
-    requestJson("/api/gemini/task/release", {
-      method: "POST",
-      body: {
-        cid: String(cid ?? ""),
-        ...(reason ? { reason: String(reason) } : {}),
-      },
-      context: "mutation",
-    });
-  const watchConversation = (cid) =>
-    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? "").trim())}/watch`, {
-      method: "POST",
-      body: {},
-    });
-  const sendTaskInput = (payload = {}) =>
-    requestJson("/api/gemini/task/input", {
-      method: "POST",
-      body: payload,
       context: "mutation",
     });
 
@@ -2449,17 +2356,8 @@ export function createApiClient({
     openCanvas,
     syncCanvas,
     exportCanvas,
-    getLibrary,
     getImagesStudio,
     generateStudioImage,
-    listScheduledTasks,
-    getScheduledUnreadCount,
-    getScheduledTaskDetail,
-    createScheduledTask,
-    updateScheduledTask,
-    runScheduledTaskNow,
-    markScheduledTaskRead,
-    deleteScheduledTask,
     getDailyBrief,
     refreshDailyBrief,
     listGems,
@@ -2472,14 +2370,6 @@ export function createApiClient({
     deleteSavedInfo,
     listExtensions,
     toggleExtension,
-    listNotebooks,
-    createNotebook,
-    attachNotebookSource,
-    openTaskStream,
-    takeoverTask,
-    releaseTask,
-    watchConversation,
-    sendTaskInput,
     getAdminOverview,
     getAdminVersion,
     testAdminProxy,

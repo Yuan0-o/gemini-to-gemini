@@ -35,31 +35,10 @@ export const SIDEBAR_SEARCH_DEBOUNCE_MS = 220;
 
 export const SIDEBAR_NAV_ITEMS = Object.freeze([
   Object.freeze({
-    key: "library",
-    targetView: "library",
-    label: UI_COPY.nav.library,
-    icon: "library",
-    adminOnly: false,
-  }),
-  Object.freeze({
     key: "images",
     targetView: "images",
     label: UI_COPY.nav.images,
     icon: "images",
-    adminOnly: false,
-  }),
-  Object.freeze({
-    key: "scheduled",
-    targetView: "scheduled",
-    label: UI_COPY.nav.scheduled,
-    icon: "scheduled",
-    adminOnly: false,
-  }),
-  Object.freeze({
-    key: "notebooks",
-    targetView: "notebooks",
-    label: UI_COPY.nav.notebooks,
-    icon: "notebook",
     adminOnly: false,
   }),
   Object.freeze({
@@ -310,7 +289,6 @@ export function createSidebar(options = {}) {
       u,
       slot,
       updateSig,
-      Number(st.unreadScheduledCount) || 0,
       packList(st.pinnedConversations),
       packList(st.conversations),
     ].join("||");
@@ -574,9 +552,6 @@ export function createSidebar(options = {}) {
       if (Array.isArray(res?.ownedCids)) {
         store.syncOwnedCids?.(res.ownedCids);
       }
-      if (typeof res?.unreadScheduledCount === "number") {
-        store.setUnreadScheduledCount?.(res.unreadScheduledCount);
-      }
 
       const rawPinned = Array.isArray(res?.pinnedItems) ? [...res.pinnedItems] : [];
       const rawItems = Array.isArray(res?.items)
@@ -744,9 +719,6 @@ export function createSidebar(options = {}) {
 
       if (Array.isArray(res?.ownedCids)) {
         store.syncOwnedCids?.(res.ownedCids);
-      }
-      if (typeof res?.unreadScheduledCount === "number") {
-        store.setUnreadScheduledCount?.(res.unreadScheduledCount);
       }
 
       const livePinned = cloneList(store.getState().pinnedConversations);
@@ -2076,24 +2048,20 @@ export function createSidebar(options = {}) {
     searchWrap.appendChild(searchIcon);
     searchWrap.appendChild(searchInput);
 
-    // 严格仅保留官网截图依据项（我的内容 / 图像创作 / 笔记本）+ 原创管理员入口（管理控制台），彻底删除红框无依据项
     const navList = doc.createElement("nav");
     navList.className = "gem-ws-nav-list";
     navList.setAttribute("aria-label", "工作区功能入口");
 
-    const PRIMARY_NAV_KEYS = new Set(["library", "images", "scheduled"]);
+    const PRIMARY_NAV_KEYS = new Set(["images"]);
     const primaryNavItems = [];
-    let notebookNavItem = null;
     let adminNavItem = null;
     for (const item of visibleNav) {
       if (PRIMARY_NAV_KEYS.has(item.key)) primaryNavItems.push(item);
-      else if (item.key === "notebooks") notebookNavItem = item;
       else if (item.key === "admin") adminNavItem = item;
     }
-    const primaryOrder = ["library", "images", "scheduled"];
+    const primaryOrder = ["images"];
     primaryNavItems.sort((a, b) => primaryOrder.indexOf(a.key) - primaryOrder.indexOf(b.key));
 
-    const unreadScheduled = Math.max(0, Number(state.unreadScheduledCount) || 0);
     const buildNavButton = (item, customLabel = "", customIcon = "") => {
       const btn = doc.createElement("button");
       btn.type = "button";
@@ -2101,11 +2069,7 @@ export function createSidebar(options = {}) {
       btn.className = isActive ? "gem-ws-nav-item is-active" : "gem-ws-nav-item";
       btn.setAttribute("data-nav-key", item.key);
       btn.setAttribute("data-target-view", item.targetView);
-      const showUnread = item.key === "scheduled" && unreadScheduled > 0;
-      btn.setAttribute(
-        "title",
-        showUnread ? `${item.label}（${unreadScheduled} 条新执行结果）` : item.label,
-      );
+      btn.setAttribute("title", item.label);
 
       const iconSpan = doc.createElement("span");
       iconSpan.className = "gem-ws-icon";
@@ -2116,14 +2080,6 @@ export function createSidebar(options = {}) {
 
       btn.appendChild(iconSpan);
       btn.appendChild(labelSpan);
-      if (showUnread) {
-        const dot = doc.createElement("span");
-        dot.className = "gem-ws-nav-unread-badge";
-        dot.setAttribute("data-scheduled-unread-badge", String(unreadScheduled));
-        dot.setAttribute("aria-label", `${unreadScheduled} 条未读定时任务结果`);
-        dot.textContent = unreadScheduled > 9 ? "9+" : String(unreadScheduled);
-        btn.appendChild(dot);
-      }
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
         void navigateToView(item.key);
@@ -2139,22 +2095,6 @@ export function createSidebar(options = {}) {
       navList.appendChild(buildNavButton(adminNavItem));
     }
 
-    if (notebookNavItem) {
-      const nbGroup = doc.createElement("div");
-      nbGroup.className = "gem-ws-notebooks-sec";
-      const nbHeading = doc.createElement("div");
-      nbHeading.className = "gem-ws-section-title gem-ws-notebooks-heading gem-ws-section-chevron-row";
-      const nbLbl = doc.createElement("span");
-      nbLbl.textContent = notebookNavItem.label;
-      const nbChev = doc.createElement("span");
-      nbChev.className = "gem-ws-section-chev";
-      setIconHtml(nbChev, Icons.chevronDown);
-      nbHeading.appendChild(nbLbl);
-      nbHeading.appendChild(nbChev);
-      nbGroup.appendChild(nbHeading);
-      nbGroup.appendChild(buildNavButton(notebookNavItem, UI_COPY.workspace.newNotebook, Icons.plus));
-      navList.appendChild(nbGroup);
-    }
 
     // 历史对话滚动区：已置顶 + 近期对话 + 分页加载与错态重试条
     const scrollArea = doc.createElement("div");

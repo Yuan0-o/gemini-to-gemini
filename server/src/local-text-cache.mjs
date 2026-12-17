@@ -43,15 +43,16 @@ function normalizeModelId(raw) {
   if (s === "auto" || s.includes("auto")) return "auto";
   if (s === "hydrogen" || s.includes("hydrogen")) return "hydrogen";
   if (s === "neon" || s.includes("neon")) return "neon";
-  if (s === "carbon" || s.includes("carbon")) return "carbon";
+  if (s === "carbon" || s.includes("carbon")) return "auto";
   return s.slice(0, 40);
 }
 
 function normalizeModeId(raw, hasComputerUse = false) {
   const s = String(raw ?? "").trim().toLowerCase();
-  if (s === "task" || s === "computer" || s === "agent") return "task";
+  // Agent/task mode was removed: legacy cached records coerce to chat.
+  if (s === "task" || s === "computer" || s === "agent") return "chat";
   if (s === "chat") return "chat";
-  return hasComputerUse ? "task" : "";
+  return hasComputerUse ? "chat" : "";
 }
 
 export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
@@ -437,7 +438,7 @@ export class LocalTextCacheStore {
     try {
       const now = this.nowFn();
       const normModel = normalizeModelId(model);
-      const normMode = normalizeModeId(mode, mode === "task") || "chat";
+      const normMode = normalizeModeId(mode) || "chat";
       const provisional = !isGenericConversationTitle(title)
         ? String(title).trim().slice(0, 200)
         : deriveProvisionalTitleFromPrompt(prompt);
@@ -494,22 +495,19 @@ export class LocalTextCacheStore {
           turns: [userTurn],
           model: normModel,
           mode: normMode,
-          taskMeta:
-            normMode === "task"
-              ? { hasComputerUse: false, planStatusText: "Getting started", pendingConfirmation: false, mode: "task" }
-              : {},
+          taskMeta: {},
         });
-      } else if (normModel || normMode === "task") {
+      } else if (normModel) {
         // Persist updated model/mode onto existing conversation record without losing turns
         this.saveConversationText(sid, normCid, {
           userId: userId || existingText.userId,
           title: bestTitle,
           turns: existingText.turns,
           model: normModel || existingText.taskMeta?.model || "",
-          mode: normMode === "task" ? "task" : existingText.taskMeta?.mode || normMode,
+          mode: normMode,
           taskMeta: {
             ...(existingText.taskMeta || {}),
-            ...(normMode === "task" ? { mode: "task" } : {}),
+            mode: normMode,
           },
         });
       }
@@ -727,7 +725,7 @@ export class LocalTextCacheStore {
           hasPendingCard
       );
       const resolvedModel = normalizeModelId(model || existing?.taskMeta?.model || "");
-      const resolvedMode = normalizeModeId(mode || existing?.taskMeta?.mode || "", isTask) || (isTask ? "task" : "chat");
+      const resolvedMode = normalizeModeId(mode || existing?.taskMeta?.mode || "", isTask) || "chat";
       const nextPlanLabel = stopped
         ? ""
         : hasPendingCard

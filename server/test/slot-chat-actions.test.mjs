@@ -99,7 +99,6 @@ function createMockSlotRuntime({
   const queue = [];
   let running = false;
   let loginLocked = false;
-  let taskLease = null;
 
   function broadcastQueuePositions() {
     queue.forEach((item, idx) => {
@@ -145,9 +144,6 @@ function createMockSlotRuntime({
     enqueueCalls,
     setLoginLocked(flag) {
       loginLocked = Boolean(flag);
-    },
-    setTaskLease(lease) {
-      taskLease = lease;
     },
     getQueueLength() {
       return queue.length;
@@ -228,16 +224,6 @@ function createMockSlotRuntime({
     },
     isLoginLocked() {
       return loginLocked;
-    },
-    acquireTaskLease(userId, cid, ttlMs = 60_000) {
-      taskLease = { userId, cid, expiresAt: Date.now() + ttlMs, active: true };
-      return taskLease;
-    },
-    releaseTaskLease() {
-      taskLease = null;
-    },
-    getTaskLease() {
-      return taskLease;
     },
   };
 }
@@ -708,7 +694,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     assert.equal(runtime.activeAborts.size, 0);
     assert.ok(runtime.invalidatedCids.includes("conv_m04_live_01"));
 
-    // 1d. Temporary chat + Task mode: MUST markTempSession and NEVER invalidate history convCache
+    // 1d. Temporary chat + legacy Task mode input: coerces to Chat, MUST markTempSession and NEVER invalidate history convCache
     runtime.invalidatedCids.length = 0;
     const tempCollector = createEventCollector();
     const tempRes = await streamChatMessage(
@@ -727,7 +713,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     );
     assert.equal(tempRes.ok, true);
     const tempDomState = await page.evaluate(() => window.__selectedState);
-    assert.equal(tempDomState.mode, "task");
+    assert.equal(tempDomState.mode, "chat", "legacy task mode input must coerce to chat");
     assert.equal(tempDomState.temporary, true);
     assert.ok(runtime.isTempSession(tempRes.cid), "Temporary chat cid must be marked in runtime");
     assert.equal(runtime.invalidatedCids.length, 0, "Temporary chat must NOT touch history convCache");
@@ -1494,19 +1480,12 @@ test("M04.7 submitFeedback validates enum, syncs up/down/none idempotently & thr
     assert.equal(rUndoAgain.feedbackState, "none");
     assert.equal(rUndoAgain.unchanged, true);
 
-    // Verify G2: submitFeedback propagates userId to runtime.enqueue & respects Task lease ownership
+    // Verify G2: submitFeedback propagates userId to runtime.enqueue
     const rWithUser = await submitFeedback(runtime, { userId: "u-fb-owner", cid: "cid-fb-1", turnIndex: 1, rating: "none" });
     assert.equal(rWithUser.feedbackState, "none");
     const lastFbEnqueue = runtime.enqueueCalls[runtime.enqueueCalls.length - 1];
     assert.equal(lastFbEnqueue.userId, "u-fb-owner");
     assert.equal(lastFbEnqueue.cid, "cid-fb-1");
-    runtime.acquireTaskLease("u-fb-holder", "cid-fb-1", 60_000);
-    await assert.rejects(
-      () => submitFeedback(runtime, { userId: "u-fb-intruder", cid: "cid-fb-1", turnIndex: 1, rating: "up" }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    runtime.releaseTaskLease();
-
     // Upstream write failure MUST throw directly (never swallow!) for frontend atomic rollback
     await page.evaluate(() => {
       window.__failNextFeedback = true;
@@ -1591,17 +1570,10 @@ test("M04.8 createShareLink enforces mode enum, visibility labels, temp isolatio
     assert.equal(publicRes.visibilityLabel, SHARE_VISIBILITY_LABELS.upstream_public);
     assert.equal(await page.evaluate(() => document.querySelector('[role="dialog"]') === null), true);
 
-    // Verify G2: createShareLink(upstream_public) propagates userId to runtime.enqueue & checks Task lease
+    // Verify G2: createShareLink(upstream_public) propagates userId to runtime.enqueue
     const lastShareEnqueue = runtime.enqueueCalls[runtime.enqueueCalls.length - 1];
     assert.equal(lastShareEnqueue.userId, "u-share-owner");
     assert.equal(lastShareEnqueue.cid, "cid-share-1");
-    runtime.acquireTaskLease("u-share-holder", "cid-share-1", 60_000);
-    await assert.rejects(
-      () => createShareLink(runtime, { userId: "u-share-intruder", cid: "cid-share-1", mode: "upstream_public" }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    runtime.releaseTaskLease();
-
     // Temporary conversation MUST be blocked from upstream_public sharing
     runtime.markTempSession("temp-conv-1");
     await assert.rejects(
@@ -1811,22 +1783,10 @@ test("M04.9 openCanvas, syncCanvasEdit SSE write-back & exportCanvas all 4 forma
     assert.ok(expDoc.content.includes("urn:schemas-microsoft-com:office:word"));
     assert.ok(expDoc.content.includes("def quicksort"));
 
-    // Verify G3: exportCanvas forwards userId to openCanvas fallback & respects Task lease ownership
+    // Verify G3: exportCanvas forwards userId to openCanvas fallback
     const lastExportEnqueue = runtime.enqueueCalls[runtime.enqueueCalls.length - 1];
     assert.equal(lastExportEnqueue.userId, "u-cv-export");
     assert.equal(lastExportEnqueue.cid, "cid-cv-1");
-    runtime.acquireTaskLease("u-cv-holder", "cid-cv-1", 60_000);
-    await assert.rejects(
-      () =>
-        exportCanvas(runtime, {
-          userId: "u-cv-intruder",
-          cid: "cid-cv-1",
-          canvasId: "cv-sort-01",
-          title: "quicksort.py",
-          format: "document",
-        }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
     const expDocHolder = await exportCanvas(runtime, {
       userId: "u-cv-holder",
       cid: "cid-cv-1",
@@ -1836,7 +1796,6 @@ test("M04.9 openCanvas, syncCanvasEdit SSE write-back & exportCanvas all 4 forma
     });
     assert.equal(expDocHolder.ok, true);
     assert.ok(expDocHolder.content.includes("def quicksort"));
-    runtime.releaseTaskLease();
   } finally {
     await context.close();
   }
@@ -2093,43 +2052,31 @@ test("M04.11 enforces multi-slot concurrency isolation, login/task lock guards &
     );
     rt1.setLoginLocked(false);
 
-    // Cross-cid active Task lease -> 409 UPSTREAM_BUSY
-    rt1.acquireTaskLease("u-other", "cid-task-active", 60_000);
-    await assert.rejects(
-      () => streamChatMessage(rt1, { userId: "u-1", cid: "cid-different", requestId: "req-lease", prompt: "blocked" }, () => {}),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    // Same-cid Task lease held by ANOTHER user -> 409 UPSTREAM_BUSY
-    await assert.rejects(
-      () => streamChatMessage(rt1, { userId: "u-1", cid: "cid-task-active", requestId: "req-lease-user", prompt: "blocked" }, () => {}),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    // Page streamChatMessage sets requiresPageNavigation: true; uploadPath RPC stream sets requiresPageNavigation: false and is not blocked by page Task lease
+    // Page streamChatMessage sets requiresPageNavigation: true; uploadPath RPC stream sets requiresPageNavigation: false
     const pageStreamEnqueue = rt1.enqueueCalls.find((c) => c.requestId === "req-1");
     assert.equal(pageStreamEnqueue?.requiresPageNavigation, true);
-    const rpcLeaseCollector = createEventCollector();
-    const rpcDuringLease = await streamChatMessage(
+    const rpcCollector = createEventCollector();
+    const rpcUploadRes = await streamChatMessage(
       rt1,
       {
         userId: "u-1",
         cid: "cid-different",
-        requestId: "req-rpc-during-lease",
-        prompt: "上传文件期间不受页面租约阻塞",
-        uploads: [{ uploadId: "up-lease", uploadPath: "/contrib_service/ttl_1d/lease-ok", name: "note.txt", mimeType: "text/plain" }],
-        wizTokens: { at: "SNlM0e_lease_token", bl: "boq_test", sid: "112233" },
+        requestId: "req-rpc-upload",
+        prompt: "上传文件走 RPC 通道",
+        uploads: [{ uploadId: "up-rpc", uploadPath: "/contrib_service/ttl_1d/rpc-ok", name: "note.txt", mimeType: "text/plain" }],
+        wizTokens: { at: "SNlM0e_rpc_token", bl: "boq_test", sid: "112233" },
         executeRpc: async function* () {
           yield { kind: "chunk", cid: "cid-different", markdown: "RPC OK" };
           yield { kind: "end", cid: "cid-different" };
         },
       },
-      rpcLeaseCollector.emit
+      rpcCollector.emit
     );
-    assert.equal(rpcDuringLease.ok, true);
-    assert.equal(rpcDuringLease.turn.markdown, "RPC OK");
-    const rpcLeaseEnqueue = rt1.enqueueCalls.find((c) => c.requestId === "req-rpc-during-lease");
-    assert.equal(rpcLeaseEnqueue?.requiresPageNavigation, false);
-    assert.equal(rpcLeaseEnqueue?.userId, "u-1");
-    rt1.releaseTaskLease();
+    assert.equal(rpcUploadRes.ok, true);
+    assert.equal(rpcUploadRes.turn.markdown, "RPC OK");
+    const rpcEnqueue = rt1.enqueueCalls.find((c) => c.requestId === "req-rpc-upload");
+    assert.equal(rpcEnqueue?.requiresPageNavigation, false);
+    assert.equal(rpcEnqueue?.userId, "u-1");
 
     // Post-enqueue TOCTOU guard: login lock activated while request sits in queue -> 503 UPSTREAM_BUSY upon dequeue
     let releaseBlocker;
@@ -2167,7 +2114,7 @@ test("M04.11 enforces multi-slot concurrency isolation, login/task lock guards &
     // Constant & enum sanity check
     assert.equal(SSE_HEARTBEAT_INTERVAL_MS, 15_000);
     assert.equal(MUTATION_FALLBACK_POLL_MS, 80);
-    assert.deepEqual([...VALID_CHAT_MODES], ["chat", "task"]);
+    assert.deepEqual([...VALID_CHAT_MODES], ["chat"]);
     assert.deepEqual([...VALID_THINKING_LEVELS], ["fast", "balanced", "deep"]);
     assert.deepEqual([...VALID_MODIFY_STYLES], ["shorter", "longer", "simpler", "casual", "professional"]);
     assert.deepEqual([...VALID_FEEDBACK_RATINGS], ["up", "down", "none"]);
@@ -2178,7 +2125,7 @@ test("M04.11 enforces multi-slot concurrency isolation, login/task lock guards &
     // Static compliance gate on server/src/slot-chat-actions.mjs
     const srcText = fs.readFileSync(SRC_PATH, "utf8");
     const forbiddenRe =
-      /slot-conversations|slot-workspace-features|slot-task-browser|slot-pool|slot-login-wizard|admin-routes|workspace-routes|server\.mjs|db\.mjs|node:fs|\bfs\.|res\.text\(|response\.text\(|TODO|FIXME|XXX|HACK/;
+      /slot-conversations|slot-workspace-features|slot-pool|slot-login-wizard|admin-routes|workspace-routes|server\.mjs|db\.mjs|node:fs|\bfs\.|res\.text\(|response\.text\(|TODO|FIXME|XXX|HACK/;
     const match = srcText.match(forbiddenRe);
     assert.equal(match, null, `Forbidden pattern found in slot-chat-actions.mjs: ${match?.[0]}`);
 

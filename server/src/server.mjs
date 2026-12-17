@@ -957,7 +957,7 @@ export async function boot({
     srv.once("error", reject);
   });
 
-  // Unlimited request duration so SSE chat/task/remote-login streams are never dropped at Node's 5-min default
+  // Unlimited request duration so SSE chat/remote-login streams are never dropped at Node's 5-min default
   server.requestTimeout = 0;
   // Keep-alive longer than reverse proxy / tunnel idle pools to prevent premature socket close 502s
   server.keepAliveTimeout = 65_000;

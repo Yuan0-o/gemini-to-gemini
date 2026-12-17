@@ -28,7 +28,6 @@ export const ERROR_CODES = Object.freeze([
 
 export const HIGH_RISK_ACTION_KEYS = Object.freeze([
   "deleteConversation",
-  "deleteScheduledTask",
   "deleteGem",
   "deleteUser",
   "resetSlotLogin",
@@ -42,11 +41,8 @@ export const UI_COPY = deepFreeze({
     searchChats: "搜索对话",
     expandSidebar: "展开侧边栏",
     collapseSidebar: "收起侧边栏",
-    library: "我的内容",
     images: "图像创作",
     gems: "Gems 助手",
-    notebooks: "笔记本",
-    scheduled: "定时任务",
     dailyBrief: "每日简报",
     extensions: "扩展应用",
     personalization: "个性化定制",
@@ -68,8 +64,6 @@ export const UI_COPY = deepFreeze({
   composer: {
     askGemini: "问问 Gemini",
     inputPlaceholder: "输入你的问题，或拖入图片与文件…",
-    chatMode: "对话模式",
-    taskMode: "任务模式",
     selectModel: "选择模型",
     thinkingDepthSummary: "思考深度：快速 / 均衡 / 深度思考",
     thinkingDepthLabel: "思考深度",
@@ -156,18 +150,12 @@ export const UI_COPY = deepFreeze({
     remixFromImage: "以此图为参考继续创作",
     jumpToOriginalChat: "跳转原对话",
     sandboxRestricted: "当前预览在安全沙箱中受限，可切换至源代码查看",
-    taskRemoteScreen: "任务远程画面",
-    takeoverControl: "接管操作",
-    releaseToAi: "交还 AI 继续",
-    pauseTask: "暂停任务",
   },
 
   workspace: {
-    newScheduledTask: "新建定时任务",
     refreshNow: "立即刷新",
     createGem: "创建 Gem 助手",
     addSavedInfo: "新增偏好信息",
-    newNotebook: "新建笔记本",
     enabled: "已启用",
     disabled: "已停用",
     edit: "编辑",
@@ -183,12 +171,9 @@ export const UI_COPY = deepFreeze({
     tempChatBanner: "当前为临时对话：记录不会保存至历史列表，离开后自动清除",
     noImages: "还没有生成的图像，试试描述你想看到的画面",
     noCanvas: "暂无可展示的画布内容",
-    noScheduledTasks: "暂无定时任务，点击新建让 Gemini 按计划自动执行",
     noDailyBrief: "今日简报暂未生成，点击立即刷新获取摘要",
     noGems: "暂无自定义 Gems，点击创建你的专属助手",
     noSavedInfo: "暂无已保存的偏好信息",
-    noNotebooks: "暂无笔记本，点击新建整理灵感与资料",
-    noLibraryItems: "暂无可展示的我的内容",
   },
 
   feedback: {
@@ -208,7 +193,6 @@ export const UI_COPY = deepFreeze({
 
   confirmToast: {
     confirmDeleteConversation: "确认删除该对话？删除后将无法恢复",
-    confirmDeleteScheduledTask: "确认删除该定时任务？",
     confirmDeleteGem: "确认删除该 Gem 助手？",
     confirmDeleteUser: "确认删除该用户？删除后将立即断开其会话",
     confirmResetSlotLogin: "确认重置该槽位登录状态？",
@@ -248,13 +232,6 @@ const HIGH_RISK_CONFIRM_MAP = deepFreeze({
   deleteConversation: {
     actionKey: "deleteConversation",
     message: UI_COPY.confirmToast.confirmDeleteConversation,
-    confirmText: UI_COPY.confirmToast.confirm,
-    cancelText: UI_COPY.confirmToast.cancel,
-    danger: true,
-  },
-  deleteScheduledTask: {
-    actionKey: "deleteScheduledTask",
-    message: UI_COPY.confirmToast.confirmDeleteScheduledTask,
     confirmText: UI_COPY.confirmToast.confirm,
     cancelText: UI_COPY.confirmToast.cancel,
     danger: true,

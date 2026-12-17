@@ -4,10 +4,10 @@
  * 1. 侧边栏游标分页、双分区去重、实时搜索与分页失败完整保留既有列表 + 原地重试；
  * 2. 临时对话隐私无痕横幅、零 draft-store 写入与离开/关闭/pagehide 自动幂等销毁；
  * 3. 个性化定制直达 saved-info、管理员入口按 role 隐藏/放行、三态主题与 overlayManager 浮层 LIFO；
- * 4. 删除对话、删除定时任务、删除自定义 Gem 严格走 M07 confirmHighRiskAction（取消零副作用）与内置 Gem 保护；
- * 5. 四大高频二级视图（我的内容、图像创作台含流式上传与 POST SSE 防串台、定时任务、每日简报）全链路与回滚；
- * 6. 四大个性化视图（Gems、已保存的信息、扩展应用、笔记本）全链路与写失败原子回滚；
- * 7. 全部 12 类空态中文引导语与直接行动入口校验；
+ * 4. 删除对话、删除自定义 Gem 严格走 M07 confirmHighRiskAction（取消零副作用）与内置 Gem 保护；
+ * 5. 二级视图（图像创作台含流式上传与 POST SSE 防串台、每日简报）全链路与回滚；
+ * 6. 个性化视图（Gems、已保存的信息、扩展应用）全链路与写失败原子回滚；
+ * 7. 全部 9 类空态中文引导语与直接行动入口校验；
  * 8. M12 生产文件静态合规、安全与解耦扫描（零 beforeunload、零原生弹窗、零重复全局 Escape 监听）。
  */
 
@@ -45,23 +45,16 @@ import {
 import {
   IMAGE_STUDIO_ASPECT_RATIOS,
   IMAGE_STUDIO_STYLES,
-  LIBRARY_FILTERS,
-  SCHEDULED_FILTERS,
-  SCHEDULED_MODAL_OVERLAY_ID,
   SECONDARY_EXTENDED_COPY,
   STUDIO_REF_PICKER_OVERLAY_ID,
   buildStudioGeneratePayload,
   createSecondaryViews,
-  normalizeLibraryFilter,
-  normalizeScheduledFilter,
-  partitionLibraryItems,
   sanitizeExternalHttpUrl,
   validateStudioSseEvent,
 } from "../src/features/secondary-views.js";
 
 import {
   GEM_MODAL_OVERLAY_ID,
-  NOTEBOOK_MODAL_OVERLAY_ID,
   PERSONALIZATION_EXTENDED_COPY,
   SAVED_INFO_MODAL_OVERLAY_ID,
   WORKSPACE_EMPTY_STATE_SPECS,
@@ -673,7 +666,7 @@ test("M12-2: 临时对话无痕横幅、严禁写入 draft-store、切换/关闭
   assert.deepEqual(h.draftSessionStorage.dump(), {});
 
   // 切入二级视图 -> 免拦并立即幂等销毁 t1
-  const navRes = await sidebar.navigateToView("library");
+  const navRes = await sidebar.navigateToView("images");
   assert.equal(navRes.allowed, true);
   assert.equal(disposedCalls.length, 1);
   assert.deepEqual(disposedCalls[0], { tempId: "temp_case_01", useBeacon: false });
@@ -759,25 +752,21 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   assert.equal(denied.allowed, false);
   assert.notEqual(h.store.getState().view, "admin");
 
-  // 侧边栏保留官方一级入口（我的内容 / 图像创作 / 定时任务 / 笔记本），其余非一级项仍支持路由解析兼容跳转
+  // 侧边栏一级入口仅图像创作（+管理员的管理控制台）；已移除功能不得出现
   assert.ok(
-    h.container.querySelector('[data-nav-key="scheduled"]'),
-    "侧边栏应展示“定时任务”一级入口",
+    h.container.querySelector('[data-nav-key="images"]'),
+    "侧边栏应展示“图像创作”一级入口",
   );
-  assert.equal(resolveNavTargetView("scheduled"), "scheduled");
+  assert.equal(resolveNavTargetView("images"), "images");
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
-  for (const removedKey of ["daily-brief", "gems", "extensions", "personalization"]) {
+  for (const removedKey of ["library", "scheduled", "notebooks", "daily-brief", "gems", "extensions", "personalization"]) {
     assert.equal(
       h.container.querySelector(`[data-nav-key="${removedKey}"]`),
       null,
-      `侧边栏严禁展示已移除红框项 ${removedKey}`,
+      `侧边栏严禁展示已移除项 ${removedKey}`,
     );
   }
-  h.store.setUnreadScheduledCount(2);
-  const schedBadge = h.container.querySelector('[data-scheduled-unread-badge="2"]');
-  assert.ok(schedBadge, "存在未读定时任务送达结果时侧边栏应展示未读角标");
-  h.store.setUnreadScheduledCount(0);
-  assert.equal(h.container.querySelector('[data-scheduled-unread-badge]'), null);
+  assert.equal(h.container.querySelector("[data-scheduled-unread-badge]"), null);
   const persNav = await sidebar.navigateToView("personalization");
   assert.equal(persNav.allowed, true);
   assert.equal(h.store.getState().view, "saved-info");
@@ -831,12 +820,11 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
 });
 
 // ============================================================================
-// 4. 三大高危删除强制走 M07 confirmHighRiskAction（取消零副作用）与内置 Gem 保护
+// 4. 高危删除强制走 M07 confirmHighRiskAction（取消零副作用）与内置 Gem 保护
 // ============================================================================
-test("M12-4: 删除对话、删除定时任务、删除自定义 Gem 必须走 confirmHighRiskAction 且取消零请求", async () => {
+test("M12-4: 删除对话、删除自定义 Gem 必须走 confirmHighRiskAction 且取消零请求", async () => {
   const h = createHarness({ role: "user" });
   const deletedConvs = [];
-  const deletedTasks = [];
   const deletedGems = [];
   const deletedSaved = [];
   let failDeleteConv = false;
@@ -855,24 +843,6 @@ test("M12-4: 删除对话、删除定时任务、删除自定义 Gem 必须走 c
       if (failDeleteConv) {
         throw new ApiError("Delete failed", { status: 503, code: "UPSTREAM_BUSY" });
       }
-      return { ok: true };
-    },
-    async listScheduledTasks() {
-      return {
-        items: [
-          {
-            id: "sched_1",
-            title: "每日简报任务",
-            prompt: "汇总科技动态",
-            schedule: "每天 08:00",
-            enabled: true,
-            status: "active",
-          },
-        ],
-      };
-    },
-    async deleteScheduledTask(id) {
-      deletedTasks.push(id);
       return { ok: true };
     },
     async listGems() {
@@ -935,34 +905,7 @@ test("M12-4: 删除对话、删除定时任务、删除自定义 Gem 必须走 c
   assert.equal(h.store.getState().conversations.length, 0);
   assert.equal(h.drafts.loadDraft("c_del_1").text, "");
 
-  // (B) 删除定时任务：取消 -> 零调用；确认 -> 调用 1 次
-  const secHost = h.doc.createElement("div");
-  h.doc.body.appendChild(secHost);
-  const secondary = createSecondaryViews({
-    container: secHost,
-    store: h.store,
-    drafts: h.drafts,
-    overlays: h.overlays,
-    api,
-    doc: h.doc,
-    initialView: "scheduled",
-  });
-  await secondary.mount();
-
-  const delTaskCancelPromise = secondary.deleteScheduledTask("sched_1");
-  assert.equal(h.overlays.getTop().meta.actionKey, "deleteScheduledTask");
-  h.overlays.resolveActiveConfirm(false);
-  const delTaskCancelRes = await delTaskCancelPromise;
-  assert.deepEqual(delTaskCancelRes, { confirmed: false, ok: false });
-  assert.equal(deletedTasks.length, 0);
-
-  const delTaskOkPromise = secondary.deleteScheduledTask("sched_1");
-  h.overlays.resolveActiveConfirm(true);
-  const delTaskOkRes = await delTaskOkPromise;
-  assert.deepEqual(delTaskOkRes, { confirmed: true, ok: true });
-  assert.deepEqual(deletedTasks, ["sched_1"]);
-
-  // (C) 删除 Gem：内置 Gem 直接拒绝（403）且不弹框；自定义 Gem 取消零调用、确认调用 1 次并清空 activeGemId
+  // (B) 删除 Gem：内置 Gem 直接拒绝（403）且不弹框；自定义 Gem 取消零调用、确认调用 1 次并清空 activeGemId
   const persHost = h.doc.createElement("div");
   h.doc.body.appendChild(persHost);
   const personalization = createPersonalizationViews({
@@ -1001,26 +944,21 @@ test("M12-4: 删除对话、删除定时任务、删除自定义 Gem 必须走 c
   assert.deepEqual(deletedSaved, ["info_1"]);
 
   sidebar.destroy();
-  secondary.destroy();
   personalization.destroy();
   h.overlays.destroy();
   h.store.destroy();
 });
 
 // ============================================================================
-// 5. 四大高频二级视图（我的内容、图像创作台、定时任务、每日简报）全链路与回滚
+// 5. 二级视图（图像创作台、每日简报）全链路与回滚
 // ============================================================================
-test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重试与 POST SSE 防串台）、定时任务与每日简报全链路", async () => {
+test("M12-5: 图像创作台（参考图流式上传/取消/重试与 POST SSE 防串台）与每日简报全链路", async () => {
   const h = createHarness({ role: "user", userId: "u_studio_1" });
-  const jumpedCids = [];
-  const openedCanvases = [];
   const cancelledUploads = [];
   const uploadIdsSeen = [];
   const stopCalls = [];
   const studioSseOptsSeen = [];
 
-  let libraryFailNext = false;
-  let scheduledToggleFail = true;
   let briefRefreshFail = true;
   let firstUploadShouldFail = true;
 
@@ -1032,39 +970,6 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
   });
 
   const api = {
-    async getLibrary({ filter }) {
-      if (libraryFailNext) {
-        throw new ApiError("Busy", { status: 503, code: "UPSTREAM_BUSY" });
-      }
-      const all = [
-        {
-          itemId: "lib_img_1",
-          mediaId: "med_img_1",
-          kind: "image",
-          title: "赛博夜景",
-          streamUrl: "/api/gemini/media/tok_img_1",
-          cid: "cid_origin_1",
-        },
-        {
-          itemId: "lib_doc_1",
-          kind: "document",
-          title: "架构方案.pdf",
-          subtitle: "系统设计文档",
-          cid: "cid_origin_2",
-        },
-        {
-          itemId: "lib_canv_1",
-          canvasId: "canv_1",
-          kind: "canvas",
-          title: "React 仪表盘",
-          language: "html",
-          cid: "cid_origin_3",
-        },
-      ];
-      return {
-        items: filter === "all" ? all : all.filter((i) => i.kind === filter),
-      };
-    },
     async getImagesStudio() {
       return {
         items: [
@@ -1188,29 +1093,6 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
       stopCalls.push(payload);
       return { ok: true };
     },
-    async listScheduledTasks() {
-      return {
-        items: [
-          {
-            id: "st_1",
-            title: "晨报汇总",
-            prompt: "生成每日晨报",
-            schedule: "每天 08:00",
-            enabled: true,
-            status: "active",
-          },
-        ],
-      };
-    },
-    async createScheduledTask(payload) {
-      return { task: { id: "st_new", ...payload } };
-    },
-    async updateScheduledTask(id, patch) {
-      if (scheduledToggleFail) {
-        throw new ApiError("Update failed", { status: 503, code: "UPSTREAM_BUSY" });
-      }
-      return { task: { id, ...patch } };
-    },
     async getDailyBrief() {
       return {
         brief: {
@@ -1246,34 +1128,12 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
     api,
     lightbox: customLightbox,
     doc: h.doc,
-    initialView: "library",
-    onJumpToChat: ({ cid }) => jumpedCids.push(cid),
-    onOpenCanvas: ({ canvas }) => openedCanvases.push(canvas),
+    initialView: "images",
   });
 
   await secondary.mount();
 
-  // 1) 我的内容：6 类筛选 + 跳转原对话 + 打开画布 + 失败保留既有列表
-  assert.deepEqual(LIBRARY_FILTERS, ["all", "image", "video", "audio", "document", "canvas"]);
-  assert.equal(normalizeLibraryFilter("unknown"), "all");
-  assert.equal(secondary.getState().library.items.length, 3);
-  const jumpDocBtn = h.container.querySelector('[data-library-jump-cid="cid_origin_2"]');
-  assert.ok(jumpDocBtn);
-  jumpDocBtn.click();
-  assert.deepEqual(jumpedCids, ["cid_origin_2"]);
-  const openCanvasBtn = h.container.querySelector('[data-library-open-canvas="canv_1"]');
-  assert.ok(openCanvasBtn);
-  openCanvasBtn.click();
-  assert.equal(openedCanvases.length, 1);
-  assert.equal(openedCanvases[0].canvasId, "canv_1");
-
-  libraryFailNext = true;
-  const libFail = await secondary.loadLibrary({ force: true });
-  assert.equal(libFail.ok, false);
-  assert.equal(secondary.getState().library.items.length, 3, "我的内容刷新失败必须保留既有已加载条目");
-  assert.ok(h.container.querySelector('[data-view-retry="true"]'));
-
-  // 2) 图像创作台：从灯箱/viewParams 自动预载参考图 + 流式上传取消与重试（新 uploadId）+ POST SSE 防串台
+  // 1) 图像创作台：从灯箱/viewParams 自动预载参考图 + 流式上传取消与重试（新 uploadId）+ POST SSE 防串台
   await secondary.setView("images", {
     referenceImage: {
       mediaId: "med_port_1",
@@ -1349,25 +1209,7 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
     h.overlays.getActiveToasts().some((t) => t.message === UI_COPY.streaming.stoppedRetained),
   );
 
-  // 3) 定时任务：筛选 + 结构化模态框托管 + 启停写失败原子回滚 + 立即执行与未读结果跳转
-  assert.deepEqual(SCHEDULED_FILTERS, ["all", "active", "paused"]);
-  assert.equal(normalizeScheduledFilter("bad"), "all");
-  await secondary.setView("scheduled");
-  assert.equal(secondary.getState().scheduled.items.length, 1);
-  secondary.openScheduledModal(null);
-  assert.equal(h.overlays.has(SCHEDULED_MODAL_OVERLAY_ID), true);
-  assert.ok(h.doc.body.querySelector('[data-scheduled-repeat-select="true"]'), "应渲染重复频率选择器");
-  assert.ok(h.doc.body.querySelector('[data-scheduled-time-input="true"]'), "应渲染精确到分时间选择器");
-  await h.overlays.handleKeydown({ key: "Escape" });
-  assert.equal(h.overlays.has(SCHEDULED_MODAL_OVERLAY_ID), false);
-
-  const toggleFailRes = await secondary.toggleScheduledTask("st_1");
-  assert.equal(toggleFailRes.ok, false);
-  assert.equal(toggleFailRes.rolledBack, true);
-  assert.equal(secondary.getState().scheduled.items[0].enabled, true);
-  assert.equal(secondary.getState().scheduled.items[0].status, "active");
-
-  // 4) 每日简报：真实渲染 + 刷新失败 100% 保留先前已展示简报并提供原地重试
+  // 2) 每日简报：真实渲染 + 刷新失败 100% 保留先前已展示简报并提供原地重试
   await secondary.setView("daily-brief");
   assert.equal(secondary.getState().dailyBrief.brief.title, "今日科技简报");
   const refreshFailRes = await secondary.refreshDailyBrief();
@@ -1384,7 +1226,6 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
   // 纯函数额外校验
   assert.equal(validateStudioSseEvent({ userId: "u1", requestId: "r1" }, { userId: "u1", requestId: "r1" }), true);
   assert.equal(validateStudioSseEvent({ userId: "u2", requestId: "r1" }, { userId: "u1", requestId: "r1" }), false);
-  assert.equal(partitionLibraryItems([{ kind: "canvas", canvasId: "c1", title: "C" }]).canvasItems.length, 1);
   assert.ok(IMAGE_STUDIO_ASPECT_RATIOS.includes("16:9"));
   assert.ok(IMAGE_STUDIO_STYLES.some((s) => s.key === "cinematic"));
   assert.equal(SECONDARY_EXTENDED_COPY.startGenerate, "开始生成");
@@ -1396,14 +1237,13 @@ test("M12-5: 我的内容、图像创作台（参考图流式上传/取消/重�
 });
 
 // ============================================================================
-// 6. 四大个性化视图（Gems、已保存信息、扩展应用、笔记本）与原子回滚
+// 6. 个性化视图（Gems、已保存信息、扩展应用）与原子回滚
 // ============================================================================
-test("M12-6: 四大个性化视图 CRUD、使用此助手对话、扩展开关原子回滚与笔记本挂载", async () => {
+test("M12-6: 个性化视图 CRUD、使用此助手对话与扩展开关原子回滚", async () => {
   const h = createHarness({ role: "user" });
   h.store.setActiveConversation("cid_current_chat");
 
   const startedGems = [];
-  const attachedEvents = [];
   let extFailOnce = true;
   let savedToggleFailOnce = true;
 
@@ -1450,36 +1290,6 @@ test("M12-6: 四大个性化视图 CRUD、使用此助手对话、扩展开关�
       }
       return { extension: { id, enabled } };
     },
-    async listNotebooks() {
-      return {
-        items: [
-          {
-            id: "nb_1",
-            notebookId: "nb_1",
-            title: "季度产品研究",
-            description: "核心调研材料",
-            sourceCount: 2,
-            sources: [
-              { sourceId: "src_1", title: "访谈纪要", summary: "用户最关注流式速度" },
-              { sourceId: "src_2", title: "竞品对比", summary: "多图与画布体验分析" },
-            ],
-          },
-        ],
-      };
-    },
-    async createNotebook(payload) {
-      return { notebook: { id: "nb_new", notebookId: "nb_new", ...payload } };
-    },
-    async attachNotebookSource(id, { cid }) {
-      return {
-        ok: true,
-        notebookId: id,
-        cid,
-        attachedCount: 2,
-        attachedSources: [{ sourceId: "src_1", title: "访谈纪要" }],
-        contextSummary: "访谈纪要：用户最关注流式速度",
-      };
-    },
   };
 
   const pv = createPersonalizationViews({
@@ -1490,7 +1300,6 @@ test("M12-6: 四大个性化视图 CRUD、使用此助手对话、扩展开关�
     doc: h.doc,
     initialView: "personalization", // 归一化到 saved-info
     onStartGemChat: (info) => startedGems.push(info),
-    onAttachNotebook: (info) => attachedEvents.push(info),
   });
 
   assert.equal(normalizePersonalizationView("personalization"), "saved-info");
@@ -1542,32 +1351,6 @@ test("M12-6: 四大个性化视图 CRUD、使用此助手对话、扩展开关�
   assert.equal(extOk.ok, true);
   assert.equal(pv.getState().extensions.items.find((e) => e.id === "ext_yt").enabled, true);
 
-  // 笔记本：真实新建模态框 + 来源摘要预览 + 挂载到当前对话
-  h.store.setActiveConversation("cid_current_chat");
-  await pv.setView("notebooks");
-  pv.openNotebookModal();
-  assert.equal(h.overlays.has(NOTEBOOK_MODAL_OVERLAY_ID), true);
-  const nbCreate = await pv.submitNotebookForm({
-    title: "2026 路线图",
-    description: "产品规划",
-    sources: [{ title: "Q1 目标" }],
-  });
-  assert.equal(nbCreate.ok, true);
-
-  pv.selectNotebookPreview("nb_1");
-  assert.ok(h.container.querySelector('[data-notebook-sources="nb_1"]'));
-
-  const attachRes = await pv.attachNotebookToChat("nb_1");
-  assert.equal(attachRes.ok, true);
-  assert.equal(attachRes.attachedCount, 2);
-  assert.equal(attachedEvents.length, 1);
-  assert.equal(attachedEvents[0].cid, "cid_current_chat");
-  assert.ok(
-    h.overlays
-      .getActiveToasts()
-      .some((t) => t.message === PERSONALIZATION_EXTENDED_COPY.attachedToCurrentChat),
-  );
-
   // partitionGems 去重与分区
   const pg = partitionGems([
     { id: "a", name: "A", isBuiltIn: true },
@@ -1583,12 +1366,12 @@ test("M12-6: 四大个性化视图 CRUD、使用此助手对话、扩展开关�
 });
 
 // ============================================================================
-// 7. 全部 12 类空态严格复用 UI_COPY.emptyStates 中文引导语与直接行动入口
+// 7. 全部 9 类空态严格复用 UI_COPY.emptyStates 中文引导语与直接行动入口
 // ============================================================================
-test("M12-7: 全部 12 类空态完整覆盖 UI_COPY.emptyStates 与直接行动入口", () => {
+test("M12-7: 全部 9 类空态完整覆盖 UI_COPY.emptyStates 与直接行动入口", () => {
   const { doc } = createFakeDom();
   const expectedKeys = Object.keys(UI_COPY.emptyStates);
-  assert.equal(expectedKeys.length, 12);
+  assert.equal(expectedKeys.length, 9);
 
   for (const key of expectedKeys) {
     assert.ok(WORKSPACE_EMPTY_STATE_SPECS[key], `缺少空态规格: ${key}`);
@@ -1611,10 +1394,10 @@ test("M12-7: 全部 12 类空态完整覆盖 UI_COPY.emptyStates 与直接行动
     }
   }
 
-  assert.equal(SIDEBAR_NAV_ITEMS.length, 5);
+  assert.equal(SIDEBAR_NAV_ITEMS.length, 2);
   assert.deepEqual(
     SIDEBAR_NAV_ITEMS.map((i) => i.key),
-    ["library", "images", "scheduled", "notebooks", "admin"],
+    ["images", "admin"],
   );
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
 });
@@ -1638,7 +1421,7 @@ test("M12-8: 零 beforeunload、零原生对话框、零重复全局 Escape 监�
     { name: "legacy inline/worker payload", re: /inlineFiles|fileToBase64|cloudflare-worker/ },
     {
       name: "forbidden sibling import",
-      re: /(?:composer|task-panel|canvas-drawer|genui-sandbox|admin-console|remote-login-view|markdown-katex|rich-cards|turn-renderer|main)\.js/,
+      re: /(?:composer|canvas-drawer|genui-sandbox|admin-console|remote-login-view|markdown-katex|rich-cards|turn-renderer|main)\.js/,
     },
   ];
 
@@ -1869,14 +1652,14 @@ test("M12-10: 临时对话切离二级视图同步清除 isTemporary/tempId 并�
   });
   await sidebar.mount();
 
-  // 1) 通过 sidebar.navigateToView 离开临时对话进入 library
+  // 1) 通过 sidebar.navigateToView 离开临时对话进入 images
   await sidebar.enterTempChat("temp_leave_01");
   assert.equal(h.store.getState().isTemporary, true);
   assert.equal(h.bannerContainer.hidden, false);
   assert.ok(h.bannerContainer.querySelector('[data-temp-chat-banner="true"]'));
 
-  await sidebar.navigateToView("library");
-  assert.equal(h.store.getState().view, "library");
+  await sidebar.navigateToView("images");
+  assert.equal(h.store.getState().view, "images");
   assert.equal(h.store.getState().isTemporary, false, "切离二级视图必须清除 store.isTemporary");
   assert.equal(h.store.getState().tempId, null);
   assert.equal(sidebar.getState().isTemporary, false);
@@ -1901,108 +1684,9 @@ test("M12-10: 临时对话切离二级视图同步清除 isTemporary/tempId 并�
 });
 
 // ============================================================================
-// 11. 我的内容六类筛选、筛选失败保现场、媒体/文档/画布显式跳转原对话与空态
+// 12. 图像创作台参考图选择器（仅作品集）、同图二次回流、POST SSE cid 三元组防串台与停止传 cid
 // ============================================================================
-test("M12-11: 我的内容六类筛选、切筛选失败保现场、图片/视频/音频/文档/画布卡片显式跳转原对话与空态", async () => {
-  const h = createHarness({ role: "user" });
-  const jumped = [];
-  const requestedFilters = [];
-  let failFilter = "";
-
-  const fullDataset = [
-    { itemId: "m_img", mediaId: "med_img", kind: "image", title: "星云图", streamUrl: "/api/gemini/media/tok_img", cid: "cid_img" },
-    { itemId: "m_vid", mediaId: "med_vid", kind: "video", title: "演示视频", streamUrl: "/api/gemini/media/tok_vid", cid: "cid_vid" },
-    { itemId: "m_aud", mediaId: "med_aud", kind: "audio", title: "背景配乐", streamUrl: "/api/gemini/media/tok_aud", cid: "cid_aud" },
-    { itemId: "m_doc", kind: "document", title: "需求文档.md", subtitle: "概要", cid: "cid_doc" },
-    { itemId: "m_canv", canvasId: "canv_implicit", title: "缺省 kind 画布", language: "tsx", cid: "cid_canv" },
-  ];
-
-  let emptyMode = false;
-  const api = {
-    async getLibrary({ filter }) {
-      requestedFilters.push(filter);
-      if (failFilter && filter === failFilter) {
-        failFilter = "";
-        throw new ApiError("Filter failed", { status: 503, code: "UPSTREAM_BUSY" });
-      }
-      if (emptyMode) return { items: [] };
-      if (filter === "all") return { items: fullDataset };
-      if (filter === "canvas") return { items: fullDataset.filter((i) => i.canvasId) };
-      return { items: fullDataset.filter((i) => i.kind === filter) };
-    },
-  };
-
-  const secondary = createSecondaryViews({
-    container: h.container,
-    store: h.store,
-    drafts: h.drafts,
-    overlays: h.overlays,
-    api,
-    doc: h.doc,
-    initialView: "library",
-    onJumpToChat: ({ cid }) => jumped.push(cid),
-  });
-  await secondary.mount();
-
-  // 1:1 官网 Library 结构：Documents 列表支持点击跳转原对话或打开画布，Media 网格由 M08 媒体画廊承载
-  const docJumpRow = h.container.querySelector('[data-library-jump-cid="cid_doc"]');
-  assert.ok(docJumpRow, "Documents 列表应渲染文档行并携带来源 cid_doc");
-  docJumpRow.click();
-  assert.deepEqual(jumped, ["cid_doc"]);
-  assert.ok(
-    h.container.querySelector('[data-library-open-canvas="canv_implicit"]'),
-    "Documents 列表应渲染画布行并支持打开画布",
-  );
-  assert.ok(
-    h.container.querySelector('[data-library-media-host="true"]'),
-    "Media 分区应通过 M08 画廊渲染多媒体网格",
-  );
-
-  // 切换筛选失败必须完整保留原 filter="all" 与既有 5 条内容（零清空、不闪空态）
-  failFilter = "video";
-  const failRes = await secondary.setLibraryFilter("video");
-  assert.equal(failRes.ok, false);
-  assert.equal(secondary.getState().library.filter, "all", "切筛选失败不得改写生效中的 filter");
-  assert.equal(secondary.getState().library.items.length, 5);
-  assert.equal(h.container.querySelector('[data-empty-state="noLibraryItems"]'), null);
-  const retryBtn = h.container.querySelector('[data-view-retry="true"]');
-  assert.ok(retryBtn);
-  retryBtn.click();
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(secondary.getState().library.filter, "video", "点击重试应命中先前失败的 video 筛选");
-  assert.equal(secondary.getState().library.items.length, 1);
-
-  // 遍历全部 6 类筛选
-  for (const f of LIBRARY_FILTERS) {
-    const r = await secondary.setLibraryFilter(f);
-    assert.equal(r.ok, true);
-    assert.equal(secondary.getState().library.filter, f);
-  }
-
-  // 空态校验：canvas -> noCanvas，all -> noLibraryItems
-  emptyMode = true;
-  await secondary.setLibraryFilter("canvas");
-  assert.ok(h.container.querySelector('[data-empty-state="noCanvas"]'));
-  assert.equal(
-    h.container.querySelector(".gem-ws-empty-message").textContent,
-    UI_COPY.emptyStates.noCanvas,
-  );
-  await secondary.setLibraryFilter("all");
-  assert.ok(h.container.querySelector('[data-empty-state="noLibraryItems"]'));
-  assert.equal(
-    h.container.querySelector(".gem-ws-empty-message").textContent,
-    UI_COPY.emptyStates.noLibraryItems,
-  );
-
-  secondary.destroy();
-  h.overlays.destroy();
-  h.store.destroy();
-});
-
-// ============================================================================
-// 12. 图像创作台双源参考图、同图二次回流、POST SSE cid 三元组防串台与停止传 cid
-// ============================================================================
-test("M12-12: 图像创作台双源参考图选择器、同图二次回流、POST SSE 三元组 cid 强校验与停止传 cid", async () => {
+test("M12-12: 图像创作台参考图选择器（仅作品集）、同图二次回流、POST SSE 三元组 cid 强校验与停止传 cid", async () => {
   // 纯函数三元组强验
   assert.equal(validateStudioSseEvent({ userId: "u1", requestId: "r1" }, { userId: "", requestId: "r1" }), false);
   assert.equal(validateStudioSseEvent({ userId: "u1", requestId: "r1" }, { userId: "u1", requestId: "" }), false);
@@ -2030,30 +1714,27 @@ test("M12-12: 图像创作台双源参考图选择器、同图二次回流、POS
   let genCall = 0;
 
   const api = {
-    async getLibrary() {
+    async getImagesStudio() {
       return {
         items: [
           {
-            itemId: "lib_img_safe",
-            mediaId: "med_from_lib",
+            mediaId: "med_from_studio",
             kind: "image",
-            title: "来自我的内容",
-            streamUrl: "/api/gemini/media/tok_lib_safe",
-            cid: "cid_lib",
+            title: "来自作品集",
+            prompt: "来自作品集",
+            streamUrl: "/api/gemini/media/tok_studio_safe",
+            cid: "cid_studio",
           },
           {
-            itemId: "lib_img_evil",
             mediaId: "med_evil",
             kind: "image",
             title: "恶意图片",
+            prompt: "恶意图片",
             streamUrl: "javascript:alert(1)",
-            cid: "cid_lib",
+            cid: "cid_studio",
           },
         ],
       };
-    },
-    async getImagesStudio() {
-      return { items: [] };
     },
     generateStudioImage(payload, streamOpts) {
       genCall += 1;
@@ -2090,13 +1771,13 @@ test("M12-12: 图像创作台双源参考图选择器、同图二次回流、POS
   assert.ok(h.container.querySelector('[data-studio-prompt="true"]'));
   assert.ok(h.container.querySelector(".gem-img-template-carousel"));
 
-  // 打开参考图选择器 -> 懒加载合并“我的内容”安全图片并拦截 javascript: URL
+  // 打开参考图选择器 -> 仅展示作品集安全图片并拦截 javascript: URL
   secondary.openReferencePickerModal();
   assert.equal(h.overlays.has(STUDIO_REF_PICKER_OVERLAY_ID), true);
   await new Promise((r) => setTimeout(r, 15));
-  const safeTile = h.doc.body.querySelector('[data-picker-media-id="med_from_lib"]');
+  const safeTile = h.doc.body.querySelector('[data-picker-media-id="med_from_studio"]');
   const evilTile = h.doc.body.querySelector('[data-picker-media-id="med_evil"]');
-  assert.ok(safeTile, "参考图选择器应合并展示来自我的内容的安全图片");
+  assert.ok(safeTile, "参考图选择器应展示来自作品集的安全图片");
   assert.equal(evilTile, null, "非白名单 URL 不得进入参考图选择器");
   safeTile.click();
   assert.equal(secondary.getState().images.references.length, 1);
@@ -2187,9 +1868,9 @@ test("M12-12: 图像创作台双源参考图选择器、同图二次回流、POS
 });
 
 // ============================================================================
-// 13. 定时任务筛选失败保现场/并发回滚与每日简报空态/单飞/引文 XSS 拦截
+// 13. 每日简报空态/单飞/引文 XSS 拦截
 // ============================================================================
-test("M12-13: 定时任务切筛选保现场与并发回滚、每日简报空态/单飞刷新/加载重试与引文 XSS 拦截", async () => {
+test("M12-13: 每日简报空态/单飞刷新/加载重试与引文 XSS 拦截", async () => {
   assert.equal(sanitizeExternalHttpUrl("https://ai.google.dev/docs"), "https://ai.google.dev/docs");
   assert.equal(sanitizeExternalHttpUrl("http://example.com/a"), "http://example.com/a");
   assert.equal(sanitizeExternalHttpUrl("javascript:alert(1)"), "");
@@ -2197,11 +1878,6 @@ test("M12-13: 定时任务切筛选保现场与并发回滚、每日简报空态
   assert.equal(sanitizeExternalHttpUrl("data:text/html,<script>alert(1)</script>"), "");
 
   const h = createHarness({ role: "user" });
-  let failScheduledFilter = "";
-  let scheduledEmpty = false;
-  let rejectSt1;
-  let resolveSt2;
-
   let briefLoadCount = 0;
   let briefLoadFailOnce = true;
   let resolveSlowBriefLoad;
@@ -2209,28 +1885,6 @@ test("M12-13: 定时任务切筛选保现场与并发回滚、每日简报空态
   let briefMode = "xss";
 
   const api = {
-    async listScheduledTasks({ status }) {
-      if (failScheduledFilter && status === failScheduledFilter) {
-        failScheduledFilter = "";
-        throw new ApiError("Filter err", { status: 503, code: "UPSTREAM_BUSY" });
-      }
-      if (scheduledEmpty) return { items: [] };
-      const all = [
-        { id: "st_1", title: "任务 A", prompt: "内容 A", schedule: "每天 08:00", enabled: true, status: "active" },
-        { id: "st_2", title: "任务 B", prompt: "内容 B", schedule: "每天 09:00", enabled: true, status: "active" },
-      ];
-      return { items: status === "all" ? all : all.filter((t) => t.status === status) };
-    },
-    updateScheduledTask(id, patch) {
-      if (id === "st_1") {
-        return new Promise((_, reject) => {
-          rejectSt1 = reject;
-        });
-      }
-      return new Promise((resolve) => {
-        resolveSt2 = () => resolve({ task: { id, ...patch } });
-      });
-    },
     getDailyBrief() {
       briefLoadCount += 1;
       if (briefLoadFailOnce) {
@@ -2270,45 +1924,9 @@ test("M12-13: 定时任务切筛选保现场与并发回滚、每日简报空态
     overlays: h.overlays,
     api,
     doc: h.doc,
-    initialView: "scheduled",
+    initialView: "images",
   });
   await secondary.mount();
-
-  // 编辑模态框标题使用精确词库“编辑定时任务”
-  secondary.openScheduledModal(secondary.getState().scheduled.items[0]);
-  assert.equal(
-    h.doc.body.querySelector(".gem-ws-modal-title").textContent,
-    SECONDARY_EXTENDED_COPY.editScheduledTask,
-  );
-  secondary.closeScheduledModal();
-
-  // 定时任务切筛选失败完整保现场，重试命中失败筛选
-  failScheduledFilter = "paused";
-  const fRes = await secondary.setScheduledFilter("paused");
-  assert.equal(fRes.ok, false);
-  assert.equal(secondary.getState().scheduled.filter, "all");
-  assert.equal(secondary.getState().scheduled.items.length, 2);
-  assert.equal(h.container.querySelector('[data-empty-state="noScheduledTasks"]'), null);
-
-  // 并发切换两个任务：st_2 成功暂停，st_1 失败回滚 -> 互不覆盖
-  const t1 = secondary.toggleScheduledTask("st_1");
-  const t2 = secondary.toggleScheduledTask("st_2");
-  resolveSt2();
-  await t2;
-  rejectSt1(new ApiError("st1 fail", { status: 503, code: "UPSTREAM_BUSY" }));
-  const t1Res = await t1;
-  assert.equal(t1Res.rolledBack, true);
-  assert.equal(secondary.getState().scheduled.items.find((t) => t.id === "st_1").enabled, true);
-  assert.equal(secondary.getState().scheduled.items.find((t) => t.id === "st_2").enabled, false);
-
-  // 定时任务空态
-  scheduledEmpty = true;
-  await secondary.loadScheduledTasks({ force: true });
-  assert.ok(h.container.querySelector('[data-empty-state="noScheduledTasks"]'));
-  assert.equal(
-    h.container.querySelector(".gem-ws-empty-message").textContent,
-    UI_COPY.emptyStates.noScheduledTasks,
-  );
 
   // 每日简报：首次加载失败 -> 重试按钮必须重试 getDailyBrief（而非 refreshDailyBrief）
   await secondary.setView("daily-brief");
@@ -2413,11 +2031,6 @@ test("M12-14: 个性化视图单飞锁、并发双条目非覆盖回滚、空态
         resolveExt2 = () => resolve({ extension: { id, enabled } });
       });
     },
-    async listNotebooks() {
-      return {
-        items: [{ id: "nb_xss", notebookId: "nb_xss", title: xssPayload, description: xssPayload, sources: [] }],
-      };
-    },
   };
 
   const pv = createPersonalizationViews({
@@ -2482,11 +2095,6 @@ test("M12-14: 个性化视图单飞锁、并发双条目非覆盖回滚、空态
   await pv.loadExtensions({ force: true });
   assert.ok(h.container.querySelector('[data-empty-state="noExtensions"]'));
 
-  // 笔记本 XSS 防护
-  await pv.setView("notebooks");
-  assert.equal(h.container.querySelector("script"), null);
-  assert.equal(h.container.querySelector(".gem-ws-card-title").textContent, xssPayload);
-
   pv.destroy();
   h.overlays.destroy();
   h.store.destroy();
@@ -2495,7 +2103,7 @@ test("M12-14: 个性化视图单飞锁、并发双条目非覆盖回滚、空态
 // ============================================================================
 // 15. CSS 自定义变量全量校验、移动折叠抽屉恢复校验与隔离 Vite 打包零报错零告警
 // ============================================================================
-test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 Vite 打包零报错零告警", async () => {
+test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 Vite 打包零报错零告警", async (t) => {
   const stylesCss = await fs.readFile(path.join(WEB_ROOT, "src/styles.css"), "utf8");
   const wsCss = await fs.readFile(path.join(WEB_ROOT, "src/styles/workspace-views.css"), "utf8");
 
@@ -2523,6 +2131,12 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
 
   // 隔离临时目录执行 Vite 打包验证（严禁写入线上 web/dist），确认零报错且零 lightbox 双导入告警
   const viteCliJs = path.join(WEB_ROOT, "node_modules", "vite", "bin", "vite.js");
+  try {
+    await fs.access(viteCliJs);
+  } catch {
+    t.skip("vite not installed (node_modules absent); CSS checks above still ran");
+    return;
+  }
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "m12-vite-build-"));
   try {
     const entryJs = path.join(tmpDir, "entry.js");
@@ -2566,83 +2180,6 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-});
-
-test("M12-16: 定时任务立即执行（Run now）、未读新结果标记清除与历史送达跳转", async () => {
-  const h = createHarness();
-  const jumped = [];
-  const startedRuns = [];
-  const readMarked = [];
-  const api = {
-    async listScheduledTasks() {
-      return {
-        counts: { all: 1, active: 1, paused: 0 },
-        unreadCount: 1,
-        items: [
-          {
-            id: "uuid-sched-a",
-            title: "每日 AI 早报",
-            prompt: "汇总过去 24 小时 AI 头条",
-            schedule: "每天 08:30",
-            repeatMode: "daily",
-            runTime: "08:30",
-            autoDispatchAt: Date.now() + 3600_000,
-            exactMinute: true,
-            status: "active",
-            enabled: true,
-            cid: "cid_prev_1",
-            lastRunCid: "cid_prev_1",
-            hasUnreadRun: true,
-            runHistory: [
-              { cid: "cid_prev_1", triggeredAt: new Date().toISOString(), source: "auto_schedule" },
-              { cid: "cid_prev_0", triggeredAt: new Date(Date.now() - 86400_000).toISOString(), source: "manual_run" },
-            ],
-          },
-        ],
-      };
-    },
-    async runScheduledTaskNow(id) {
-      return { ok: true, id, cid: "cid_run_now_2", requestId: "watch_2", triggeredAt: new Date().toISOString() };
-    },
-    async markScheduledTaskRead(id) {
-      readMarked.push(id);
-      return { ok: true, id, unreadCount: 0 };
-    },
-  };
-
-  const secondary = createSecondaryViews({
-    container: h.container,
-    store: h.store,
-    drafts: h.drafts,
-    overlays: h.overlays,
-    api,
-    doc: h.doc,
-    win: h.win,
-    initialView: "scheduled",
-    autoLoad: true,
-    onJumpToChat: (payload) => jumped.push(payload),
-    onScheduledRunStarted: (payload) => startedRuns.push(payload),
-  });
-  await secondary.mount(h.container);
-  await secondary.loadScheduledTasks({ force: true });
-
-  assert.equal(h.store.getState().unreadScheduledCount, 1);
-  assert.ok(h.container.querySelector('[data-scheduled-unread-pill="uuid-sched-a"]'), "应展示有新结果徽章");
-  assert.ok(h.container.querySelector('[data-scheduled-run="uuid-sched-a"]'), "应展示立即执行按钮");
-  assert.ok(h.container.querySelector('[data-scheduled-open-chat="cid_prev_1"]'), "应展示查看新结果按钮");
-
-  const opened = secondary.openScheduledTaskResult(secondary.getState().scheduled.items[0]);
-  assert.equal(opened, true);
-  assert.equal(h.store.getState().unreadScheduledCount, 0);
-  assert.deepEqual(readMarked, ["uuid-sched-a"]);
-  assert.equal(jumped[0]?.cid, "cid_prev_1");
-
-  const runRes = await secondary.runScheduledTaskNow("uuid-sched-a");
-  assert.equal(runRes.ok, true);
-  assert.equal(runRes.cid, "cid_run_now_2");
-  assert.equal(startedRuns[0]?.cid, "cid_run_now_2");
-  assert.equal(secondary.getState().scheduled.items[0].lastRunCid, "cid_run_now_2");
-  secondary.destroy();
 });
 
 // ============================================================================

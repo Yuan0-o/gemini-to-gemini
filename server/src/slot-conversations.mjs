@@ -172,21 +172,6 @@ function assertSlotNotLoginLocked(runtime) {
   }
 }
 
-function assertNoConflictingTaskLease(runtime, targetCid = "") {
-  if (typeof runtime?.getTaskLease !== "function") return;
-  const lease = runtime.getTaskLease();
-  if (!lease || typeof lease !== "object") return;
-  if (lease.active === false) return;
-  if (Number.isFinite(Number(lease.expiresAt)) && Number(lease.expiresAt) <= Date.now()) {
-    return;
-  }
-  const leaseCid = normalizeCid(lease.cid);
-  const normTarget = normalizeCid(targetCid);
-  if (leaseCid && leaseCid !== normTarget) {
-    throw createRelayError(409, "UPSTREAM_BUSY", "当前槽位正在执行另一会话的远程任务接管，请稍后再试");
-  }
-}
-
 async function assertUserAuthorizedForRuntime(runtime, userId, cid = "", { allowInternalSharedRead = false } = {}) {
   const normUserId = String(userId ?? "").trim();
   if (!normUserId) {
@@ -1627,7 +1612,6 @@ async function extractRawConversationFromUpstream(
     async (execRt = runtime) => {
       const rt = execRt || runtime;
       throwIfAborted(signal);
-      assertNoConflictingTaskLease(rt, cid);
       await raceWithSignal(rt.ensureReady?.(), signal);
       throwIfAborted(signal);
 
@@ -1900,13 +1884,13 @@ async function extractRawConversationFromUpstream(
             const planStatusText = planPillEl
               ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
               : "";
-            // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Hydrogen", "Carbon", "Auto")
+            // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Hydrogen", "Auto")
             const modeBtn =
               document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
               document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
               Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                 const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+                return /^(auto|hydrogen|neon)(\s|$)/i.test(t);
               });
             const rawModelText = modeBtn
               ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -1916,7 +1900,6 @@ async function extractRawConversationFromUpstream(
             let activeModel = "";
             if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
             else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
-            else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
             else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
             const rawTitle = String(document.title || "")
               .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
@@ -1998,7 +1981,7 @@ async function extractRawConversationFromUpstream(
                 document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
                 Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                   const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                  return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+                  return /^(auto|hydrogen|neon)(\s|$)/i.test(t);
                 });
               const rawModelText = modeBtn
                 ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -2008,7 +1991,6 @@ async function extractRawConversationFromUpstream(
               let activeModel = "";
               if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
               else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
-              else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
               else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
               const rawTitle = String(document.title || "")
                 .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
@@ -2076,9 +2058,8 @@ async function extractRawConversationFromUpstream(
           }
         }
         const realHasComputerUse = Boolean(extracted?.hasComputerUse);
-        const hasTaskSignals = Boolean(realHasComputerUse || planStatusStr || pendingConfirmation);
         const activeModel = String(extracted?.activeModel || "").trim();
-        const detectedMode = hasTaskSignals ? "task" : "chat";
+        const detectedMode = "chat";
         const taskMeta = {
           hasComputerUse: realHasComputerUse,
           planStatusText: planStatusStr,
@@ -2362,7 +2343,6 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
           upstreamConfirmed = true;
         } else {
           // Fallback to official sidebar action menu
-          assertNoConflictingTaskLease(runtime, normCid);
           await locateSidebarItemAndOpenMenu(page, normCid);
 
           const pinMenu = page
@@ -2489,7 +2469,6 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
         if (rpcRes.ok) {
           upstreamConfirmed = true;
         } else {
-          assertNoConflictingTaskLease(runtime, normCid);
           await locateSidebarItemAndOpenMenu(page, normCid);
 
           const renameItem = page
@@ -2576,7 +2555,6 @@ export async function deleteConversation(runtime, { cid, signal = null } = {}) {
         if (rpcRes.ok) {
           upstreamConfirmed = true;
         } else {
-          assertNoConflictingTaskLease(runtime, normCid);
           await locateSidebarItemAndOpenMenu(page, normCid);
 
           const delItem = page
@@ -2648,7 +2626,6 @@ export async function enterTempChat(runtime, { tempId = "", userId = "", signal 
     async (execRt = runtime) => {
       const rt = execRt || runtime;
       try {
-        assertNoConflictingTaskLease(rt, resolvedTempId);
         await rt.ensureReady?.();
 
         const page = rt.page;
@@ -2772,17 +2749,8 @@ export async function disposeTempChat(runtime, { tempId = "", signal = null } = 
   // Only attempt upstream page exit on first disposal of a genuinely active temp session
   if (record || wasRuntimeTemp) {
     const locked = typeof runtime.isLoginLocked === "function" && runtime.isLoginLocked();
-    const lease = typeof runtime.getTaskLease === "function" ? runtime.getTaskLease() : null;
-    const hasOtherLease = Boolean(
-      lease &&
-        lease.active !== false &&
-        (!Number.isFinite(Number(lease.expiresAt)) || Number(lease.expiresAt) > Date.now()) &&
-        lease.cid &&
-        normalizeCid(lease.cid) !== resolvedTempId &&
-        (!record?.upstreamCid || normalizeCid(lease.cid) !== record.upstreamCid)
-    );
 
-    if (!locked && !hasOtherLease && !signal?.aborted) {
+    if (!locked && !signal?.aborted) {
       try {
         await runInSlotQueue(
           runtime,
@@ -3304,7 +3272,6 @@ export async function extractLiveConversationFromOpenPage(
       let activeModel = "";
       if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
       else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
-      else if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
       else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
       const rawTitle = String(document.title || "")
         .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
@@ -3352,9 +3319,8 @@ export async function extractLiveConversationFromOpenPage(
   const planStatusStr = String(extracted.planStatusText || "").trim();
   const isUpstreamGenerating = Boolean(extracted.isUpstreamGenerating && !pendingConfirmation);
   const realHasComputerUse = Boolean(extracted.hasComputerUse);
-  const hasTaskSignals = Boolean(realHasComputerUse || planStatusStr || pendingConfirmation);
   const activeModel = String(extracted.activeModel || "").trim();
-  const detectedMode = hasTaskSignals ? "task" : "chat";
+  const detectedMode = "chat";
   const taskMeta = {
     hasComputerUse: realHasComputerUse,
     planStatusText: planStatusStr,

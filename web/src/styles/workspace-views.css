@@ -78,8 +78,7 @@
 .gem-ws-sidebar.is-collapsed .gem-ws-search,
 .gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll,
 .gem-ws-sidebar.is-collapsed .gem-ws-theme-segment,
-.gem-ws-sidebar.is-collapsed .gem-ws-collapse-btn,
-.gem-ws-sidebar.is-collapsed .gem-ws-notebooks-sec {
+.gem-ws-sidebar.is-collapsed .gem-ws-collapse-btn {
   display: none;
 }
 
@@ -365,40 +364,6 @@ html.dark .gem-ws-version-badge-dot {
   font-weight: 500;
   text-align: left;
   transition: background-color 0.16s ease, color 0.16s ease;
-}
-
-.gem-ws-nav-unread-badge {
-  margin-left: auto;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--on-surface);
-  color: var(--surface-bright);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
-  text-align: center;
-  flex-shrink: 0;
-}
-
-html.dark .gem-ws-nav-unread-badge {
-  background: var(--on-surface);
-  color: #131314;
-}
-
-.gem-ws-sidebar.is-collapsed .gem-ws-nav-unread-badge {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  margin-left: 0;
-  min-width: 8px;
-  width: 8px;
-  height: 8px;
-  padding: 0;
-  font-size: 0;
-  line-height: 0;
-  overflow: hidden;
 }
 
 .gem-ws-nav-item:hover {
@@ -833,8 +798,7 @@ html.dark .gem-ws-temp-banner {
   min-width: 0;
 }
 
-.gem-ws-view-shell[data-personalization-view="saved-info"],
-.gem-ws-view-shell[data-secondary-view="scheduled"] {
+.gem-ws-view-shell[data-personalization-view="saved-info"] {
   max-width: 880px;
 }
 
@@ -1170,47 +1134,6 @@ html.dark .gem-ws-badge--active {
 }
 
 /* ==================== 资料库网格与媒体原对话跳转条 ==================== */
-.gem-ws-library-media-host {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  width: 100%;
-}
-
-.gem-ws-library-jump-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 8px;
-  padding: 8px 12px;
-  border-radius: 14px;
-  background: var(--surface-low);
-  border: 1px solid var(--outline-low);
-}
-
-html.dark .gem-ws-library-jump-bar {
-  background: var(--surface-container);
-  border-color: var(--outline-variant);
-}
-
-.gem-ws-library-jump-title {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-library-jump-btn {
-  min-height: 30px;
-  padding: 0 12px;
-  font-size: 12.5px;
-  flex-shrink: 0;
-}
 
 .gem-ws-doc-grid {
   display: grid;
@@ -1356,111 +1279,6 @@ html.dark .gem-ws-library-jump-bar {
   white-space: nowrap;
 }
 
-/* ==================== 定时任务与每日简报 ==================== */
-.gem-ws-official-hero {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.gem-ws-beta-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 9999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-size: 12px;
-  font-weight: 600;
-  width: fit-content;
-}
-
-.gem-ws-hero-sub {
-  margin: 0;
-  font-size: 14.5px;
-  line-height: 1.55;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-quick-task-pill {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px 10px 18px;
-  border-radius: 9999px;
-  background: var(--surface-bright);
-  border: 1px solid var(--outline-low);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
-  cursor: pointer;
-  min-width: 0;
-}
-
-.gem-ws-quick-task-placeholder {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14.5px;
-  color: var(--on-surface-muted);
-}
-
-.gem-ws-sug-heading {
-  margin: 8px 0 0;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-sug-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.gem-ws-sug-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 18px 20px;
-  border-radius: 20px;
-  background: var(--surface-bright);
-  border: 1px solid var(--outline-low);
-  text-align: left;
-  min-width: 0;
-  transition: background-color 0.16s ease, border-color 0.16s ease;
-}
-
-.gem-ws-sug-card:hover {
-  background: var(--surface-hover);
-  border-color: var(--outline-variant);
-}
-
-.gem-ws-sug-card-title {
-  font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-
-.gem-ws-sug-card-desc {
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--on-surface-variant);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.gem-ws-sug-card-meta {
-  margin-top: 4px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--primary);
-}
 
 .gem-ws-brief-showcase {
   max-width: 600px;
@@ -1526,52 +1344,6 @@ html.dark .gem-ws-library-jump-bar {
   color: var(--on-surface-variant);
 }
 
-.gem-ws-scheduled-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.gem-ws-scheduled-toolbar-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.gem-ws-scheduled-scope-note {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-  line-height: 1.45;
-}
-
-.gem-ws-scheduled-quick-top {
-  margin-bottom: 4px;
-}
-
-.gem-ws-scheduled-list {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.gem-ws-scheduled-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.gem-ws-scheduled-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .gem-ws-badge--unread {
   background: var(--surface-active-pill);
   color: var(--on-surface);
@@ -1602,137 +1374,10 @@ html.dark .gem-ws-badge--completed {
   color: #bdc1c6;
 }
 
-.gem-ws-scheduled-card.has-unread {
-  border-color: var(--outline-variant);
-}
-
-html.dark .gem-ws-scheduled-card.has-unread {
-  border-color: var(--outline-variant);
-}
-
-.gem-ws-scheduled-card.is-paused {
-  opacity: 0.84;
-}
-
-.gem-ws-scheduled-meta-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-scheduled-meta-sep {
-  opacity: 0.45;
-}
-
-.gem-ws-scheduled-history {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 2px;
-}
-
-.gem-ws-scheduled-history-label {
-  font-size: 12px;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-scheduled-history-link {
-  padding: 3px 10px;
-  border-radius: 9999px;
-  border: 1px solid var(--outline-low);
-  background: transparent;
-  color: var(--on-surface-variant);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-
-.gem-ws-scheduled-history-link:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-  border-color: var(--outline-variant);
-}
-
 .gem-ws-chip-count {
   margin-left: 5px;
   font-size: 11.5px;
   opacity: 0.72;
-}
-
-.gem-ws-sched-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.gem-ws-sched-label {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-sched-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-  gap: 10px;
-}
-
-.gem-ws-sched-weekdays {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.gem-ws-sched-day-btn {
-  min-width: 38px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 9999px;
-  border: 1px solid var(--outline-low);
-  background: var(--surface-bright);
-  color: var(--on-surface-variant);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-
-.gem-ws-sched-day-btn:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
-
-.gem-ws-sched-day-btn.is-active {
-  background: var(--on-surface);
-  border-color: var(--on-surface);
-  color: var(--surface-bright);
-}
-
-html.dark .gem-ws-sched-day-btn.is-active {
-  background: var(--on-surface);
-  border-color: var(--on-surface);
-  color: #131314;
-}
-
-.gem-ws-sched-hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--on-surface-variant);
-  line-height: 1.45;
-}
-
-@media (max-width: 640px) {
-  .gem-ws-scheduled-card .gem-ws-card-actions {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .gem-ws-sched-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 .gem-ws-brief-hero {
@@ -1839,7 +1484,6 @@ html.dark .gem-ws-sched-day-btn.is-active {
   background: var(--surface-active-pill);
 }
 
-/* ==================== 个性化视图（Gems / 已保存信息 / 扩展 / 笔记本） ==================== */
 .gem-ws-section {
   display: flex;
   flex-direction: column;
@@ -1854,8 +1498,7 @@ html.dark .gem-ws-sched-day-btn.is-active {
 }
 
 .gem-ws-gem-grid,
-.gem-ws-ext-grid,
-.gem-ws-notebook-grid {
+.gem-ws-ext-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
   gap: 14px;
@@ -2021,14 +1664,6 @@ html.dark .gem-ws-switch.is-on {
   border-color: var(--on-surface);
 }
 
-.gem-ws-notebook-sources {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--outline-low);
-}
-
 .gem-ws-source-item {
   padding: 8px 10px;
   border-radius: 12px;
@@ -2150,9 +1785,7 @@ html.dark .gem-ws-switch.is-on {
   .gem-ws-gem-grid,
   .gem-ws-gem-grid--builtin,
   .gem-ws-ext-grid,
-  .gem-ws-notebook-grid,
-  .gem-ws-brief-sections,
-  .gem-ws-sug-grid {
+  .gem-ws-brief-sections {
     grid-template-columns: 1fr;
   }
 
@@ -2161,10 +1794,7 @@ html.dark .gem-ws-switch.is-on {
     border-radius: 22px;
   }
 
-  .gem-ws-quick-task-pill {
-    padding: 8px 10px 8px 14px;
-    gap: 8px;
-  }
+  
 
   .gem-ws-saved-row {
     flex-direction: column;
@@ -2217,119 +1847,6 @@ html.dark .gem-ws-switch.is-on {
   }
 }
 
-/* ==================== 1:1 官网 Library（我的内容）样式 ==================== */
-.gem-ws-library-official {
-  max-width: 740px;
-  margin: 0 auto;
-  padding: 28px 24px 64px !important;
-  gap: 24px !important;
-}
-
-.gem-lib-page-title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 28px;
-  font-weight: 400;
-  color: var(--on-surface);
-  letter-spacing: -0.015em;
-}
-
-.gem-lib-section {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.gem-lib-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.gem-lib-section-title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--on-surface);
-}
-
-.gem-lib-doc-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gem-lib-doc-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 16px 18px;
-  border-radius: 16px;
-  border: 0;
-  background: var(--surface-container, #f3f4f6);
-  color: var(--on-surface);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 150ms ease;
-}
-
-.gem-lib-doc-row:hover {
-  background: var(--surface-active-pill, #e9ebee);
-}
-
-.gem-lib-doc-ico {
-  width: 22px;
-  height: 22px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  color: var(--on-surface-variant);
-}
-
-.gem-lib-doc-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.gem-lib-doc-title {
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gem-lib-doc-sub {
-  font-size: 12.5px;
-  color: var(--on-surface-muted);
-}
-
-.gem-lib-media-grid-wrap .gem-media-grid {
-  display: grid !important;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 168px)) !important;
-  gap: 6px !important;
-}
-
-.gem-lib-media-grid-wrap .gem-media-card {
-  border-radius: 16px !important;
-  overflow: hidden !important;
-  border: 0 !important;
-  background: var(--surface-container, #f3f4f6) !important;
-  aspect-ratio: 1 / 1;
-}
-
-.gem-lib-media-grid-wrap .gem-media-card img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
 
 /* ==================== 1:1 官网 Create images（图像创作）样式 ==================== */
 .gem-ws-images-official {
@@ -2813,47 +2330,17 @@ html.dark .gem-img-gen-skeleton {
   color: var(--on-surface);
 }
 
-.gem-lib-loading-skeleton {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: 100%;
-}
-
-.gem-lib-skel-row {
-  height: 62px;
-  border-radius: 16px;
-  background: linear-gradient(90deg, #f3f4f6 25%, #eaecef 50%, #f3f4f6 75%);
-  background-size: 200% 100%;
-  animation: gem-skel-shimmer 1.4s ease-in-out infinite;
-}
-
-html.dark .gem-lib-skel-row {
-  background: linear-gradient(90deg, #252628 25%, #2f3134 50%, #252628 75%);
-  background-size: 200% 100%;
-}
-
 @keyframes gem-skel-shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
 
 @media (max-width: 768px) {
-  .gem-ws-library-official {
-    padding: 16px 16px 40px !important;
-  }
+  
 
-  .gem-lib-media-grid-wrap .gem-mg-grid,
-  .gem-lib-media-grid-wrap .gem-mg-grid-row {
-    display: grid !important;
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-    gap: 8px !important;
-  }
+  
 
-  .gem-lib-media-grid-wrap .gem-mg-tile {
-    aspect-ratio: 1 / 1 !important;
-    border-radius: 16px !important;
-  }
+  
 
   .gem-ws-images-official {
     padding: 20px 14px 16px !important;
@@ -2909,657 +2396,12 @@ html.dark .gem-lib-skel-row {
   }
 }
 
-/* ==================== 1:1 官网 Scheduled（定时任务 + 右侧滑出抽屉） ==================== */
-.gem-ws-scheduled-official {
-  max-width: 720px !important;
-  margin: 0 auto;
-  padding: 32px 24px 72px !important;
-  gap: 20px !important;
-  transition: margin-right 260ms cubic-bezier(0.2, 0, 0, 1), transform 260ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.gem-view-host.has-sched-pane {
-  padding-right: 416px;
-  transition: padding-right 260ms cubic-bezier(0.2, 0, 0, 1);
-}
 
 .gem-view-host {
   transition: padding-right 260ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.gem-sched-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.gem-sched-title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 400;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
-  color: var(--on-surface);
-}
-
-.gem-sched-subtitle {
-  margin: -8px 0 0;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--on-surface-muted);
-}
-
-.gem-sched-filter-wrap,
-.gem-sched-menu-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
-.gem-sched-filter-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  padding: 0 15px;
-  border-radius: 9999px;
-  background: var(--surface-active-pill);
-  color: var(--on-surface);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 150ms ease;
-}
-
-.gem-sched-filter-btn:hover {
-  background: var(--surface-pressed);
-}
-
-.gem-sched-filter-menu,
-.gem-sched-row-menu,
-.gem-sched-pane-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 40;
-  min-width: 152px;
-  padding: 6px;
-  border-radius: 16px;
-  background: var(--menu-bg);
-  border: 1px solid var(--outline-low);
-  box-shadow: var(--menu-shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translateY(-4px) scale(0.97);
-  transform-origin: top right;
-  transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1), transform 150ms cubic-bezier(0.2, 0, 0, 1), visibility 150ms ease;
-}
-
-.gem-sched-filter-menu.is-open,
-.gem-sched-row-menu.is-open,
-.gem-sched-pane-menu.is-open {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transform: translateY(0) scale(1);
-}
-
-.gem-sched-menu-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  font-size: 13.5px;
-  font-weight: 400;
-  color: var(--on-surface);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 140ms ease;
-}
-
-.gem-sched-menu-item:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.gem-sched-menu-item.is-active {
-  background: var(--surface-active-pill);
-  font-weight: 500;
-}
-
-.gem-sched-menu-item.is-danger {
-  color: var(--red);
-}
-
-.gem-sched-menu-item.is-danger:hover:not(:disabled) {
-  background: var(--red-bg);
-}
-
-.gem-sched-menu-count {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--on-surface-muted);
-}
-
-.gem-sched-composer-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-}
-
-.gem-sched-composer-pill {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 52px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 10px 0 20px;
-  border-radius: 9999px;
-  background: var(--composer-bg);
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.06);
-  transition: box-shadow 180ms ease;
-}
-
-.gem-sched-composer-pill:focus-within {
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.09), 0 0 0 1px var(--outline-variant);
-}
-
-html.dark .gem-sched-composer-pill {
-  box-shadow: var(--composer-shadow);
-}
-
-.gem-sched-composer-input,
-.gem-sched-composer-input:focus {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  border: 0 !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  outline: none !important;
-  background: transparent !important;
-  padding: 0;
-  font-size: 15px;
-  color: var(--on-surface);
-}
-
-.gem-sched-composer-input::placeholder {
-  color: var(--on-surface-low);
-}
-
-.gem-sched-pill-mic-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--on-surface-variant);
-  flex-shrink: 0;
-  transition: background-color 150ms ease, color 150ms ease;
-}
-
-.gem-sched-pill-mic-btn:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
-
-.gem-sched-compose-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  background: var(--surface-active-pill);
-  color: var(--on-surface);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  cursor: pointer;
-  transition: background-color 160ms ease, transform 120ms ease;
-}
-
-.gem-sched-compose-btn:hover {
-  background: var(--surface-pressed);
-}
-
-.gem-sched-compose-btn:active {
-  transform: scale(0.95);
-}
-
-.gem-sched-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.gem-sched-sec-title {
-  margin: 6px 0 0 4px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--on-surface-muted);
-}
-
-.gem-sched-group-card {
-  display: flex;
-  flex-direction: column;
-  border-radius: 20px;
-  background: var(--surface-bright);
-  border: 1px solid var(--outline-low);
-  overflow: visible;
-}
-
-.gem-sched-row {
-  position: relative;
-  width: 100%;
-  display: flex;
-  flex-direction: row !important;
-  align-items: center !important;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 17px 20px;
-  text-align: left;
-  cursor: pointer;
-  background: transparent;
-  border-bottom: 1px solid var(--outline-low);
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.gem-sched-row:first-child {
-  border-top-left-radius: 20px;
-  border-top-right-radius: 20px;
-}
-
-.gem-sched-row:last-child {
-  border-bottom: 0;
-  border-bottom-left-radius: 20px;
-  border-bottom-right-radius: 20px;
-}
-
-.gem-sched-row:hover {
-  background: var(--surface-hover);
-}
-
-.gem-sched-row.is-selected {
-  background: var(--surface-active-pill);
-}
-
-.gem-sched-row.is-paused .gem-sched-row-title {
-  opacity: 0.72;
-}
-
-.gem-sched-row-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.gem-sched-row-title-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.gem-sched-row-title {
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--on-surface);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gem-sched-unread-pill {
-  flex-shrink: 0;
-  padding: 1px 8px;
-  border-radius: 9999px;
-  background: var(--on-surface);
-  color: var(--surface-bright);
-  font-size: 11px;
-  font-weight: 500;
-}
-
-html.dark .gem-sched-unread-pill {
-  color: #131314;
-}
-
-.gem-sched-row-sub {
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--on-surface-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gem-sched-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  opacity: 0;
-  transition: opacity 150ms ease;
-}
-
-.gem-sched-row:hover .gem-sched-row-actions,
-.gem-sched-row:focus-within .gem-sched-row-actions,
-.gem-sched-row.is-selected .gem-sched-row-actions {
-  opacity: 1;
-}
-
-.gem-sched-row-ico-btn,
-.gem-sched-pane-ico-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--on-surface-variant);
-  background: transparent;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.gem-sched-row-ico-btn:hover,
-.gem-sched-pane-ico-btn:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
-
-.gem-sched-empty-note {
-  padding: 4px 4px 0;
-}
-
-.gem-sched-empty-note .gem-ws-empty-message {
-  margin: 0;
-  text-align: left;
-  font-size: 13.5px;
-  color: var(--on-surface-muted);
-}
-
 /* 右侧滑出抽屉（1:1 官网 400px Right Side Pane，无灰暗弹窗背景） */
-.gem-sched-drawer-host {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 416px;
-  z-index: 95;
-  padding: 12px 12px 12px 12px;
-  background: var(--stage-surface);
-  border-left: 1px solid var(--outline-low);
-  display: flex;
-  flex-direction: column;
-  animation: gemDrawerSlideIn 260ms cubic-bezier(0.2, 0, 0, 1) both;
-}
-
-.gem-sched-drawer-scrim {
-  display: none;
-}
-
-.gem-sched-drawer-card {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  border-radius: 24px;
-  background: var(--surface-bright);
-  border: 1px solid var(--outline-low);
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.04);
-  overflow: hidden;
-}
-
-.gem-sched-pane-top {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 14px 16px 6px;
-  flex-shrink: 0;
-}
-
-.gem-sched-pane-top-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.gem-sched-pane-form {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.gem-sched-pane-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 8px 20px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.gem-sched-pane-title-input {
-  width: 100%;
-  height: 46px;
-  padding: 0 18px;
-  border-radius: 9999px;
-  border: 1px solid var(--outline-low);
-  background: var(--surface-bright);
-  color: var(--on-surface);
-  font-size: 15px;
-  font-weight: 400;
-}
-
-.gem-sched-pane-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gem-sched-pane-label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--on-surface-muted);
-  padding-left: 2px;
-}
-
-.gem-sched-pane-textarea {
-  width: 100%;
-  min-height: 112px;
-  padding: 14px 16px;
-  border-radius: 20px;
-  border: 1px solid var(--outline-low);
-  background: var(--surface-bright);
-  color: var(--on-surface);
-  font-size: 14.5px;
-  line-height: 1.55;
-  resize: vertical;
-}
-
-.gem-sched-freq-card {
-  display: flex;
-  flex-direction: column;
-  border-radius: 20px;
-  background: var(--surface-container);
-  overflow: hidden;
-}
-
-.gem-sched-freq-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--outline-low);
-}
-
-.gem-sched-freq-row:last-child {
-  border-bottom: 0;
-}
-
-.gem-sched-freq-row--stack {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.gem-sched-ends-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 13px 16px;
-  border-radius: 18px;
-  background: var(--surface-container);
-}
-
-.gem-sched-freq-key {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--on-surface);
-  flex-shrink: 0;
-}
-
-.gem-sched-inline-control,
-.gem-sched-inline-control:focus {
-  border: 0 !important;
-  box-shadow: none !important;
-  outline: none !important;
-  background: transparent !important;
-  padding: 2px 4px;
-  font-size: 14px;
-  color: var(--on-surface-variant);
-  text-align: right;
-  cursor: pointer;
-}
-
-.gem-sched-inline-control--text {
-  flex: 1 1 auto;
-  min-width: 0;
-  cursor: text;
-}
-
-.gem-sched-pane-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--on-surface-muted);
-}
-
-.gem-sched-pane-footer {
-  padding: 14px 20px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  flex-shrink: 0;
-}
-
-.gem-sched-footer-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-.gem-sched-text-btn {
-  height: 40px;
-  padding: 0 16px;
-  border-radius: 9999px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-  transition: background-color 150ms ease, color 150ms ease;
-}
-
-.gem-sched-text-btn:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
-
-.gem-sched-submit-btn {
-  height: 40px;
-  padding: 0 22px;
-  border-radius: 9999px;
-  font-size: 14px;
-  font-weight: 500;
-  background: var(--primary);
-  color: #ffffff;
-  transition: opacity 150ms ease, background-color 150ms ease;
-}
-
-html.dark .gem-sched-submit-btn {
-  color: #131314;
-}
-
-.gem-sched-submit-btn:disabled {
-  opacity: 1;
-  background: var(--surface-active-pill);
-  color: var(--on-surface-low);
-}
-
-.gem-sched-go-chat-btn {
-  width: 100%;
-  height: 44px;
-  border-radius: 9999px;
-  background: var(--primary);
-  color: #ffffff;
-  font-size: 14.5px;
-  font-weight: 500;
-  transition: opacity 150ms ease;
-}
-
-html.dark .gem-sched-go-chat-btn {
-  color: #131314;
-}
-
-.gem-sched-go-chat-btn:hover {
-  opacity: 0.88;
-}
-
-@media (max-width: 960px) {
-  .gem-view-host.has-sched-pane {
-    padding-right: 0;
-  }
-
-  .gem-sched-drawer-host {
-    width: min(416px, 100vw);
-    padding: 0;
-    border-left: 0;
-    background: transparent;
-  }
-
-  .gem-sched-drawer-scrim {
-    display: block;
-    position: fixed;
-    inset: 0;
-    background: var(--scrim);
-    z-index: -1;
-    animation: gemBackdropIn 180ms ease both;
-  }
-
-  .gem-sched-drawer-card {
-    border-radius: 24px 0 0 24px;
-    border-right: 0;
-  }
-
-  .gem-sched-row-actions {
-    opacity: 1;
-  }
-}
 
 /* ==================== Route Badge (Gemini Luminous Monochrome) ==================== */
 @keyframes gemRoutePopIn {
@@ -3755,13 +2597,9 @@ html.dark .gem-sched-go-chat-btn {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gem-sched-drawer-host,
-  .gem-sched-drawer-scrim,
-  .gem-sched-filter-menu,
-  .gem-sched-row-menu,
-  .gem-sched-pane-menu,
+  
   .gem-view-host,
-  .gem-route-popover {
+  .gem-route-popover  {
     animation: none !important;
     transition: none !important;
   }

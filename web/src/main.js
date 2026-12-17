@@ -10,7 +10,7 @@ import "./styles/admin.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
-import { appStore } from "./core/app-store.js";
+import { appStore, sanitizeModelId } from "./core/app-store.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
@@ -19,13 +19,11 @@ import { registerDefaultLightbox } from "./features/media-gallery.js";
 import { renderMarkdownPipeline } from "./render/markdown-katex.js";
 import { createTurnRenderer } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels } from "./features/composer.js";
-import { createTaskPanel } from "./features/task-panel.js";
 import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
 import { createRouteBadgeController, formatRouteBadgeLabel } from "./features/route-badge.js";
 
-const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions", "notebooks"]);
-const COMPUTER_POPOVER_OVERLAY_ID = "gem-computer-action-popover";
+const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions"]);
 
 function parseRemoteLoginHash(rawHash = "") {
   const hash = String(rawHash || "").trim();
@@ -79,31 +77,11 @@ const AUTH_COPY = Object.freeze({
   slotNeedLoginHint: "当前绑定账号登录已失效，请联系管理员重新验证",
   slotNeedLoginAdminAction: "前往管理控制台",
   loadingConversation: "正在加载对话内容…",
-  openTaskScreen: "Computer",
-  viewRemoteBrowser: "View remote browser",
   chatGreeting: "你好，从哪里开始？",
-  taskGreeting: "随时吩咐，交给我来办",
   conversationNoAccess: "当前账号无权访问该对话",
   clearGem: "取消助手",
   usingGemPrefix: "当前助手：",
   scrollToBottom: "滚动到底部",
-  desktopSuggestions: Object.freeze([
-    {
-      icon: "scheduled",
-      label: "在商品补货或动态更新时提醒我",
-      prompt: "帮我设置一条提醒方案，跟踪我关注的动态或商品更新并总结要点。",
-    },
-    {
-      icon: "notebook",
-      label: "为我的岗位推荐 3 个进阶实战项目",
-      prompt: "结合全栈与 AI 工程方向，为我推荐 3 个能显著提升实战能力的进阶项目。",
-    },
-    {
-      icon: "pencil",
-      label: "结合日常经历给我几个写作灵感",
-      prompt: "结合日常生活与观察视角，给我 5 个有温度且切入角度新颖的写作灵感。",
-    },
-  ]),
   quickPrompts: Object.freeze([
     { label: "推导公式与代码", prompt: "请用数学公式和 Python 代码对比讲解快速傅里叶变换（FFT）的核心原理。" },
     { label: "深度调研方案", prompt: "帮我制定一份结构化技术方案，对比常见流式传输架构的优缺点并生成表格。" },
@@ -122,14 +100,11 @@ const ROUTE_VIEW_SET = new Set([
 
 const VIEW_TITLE_MAP = Object.freeze({
   chat: "Gemini",
-  library: UI_COPY.nav.library,
   images: UI_COPY.nav.images,
-  scheduled: UI_COPY.nav.scheduled,
   "daily-brief": UI_COPY.nav.dailyBrief,
   gems: UI_COPY.nav.gems,
   "saved-info": UI_COPY.nav.savedInfo,
   extensions: UI_COPY.nav.extensions,
-  notebooks: UI_COPY.nav.notebooks,
   admin: UI_COPY.nav.adminConsole,
 });
 
@@ -232,7 +207,6 @@ function createAppController() {
   let sidebarCtrl = null;
   let turnRenderer = null;
   let canvasDrawer = null;
-  let taskPanel = null;
   let composerCtrl = null;
   let secondaryViewsCtrl = null;
   let personalizationViewsCtrl = null;
@@ -243,7 +217,6 @@ function createAppController() {
   // Workspace DOM refs
   let dom = null;
   let unsubscribeWorkspaceStore = null;
-  let scheduledUnreadPollTimer = null;
   let workspaceEventSource = null;
   let workspaceEventReconnectTimer = null;
   let workspaceSyncDebounceTimer = null;
@@ -258,7 +231,6 @@ function createAppController() {
   let activeChatStream = null; // { handle, requestId, cid, modelTurnIndex, prompt, lastPayload }
   let activeWatchStream = null; // { handle, requestId, cid }
   let lastVisibilitySyncAt = 0;
-  let lastTaskPanelObservedGenerating = false;
   let activeGemName = "";
   let activeConvTaskMeta = null;
   let activeConvRouteMeta = null;
@@ -417,7 +389,7 @@ function createAppController() {
           detachedPendingJobs.delete(reqId);
           clearSidebarGeneratingState({ cid: realCid || entry.cid, requestId: reqId, removeOrphanPending: !realCid && !entry.cid });
           if (entry.useStudioImageEndpoint) {
-            secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+            secondaryViewsCtrl?.invalidateCaches?.({ images: true });
           }
         }
       } catch (err) {
@@ -563,7 +535,6 @@ function createAppController() {
       } catch {}
     }
     activeWatchStream = null;
-    lastTaskPanelObservedGenerating = false;
   }
 
   function abortActiveChatStreamOnly({ keepRunningInBackground = false } = {}) {
@@ -602,7 +573,6 @@ function createAppController() {
   }
 
   function destroyWorkspaceShell() {
-    closeComputerPopover();
     routeBadgeCtrl.close();
     clearAllWorkspaceTimers();
     detachedPendingJobs.clear();
@@ -612,9 +582,6 @@ function createAppController() {
       unsubscribeWorkspaceStore();
       unsubscribeWorkspaceStore = null;
     }
-    try {
-      taskPanel?.destroy?.();
-    } catch {}
     try {
       canvasDrawer?.destroy?.();
     } catch {}
@@ -636,16 +603,11 @@ function createAppController() {
     try {
       sidebarCtrl?.destroy?.();
     } catch {}
-    if (scheduledUnreadPollTimer) {
-      clearInterval(scheduledUnreadPollTimer);
-      scheduledUnreadPollTimer = null;
-    }
     stopWorkspaceEventSync();
     lastVisibleTopView = "";
     sidebarCtrl = null;
     turnRenderer = null;
     canvasDrawer = null;
-    taskPanel = null;
     composerCtrl = null;
     secondaryViewsCtrl = null;
     personalizationViewsCtrl = null;
@@ -1004,9 +966,6 @@ function createAppController() {
       overlays: overlayManager,
       api,
       renderMarkdown: (md, opts) => renderMarkdownPipeline(md, { streaming: false, ...opts }).html,
-      onReleaseTask: ({ cid }) => {
-        void taskPanel?.release?.({ cid, silent: true });
-      },
       onSynced: (syncPayload) => {
         handleCanvasSynced(syncPayload);
       },
@@ -1030,9 +989,6 @@ function createAppController() {
       autoLoad: false,
       onStartGemChat: (payload) => {
         startChatWithGem(payload);
-      },
-      onAttachNotebook: (payload) => {
-        handleNotebookAttached(payload);
       },
       onBack: () => {
         activateView("chat");
@@ -1086,80 +1042,6 @@ function createAppController() {
       },
     });
     return adminConsoleCtrl;
-  }
-
-  let computerPopoverRefs = null;
-
-  function closeComputerPopover() {
-    if (computerPopoverRefs) {
-      computerPopoverRefs.backdrop?.remove?.();
-      computerPopoverRefs.popover?.remove?.();
-      computerPopoverRefs = null;
-    }
-    overlayManager.unregister(COMPUTER_POPOVER_OVERLAY_ID);
-  }
-
-  function openComputerPopover(anchorEl) {
-    if (computerPopoverRefs) {
-      closeComputerPopover();
-      return;
-    }
-    const backdrop = document.createElement("div");
-    backdrop.className = "gem-computer-popover-backdrop";
-    backdrop.addEventListener("click", () => {
-      closeComputerPopover();
-    });
-
-    const pop = document.createElement("div");
-    pop.className = "gem-computer-popover";
-    pop.setAttribute("role", "menu");
-
-    const itemBtn = document.createElement("button");
-    itemBtn.type = "button";
-    itemBtn.className = "gem-computer-popover-item";
-    itemBtn.setAttribute("role", "menuitem");
-    const ico = document.createElement("span");
-    ico.className = "gem-inline-ico";
-    setIconHtml(ico, Icons.monitor);
-    const lbl = document.createElement("span");
-    lbl.textContent = AUTH_COPY.viewRemoteBrowser;
-    itemBtn.appendChild(ico);
-    itemBtn.appendChild(lbl);
-    itemBtn.addEventListener("click", () => {
-      closeComputerPopover();
-      openTaskPanelForCurrentChat();
-    });
-    pop.appendChild(itemBtn);
-
-    document.body.appendChild(backdrop);
-    document.body.appendChild(pop);
-
-    const rect = anchorEl?.getBoundingClientRect?.();
-    if (rect) {
-      const top = Math.max(12, Math.round(rect.bottom + 8));
-      const right = Math.max(12, Math.round(window.innerWidth - rect.right));
-      pop.style.top = `${top}px`;
-      pop.style.right = `${right}px`;
-    } else {
-      pop.style.top = "56px";
-      pop.style.right = "20px";
-    }
-
-    computerPopoverRefs = { backdrop, popover: pop };
-    overlayManager.register({
-      id: COMPUTER_POPOVER_OVERLAY_ID,
-      type: OVERLAY_TYPES.POPOVER,
-      closeOnEsc: true,
-      closeOnBackdrop: true,
-      backdropEl: backdrop,
-      onClose: () => {
-        if (computerPopoverRefs) {
-          computerPopoverRefs.backdrop?.remove?.();
-          computerPopoverRefs.popover?.remove?.();
-          computerPopoverRefs = null;
-        }
-      },
-    });
   }
 
   // ==================== REMOTE LOGIN STANDALONE VIEW ====================
@@ -1315,14 +1197,6 @@ function createAppController() {
       }
     });
 
-    const mobileTaskBtn = document.createElement("button");
-    mobileTaskBtn.type = "button";
-    mobileTaskBtn.className = "mobile-hdr-icon-btn mobile-hdr-task-circle";
-    mobileTaskBtn.title = AUTH_COPY.openTaskScreen;
-    mobileTaskBtn.setAttribute("aria-label", AUTH_COPY.openTaskScreen);
-    mobileTaskBtn.hidden = true;
-    setIconHtml(mobileTaskBtn, Icons.monitor);
-
     const mobileStepPillEl = document.createElement("span");
     mobileStepPillEl.className = "hdr-status-pill mobile-step-pill";
     mobileStepPillEl.hidden = true;
@@ -1368,7 +1242,6 @@ function createAppController() {
 
     mobileRight.appendChild(mobileTempBtn);
     mobileRight.appendChild(mobileNewChatBtn);
-    mobileRight.appendChild(mobileTaskBtn);
     mobileRight.appendChild(mobileRouteBadgeBtn);
     mobileRight.appendChild(mobileStepPillEl);
     mobileRight.appendChild(mobileConvMenuBtn);
@@ -1391,18 +1264,6 @@ function createAppController() {
       ev.stopPropagation();
       routeBadgeCtrl.toggle(activeConvRouteMeta, desktopRouteBadgeBtn);
     });
-
-    const desktopTaskBtn = document.createElement("button");
-    desktopTaskBtn.type = "button";
-    desktopTaskBtn.className = "top-pill-btn";
-    desktopTaskBtn.hidden = true;
-    const desktopTaskIco = document.createElement("span");
-    desktopTaskIco.className = "gem-inline-ico";
-    setIconHtml(desktopTaskIco, Icons.monitor);
-    const desktopTaskLbl = document.createElement("span");
-    desktopTaskLbl.textContent = AUTH_COPY.openTaskScreen;
-    desktopTaskBtn.appendChild(desktopTaskIco);
-    desktopTaskBtn.appendChild(desktopTaskLbl);
 
     const desktopStepPillEl = document.createElement("span");
     desktopStepPillEl.className = "top-pill-btn status-pill-ro";
@@ -1452,7 +1313,6 @@ function createAppController() {
     });
 
     desktopTopRightEl.appendChild(desktopRouteBadgeBtn);
-    desktopTopRightEl.appendChild(desktopTaskBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
@@ -1537,27 +1397,6 @@ function createAppController() {
     composerMountEl.className = "gem-composer-mount";
     composerHostEl.appendChild(composerMountEl);
 
-    const desktopSuggestionsEl = document.createElement("div");
-    desktopSuggestionsEl.className = "suggestions-list gem-zero-suggestions";
-    for (const sug of AUTH_COPY.desktopSuggestions) {
-      const sBtn = document.createElement("button");
-      sBtn.type = "button";
-      sBtn.className = "suggestion-row";
-      const sIco = document.createElement("span");
-      sIco.className = "gem-inline-ico";
-      setIconHtml(sIco, Icons[sug.icon] || Icons.sparkleOutline);
-      const sTxt = document.createElement("span");
-      sTxt.textContent = sug.label;
-      sBtn.appendChild(sIco);
-      sBtn.appendChild(sTxt);
-      sBtn.addEventListener("click", () => {
-        composerCtrl?.setText?.(sug.prompt, { syncDraft: true });
-        dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
-      });
-      desktopSuggestionsEl.appendChild(sBtn);
-    }
-    composerHostEl.appendChild(desktopSuggestionsEl);
-
     const disclaimerEl = document.createElement("p");
     disclaimerEl.className = "gem-chat-disclaimer";
     disclaimerEl.textContent = "Gemini 是一款 AI 工具，可能会出错，请核实重要信息。";
@@ -1572,13 +1411,8 @@ function createAppController() {
     canvasHostEl.className = "gem-split-panel-slot gem-canvas-host";
     canvasHostEl.hidden = true;
 
-    const taskHostEl = document.createElement("div");
-    taskHostEl.className = "gem-split-panel-slot gem-task-host";
-    taskHostEl.hidden = true;
-
     workspaceSplitEl.appendChild(chatPaneEl);
     workspaceSplitEl.appendChild(canvasHostEl);
-    workspaceSplitEl.appendChild(taskHostEl);
     mainStageEl.appendChild(workspaceSplitEl);
 
     // Full-page view hosts for Secondary Views, Personalization Views, and Admin Console
@@ -1626,18 +1460,6 @@ function createAppController() {
     mobileNewChatBtn.addEventListener("click", () => {
       sidebarCtrl?.startNewChat?.();
     });
-    const toggleTaskPanelHandler = (ev) => {
-      ev?.stopPropagation?.();
-      const st = appStore.getState();
-      if (st.taskPanelState.open) {
-        closeComputerPopover();
-        taskPanel?.close?.();
-      } else {
-        openComputerPopover(ev?.currentTarget || desktopTaskBtn);
-      }
-    };
-    desktopTaskBtn.addEventListener("click", toggleTaskPanelHandler);
-    mobileTaskBtn.addEventListener("click", toggleTaskPanelHandler);
     desktopAdminBtn.addEventListener("click", () => {
       const st = appStore.getState();
       if (st.role === "admin") {
@@ -1656,7 +1478,6 @@ function createAppController() {
       mobileModelNameSpan,
       mobileTempBtn,
       mobileNewChatBtn,
-      mobileTaskBtn,
       mobileRouteBadgeBtn,
       mobileStepPillEl,
       mobileConvMenuBtn,
@@ -1664,12 +1485,10 @@ function createAppController() {
       mobileAvatarInner,
       desktopTopRightEl,
       desktopRouteBadgeBtn,
-      desktopTaskBtn,
       desktopStepPillEl,
       desktopConvMenuBtn,
       desktopTempBtn,
       desktopAdminBtn,
-      desktopSuggestionsEl,
       slotBannerEl,
       tempBannerHostEl,
       workspaceSplitEl,
@@ -1684,7 +1503,6 @@ function createAppController() {
       composerHostEl,
       composerMountEl,
       canvasHostEl,
-      taskHostEl,
       secondaryHostEl,
       personalizationHostEl,
       adminHostEl,
@@ -1796,11 +1614,8 @@ function createAppController() {
     if (!dom) return;
     const st = appStore.getState();
     const canvasOpen = Boolean(st.canvasState?.open);
-    const taskOpen = Boolean(st.taskPanelState?.open);
     dom.canvasHostEl.hidden = !canvasOpen;
-    dom.taskHostEl.hidden = !taskOpen;
     dom.workspaceSplitEl.classList.toggle("has-canvas", canvasOpen);
-    dom.workspaceSplitEl.classList.toggle("has-remote-browser", taskOpen);
   }
 
   function computeAwaitingConfirmation(turnsList = []) {
@@ -1829,14 +1644,13 @@ function createAppController() {
     const st = appStore.getState();
     const list = Array.isArray(turns) ? turns : (turnRenderer?.getTurns?.() || []);
     const hasMessages = list.length > 0 || convLoading || Boolean(chatErrorState);
-    const mode = st.mode === "task" ? "task" : "chat";
     const awaitingConf = computeAwaitingConfirmation(list) || Boolean(activeConvTaskMeta?.pendingConfirmation);
-    dom.chatPaneEl.setAttribute("data-mode", mode);
+    dom.chatPaneEl.setAttribute("data-mode", "chat");
     dom.chatPaneEl.classList.toggle("has-messages", hasMessages);
     dom.chatPaneEl.classList.toggle("is-empty", !hasMessages);
     dom.zeroStateWrapEl.hidden = hasMessages;
     if (dom.zeroTitleEl) {
-      dom.zeroTitleEl.textContent = mode === "task" ? AUTH_COPY.taskGreeting : AUTH_COPY.chatGreeting;
+      dom.zeroTitleEl.textContent = AUTH_COPY.chatGreeting;
     }
     dom.threadScrollEl.hidden = !hasMessages;
     if (!hasMessages) {
@@ -1846,9 +1660,6 @@ function createAppController() {
       }
     }
     dom.convLoadingEl.hidden = !convLoading;
-    if (dom.desktopSuggestionsEl) {
-      dom.desktopSuggestionsEl.hidden = hasMessages || mode !== "task";
-    }
     composerCtrl?.setHasMessages?.(hasMessages);
     composerCtrl?.setAwaitingConfirmation?.(awaitingConf);
   }
@@ -1894,14 +1705,12 @@ function createAppController() {
     const view = state.view || "chat";
     const isChat = view === "chat";
     const isImages = view === "images";
-    const isLibrary = view === "library";
     const hasCid = Boolean(state.cid && !state.isTemporary);
     const currentTurns = turnRenderer?.getTurns?.() || [];
     const hasActiveThread = currentTurns.length > 0 || hasCid || Boolean(state.activeStream?.active);
     const isSecondary = SECONDARY_VIEWS.includes(view);
     const isPersonal = PERSONALIZATION_VIEWS.includes(view);
     const isAdminView = view === "admin";
-    const mode = state.mode === "task" ? "task" : "chat";
 
     dom.workspaceSplitEl.hidden = !isChat;
     dom.secondaryHostEl.hidden = !isSecondary;
@@ -1933,18 +1742,12 @@ function createAppController() {
     }
 
     if (dom.chatPaneEl) {
-      dom.chatPaneEl.setAttribute("data-mode", mode);
+      dom.chatPaneEl.setAttribute("data-mode", "chat");
     }
     if (dom.zeroTitleEl) {
-      dom.zeroTitleEl.textContent = mode === "task" ? AUTH_COPY.taskGreeting : AUTH_COPY.chatGreeting;
+      dom.zeroTitleEl.textContent = AUTH_COPY.chatGreeting;
     }
-    if (dom.desktopSuggestionsEl) {
-      const hasMessages = currentTurns.length > 0 || convLoading || Boolean(chatErrorState);
-      dom.desktopSuggestionsEl.hidden = hasMessages || mode !== "task";
-    }
-
-    // 1:1 复刻官网移动端顶栏：Chat 与 Images 均显示 Gemini <Model> ⌄，Library 仅显示 Gemini
-    if (isChat || isImages || isLibrary) {
+    if (isChat || isImages) {
       dom.mobileBrandSpan.textContent = "Gemini";
     } else {
       dom.mobileBrandSpan.textContent = VIEW_TITLE_MAP[view] || "Gemini";
@@ -1964,10 +1767,7 @@ function createAppController() {
 
     // 1:1 复刻官网：零态（无论 Chat 还是 Task）绝不显示 [Computer] 与 [Getting started] 胶囊！
     // 仅在已有对话或正在运行的 Task 轮次中按真实状态展示 [Computer] 与进度胶囊。
-    const hasComputerUse = Boolean(activeConvTaskMeta?.hasComputerUse);
     const stepText = hasActiveThread ? String(activeConvTaskMeta?.planStatusText || "").trim() : "";
-    const showTaskShortcut =
-      isChat && hasActiveThread && (Boolean(state.taskPanelState?.open) || hasComputerUse);
     const showTempShortcut = isChat && (!hasActiveThread || Boolean(state.isTemporary));
 
     // Desktop top-right controls (including Session ID Plan A Route Badge)
@@ -1979,7 +1779,6 @@ function createAppController() {
       dom.desktopRouteBadgeBtn.textContent = routeBadgeLabel;
       dom.desktopRouteBadgeBtn.hidden = !routeBadgeLabel;
     }
-    dom.desktopTaskBtn.hidden = !showTaskShortcut;
     if (dom.desktopStepPillEl) {
       dom.desktopStepPillEl.textContent = stepText;
       dom.desktopStepPillEl.hidden = !isChat || !hasActiveThread || !stepText;
@@ -1992,13 +1791,11 @@ function createAppController() {
     dom.desktopAdminBtn.hidden = true;
     dom.desktopTopRightEl.hidden =
       Boolean(dom.desktopRouteBadgeBtn?.hidden) &&
-      dom.desktopTaskBtn.hidden &&
       Boolean(dom.desktopStepPillEl?.hidden) &&
       Boolean(dom.desktopConvMenuBtn?.hidden) &&
       dom.desktopTempBtn.hidden;
 
-    // Mobile header right controls (Images/Library 顶部右侧完全留白 1:1 复刻官网)
-    const hideMobileRightOnCleanViews = isImages || isLibrary;
+    const hideMobileRightOnCleanViews = isImages;
     if (dom.mobileRouteBadgeBtn) {
       const mobileShortLabel =
         routeBadgeLabel && activeConvRouteMeta
@@ -2014,7 +1811,6 @@ function createAppController() {
     if (dom.mobileNewChatBtn) {
       dom.mobileNewChatBtn.hidden = hideMobileRightOnCleanViews || (isChat && !hasActiveThread);
     }
-    dom.mobileTaskBtn.hidden = hideMobileRightOnCleanViews || !showTaskShortcut;
     if (dom.mobileStepPillEl) {
       dom.mobileStepPillEl.textContent = stepText;
       dom.mobileStepPillEl.hidden = hideMobileRightOnCleanViews || !isChat || !hasActiveThread || !stepText;
@@ -2026,7 +1822,6 @@ function createAppController() {
       dom.mobileAvatarBtn.hidden = hideMobileRightOnCleanViews || (isChat && hasActiveThread);
     }
 
-    dom.ambientGlowEl.classList.toggle("mode-task", state.mode === "task");
     dom.ambientGlowEl.classList.toggle("view-flat", !isChat && view !== "daily-brief");
 
     renderActiveGemBadge(state);
@@ -2034,13 +1829,6 @@ function createAppController() {
     syncPanelHostVisibility();
   }
 
-  function openTaskPanelForCurrentChat(cidOverride = "") {
-    if (!taskPanel) return;
-    const st = appStore.getState();
-    const targetCid = String(cidOverride || st.cid || "").trim();
-    taskPanel.open({ cid: targetCid });
-    syncPanelHostVisibility();
-  }
 
   async function openCanvasInDrawer(canvasPayload = {}) {
     const drawer = await ensureCanvasDrawer();
@@ -2053,24 +1841,6 @@ function createAppController() {
     syncPanelHostVisibility();
   }
 
-  async function openCanvasFromLibrary(arg = {}) {
-    const item = arg?.canvas || arg?.item || arg || {};
-    const cid = String(arg?.cid || item?.cid || "").trim();
-    if (cid) {
-      await openConversation(cid);
-    } else {
-      activateView("chat");
-    }
-    openCanvasInDrawer({
-      canvasId: item.canvasId || item.id || `canvas_${Date.now()}`,
-      title: item.title || UI_COPY.canvasMedia.openCanvas,
-      language: item.language || "",
-      kind: item.kind || "document",
-      content: item.content || "",
-      isInteractive: Boolean(item.isInteractive),
-      cid,
-    });
-  }
 
   function remixMediaInImagesStudio(mediaItem) {
     if (!mediaItem) return;
@@ -2088,14 +1858,6 @@ function createAppController() {
     activateView("chat");
   }
 
-  function handleNotebookAttached(arg = {}) {
-    const cid = String(arg?.cid || "").trim();
-    if (cid && cid !== appStore.getState().cid) {
-      void openConversation(cid);
-    } else {
-      activateView("chat");
-    }
-  }
 
   function openRemoteLoginPopup(slotId, slotName = "", nodeId = "") {
     const cleanSlotId = String(slotId || "").trim();
@@ -2210,16 +1972,14 @@ function createAppController() {
           if (statusRes && !statusRes.done && !statusRes.stopping) {
             abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
             abortConvLoad();
-            activeConvTaskMeta =
-              (statusRes.mode || detachedMeta?.mode) === "task"
-                ? { hasComputerUse: false, planStatusText: "Getting started", pendingConfirmation: false }
-                : null;
+            activeConvTaskMeta = null;
             chatErrorState = null;
             lastFailedSubmitPayload = null;
             appStore.setView("chat");
             appStore.startNewConversation({ temporary: false });
-            const targetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
-            const targetModel = String(statusRes.model || detachedMeta?.model || "").trim();
+            const rawTargetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
+            const targetMode = rawTargetMode === "task" ? "chat" : rawTargetMode;
+            const targetModel = sanitizeModelId(statusRes.model || detachedMeta?.model || "");
             if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
             if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
             updateHashSilently("#/chat", { push: !fromHistory });
@@ -2334,16 +2094,10 @@ function createAppController() {
       // Restore conversation's real model & mode (fixes Bug #1: Task/Neon resetting to Hydrogen on refresh!)
       const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
       const detectedMode =
-        data?.mode === "task" || data?.taskMeta?.mode === "task" || hasTaskSignals
-          ? "task"
-          : savedPrefs?.mode === "task"
-            ? "task"
-            : data?.mode === "chat"
-              ? "chat"
-              : "";
-      const detectedModel = String(
+        data?.mode || data?.taskMeta?.mode || savedPrefs?.mode || hasTaskSignals ? "chat" : "";
+      const detectedModel = sanitizeModelId(
         data?.model || data?.taskMeta?.model || savedPrefs?.model || "",
-      ).trim();
+      );
       if (detectedMode && appStore.getState().mode !== detectedMode) {
         appStore.setMode(detectedMode);
       }
@@ -2369,7 +2123,7 @@ function createAppController() {
           ),
       );
       const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
-      if (hasGeneratedImages && !isMobileViewport && appStore.getState().mode !== "task") {
+      if (hasGeneratedImages && !isMobileViewport) {
         if (!appStore.getState().tools.includes("image_gen")) {
           autoImageToolActive = true;
           appStore.setTools([...appStore.getState().tools, "image_gen"]);
@@ -2447,7 +2201,6 @@ function createAppController() {
       abortConvLoad();
       appStore.clearQueueState();
       appStore.endStream("");
-      taskPanel?.handleRouteLeave?.();
     }
 
     appStore.setView(view, params);
@@ -2461,13 +2214,8 @@ function createAppController() {
 
     if (SECONDARY_VIEWS.includes(view)) {
       void secondaryViewsCtrl?.setView?.(view, params);
-      if (view === "library") {
-        void secondaryViewsCtrl?.loadLibrary?.();
-      } else if (view === "images") {
+      if (view === "images") {
         void secondaryViewsCtrl?.loadImagesStudio?.();
-      } else if (view === "scheduled") {
-        const hasUnread = Number(appStore.getState().unreadScheduledCount) > 0;
-        void secondaryViewsCtrl?.loadScheduledTasks?.({ force: hasUnread });
       } else if (view === "daily-brief") {
         void secondaryViewsCtrl?.loadDailyBrief?.();
       }
@@ -2481,8 +2229,6 @@ function createAppController() {
           void ctrl.loadSavedInfo?.();
         } else if (view === "extensions") {
           void ctrl.loadExtensions?.();
-        } else if (view === "notebooks") {
-          void ctrl.loadNotebooks?.();
         }
       });
     } else if (view === "admin") {
@@ -2583,7 +2329,6 @@ function createAppController() {
 
     const rawTaskMeta = syncData.taskMeta && typeof syncData.taskMeta === "object" ? syncData.taskMeta : null;
     const isGenerating = Boolean(syncData.isUpstreamGenerating);
-    lastTaskPanelObservedGenerating = isGenerating;
 
     const turnsForMeta = incomingTurns || turnRenderer.getTurns() || [];
     const hasPendingCard = computeAwaitingConfirmation(turnsForMeta);
@@ -2645,7 +2390,6 @@ function createAppController() {
     abortActiveWatchStream();
     const watchRecord = { handle: null, requestId: reqId, cid: cleanCid };
     activeWatchStream = watchRecord;
-    lastTaskPanelObservedGenerating = true;
 
     upsertSidebarOptimisticItem({
       cid: cleanCid,
@@ -2687,7 +2431,6 @@ function createAppController() {
         }
         if (ev === "done") {
           activeWatchStream = null;
-          lastTaskPanelObservedGenerating = false;
           clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
           const curTurns = turnRenderer?.getTurns?.() || [];
           const hasPending = computeAwaitingConfirmation(curTurns);
@@ -2712,14 +2455,12 @@ function createAppController() {
       onError: () => {
         if (activeWatchStream?.requestId === reqId) {
           activeWatchStream = null;
-          lastTaskPanelObservedGenerating = false;
           clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
         }
       },
       onDone: () => {
         if (activeWatchStream?.requestId === reqId) {
           activeWatchStream = null;
-          lastTaskPanelObservedGenerating = false;
           clearSidebarGeneratingState({ cid: cleanCid, requestId: reqId, removeOrphanPending: false });
         }
       },
@@ -2757,7 +2498,7 @@ function createAppController() {
         markdown: "",
         isStreaming: true,
         stopped: false,
-        thinking: activeConvTaskMeta?.hasComputerUse || mode === "task"
+        thinking: activeConvTaskMeta?.hasComputerUse
           ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
           : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
         citations: [],
@@ -2770,7 +2511,6 @@ function createAppController() {
     let currentStreamCid = cleanCid;
     const pendingSidebarCid = cleanCid || `__pending__${reqId}`;
     const provisionalTitle = prompt ? deriveOptimisticTitle(prompt) : "";
-    const isTaskStream = Boolean(mode === "task" || activeConvTaskMeta?.hasComputerUse);
 
     turnRenderer.setTurns(prevTurns, { cid: currentStreamCid });
     appStore.setActiveTurns(prevTurns);
@@ -2904,7 +2644,7 @@ function createAppController() {
             if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
             syncViewVisibility(appStore.getState());
           }
-          if (isTaskStream || activeConvTaskMeta) {
+          if (activeConvTaskMeta) {
             const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
             const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
             const hasSteps = Array.isArray(data?.turn?.thinking?.steps) && data.turn.thinking.steps.length > 0;
@@ -2955,6 +2695,11 @@ function createAppController() {
   // ==================== CHAT STREAMING ====================
   async function handleChatSubmit(payload) {
     if (!payload || !turnRenderer) return false;
+    payload = {
+      ...payload,
+      mode: "chat",
+      ...(payload.model ? { model: sanitizeModelId(payload.model) } : {}),
+    };
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
 
@@ -3011,24 +2756,13 @@ function createAppController() {
       turnActions: { canEdit: !isTemporary },
     };
 
-    const isTaskSubmit = payload.mode === "task";
-    if (isTaskSubmit) {
-      activeConvTaskMeta = {
-        ...(activeConvTaskMeta || {}),
-        hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
-        planStatusText: activeConvTaskMeta?.planStatusText || "Getting started",
-      };
-    }
-
     const optimisticModelTurn = {
       turnIndex: modelTurnIndex,
       role: "model",
       markdown: "",
       isStreaming: true,
       stopped: false,
-      thinking: isTaskSubmit
-        ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
-        : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
+      thinking: { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
       citations: [],
       richCards: [],
       media: [],
@@ -3238,7 +2972,7 @@ function createAppController() {
             if (data?.routeMeta && typeof data.routeMeta === "object") {
               activeConvRouteMeta = data.routeMeta;
             }
-            if (isTaskSubmit || activeConvTaskMeta) {
+            if (activeConvTaskMeta) {
               const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
               const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
               const hasSteps =
@@ -3394,7 +3128,7 @@ function createAppController() {
           ((Array.isArray(t?.media) && t.media.length > 0) || (Array.isArray(t?.canvases) && t.canvases.length > 0)),
       );
     if (producedRichArtifacts) {
-      secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+      secondaryViewsCtrl?.invalidateCaches?.({ images: true });
     }
 
     if (!isTemporary && cid) {
@@ -3504,7 +3238,7 @@ function createAppController() {
     void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
   }
 
-  async function stopActiveChatStream({ fromTaskPanel = false, requestId: overrideReqId = "", cid: overrideCid = "" } = {}) {
+  async function stopActiveChatStream({ requestId: overrideReqId = "", cid: overrideCid = "" } = {}) {
     const active = activeChatStream;
     const watch = activeWatchStream;
     const st = appStore.getState();
@@ -3577,22 +3311,17 @@ function createAppController() {
         message: errMsg,
         canRetry: true,
         retryAction: () => {
-          void stopActiveChatStream({ fromTaskPanel: false, requestId, cid });
+          void stopActiveChatStream({ requestId, cid });
         },
       };
       renderChatErrorBar();
-      if (!fromTaskPanel) {
-        overlayManager.toast("本地已停止显示，但服务端停止失败，可点击重试", { type: "error", durationMs: 3600 });
-      }
+      overlayManager.toast("本地已停止显示，但服务端停止失败，可点击重试", { type: "error", durationMs: 3600 });
       return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
     }
 
-    appStore.setTaskPaused(true);
     chatErrorState = null;
     renderChatErrorBar();
-    if (!fromTaskPanel) {
-      overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
-    }
+    overlayManager.toast(UI_COPY.streaming.stoppedRetained, { type: "info" });
     // Force-refresh sidebar & task list from server immediately after backend confirms stop
     clearSidebarGeneratingState({ cid, requestId, removeOrphanPending: !cid });
     void sidebarCtrl?.loadConversations?.({ force: true });
@@ -3708,9 +3437,6 @@ function createAppController() {
           const params = typeof arg === "string" ? (maybeParams || {}) : (arg?.params || {});
           activateView(view, params);
         },
-        onBeforeLeaveConversation: () => {
-          taskPanel?.handleRouteLeave?.();
-        },
         onPendingCidResolved: ({ requestId = "", cid = "", job = null } = {}) => {
           const cleanReq = String(requestId || "").trim();
           const cleanCid = String(cid || "").trim();
@@ -3722,7 +3448,7 @@ function createAppController() {
             if (job?.done || job?.stopping) {
               detachedPendingJobs.delete(cleanReq);
               if (entry.useStudioImageEndpoint) {
-                secondaryViewsCtrl?.invalidateCaches?.({ library: true, images: true });
+                secondaryViewsCtrl?.invalidateCaches?.({ images: true });
               }
             }
           }
@@ -3827,49 +3553,6 @@ function createAppController() {
         },
       });
 
-      taskPanel = createTaskPanel({
-        store: appStore,
-        overlays: overlayManager,
-        api,
-        onPauseTask: (info) => stopActiveChatStream({ ...info, fromTaskPanel: true }),
-        onConversationSync: (syncData) => {
-          applyLiveConversationSync(syncData);
-        },
-        onRelease: ({ cid, reason, response } = {}) => {
-          const targetCid = String(cid || "").trim();
-          if (
-            reason !== "conversation_changed" &&
-            targetCid &&
-            targetCid === appStore.getState().cid &&
-            response?.watchRequestId
-          ) {
-            attachToWatchStream(targetCid, response.watchRequestId);
-          }
-        },
-        onClose: ({ cid, reason } = {}) => {
-          syncPanelHostVisibility();
-          const targetCid = String(cid || "").trim();
-          if (
-            reason !== "conversation_changed" &&
-            lastTaskPanelObservedGenerating &&
-            targetCid &&
-            targetCid === appStore.getState().cid &&
-            !activeChatStream &&
-            !activeWatchStream &&
-            typeof api.watchConversation === "function"
-          ) {
-            void api
-              .watchConversation(targetCid)
-              .then((r) => {
-                if (r?.watchRequestId && appStore.getState().cid === targetCid && !activeChatStream) {
-                  attachToWatchStream(targetCid, r.watchRequestId);
-                }
-              })
-              .catch(() => {});
-          }
-        },
-      });
-
       composerCtrl = createComposer({
         store: appStore,
         drafts: draftStore,
@@ -3893,36 +3576,9 @@ function createAppController() {
         autoLoad: false,
         onJumpToChat: (payload) => {
           const targetCid = typeof payload === "string" ? payload : payload?.cid;
-          void openConversation(targetCid).finally(() => {
-            if (Number(appStore.getState().unreadScheduledCount) > 0 && typeof api.getScheduledUnreadCount === "function") {
-              void api
-                .getScheduledUnreadCount()
-                .then((res) => {
-                  if (typeof res?.unreadCount === "number") {
-                    appStore.setUnreadScheduledCount?.(res.unreadCount);
-                  }
-                })
-                .catch(() => {});
-            }
-          });
-        },
-        onScheduledRunStarted: ({ cid, task }) => {
-          const targetCid = String(cid || "").trim();
-          if (!targetCid) return;
-          appStore.recordOwnedCid?.(targetCid);
-          upsertSidebarOptimisticItem({
-            cid: targetCid,
-            title: task?.title || "定时任务结果",
-            isGenerating: true,
-            moveToTop: true,
-          });
-          void sidebarCtrl?.loadConversations?.({ force: false });
           void openConversation(targetCid);
         },
         onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
-        onOpenCanvas: (payload) => {
-          void openCanvasFromLibrary(payload);
-        },
         onNewChat: () => {
           resetToNewChat();
         },
@@ -3933,12 +3589,11 @@ function createAppController() {
 
       // 按需懒加载 canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl，加速首屏加载
       if (!appStore.getState().model) {
-        appStore.setModel(appStore.getState().mode === "task" ? "neon" : "auto");
+        appStore.setModel("auto");
       }
 
       // 全量显式挂载核心工作台控制器至真实 DOM 宿主
       composerCtrl.mount(dom.composerMountEl, { ambientGlowEl: dom.ambientGlowEl });
-      taskPanel.mount(dom.taskHostEl, dom.workspaceSplitEl);
       turnRenderer.mount(dom.turnsHostEl);
       await sidebarCtrl.mount(dom.sidebarHostEl, dom.tempBannerHostEl);
       await secondaryViewsCtrl.mount(dom.secondaryHostEl);
@@ -3954,13 +3609,14 @@ function createAppController() {
           if (st) appStore.setSlotStatus(st);
         }),
         api.getModels().then((res) => {
-          const fetchedModels = Array.isArray(res?.models) ? res.models : [];
+          const fetchedModels = (Array.isArray(res?.models) ? res.models : []).filter(
+            (m) => String(m?.id || "").trim().toLowerCase() !== "carbon",
+          );
           if (fetchedModels.length > 0) {
             appStore.setModels(fetchedModels);
           }
           const stNow = appStore.getState();
           const currentModel = String(stNow.model || "").trim();
-          const isTask = stNow.mode === "task";
           const currentInFetched =
             !fetchedModels.length ||
             fetchedModels.some((m) => String(m?.id || "").toLowerCase() === currentModel.toLowerCase());
@@ -3970,30 +3626,21 @@ function createAppController() {
           const hasNeon =
             !fetchedModels.length ||
             fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "neon");
-          const upstreamActive = String(res?.activeModel || "").trim().toLowerCase();
+          const rawUpstreamActive = String(res?.activeModel || "").trim().toLowerCase();
+          const upstreamActive = rawUpstreamActive === "carbon" ? "auto" : rawUpstreamActive;
           const upstreamValid =
             upstreamActive &&
             (!fetchedModels.length || fetchedModels.some((m) => String(m?.id || "").toLowerCase() === upstreamActive));
           if (!currentModel || !currentInFetched) {
-            if (isTask) {
-              appStore.setModel(
-                upstreamValid && upstreamActive !== "auto"
-                  ? upstreamActive
+            appStore.setModel(
+              upstreamValid
+                ? upstreamActive
+                : hasAuto
+                  ? "auto"
                   : hasNeon
                     ? "neon"
                     : fetchedModels[0]?.id || "neon",
-              );
-            } else {
-              appStore.setModel(
-                upstreamValid
-                  ? upstreamActive
-                  : hasAuto
-                    ? "auto"
-                    : hasNeon
-                      ? "neon"
-                      : fetchedModels[0]?.id || "neon",
-              );
-            }
+            );
           }
         }),
         sidebarCtrl.loadConversations({ force: true }).then(() => {
@@ -4004,36 +3651,6 @@ function createAppController() {
           }
         }),
       ];
-      if (typeof api.getScheduledUnreadCount === "function") {
-        const pollScheduledUnread = () => {
-          if (!appStore.getState().user) return;
-          if (document.visibilityState === "hidden") return;
-          void api
-            .getScheduledUnreadCount()
-            .then((res) => {
-              if (!res || typeof res.unreadCount !== "number") return;
-              const prev = Number(appStore.getState().unreadScheduledCount) || 0;
-              const next = Math.max(0, Math.floor(res.unreadCount));
-              appStore.setUnreadScheduledCount?.(next);
-              if (next > prev) {
-                void sidebarCtrl?.loadConversations?.({ force: false });
-                if (appStore.getState().view === "scheduled") {
-                  void secondaryViewsCtrl?.loadScheduledTasks?.({ force: true, refresh: true });
-                }
-              }
-            })
-            .catch(() => {});
-        };
-        initTasks.push(
-          api.getScheduledUnreadCount().then((res) => {
-            if (typeof res?.unreadCount === "number") {
-              appStore.setUnreadScheduledCount?.(res.unreadCount);
-            }
-          }),
-        );
-        if (scheduledUnreadPollTimer) clearInterval(scheduledUnreadPollTimer);
-        scheduledUnreadPollTimer = setInterval(pollScheduledUnread, 25_000);
-      }
       if (appStore.getState().role === "admin" && typeof api.getAdminVersion === "function") {
         initTasks.push(
           api.getAdminVersion().then((vInfo) => {
@@ -4215,7 +3832,7 @@ function createAppController() {
       const st = appStore.getState();
       const targetCid = String(st.cid || "").trim();
       if (st.view !== "chat" || !targetCid || st.isTemporary) return;
-      if (!activeConvTaskMeta?.hasComputerUse && st.mode !== "task") return;
+      if (!activeConvTaskMeta?.hasComputerUse) return;
       const now = Date.now();
       if (now - lastVisibilitySyncAt < 4000) return;
       lastVisibilitySyncAt = now;

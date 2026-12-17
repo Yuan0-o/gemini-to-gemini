@@ -47,17 +47,8 @@ import {
   validateActionDecision,
 } from "./slot-chat-actions.mjs";
 import {
-  getLibrary,
   getImagesStudio,
   generateStudioImage,
-  listScheduledTasks,
-  getScheduledTaskDetail,
-  createScheduledTask,
-  updateScheduledTask,
-  runScheduledTaskNow,
-  deleteScheduledTask,
-  normalizeScheduledStatusFilter,
-  computeNextAutoDispatchAt,
   getDailyBrief,
   refreshDailyBrief,
   listGems,
@@ -70,17 +61,8 @@ import {
   deleteSavedInfo,
   listExtensions,
   toggleExtension,
-  listNotebooks,
-  createNotebook,
-  attachNotebookSource,
 } from "./slot-workspace-features.mjs";
-import {
-  attachTaskStream,
-  takeoverTask,
-  releaseTask,
-  forwardTaskInput,
-  inspectRemoteBrowserSurface,
-} from "./slot-task-browser.mjs";
+import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
 
 /**
  * M06B Workspace Router (/api/gemini/* & deprecated /api/relay/*):
@@ -96,6 +78,13 @@ import {
  */
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
+
+// Carbon is an Ultra-only model; this mirror runs a Pro slot, so any
+// client/cached request for it coerces to Auto.
+function sanitizeRequestedModel(raw) {
+  const s = String(raw ?? "").trim();
+  return s.toLowerCase() === "carbon" ? "auto" : s;
+}
 
 function resolveDbHandle(dbInput) {
   if (!dbInput) return null;
@@ -351,70 +340,6 @@ function buildRequestBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
-const MAX_BEACON_TEXT_BODY_BYTES = 16 * 1024;
-
-async function readPlainTextJsonBody(req, maxBytes = MAX_BEACON_TEXT_BODY_BYTES) {
-  if (req._body) {
-    return req.body && typeof req.body === "object" ? req.body : {};
-  }
-  const contentType = String(req.headers?.["content-type"] || "");
-  if (!/^text\/plain\b/i.test(contentType) || req.readableEnded) {
-    return req.body && typeof req.body === "object" ? req.body : {};
-  }
-  return await new Promise((resolve, reject) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-    const cleanup = () => {
-      req.off("data", onData);
-      req.off("end", onEnd);
-      req.off("error", onError);
-      req.off("aborted", onAborted);
-    };
-    const finishResolve = (val) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(val);
-    };
-    const finishReject = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    const onData = (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > maxBytes) {
-        finishReject(createSlotError(413, "UNSUPPORTED_FILE", "请求体超出 16KB 限制"));
-        return;
-      }
-      chunks.push(buf);
-    };
-    const onEnd = () => {
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        finishResolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        finishResolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
-      } catch {
-        finishResolve({});
-      }
-    };
-    const onError = () => finishResolve({});
-    const onAborted = () => finishResolve({});
-
-    req.on("data", onData);
-    req.once("end", onEnd);
-    req.once("error", onError);
-    req.once("aborted", onAborted);
-  });
-}
-
 function parseTurnIndexParam(raw) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) {
@@ -432,7 +357,6 @@ export function createWorkspaceRouter({
   conversationsMod = null,
   chatActionsMod = null,
   workspaceFeaturesMod = null,
-  taskBrowserMod = null,
   migrationManager = null,
   sseHeartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
 } = {}) {
@@ -775,15 +699,8 @@ export function createWorkspaceRouter({
   };
   const bgConvRefreshBySlot = new Set();
   const featureApi = {
-    getLibrary: workspaceFeaturesMod?.getLibrary || getLibrary,
     getImagesStudio: workspaceFeaturesMod?.getImagesStudio || getImagesStudio,
     generateStudioImage: workspaceFeaturesMod?.generateStudioImage || generateStudioImage,
-    listScheduledTasks: workspaceFeaturesMod?.listScheduledTasks || listScheduledTasks,
-    getScheduledTaskDetail: workspaceFeaturesMod?.getScheduledTaskDetail || getScheduledTaskDetail,
-    createScheduledTask: workspaceFeaturesMod?.createScheduledTask || createScheduledTask,
-    updateScheduledTask: workspaceFeaturesMod?.updateScheduledTask || updateScheduledTask,
-    runScheduledTaskNow: workspaceFeaturesMod?.runScheduledTaskNow || runScheduledTaskNow,
-    deleteScheduledTask: workspaceFeaturesMod?.deleteScheduledTask || deleteScheduledTask,
     getDailyBrief: workspaceFeaturesMod?.getDailyBrief || getDailyBrief,
     refreshDailyBrief: workspaceFeaturesMod?.refreshDailyBrief || refreshDailyBrief,
     listGems: workspaceFeaturesMod?.listGems || listGems,
@@ -796,66 +713,11 @@ export function createWorkspaceRouter({
     deleteSavedInfo: workspaceFeaturesMod?.deleteSavedInfo || deleteSavedInfo,
     listExtensions: workspaceFeaturesMod?.listExtensions || listExtensions,
     toggleExtension: workspaceFeaturesMod?.toggleExtension || toggleExtension,
-    listNotebooks: workspaceFeaturesMod?.listNotebooks || listNotebooks,
-    createNotebook: workspaceFeaturesMod?.createNotebook || createNotebook,
-    attachNotebookSource: workspaceFeaturesMod?.attachNotebookSource || attachNotebookSource,
   };
-  const bindApi = (mod, methodName, fallbackFn) =>
-    mod && typeof mod[methodName] === "function" ? mod[methodName].bind(mod) : fallbackFn;
-
-  const taskApi = {
-    attachTaskStream: bindApi(taskBrowserMod, "attachTaskStream", attachTaskStream),
-    takeoverTask: bindApi(taskBrowserMod, "takeoverTask", takeoverTask),
-    releaseTask: bindApi(taskBrowserMod, "releaseTask", releaseTask),
-    forwardTaskInput: bindApi(taskBrowserMod, "forwardTaskInput", forwardTaskInput),
-  };
-
   const getSlotContextFn = (sid) =>
     typeof slotPool.getSlotContext === "function"
       ? slotPool.getSlotContext(sid)
       : slotPool.getSlotRuntime(sid, { allowDuringLogin: true });
-
-  const registerScheduledChipsFromTurns = (slotId, userId, cid, turns) => {
-    if (!slotId || !userId || !Array.isArray(turns) || typeof slotPool.registerScheduledTaskOwner !== "function") {
-      return;
-    }
-    const cleanCid = normalizeCid(cid);
-    for (const turn of turns) {
-      const cards = Array.isArray(turn?.interactiveCards) ? turn.interactiveCards : [];
-      for (const card of cards) {
-        if (!card || card.kind !== "scheduled_task") continue;
-        const tid = String(card.scheduledTaskId || "").trim();
-        if (!tid) continue;
-        const subText = String(card.subtitle || card.schedule || "").trim();
-        const statusText = String(card.statusText || subText).trim();
-        slotPool.registerScheduledTaskOwner(tid, {
-          slotId,
-          userId,
-          title: String(card.title || card.text || "").trim(),
-          scheduleText: subText,
-          status: /paused|已暂停/i.test(statusText) ? "paused" : "active",
-          threadCid: cleanCid,
-          lastRunCid: cleanCid,
-          ...(cleanCid ? { runEntry: { cid: cleanCid, source: "chat_created" } } : {}),
-        });
-      }
-    }
-  };
-
-  const assertOwnedScheduledTask = (ctx, rawId) => {
-    const tid = String(rawId ?? "").trim();
-    if (!tid) {
-      throw createSlotError(400, "UNSUPPORTED_FILE", "缺少定时任务标识");
-    }
-    if (slotPool.strictCidIsolation === false || typeof slotPool.getScheduledTaskOwner !== "function") {
-      return { taskId: tid, userId: ctx.userId, slotId: ctx.slotId, title: "", threadCid: "", status: "active" };
-    }
-    const owner = slotPool.getScheduledTaskOwner(tid, ctx.slotId);
-    if (!owner || owner.userId !== ctx.userId) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号无权操作该定时任务");
-    }
-    return owner;
-  };
 
   // Auto-instantiate lock-free M01 media & upload relays when not explicitly supplied (unless disabled with false)
   const resolvedMediaRelay =
@@ -1553,8 +1415,8 @@ export function createWorkspaceRouter({
             isTemp: false,
             isGenerating: false,
             pendingLazyMigration: lc.activeSlotId !== slotId,
-            mode: lc.mode || "chat",
-            model: lc.model || "",
+            mode: "chat",
+            model: sanitizeRequestedModel(lc.model),
           };
           if (lc.pinned) {
             enrichedPinned.push(item);
@@ -1575,9 +1437,6 @@ export function createWorkspaceRouter({
         items: filteredItems,
         ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
         ...(enforceCidFilter ? { ownedCids } : {}),
-        ...(typeof slotPool.countUserUnreadScheduledRuns === "function"
-          ? { unreadScheduledCount: slotPool.countUserUnreadScheduledRuns(userId, slotId) }
-          : {}),
         resolvedJobs,
       });
     } catch (err) {
@@ -1639,8 +1498,8 @@ export function createWorkspaceRouter({
             localConvId: logicalConv.localConvId,
             title: logicalConv.title || "新对话",
             pinned: Boolean(logicalConv.pinned),
-            mode: logicalConv.mode || "chat",
-            model: logicalConv.model || "",
+            mode: "chat",
+            model: sanitizeRequestedModel(logicalConv.model),
             turns: cleanTurns,
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
@@ -1655,9 +1514,6 @@ export function createWorkspaceRouter({
 
       const upstreamCid = logicalConv?.upstreamConvId || cid;
       const cacheOwnerUserId = isSharedRead ? sharedOwnerUserId || userId : userId;
-      if (!isSharedRead && typeof slotPool.markScheduledTaskReadByCid === "function") {
-        slotPool.markScheduledTaskReadByCid(upstreamCid, { slotId, userId });
-      }
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
@@ -1706,8 +1562,7 @@ export function createWorkspaceRouter({
             ageMs >= 15 * 60_000 &&
             !runtime.busy &&
             runtime.queueDepth === 0 &&
-            !runtime.isLoginLocked?.() &&
-            !runtime.getTaskLease?.();
+            !runtime.isLoginLocked?.();
 
           if (!isIncompletePendingCache && !staleCachedMedia) {
             // Cap background cache refresh to at most 1 in-flight per slot so rapid sidebar clicks NEVER pile up zombie navigations!
@@ -1717,8 +1572,7 @@ export function createWorkspaceRouter({
               (ageMs >= 5 * 60_000 || isGenericConversationTitle(cachedConv.title)) &&
               !runtime.busy &&
               runtime.queueDepth === 0 &&
-              !runtime.isLoginLocked?.() &&
-              !runtime.getTaskLease?.()
+              !runtime.isLoginLocked?.()
             ) {
               bgConvRefreshBySlot.add(slotId);
               void convApi
@@ -1749,9 +1603,6 @@ export function createWorkspaceRouter({
                   bgConvRefreshBySlot.delete(slotId);
                 });
             }
-            if (!isSharedRead && Array.isArray(cachedConv.turns)) {
-              registerScheduledChipsFromTurns(slotId, userId, upstreamCid, cachedConv.turns);
-            }
             if (!isSharedRead && migrationManager && !logicalConv && Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0) {
               try {
                 migrationManager.ensureLogicalConversation({
@@ -1760,8 +1611,8 @@ export function createWorkspaceRouter({
                   title: cachedConv.title || "新对话",
                   activeSlotId: slotId,
                   upstreamConvId: upstreamCid,
-                  mode: cachedConv.mode || "chat",
-                  model: cachedConv.model || "",
+                  mode: "chat",
+                  model: sanitizeRequestedModel(cachedConv.model),
                 });
                 if (migrationManager.getCleanTimeline(cid).length === 0) {
                   for (const t of cachedConv.turns) {
@@ -1780,6 +1631,8 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
+              mode: "chat",
+              model: sanitizeRequestedModel(cachedConv.model),
               cid,
               ...(resolvedMeta ? { routeMeta: resolvedMeta } : {}),
               ...(isSharedRead ? { readOnlyShared: true } : {}),
@@ -1839,9 +1692,6 @@ export function createWorkspaceRouter({
           mediaUrlMap: mediaUrls,
         });
       }
-      if (!isSharedRead && Array.isArray(result?.turns)) {
-        registerScheduledChipsFromTurns(slotId, userId, upstreamCid, result.turns);
-      }
       if (!isSharedRead && migrationManager && !result?.isTemporary && Array.isArray(result?.turns) && result.turns.length > 0) {
         try {
           migrationManager.ensureLogicalConversation({
@@ -1850,8 +1700,8 @@ export function createWorkspaceRouter({
             title: result.title || "新对话",
             activeSlotId: slotId,
             upstreamConvId: upstreamCid,
-            mode: result.mode || "chat",
-            model: result.model || "",
+            mode: "chat",
+            model: sanitizeRequestedModel(result.model),
           });
           if (migrationManager.getCleanTimeline(cid).length === 0) {
             for (const t of result.turns) {
@@ -1870,14 +1720,14 @@ export function createWorkspaceRouter({
       if (!effectiveActiveJob && !isSharedRead && result?.isUpstreamGenerating && !result?.isTemporary) {
         const openPage =
           (typeof runtime.getPageForCid === "function" ? runtime.getPageForCid(upstreamCid) : null) || runtime.page;
-        const surface = openPage ? await inspectRemoteBrowserSurface(openPage) : null;
+        const surface = openPage ? await inspectActiveGenerationOnPage(openPage) : null;
         if (surface?.activitySig) {
-          const watchReqId = startResumedTaskWatchJob(
+          const watchReqId = startResumedWatchJob(
             { userId, slotId, cid: upstreamCid, runtime },
             { initialSurface: surface }
           );
           if (watchReqId) {
-            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: "task", model: result.model || "" };
+            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: "chat", model: sanitizeRequestedModel(result.model) };
           }
         }
       }
@@ -1885,6 +1735,8 @@ export function createWorkspaceRouter({
       res.json({
         ok: true,
         ...result,
+        mode: "chat",
+        model: sanitizeRequestedModel(result?.model),
         cid,
         ...(finalRouteMeta ? { routeMeta: finalRouteMeta } : {}),
         ...(isSharedRead ? { readOnlyShared: true } : {}),
@@ -2063,6 +1915,9 @@ export function createWorkspaceRouter({
 
   geminiSubRouter.post("/chat/stream", async (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
+    // Agent/task mode was removed: mode is always "chat" regardless of
+    // client input, and Carbon coerces to Auto.
+    const requestedModel = sanitizeRequestedModel(body.model);
 
     // Explicit pre-flight rejection of abolished inlineFiles base64 transport (HTTP 400 UNSUPPORTED_FILE)
     if (hasInlineFilesPayload(body.inlineFiles)) {
@@ -2120,8 +1975,8 @@ export function createWorkspaceRouter({
       cid: normalizeCid(ctx.cid),
       prompt: String(body.prompt || "").trim(),
       provisionalTitle,
-      mode: String(body.mode || "chat"),
-      model: String(body.model || ""),
+      mode: "chat",
+      model: String(requestedModel || ""),
       isTemporary,
       startedAt: Date.now(),
       seq: 0,
@@ -2172,8 +2027,8 @@ export function createWorkspaceRouter({
               slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
                 userId: ctx.userId,
                 prompt: body.prompt,
-                mode: body.mode || "chat",
-                model: body.model || "",
+                mode: "chat",
+                model: requestedModel || "",
               });
             }
             emitUserWorkspaceEvent(ctx.userId, {
@@ -2317,8 +2172,8 @@ export function createWorkspaceRouter({
                 cid: sendUpstreamCid,
                 requestId,
                 prompt: sendPrompt,
-                mode: body.mode,
-                model: body.model,
+                mode: "chat",
+                model: requestedModel,
                 thinkingLevel: body.thinkingLevel,
                 tools: body.tools,
                 uploads: body.uploads,
@@ -2365,8 +2220,8 @@ export function createWorkspaceRouter({
               cid: sendUpstreamCid,
               requestId,
               prompt: body.prompt,
-              mode: body.mode,
-              model: body.model,
+              mode: "chat",
+              model: requestedModel,
               thinkingLevel: body.thinkingLevel,
               tools: body.tools,
               uploads: body.uploads,
@@ -2392,8 +2247,8 @@ export function createWorkspaceRouter({
                 title: provisionalTitle || "新对话",
                 activeSlotId: ctx.slotId,
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
-                mode: body.mode || "chat",
-                model: body.model || "",
+                mode: "chat",
+                model: requestedModel || "",
               });
               const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
               migrationManager.appendCleanTurn(resolvedLocalCid, {
@@ -2448,7 +2303,6 @@ export function createWorkspaceRouter({
         });
       }
       if (!isTemporary && ownerRegisterCid && result?.turn) {
-        registerScheduledChipsFromTurns(activeSlotIdAfterSend, ctx.userId, ownerRegisterCid, [result.turn]);
       }
       invalidateSlotListSwr(activeSlotIdAfterSend);
       const hasTurnContent = Boolean(
@@ -2466,8 +2320,8 @@ export function createWorkspaceRouter({
             userId: ctx.userId,
             prompt: body.prompt,
             modelTurn: result.turn,
-            model: body.model || "",
-            mode: body.mode || "chat",
+            model: requestedModel || "",
+            mode: "chat",
             hasComputerUse: Boolean(result?.hasComputer),
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
@@ -3470,67 +3324,9 @@ export function createWorkspaceRouter({
     }
   });
 
-  // ================= M05 EIGHT SECONDARY WORKSPACE FEATURES =================
+  // ================= M05 SECONDARY WORKSPACE FEATURES =================
 
-  // 1. Library ("我的内容")
-  geminiSubRouter.get("/nav/library", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const filter = String(req.query?.filter ?? "all").trim() || "all";
-      const force = req.query?.force === "1" || req.query?.force === "true";
-      const result = await featureApi.getLibrary(ctx.runtime, {
-        userId: ctx.userId,
-        filter,
-        force,
-        signal: tracker.signal,
-        store: slotPool.configStore,
-      });
-      const enforceCidFilter =
-        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
-      const ownedSet = enforceCidFilter
-        ? new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean))
-        : null;
-      const isSharedSlot =
-        typeof slotPool.isSharedSlot === "function" && Boolean(slotPool.isSharedSlot(ctx.slotId));
-      const filterItemByOwner = (item) => {
-        if (!ownedSet) return true;
-        if (ownedSet.size === 0) return false;
-        const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
-        if (!itemCid) return !isSharedSlot;
-        return ownedSet.has(itemCid);
-      };
-      const filteredItems = Array.isArray(result?.items) ? result.items.filter(filterItemByOwner) : undefined;
-      let filteredCounts = result?.counts;
-      if (Array.isArray(filteredItems) && result?.counts && typeof result.counts === "object" && ownedSet) {
-        const nextCounts = { all: filteredItems.length, image: 0, video: 0, audio: 0, document: 0, canvas: 0 };
-        for (const it of filteredItems) {
-          if (nextCounts[it?.kind] !== undefined) nextCounts[it.kind] += 1;
-        }
-        filteredCounts = nextCounts;
-      }
-      const filteredResult =
-        result && typeof result === "object"
-          ? {
-              ...result,
-              ...(filteredItems !== undefined ? { items: filteredItems, total: filteredItems.length } : {}),
-              ...(filteredCounts !== undefined ? { counts: filteredCounts } : {}),
-              ...(Array.isArray(result.canvases) ? { canvases: result.canvases.filter(filterItemByOwner) } : {}),
-              ...(Array.isArray(result.media) ? { media: result.media.filter(filterItemByOwner) } : {}),
-            }
-          : result;
-      res.json({
-        ok: true,
-        ...filteredResult,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  // 2. Images Studio ("图像创作")
+  // 1. Images Studio ("图像创作")
   geminiSubRouter.get("/nav/images", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -3579,6 +3375,7 @@ export function createWorkspaceRouter({
 
   geminiSubRouter.post("/images/generate", async (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
+    const requestedModel = sanitizeRequestedModel(body.model);
     if (hasInlineFilesPayload(body.inlineFiles)) {
       sendWorkspaceError(
         req,
@@ -3612,7 +3409,7 @@ export function createWorkspaceRouter({
       prompt: String(body.prompt || "").trim(),
       provisionalTitle,
       mode: "chat",
-      model: String(body.model || "").trim(),
+      model: String(requestedModel || "").trim(),
       isTemporary: false,
       startedAt: Date.now(),
       seq: 0,
@@ -3663,7 +3460,7 @@ export function createWorkspaceRouter({
               userId: ctx.userId,
               prompt: body.prompt,
               mode: "chat",
-              model: body.model || "",
+              model: requestedModel || "",
             });
           }
         }
@@ -3759,7 +3556,7 @@ export function createWorkspaceRouter({
             userId: ctx.userId,
             prompt: body.prompt,
             modelTurn: result.turn,
-            model: body.model || "",
+            model: requestedModel || "",
             mode: "chat",
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid),
@@ -3820,394 +3617,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 3. Scheduled Tasks CRUD ("定时任务") — strictly isolated per user on shared Google slots!
-  geminiSubRouter.get("/scheduled/unread-count", (req, res) => {
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const unreadCount =
-        typeof slotPool.countUserUnreadScheduledRuns === "function"
-          ? slotPool.countUserUnreadScheduledRuns(ctx.userId, ctx.slotId)
-          : 0;
-      res.json({ ok: true, slotId: ctx.slotId, userId: ctx.userId, unreadCount });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.get("/scheduled", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const status = normalizeScheduledStatusFilter(String(req.query?.status ?? "all").trim() || "all");
-      const forceReload = req.query?.refresh === "1" || req.query?.force === "1";
-      const enforceIsolation =
-        slotPool.strictCidIsolation !== false && typeof slotPool.reconcileUpstreamScheduledTasks === "function";
-
-      const expectRows =
-        enforceIsolation &&
-        typeof slotPool.listUserScheduledTaskRecords === "function" &&
-        slotPool.listUserScheduledTaskRecords(ctx.userId, ctx.slotId).length > 0;
-      const result = await featureApi.listScheduledTasks(ctx.runtime, {
-        userId: ctx.userId,
-        status: enforceIsolation ? "all" : status,
-        forceReload,
-        ...(expectRows ? { expectRows: true } : {}),
-        signal: tracker.signal,
-      });
-
-      if (!enforceIsolation) {
-        res.json({ ok: true, ...result });
-        return;
-      }
-
-      const rawItems = Array.isArray(result?.items) ? result.items : [];
-      const { visibleTasks, unreadCount, newlyDelivered } = slotPool.reconcileUpstreamScheduledTasks(
-        ctx.slotId,
-        rawItems,
-        { currentUserId: ctx.userId }
-      );
-      if (newlyDelivered > 0) {
-        invalidateSlotListSwr(ctx.slotId);
-      }
-
-      const counts = {
-        all: visibleTasks.length,
-        active: visibleTasks.filter((t) => t.enabled !== false && t.status !== "paused").length,
-        paused: visibleTasks.filter((t) => t.enabled === false || t.status === "paused").length,
-      };
-      const items =
-        status === "all"
-          ? visibleTasks
-          : visibleTasks.filter((t) =>
-              status === "paused"
-                ? t.enabled === false || t.status === "paused"
-                : t.enabled !== false && t.status !== "paused"
-            );
-
-      res.json({
-        ok: true,
-        slotId: ctx.slotId,
-        userId: ctx.userId,
-        status,
-        counts,
-        unreadCount,
-        items,
-        total: items.length,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.get("/scheduled/:id", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const owner = assertOwnedScheduledTask(ctx, req.params.id);
-      const result = await featureApi.getScheduledTaskDetail(ctx.runtime, {
-        userId: ctx.userId,
-        id: owner.taskId,
-        titleHint: owner.title || "",
-        signal: tracker.signal,
-      });
-      const detail = result?.task || null;
-      if (detail?.id && typeof slotPool.registerScheduledTaskOwner === "function") {
-        const saved = slotPool.registerScheduledTaskOwner(detail.id, {
-          slotId: ctx.slotId,
-          userId: ctx.userId,
-          title: detail.title || owner.title,
-          prompt: detail.prompt && detail.prompt !== detail.title ? detail.prompt : owner.prompt || detail.prompt,
-          scheduleText: owner.scheduleText || detail.schedule,
-          repeatMode: owner.repeatMode || detail.repeatMode,
-          runTime: owner.runTime || detail.runTime,
-          runDays: owner.runDays?.length ? owner.runDays : detail.runDays,
-          runDate: owner.runDate || detail.runDate,
-          status: detail.enabled === false || detail.status === "paused" ? "paused" : "active",
-          threadCid: detail.cid || owner.threadCid,
-          lastRunSubtitle: detail.subtitle || owner.lastRunSubtitle,
-        });
-        if (saved) {
-          detail.schedule = saved.scheduleText || detail.schedule;
-          detail.cadence = saved.scheduleText || detail.cadence;
-          if (saved.repeatMode) detail.repeatMode = saved.repeatMode;
-          if (saved.runTime) detail.runTime = saved.runTime;
-          if (saved.runDays?.length) detail.runDays = saved.runDays;
-          if (saved.runDate) detail.runDate = saved.runDate;
-          if (saved.autoDispatchAt) {
-            detail.autoDispatchAt = saved.autoDispatchAt;
-            detail.exactMinute = true;
-            detail.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
-          }
-          detail.cid = saved.lastRunCid || detail.cid || saved.threadCid || "";
-          detail.lastRunCid = detail.cid;
-          detail.hasUnreadRun = Boolean(saved.hasUnreadRun);
-          detail.runHistory = saved.runHistory || [];
-          detail.ownerUserId = saved.userId;
-        }
-      }
-      res.json({ ok: true, slotId: ctx.slotId, userId: ctx.userId, task: detail });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/scheduled", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await featureApi.createScheduledTask(ctx.runtime, {
-        ...body,
-        userId: ctx.userId,
-        signal: tracker.signal,
-      });
-      const task = result?.task || null;
-      if (task?.id && typeof slotPool.registerScheduledTaskOwner === "function") {
-        const isPaused = task.enabled === false || task.status === "paused";
-        const saved = slotPool.registerScheduledTaskOwner(task.id, {
-          slotId: ctx.slotId,
-          userId: ctx.userId,
-          title: task.title || body.title || "",
-          prompt: task.prompt || body.prompt || "",
-          scheduleText: task.schedule || task.cadence || body.schedule || "",
-          repeatMode: task.repeatMode || body.repeatMode || "",
-          runTime: task.runTime || body.runTime || "",
-          runDays: task.runDays || body.runDays || [],
-          runDate: task.runDate || body.runDate || "",
-          timezone: task.timezone || body.timezone || "Asia/Shanghai",
-          status: isPaused ? "paused" : "active",
-          threadCid: task.cid || "",
-          lastRunCid: task.cid || "",
-          lastRunSubtitle: task.subtitle || "",
-          hasUnreadRun: false,
-          autoDispatchAt: isPaused ? null : task.autoDispatchAt ?? null,
-        });
-        if (saved) {
-          task.ownerUserId = saved.userId;
-          task.hasUnreadRun = false;
-          task.runHistory = saved.runHistory || [];
-          if (saved.autoDispatchAt) {
-            task.autoDispatchAt = saved.autoDispatchAt;
-            task.exactMinute = true;
-            task.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
-          }
-        }
-      }
-      res.json({ ok: true, ...result, ...(task ? { task } : {}) });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.patch("/scheduled/:id", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const owner = assertOwnedScheduledTask(ctx, req.params.id);
-      const patch = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await featureApi.updateScheduledTask(ctx.runtime, {
-        userId: ctx.userId,
-        id: owner.taskId,
-        titleHint: owner.title || "",
-        patch,
-        signal: tracker.signal,
-      });
-      const task = result?.task || null;
-      if (task && typeof slotPool.registerScheduledTaskOwner === "function") {
-        const nextStatus =
-          task.enabled === false || task.status === "paused"
-            ? "paused"
-            : task.enabled === true || task.status === "active"
-              ? "active"
-              : owner.status || "active";
-        const scheduleChanged =
-          patch.schedule !== undefined ||
-          patch.cadence !== undefined ||
-          patch.repeatMode !== undefined ||
-          patch.runTime !== undefined ||
-          patch.runDays !== undefined ||
-          patch.runDate !== undefined;
-        let nextAutoDispatchAt = undefined;
-        if (nextStatus === "paused") {
-          nextAutoDispatchAt = null;
-        } else if (task.autoDispatchAt !== undefined) {
-          nextAutoDispatchAt = task.autoDispatchAt;
-        } else if (scheduleChanged) {
-          nextAutoDispatchAt = null;
-        } else if (owner.status === "paused" && nextStatus === "active" && owner.runTime) {
-          const minutePart = Number(String(owner.runTime).split(":")[1] || 0);
-          if ((Number.isFinite(minutePart) && minutePart > 0) || owner.repeatMode === "once") {
-            nextAutoDispatchAt = computeNextAutoDispatchAt(owner, Date.now());
-          }
-        }
-        const saved = slotPool.registerScheduledTaskOwner(owner.taskId, {
-          slotId: ctx.slotId,
-          userId: ctx.userId,
-          title: patch.title !== undefined ? task.title || patch.title : undefined,
-          prompt: patch.prompt !== undefined ? task.prompt || patch.prompt : undefined,
-          scheduleText: scheduleChanged ? task.schedule || patch.schedule || "" : undefined,
-          repeatMode: scheduleChanged ? task.repeatMode || patch.repeatMode || "" : undefined,
-          runTime: scheduleChanged ? task.runTime || patch.runTime || "" : undefined,
-          runDays: scheduleChanged ? task.runDays || patch.runDays || [] : undefined,
-          runDate: scheduleChanged ? task.runDate || patch.runDate || "" : undefined,
-          timezone: patch.timezone !== undefined ? task.timezone || patch.timezone : undefined,
-          status: nextStatus,
-          ...(nextAutoDispatchAt !== undefined ? { autoDispatchAt: nextAutoDispatchAt } : {}),
-        });
-        if (saved) {
-          task.ownerUserId = saved.userId;
-          task.prompt = saved.prompt || task.prompt;
-          task.schedule = saved.scheduleText || task.schedule;
-          task.cadence = saved.scheduleText || task.cadence;
-          if (saved.repeatMode) task.repeatMode = saved.repeatMode;
-          if (saved.runTime) task.runTime = saved.runTime;
-          if (saved.runDays?.length) task.runDays = saved.runDays;
-          if (saved.runDate) task.runDate = saved.runDate;
-          task.cid = saved.lastRunCid || task.cid || saved.threadCid || "";
-          task.lastRunCid = task.cid;
-          task.hasUnreadRun = Boolean(saved.hasUnreadRun);
-          task.runHistory = saved.runHistory || [];
-          task.autoDispatchAt = saved.autoDispatchAt ?? null;
-          task.exactMinute = Boolean(saved.autoDispatchAt);
-          if (saved.autoDispatchAt) {
-            task.nextRunAt = new Date(saved.autoDispatchAt).toISOString();
-          }
-        }
-      }
-      res.json({ ok: true, ...result, ...(task ? { task } : {}) });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/scheduled/:id/run", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const owner = assertOwnedScheduledTask(ctx, req.params.id);
-      const runRes = await featureApi.runScheduledTaskNow(ctx.runtime, {
-        userId: ctx.userId,
-        id: owner.taskId,
-        titleHint: owner.title || "",
-        signal: tracker.signal,
-      });
-      const runCid = normalizeCid(runRes?.cid || "");
-      const runId = String(runRes?.id || owner.taskId).trim();
-      const triggeredMs = Date.now();
-      const triggeredAt = runRes?.triggeredAt || new Date(triggeredMs).toISOString();
-
-      let watchReqId = "";
-      if (runCid) {
-        if (typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(runCid, {
-            slotId: ctx.slotId,
-            userId: ctx.userId,
-            isTemp: false,
-          });
-        }
-        if (slotPool.localTextCache?.enabled) {
-          try {
-            slotPool.localTextCache.invalidateConversationText?.(ctx.slotId, runCid);
-            const curList = slotPool.localTextCache.getConversationList(ctx.slotId) || { items: [], pinnedItems: [] };
-            const rest = (curList.items || []).filter((it) => normalizeCid(it?.cid || it?.id) !== runCid);
-            rest.unshift({
-              cid: runCid,
-              id: runCid,
-              title: owner.title || "定时任务结果",
-              pinned: false,
-              isGenerating: true,
-              updatedAt: triggeredMs,
-              url: `https://gemini.google.com/app/${runCid}`,
-              isTemp: false,
-            });
-            slotPool.localTextCache.saveConversationList(ctx.slotId, {
-              items: rest,
-              pinnedItems: curList.pinnedItems || [],
-            });
-          } catch {}
-        }
-        invalidateSlotListSwr(ctx.slotId);
-        watchReqId = startResumedTaskWatchJob({
-          userId: ctx.userId,
-          slotId: ctx.slotId,
-          cid: runCid,
-          runtime: ctx.runtime,
-        });
-      }
-
-      if (typeof slotPool.registerScheduledTaskOwner === "function") {
-        slotPool.registerScheduledTaskOwner(runId, {
-          slotId: ctx.slotId,
-          userId: ctx.userId,
-          threadCid: owner.threadCid || runCid,
-          lastRunCid: runCid || owner.lastRunCid,
-          lastRunAt: triggeredMs,
-          hasUnreadRun: false,
-          ...(runCid ? { runEntry: { cid: runCid, triggeredAt, source: "manual_run" } } : {}),
-        });
-      }
-
-      res.json({
-        ok: true,
-        slotId: ctx.slotId,
-        userId: ctx.userId,
-        id: runId,
-        cid: runCid,
-        href: runRes?.href || (runCid ? `/app/${runCid}` : ""),
-        requestId: watchReqId,
-        triggeredAt,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/scheduled/:id/read", (req, res) => {
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const owner = assertOwnedScheduledTask(ctx, req.params.id);
-      slotPool.markScheduledTaskRunRead?.(owner.taskId, { slotId: ctx.slotId, userId: ctx.userId });
-      const unreadCount =
-        typeof slotPool.countUserUnreadScheduledRuns === "function"
-          ? slotPool.countUserUnreadScheduledRuns(ctx.userId, ctx.slotId)
-          : 0;
-      res.json({ ok: true, id: owner.taskId, unreadCount });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.delete("/scheduled/:id", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const owner = assertOwnedScheduledTask(ctx, req.params.id);
-      const result = await featureApi.deleteScheduledTask(ctx.runtime, {
-        userId: ctx.userId,
-        id: owner.taskId,
-        titleHint: owner.title || "",
-        signal: tracker.signal,
-      });
-      slotPool.deleteScheduledTaskOwner?.(owner.taskId, ctx.slotId);
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  // 4. Daily Brief ("每日简报")
+  // 2. Daily Brief ("每日简报")
   geminiSubRouter.get("/daily-brief", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -4242,7 +3652,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 5. Gems CRUD ("Gems 助手")
+  // 3. Gems CRUD ("Gems 助手")
   geminiSubRouter.get("/gems", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -4312,7 +3722,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 6. Saved Info CRUD ("已保存的信息")
+  // 4. Saved Info CRUD ("已保存的信息")
   geminiSubRouter.get("/saved-info", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -4382,7 +3792,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 7. Extensions ("扩展应用")
+  // 5. Extensions ("扩展应用")
   geminiSubRouter.get("/extensions", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -4419,63 +3829,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 8. Notebooks & Source Attachment ("笔记本")
-  geminiSubRouter.get("/notebooks", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const result = await featureApi.listNotebooks(ctx.runtime, {
-        userId: ctx.userId,
-        signal: tracker.signal,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/notebooks", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await featureApi.createNotebook(ctx.runtime, {
-        ...body,
-        userId: ctx.userId,
-        signal: tracker.signal,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/notebooks/:id/attach", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
-      const result = await featureApi.attachNotebookSource(ctx.runtime, {
-        userId: ctx.userId,
-        id: req.params.id,
-        notebookId: req.params.id,
-        cid: ctx.cid || String(body.cid ?? "").trim(),
-        sourceIds: body.sourceIds,
-        signal: tracker.signal,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  // ================= M05 TASK REMOTE BROWSER CONTROL & LIVE RESUME SYNC =================
+  // ================= LIVE RESUME SYNC (generating chat / Deep Research) =================
 
   async function syncLiveConversationSnapshot(runtime, page, { slotId, userId, cid }) {
     const cleanCid = normalizeCid(cid);
@@ -4498,7 +3852,7 @@ export function createWorkspaceRouter({
           turns: snap.turns,
           taskMeta: snap.taskMeta || null,
           model: snap.model || "",
-          mode: snap.mode || "task",
+          mode: "chat",
           mediaUrlMap: mediaUrls,
         });
       } catch {}
@@ -4506,7 +3860,7 @@ export function createWorkspaceRouter({
     return snap;
   }
 
-  function startResumedTaskWatchJob(
+  function startResumedWatchJob(
     ctx,
     { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 60 * 60_000 } = {}
   ) {
@@ -4534,7 +3888,7 @@ export function createWorkspaceRouter({
       userId: ctx.userId,
       slotId: ctx.slotId,
       cid: cleanCid,
-      mode: "task",
+      mode: "chat",
       model: "",
       provisionalTitle: "",
       startedAt,
@@ -4566,7 +3920,6 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: cleanCid });
     }
     ctx.runtime?.registerAbort?.(requestId, jobController);
-    ctx.runtime?.setCidWatchActive?.(cleanCid, true);
 
     const resolveWatchPage = (runtime, targetCid) => {
       if (!runtime) return null;
@@ -4620,7 +3973,7 @@ export function createWorkspaceRouter({
             break;
           }
 
-          const surface = await inspectRemoteBrowserSurface(page);
+          const surface = await inspectActiveGenerationOnPage(page);
           if (!surface.activitySig) {
             break;
           }
@@ -4693,138 +4046,11 @@ export function createWorkspaceRouter({
           slotPool.clearRequestOwner(requestId);
         }
         ctx.runtime?.clearAbort?.(requestId);
-        ctx.runtime?.setCidWatchActive?.(cleanCid, false);
       }
     })();
 
     return requestId;
   }
-
-  geminiSubRouter.post("/conversations/:cid/watch", async (req, res) => {
-    try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const page =
-        (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(upstreamCid) : null) ||
-        (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(upstreamCid) : null) ||
-        ctx.runtime.page;
-      const surface = page ? await inspectRemoteBrowserSurface(page) : null;
-      if (!surface?.activitySig) {
-        res.json({ ok: true, cid: ctx.cid, watchRequestId: "", isUpstreamGenerating: false });
-        return;
-      }
-      const watchRequestId = startResumedTaskWatchJob(
-        { ...ctx, cid: upstreamCid },
-        { initialSurface: surface }
-      );
-      res.json({
-        ok: true,
-        cid: ctx.cid,
-        watchRequestId,
-        isUpstreamGenerating: Boolean(surface.isUpstreamGenerating),
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.get("/task/stream", async (req, res) => {
-    try {
-      const rawCid = String(req.query?.cid ?? "").trim();
-      const ctx = resolveIsolatedSlotContext(req, { cid: rawCid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      await taskApi.attachTaskStream(ctx.runtime, req, res, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        onConversationActivity: async ({ runtime, page, userId, cid }) =>
-          syncLiveConversationSnapshot(runtime, page, {
-            slotId: ctx.slotId,
-            userId,
-            cid,
-          }),
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.post("/task/takeover", async (req, res) => {
-    try {
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const result = await taskApi.takeoverTask(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        ttlMs: body.ttlMs,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.post("/task/release", async (req, res) => {
-    try {
-      const parsedBody = await readPlainTextJsonBody(req);
-      const body = parsedBody && typeof parsedBody === "object" ? parsedBody : {};
-      if (!req._body && Object.keys(body).length > 0) {
-        req.body = body;
-      }
-      const reason = String(body.reason || "user").trim().slice(0, 80) || "user";
-      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid, allowDuringLogin: true });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const result = await taskApi.releaseTask(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        force: isAdminUser(req.user) && Boolean(body.force),
-        reason,
-      });
-
-      let watchRequestId = "";
-      let isUpstreamGenerating = false;
-      const targetCid = normalizeCid(result?.cid || upstreamCid);
-      if (targetCid && reason !== "conversation_changed" && reason !== "slot_suspended") {
-        const page =
-          (typeof ctx.runtime.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(targetCid) : null) ||
-          (typeof ctx.runtime.getPageForCid === "function" ? ctx.runtime.getPageForCid(targetCid) : null) ||
-          ctx.runtime.page;
-        const surface = page ? await inspectRemoteBrowserSurface(page) : null;
-        if (surface?.activitySig && (result?.relinquishedNative || surface.isUpstreamGenerating)) {
-          isUpstreamGenerating = Boolean(surface.isUpstreamGenerating || result?.relinquishedNative);
-          watchRequestId = startResumedTaskWatchJob(
-            { ...ctx, cid: targetCid },
-            { initialSurface: surface }
-          );
-        }
-      }
-
-      res.json({
-        ok: true,
-        ...result,
-        ...(watchRequestId ? { watchRequestId, isUpstreamGenerating } : {}),
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
-  geminiSubRouter.post("/task/input", async (req, res) => {
-    try {
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const result = await taskApi.forwardTaskInput(ctx.runtime, {
-        ...body,
-        userId: ctx.userId,
-        cid: upstreamCid,
-      });
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
 
   // Catch-all for unknown /api/gemini/* paths
   geminiSubRouter.use((req, res) => {

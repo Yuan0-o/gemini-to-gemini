@@ -968,9 +968,9 @@ test("4. 真实 Chromium 沙箱实测：CSP 拦截外链外泄、阻断同源 Co
 });
 
 // =========================================================================
-// 5. 分屏画布解耦注入与 Task 远程面板互斥释放断言
+// 5. 分屏画布解耦注入 renderMarkdown 与关闭暂存断言
 // =========================================================================
-test("5. 分屏画布通过回调注入 renderMarkdown，且打开画布自动收起 Task 面板并调用 releaseTask", async () => {
+test("5. 分屏画布通过回调注入 renderMarkdown，打开/关闭与草稿暂存正常", async () => {
   const { doc, win } = createMockDomEnv();
   const container = doc.createElement("div");
   const splitContainer = doc.createElement("div");
@@ -980,29 +980,15 @@ test("5. 分屏画布通过回调注入 renderMarkdown，且打开画布自动�
     doc,
     win,
     themeStorage: storage,
-    initialState: { user: { id: "u1", role: "user" }, cid: "cid_task_1" },
+    initialState: { user: { id: "u1", role: "user" }, cid: "cid_canvas_1" },
   });
   const drafts = createDraftStore({ storage });
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
-
-  const releaseCalls = [];
-  const fetchMock = async (url, init) => {
-    if (String(url).includes("/api/gemini/task/release")) {
-      releaseCalls.push({ url, body: JSON.parse(init.body) });
-      return new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-  const api = createApiClient({ fetchImpl: fetchMock });
-
-  // 先打开并接管 Task 远程画面面板
-  store.openTaskPanel({ cid: "cid_task_1", takeoverActive: true, leaseOwner: "u1" });
-  assert.equal(store.getState().activePanel, PANEL_MODES.TASK);
-  assert.equal(store.getState().taskPanelState.open, true);
-  assert.equal(store.getState().taskPanelState.takeoverActive, true);
+  const api = createApiClient({
+    fetchImpl: async (url) => {
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
 
   const renderMarkdownCalls = [];
   const drawer = createCanvasDrawer({
@@ -1027,26 +1013,22 @@ test("5. 分屏画布通过回调注入 renderMarkdown，且打开画布自动�
       kind: "document",
       content: "# 标题\n正文内容",
     },
-    { cid: "cid_task_1" },
+    { cid: "cid_canvas_1" },
   );
 
   assert.equal(openRes.opened, true);
-  assert.equal(openRes.releasedTask, true);
+  assert.equal(openRes.releasedTask, false);
   assert.equal(store.getState().activePanel, PANEL_MODES.CANVAS);
   assert.equal(store.getState().canvasState.open, true);
-  assert.equal(store.getState().taskPanelState.open, false);
-  assert.equal(store.getState().taskPanelState.takeoverActive, false);
-  assert.equal(releaseCalls.length, 1);
-  assert.deepEqual(releaseCalls[0].body, { cid: "cid_task_1" });
   assert.deepEqual(renderMarkdownCalls, ["# 标题\n正文内容"]);
   assert.equal(splitContainer.classList.contains("has-canvas"), true);
 
-  // 反向互斥：外部打开 Task 面板时画布自动暂存并清理浮层
+  // 关闭画布时未提交修改自动暂存并清理浮层
   drawer.updateContent("# 标题\n未提交修改");
-  store.openTaskPanel({ cid: "cid_task_1" });
+  drawer.close();
   assert.equal(drawer.getState().open, false);
   assert.equal(overlays.has(CANVAS_OVERLAY_ID), false);
-  assert.equal(drafts.getCanvasDraft("cid_task_1", "cv_doc_1")?.content, "# 标题\n未提交修改");
+  assert.equal(drafts.getCanvasDraft("cid_canvas_1", "cv_doc_1")?.content, "# 标题\n未提交修改");
 
   drawer.destroy();
   overlays.destroy();

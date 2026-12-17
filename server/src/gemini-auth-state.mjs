@@ -1,6 +1,6 @@
 /**
  * Pure, dependency-free Gemini / Google authentication state classification helpers.
- * Shared by slot-login-wizard.mjs, slot-pool.mjs, slot-conversations.mjs, and slot-task-browser.mjs.
+ * Shared by slot-login-wizard.mjs, slot-pool.mjs, and slot-conversations.mjs.
  */
 
 const COMPANION_AUTH_COOKIE_NAMES = new Set([

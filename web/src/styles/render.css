@@ -2785,28 +2785,10 @@ html.dark .gem-elicit-answered-note {
   transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
 }
 
-.gem-scheduled-task-chip.is-clickable {
-  cursor: pointer;
-}
-
-.gem-scheduled-task-chip.is-clickable:hover {
-  background: var(--surface-active-pill, #e8e8e8);
-  border-color: rgba(31, 31, 31, 0.18);
-}
-
-.gem-scheduled-task-chip.is-clickable:active {
-  transform: scale(0.99);
-}
-
 html.dark .gem-scheduled-task-chip {
   background: #282a2c;
   border-color: rgba(255, 255, 255, 0.1);
   color: #e3e3e3;
-}
-
-html.dark .gem-scheduled-task-chip.is-clickable:hover {
-  background: #33363a;
-  border-color: rgba(255, 255, 255, 0.22);
 }
 
 .gem-scheduled-task-left {

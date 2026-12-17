@@ -660,7 +660,7 @@ export async function x11SelectImageOptionOnPage(
 }
 
 /**
- * Selects Gemini model (Auto / Hydrogen / Neon / Carbon) via genuine OS X11 pointer clicks.
+ * Selects Gemini model (Auto / Hydrogen / Neon) via genuine OS X11 pointer clicks.
  * Caller must already hold the X11 focus lock and have called page.bringToFront().
  */
 export async function x11SelectModelOnPage(page, { display, model = "", cursor = { x: 240, y: 260 }, signal = null } = {}) {
@@ -883,7 +883,7 @@ export async function x11ClickElementOnPage(
 
 /**
  * Submits a Gemini prompt on a live desktop Chrome tab using genuine OS X11 pointer/clipboard/Return events,
- * bypassing Google BotGuard CDP synthetic-input checks on 4 Neon & 4 Carbon while keeping full multi-tab concurrency.
+ * bypassing Google BotGuard CDP synthetic-input checks on 4 Neon while keeping full multi-tab concurrency.
  */
 export async function x11SubmitPromptOnPage(
   page,
@@ -917,20 +917,21 @@ export async function x11SubmitPromptOnPage(
     await dismissOverlayIfOpen(page, display, signal);
 
     // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes)
-    const cleanModel = String(model || "").trim();
-    if (mode !== "task" && cleanModel) {
+    const rawModel = String(model || "").trim();
+    const cleanModel = rawModel.toLowerCase() === "carbon" ? "Auto" : rawModel;
+    if (cleanModel) {
       const selRes = await x11SelectModelOnPage(page, { display, model: cleanModel, cursor, signal });
       if (selRes?.cursor) cursor = selRes.cursor;
     }
 
     // 1.5 Enable Images companion tool via genuine X11 clicks (when requested in Chat mode)
-    if (mode !== "task" && enableImageTool) {
+    if (enableImageTool) {
       const imgToolRes = await x11EnableImageToolOnPage(page, { display, cursor, signal });
       if (imgToolRes?.cursor) cursor = imgToolRes.cursor;
     }
 
     // 1.6 Apply Aspect ratio & Format dropdown options via genuine X11 clicks (Images studio or Chat + Images)
-    if (mode !== "task" && imageAspectRatio) {
+    if (imageAspectRatio) {
       const ratioRes = await x11SelectImageOptionOnPage(page, {
         display,
         buttonRegex: "aspect\\s+ratio|画幅比例|^(?:1:1|9:16|3:4|4:3|16:9)$",
@@ -940,7 +941,7 @@ export async function x11SubmitPromptOnPage(
       });
       if (ratioRes?.cursor) cursor = ratioRes.cursor;
     }
-    if (mode !== "task" && imageFormat) {
+    if (imageFormat) {
       const fmtRes = await x11SelectImageOptionOnPage(page, {
         display,
         buttonRegex: "^format$|^image$|^gif$|输出格式",
@@ -1026,8 +1027,8 @@ export async function x11SubmitPromptOnPage(
     await xdo(display, ["key", "Return"], signal);
 
     const lowModel = cleanModel.toLowerCase();
-    const isPreviewWebChannel = (mode === "chat" || mode === "images") && (lowModel === "neon" || lowModel === "carbon" || !lowModel);
-    // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s for Neon/Carbon)
+    const isPreviewWebChannel = (mode === "chat" || mode === "images") && (lowModel === "neon" || !lowModel);
+    // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s for Neon)
     const minVisibleHoldMs = isPreviewWebChannel ? 3000 : 600;
     const maxConfirmMs = isPreviewWebChannel ? 3400 : 1800;
     const submitAt = Date.now();

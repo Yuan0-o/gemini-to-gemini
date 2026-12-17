@@ -32,7 +32,6 @@ const mediaRelayMod = await import("../src/media-stream-relay.mjs");
 const uploadRelayMod = await import("../src/upload-stream-relay.mjs");
 const slotPoolMod = await import("../src/slot-pool.mjs");
 const workspaceRoutesMod = await import("../src/workspace-routes.mjs");
-const taskBrowserMod = await import("../src/slot-task-browser.mjs");
 const convMod = await import("../src/slot-conversations.mjs");
 
 const { db, setConfig } = dbMod;
@@ -47,7 +46,6 @@ const {
   redactSensitiveErrorText,
 } = slotPoolMod;
 const { createWorkspaceRouter } = workspaceRoutesMod;
-const { createTaskBrowserController } = taskBrowserMod;
 
 test.after(() => {
   try {
@@ -147,7 +145,7 @@ function createFakeBrowserContext({
       googleAccount: "Google Account: Test User (test@example.com)",
       displayName: "Test User",
       tier: "Ultra",
-      currentModel: "Carbon",
+      currentModel: "Neon",
     }),
   };
 
@@ -237,16 +235,16 @@ test("static compliance: zero M06A direct imports, zero legacy image caches, zer
   assert.match(slotPoolSrc, /toChromiumProxyConfig\s*\(/, "slot-pool.mjs must launch Chromium via toChromiumProxyConfig");
   assert.match(slotPoolSrc, /gemini-chrome-cache-/, "slot-pool.mjs must use /dev/shm/gemini-chrome-cache-<slotId>");
   assert.match(slotPoolSrc, /reclaimProfileLock/, "slot-pool.mjs must call proxy-net.mjs reclaimProfileLock");
-  assert.match(slotPoolSrc, /forceReleaseTaskForSlot/, "slot-pool.mjs must call M05 forceReleaseTaskForSlot");
-  assert.match(slotPoolSrc, /disposeTaskBrowser/, "slot-pool.mjs must call M05 disposeTaskBrowser");
+  assert.doesNotMatch(slotPoolSrc, /slot-task-browser/, "slot-pool.mjs must NOT reference the removed task browser");
+  assert.doesNotMatch(workspaceRoutesSrc, /slot-task-browser/, "workspace-routes.mjs must NOT reference the removed task browser");
   assert.match(slotPoolSrc, /invalidateConversationCache/, "slot-pool.mjs must forward invalidateConvCache to M03 invalidateConversationCache");
 });
 
 // ============================================================================
-// TEST 2: SlotRuntimeContext 17-Item Contract, 10808 Launch & 60s Cookie Snapshot
+// TEST 2: SlotRuntimeContext Contract, 10808 Launch & 60s Cookie Snapshot
 // ============================================================================
 
-test("SlotRuntimeContext exposes all 17 contract items, uses 10808 + /dev/shm cache, and refreshes 60s memory cookie snapshot lock-free", async () => {
+test("SlotRuntimeContext exposes all contract items, uses 10808 + /dev/shm cache, and refreshes 60s memory cookie snapshot lock-free", async () => {
   seedIsolatedFixture();
 
   let fakeNow = 1_700_000_000_000;
@@ -271,7 +269,7 @@ test("SlotRuntimeContext exposes all 17 contract items, uses 10808 + /dev/shm ca
   try {
     const rt = pool.getSlotRuntime("slot-alpha");
 
-    // Verify full 17-item SlotRuntimeContext contract surface
+    // Verify full SlotRuntimeContext contract surface
     const requiredMethods = [
       "getProxyUrl",
       "ensureReady",
@@ -285,9 +283,6 @@ test("SlotRuntimeContext exposes all 17 contract items, uses 10808 + /dev/shm ca
       "markTempSession",
       "isTempSession",
       "isLoginLocked",
-      "acquireTaskLease",
-      "releaseTaskLease",
-      "getTaskLease",
     ];
     assert.equal(rt.slotId, "slot-alpha");
     assert.ok("page" in rt);
@@ -631,37 +626,18 @@ test("M01 media stream (GET/HEAD /media/:token & /images/:imgId/png) and upload 
 });
 
 // ============================================================================
-// TEST 5: suspendSlotForLogin / resumeSlotAfterLogin 6-Step Drain & Task Lease
+// TEST 5: suspendSlotForLogin / resumeSlotAfterLogin Drain
 // ============================================================================
 
-test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort -> forceReleaseTask -> close Chromium + /dev/shm -> reclaimProfileLock) and resumeSlotAfterLogin restores scheduling", async () => {
+test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort -> close Chromium + /dev/shm -> reclaimProfileLock) and resumeSlotAfterLogin restores scheduling", async () => {
   const { profileAlpha } = seedIsolatedFixture();
   let browserClosedCount = 0;
   const reclaimedDirs = [];
-  const forceReleasedCalls = [];
-  const disposedTaskSlots = [];
   const fakeBrowser = createFakeBrowserContext({
     onClose: () => {
       browserClosedCount += 1;
     },
   });
-
-  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 50, fallbackCaptureIntervalMs: 50 });
-  const wrappedTaskBrowser = {
-    attachTaskStream: (...args) => taskCtrl.attachTaskStream(...args),
-    takeoverTask: (...args) => taskCtrl.takeoverTask(...args),
-    releaseTask: (...args) => taskCtrl.releaseTask(...args),
-    forwardTaskInput: (...args) => taskCtrl.forwardTaskInput(...args),
-    getTaskBrowserState: (...args) => taskCtrl.getTaskBrowserState(...args),
-    forceReleaseTaskForSlot: async (rt, reason) => {
-      forceReleasedCalls.push({ slotId: rt.slotId, reason });
-      return taskCtrl.forceReleaseTaskForSlot(rt, reason);
-    },
-    disposeTaskBrowser: async (rtOrId) => {
-      disposedTaskSlots.push(typeof rtOrId === "string" ? rtOrId : rtOrId.slotId);
-      return taskCtrl.disposeTaskBrowser(rtOrId);
-    },
-  };
 
   const pool = createSlotPool({
     db,
@@ -671,7 +647,6 @@ test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort ->
       reclaimedDirs.push(dir);
       return { killed: [] };
     },
-    taskBrowser: wrappedTaskBrowser,
   });
 
   try {
@@ -682,27 +657,6 @@ test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort ->
     const cacheDir = path.join(TMP_SHM_DIR, "gemini-chrome-cache-slot-alpha");
     fs.writeFileSync(path.join(cacheDir, "cache.bin"), "tmp-cache");
     assert.ok(fs.existsSync(cacheDir));
-
-    // User A acquires Task lease -> freezes non-holder (user-a2) navigation!
-    const leaseRes = await wrappedTaskBrowser.takeoverTask(rt, { userId: "user-a", cid: "cid-task-1", ttlMs: 60_000 });
-    assert.equal(leaseRes.takeoverActive, true);
-    assert.equal(rt.getTaskLease().userId, "user-a");
-
-    // Non-holder page navigation is frozen (409 UPSTREAM_BUSY)
-    await assert.rejects(
-      rt.enqueue(async () => "should-block", { userId: "user-a2", cid: "cid-other", mutatesPage: true }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-
-    // Non-holder cannot steal takeover or release lease
-    await assert.rejects(
-      wrappedTaskBrowser.takeoverTask(rt, { userId: "user-a2", cid: "cid-task-1" }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    await assert.rejects(
-      wrappedTaskBrowser.releaseTask(rt, { userId: "user-a2", cid: "cid-task-1" }),
-      (err) => err.status === 403 && err.code === "FORBIDDEN"
-    );
 
     // Register an active AbortController + hold slot busy with a queued waiter
     const activeReqCtrl = new AbortController();
@@ -717,7 +671,7 @@ test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort ->
             releaseRunning = r;
           });
         },
-        { userId: "user-a", cid: "cid-task-1", allowDuringTakeover: true }
+        { userId: "user-a", cid: "cid-live-1" }
       );
     });
     await runningStarted;
@@ -725,10 +679,9 @@ test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort ->
     const queuedWaiterPromise = rt.enqueue(async () => "queued", {
       userId: "user-a",
       cid: "cid-task-1",
-      allowDuringTakeover: true,
     });
 
-    // Execute suspendSlotForLogin -> must perform all 6 atomic drain steps
+    // Execute suspendSlotForLogin -> must perform all atomic drain steps
     const suspendRes = await pool.suspendSlotForLogin("slot-alpha");
     assert.equal(suspendRes.ok, true);
     assert.equal(suspendRes.suspended, true);
@@ -738,9 +691,6 @@ test("suspendSlotForLogin executes full atomic drain (lock -> reject -> abort ->
     assert.equal(rt.isLoginLocked(), true);
     assert.equal(activeReqCtrl.signal.aborted, true, "Active request must be aborted");
     await assert.rejects(queuedWaiterPromise, (err) => err.status === 503 && err.code === "UPSTREAM_BUSY");
-    assert.equal(rt.getTaskLease(), null, "Task takeover lease must be forcefully released");
-    assert.ok(forceReleasedCalls.some((c) => c.slotId === "slot-alpha"), "M05 forceReleaseTaskForSlot must be invoked");
-    assert.ok(disposedTaskSlots.includes("slot-alpha"), "M05 disposeTaskBrowser must be invoked");
     assert.equal(browserClosedCount, 1, "Resident Chromium must be closed");
     assert.equal(fs.existsSync(cacheDir), false, "/dev/shm cache directory must be removed");
     assert.ok(reclaimedDirs.includes(profileAlpha), "proxy-net reclaimProfileLock must be called on profileDir");
@@ -948,13 +898,11 @@ test("unified error classifier maps all 8 enum codes accurately and strips stack
 // TEST 8: M06A Operational Contract (listSlotStatuses, getAdminOverview, resetSlot, reloadSlots, shutdownAll)
 // ============================================================================
 
-test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSlot, reloadSlots, shutdownAll) cleans tasks, Chromium, and /dev/shm cache", async () => {
+test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSlot, reloadSlots, shutdownAll) cleans Chromium and /dev/shm cache", async () => {
   const { profileAlpha } = seedIsolatedFixture();
   const closedSlots = [];
-  const disposedTasks = [];
   const reclaimed = [];
 
-  const taskCtrl = createTaskBrowserController();
   const pool = createSlotPool({
     db,
     cacheBaseDir: TMP_SHM_DIR,
@@ -965,13 +913,6 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
     reclaimProfileLockFn: async (dir) => {
       reclaimed.push(dir);
       return { killed: [] };
-    },
-    taskBrowser: {
-      forceReleaseTaskForSlot: async (rt, reason) => taskCtrl.forceReleaseTaskForSlot(rt, reason),
-      disposeTaskBrowser: async (rtOrId) => {
-        disposedTasks.push(typeof rtOrId === "string" ? rtOrId : rtOrId.slotId);
-        return taskCtrl.disposeTaskBrowser(rtOrId);
-      },
     },
   });
 
@@ -1007,7 +948,6 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
   assert.equal(fs.existsSync(cacheDirA), false, "resetSlot must remove /dev/shm cache dir");
   assert.equal(fs.existsSync(path.join(profileAlpha, "Cookies")), false, "resetSlot must clear profile directory");
   assert.ok(fs.existsSync(profileAlpha), "resetSlot must keep empty profile directory ready");
-  assert.ok(disposedTasks.includes("slot-alpha"), "resetSlot must invoke disposeTaskBrowser");
   assert.ok(closedSlots.includes("slot-alpha"), "resetSlot must close Chromium");
   assert.ok(reclaimed.includes(profileAlpha), "resetSlot must reclaim profile locks");
 
@@ -1016,7 +956,7 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
   assert.equal(reloadRes.ok, true);
   assert.equal(reloadRes.reloadedCount, 2);
 
-  // shutdownAll aborts active requests on slot-beta, disposes task browser, closes Chromium & deletes /dev/shm cache
+  // shutdownAll aborts active requests on slot-beta, closes Chromium & deletes /dev/shm cache
   const ctrlB = new AbortController();
   rtB.registerAbort("req-shutdown-b", ctrlB);
   const shutRes = await pool.shutdownAll();
@@ -1024,7 +964,6 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
   assert.equal(ctrlB.signal.aborted, true, "shutdownAll must abort active requests");
   assert.equal(fs.existsSync(cacheDirB), false, "shutdownAll must delete /dev/shm cache dirs");
   assert.ok(closedSlots.includes("slot-beta"), "shutdownAll must close remaining Chromium contexts");
-  assert.ok(disposedTasks.includes("slot-beta"), "shutdownAll must dispose task browser");
   assert.equal(pool.runtimes.size, 0);
 });
 
@@ -1032,10 +971,9 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
 // TEST 9: inlineFiles 400, Retired /api/relay/* 404, SSE Heartbeat & Full M03/M04/M05 Route Matrix
 // ============================================================================
 
-test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404), send SSE keep-alive heartbeat, and wire 100% of M03/M04/M05/Task routes", async () => {
+test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404), send SSE keep-alive heartbeat, and wire 100% of M03/M04/M05 routes", async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
-  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 35, fallbackCaptureIntervalMs: 40 });
 
   const pool = createSlotPool({
     db,
@@ -1043,7 +981,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
     launchContextFn: async () => fakeBrowser.context,
     testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 15, httpStatus: 204 }),
     reclaimProfileLockFn: async () => ({ killed: [] }),
-    taskBrowser: taskCtrl,
   });
 
   const rt = pool.getSlotRuntime("slot-alpha");
@@ -1150,10 +1087,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
         },
       },
       workspaceFeaturesMod: {
-        getLibrary: async (_r, opts) => {
-          record("getLibrary", opts);
-          return { filter: opts.filter, items: [] };
-        },
         getImagesStudio: async (_r, opts) => {
           record("getImagesStudio", opts);
           return { items: [] };
@@ -1163,22 +1096,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
           emit("media", { kind: "image" });
           emit("done", { cid: "cid_img_1" });
           return { cid: "cid_img_1" };
-        },
-        listScheduledTasks: async (_r, opts) => {
-          record("listScheduledTasks", opts);
-          return { items: [] };
-        },
-        createScheduledTask: async (_r, opts) => {
-          record("createScheduledTask", opts);
-          return { task: { id: "sch_1", title: opts.title } };
-        },
-        updateScheduledTask: async (_r, opts) => {
-          record("updateScheduledTask", opts);
-          return { task: { id: opts.id, ...opts.patch } };
-        },
-        deleteScheduledTask: async (_r, opts) => {
-          record("deleteScheduledTask", opts);
-          return { id: opts.id, deleted: true };
         },
         getDailyBrief: async (_r, opts) => {
           record("getDailyBrief", opts);
@@ -1228,20 +1145,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
           record("toggleExtension", opts);
           return { extension: { id: opts.id, enabled: opts.enabled } };
         },
-        listNotebooks: async (_r, opts) => {
-          record("listNotebooks", opts);
-          return { items: [] };
-        },
-        createNotebook: async (_r, opts) => {
-          record("createNotebook", opts);
-          return { notebook: { id: "nb_1", title: opts.title } };
-        },
-        attachNotebookSource: async (_r, opts) => {
-          record("attachNotebookSource", opts);
-          return { notebookId: opts.id, cid: opts.cid, attachedCount: 1 };
-        },
       },
-      taskBrowserMod: taskCtrl,
     })
   );
 
@@ -1327,12 +1231,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["POST", "/api/gemini/conversations/cid_stream_1/share", { mode: "internal_link" }],
       ["POST", "/api/gemini/conversations/cid_stream_1/canvas/open", { canvasId: "cv_1" }],
       ["POST", "/api/gemini/conversations/cid_stream_1/canvas/export", { format: "markdown", content: "# Hi" }],
-      ["GET", "/api/gemini/nav/library?filter=image"],
       ["GET", "/api/gemini/nav/images"],
-      ["GET", "/api/gemini/scheduled?status=active"],
-      ["POST", "/api/gemini/scheduled", { title: "Daily Digest", prompt: "Summarize AI news" }],
-      ["PATCH", "/api/gemini/scheduled/sch_1", { enabled: false }],
-      ["DELETE", "/api/gemini/scheduled/sch_1"],
       ["GET", "/api/gemini/daily-brief"],
       ["POST", "/api/gemini/daily-brief/refresh", {}],
       ["GET", "/api/gemini/gems"],
@@ -1345,13 +1244,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["DELETE", "/api/gemini/saved-info/si_1"],
       ["GET", "/api/gemini/extensions"],
       ["PATCH", "/api/gemini/extensions/ext_youtube", { enabled: true }],
-      ["GET", "/api/gemini/notebooks"],
-      ["POST", "/api/gemini/notebooks", { title: "Research Notes" }],
-      ["POST", "/api/gemini/notebooks/nb_1/attach", { cid: "cid_stream_1", sourceIds: ["src_1"] }],
-      ["POST", "/api/gemini/task/takeover", { cid: "cid_stream_1" }],
-      ["POST", "/api/gemini/task/input", { cid: "cid_stream_1", type: "click", x: 120, y: 80 }],
-      ["POST", "/api/gemini/task/release", { cid: "cid_stream_1" }],
-      ["POST", "/api/gemini/task/release", { cid: "cid_stream_1" }], // idempotent repeat
     ];
 
     for (const [method, urlPath, body] of jsonChecks) {
@@ -1394,33 +1286,28 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
     });
     assert.equal(badStyleRes.status, 400);
 
-    // 8. Read-only GET /api/gemini/task/stream SSE emits status + lease + heartbeat and cleans up on client abort
-    const taskStreamAc = new AbortController();
-    const taskStreamRes = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_stream_1`, {
-      headers: { Authorization: "Bearer tok-alice" },
-      signal: taskStreamAc.signal,
-    });
-    assert.equal(taskStreamRes.status, 200);
-    assert.match(taskStreamRes.headers.get("content-type") || "", /text\/event-stream/);
-    const reader = taskStreamRes.body.getReader();
-    const decoder = new TextDecoder();
-    let collected = "";
-    const deadline = Date.now() + 1000;
-    while (Date.now() < deadline && (!collected.includes("event: lease") || !collected.includes(": keep-alive"))) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      collected += decoder.decode(value, { stream: true });
+    // 8. Removed Agent/Scheduled/Notebooks/Library routes return 404 NOT_FOUND
+    for (const [method, urlPath, body] of [
+      ["GET", "/api/gemini/nav/library"],
+      ["GET", "/api/gemini/scheduled"],
+      ["GET", "/api/gemini/scheduled/unread-count"],
+      ["POST", "/api/gemini/scheduled", { title: "x", prompt: "y" }],
+      ["GET", "/api/gemini/notebooks"],
+      ["POST", "/api/gemini/notebooks", { title: "x" }],
+      ["GET", "/api/gemini/task/stream?cid=cid_stream_1"],
+      ["POST", "/api/gemini/task/takeover", { cid: "cid_stream_1" }],
+      ["POST", "/api/gemini/task/release", { cid: "cid_stream_1" }],
+      ["POST", "/api/gemini/task/input", { cid: "cid_stream_1", type: "click", x: 1, y: 1 }],
+      ["POST", "/api/gemini/conversations/cid_stream_1/watch", {}],
+    ]) {
+      const res = await fetch(`${srv.baseUrl}${urlPath}`, {
+        method,
+        headers: authHeaders,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(res.status, 404, `${method} ${urlPath} must return 404 after removal, got ${res.status}`);
+      await res.text();
     }
-    taskStreamAc.abort();
-    await reader.cancel().catch(() => {});
-    assert.ok(collected.includes("event: status"), "task/stream must emit status event");
-    assert.ok(collected.includes("event: lease"), "task/stream must emit lease event");
-    assert.ok(collected.includes(": keep-alive"), "task/stream must emit keep-alive heartbeat");
-
-    // Verify attachNotebookSource was called with notebookId & cid
-    assert.ok(
-      calls.some((c) => c.name === "attachNotebookSource" && c.payload.id === "nb_1" && c.payload.cid === "cid_stream_1")
-    );
   } finally {
     await srv.close();
     await pool.shutdownAll();
@@ -1544,38 +1431,6 @@ test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/creat
     assert.equal(shareJson.ok, true);
     assert.equal(shareJson.mode, "internal_link");
 
-    // Real M05 Task takeover -> forwardTaskInput -> idempotent releaseTask
-    const tkRes = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-      method: "POST",
-      headers: aliceHeaders,
-      body: JSON.stringify({ cid: "cid_real_1" }),
-    });
-    assert.equal(tkRes.status, 200);
-    assert.equal((await tkRes.json()).takeoverActive, true);
-
-    const inpRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-      method: "POST",
-      headers: aliceHeaders,
-      body: JSON.stringify({ cid: "cid_real_1", type: "click", x: 100, y: 200 }),
-    });
-    assert.equal(inpRes.status, 200);
-    assert.equal(fakeBrowser.mouseEvents.some((e) => e.type === "click"), true);
-
-    const rel1 = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: aliceHeaders,
-      body: JSON.stringify({ cid: "cid_real_1" }),
-    });
-    assert.equal(rel1.status, 200);
-    assert.equal((await rel1.json()).released, true);
-
-    const rel2 = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: aliceHeaders,
-      body: JSON.stringify({ cid: "cid_real_1" }),
-    });
-    assert.equal(rel2.status, 200);
-    assert.equal((await rel2.json()).alreadyReleased, true);
   } finally {
     await loginManager.stopAll().catch(() => {});
     await srv.close();
@@ -1712,16 +1567,16 @@ test("60s cookie snapshot deduplicates concurrent refreshes (single-flight), cov
 });
 
 // ============================================================================
-// TEST 12 (G1): canvas/export Forwards userId (Including Real M04 Empty-Content Fallback Under Task Lease)
+// TEST 12 (G1): canvas/export Forwards userId (Including Real M04 Empty-Content Fallback)
 // ============================================================================
 
-test("POST /conversations/:cid/canvas/export forwards userId and honors Task takeover lease in real M04 empty-content fallback", async () => {
+test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-content fallback", async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 
   // Stub page.evaluate so real M04 openCanvas clickCanvasChipIfNeeded + extractOpenCanvasPanel succeed cleanly
   let evalStep = 0;
-  fakeBrowser.page.url = () => "https://gemini.google.com/app/cid_export_lease";
+  fakeBrowser.page.url = () => "https://gemini.google.com/app/cid_export_fallback";
   fakeBrowser.page.waitForFunction = async () => {};
   fakeBrowser.page.evaluate = async () => {
     evalStep += 1;
@@ -1729,11 +1584,11 @@ test("POST /conversations/:cid/canvas/export forwards userId and honors Task tak
       return { ok: true, alreadyOpen: true };
     }
     return {
-      canvasId: "cv_lease_1",
-      title: "Lease Export Doc",
+      canvasId: "cv_export_1",
+      title: "Fallback Export Doc",
       language: "markdown",
       kind: "document",
-      content: "# Exported Under Lease\n\nVerified userId forwarding.",
+      content: "# Exported Via Fallback\n\nVerified userId forwarding.",
       isInteractive: false,
     };
   };
@@ -1748,7 +1603,7 @@ test("POST /conversations/:cid/canvas/export forwards userId and honors Task tak
   const rt = pool.getSlotRuntime("slot-alpha");
   await rt.ensureReady();
   pool.registerConversationOwner("cid_export_spy", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-  pool.registerConversationOwner("cid_export_lease", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+  pool.registerConversationOwner("cid_export_fallback", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
   pool.registerConversationOwner("cid_alice2_own", { slotId: "slot-alpha", userId: "user-a2", isTemp: false });
 
   // First verify spy-based userId forwarding
@@ -1768,7 +1623,7 @@ test("POST /conversations/:cid/canvas/export forwards userId and honors Task tak
     })
   );
 
-  // Second verify real unmocked M04 exportCanvas empty-content fallback under active Task lease
+  // Second verify real unmocked M04 exportCanvas empty-content fallback
   const realApp = express();
   realApp.use(
     createWorkspaceRouter({
@@ -1790,30 +1645,26 @@ test("POST /conversations/:cid/canvas/export forwards userId and honors Task tak
     assert.equal(spyRes.status, 200);
     assert.equal(capturedExportOpts?.userId, "user-a", "exportCanvas must receive userId: ctx.userId");
 
-    // User A acquires Task takeover lease on cid_export_lease
-    rt.acquireTaskLease("user-a", "cid_export_lease", 60_000);
-
-    // Lease holder (user-a) exporting with empty content triggers real M04 openCanvas fallback and SUCCEEDS
-    const holderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_export_lease/canvas/export`, {
+    // Owner (user-a) exporting with empty content triggers real M04 openCanvas fallback and SUCCEEDS
+    const holderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_export_fallback/canvas/export`, {
       method: "POST",
       headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ canvasId: "cv_lease_1", title: "Lease Export Doc", format: "markdown" }),
+      body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
-    assert.equal(holderRes.status, 200, "Task lease holder must be allowed to exportCanvas via openCanvas fallback");
+    assert.equal(holderRes.status, 200, "Owner must be allowed to exportCanvas via openCanvas fallback");
     const holderJson = await holderRes.json();
     assert.equal(holderJson.ok, true);
     assert.match(holderJson.content || "", /Verified userId forwarding/);
 
-    // Non-holder on same slot (user-a2) exporting their own conversation with empty content must be frozen (409 UPSTREAM_BUSY)
+    // Another account on same slot (user-a2) exporting their OWN conversation also succeeds
     const nonHolderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_alice2_own/canvas/export`, {
       method: "POST",
       headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
-      body: JSON.stringify({ canvasId: "cv_lease_1", title: "Lease Export Doc", format: "markdown" }),
+      body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
-    assert.equal(nonHolderRes.status, 409, "Non-holder openCanvas fallback under Task takeover must return 409");
-    assert.equal((await nonHolderRes.json()).code, "UPSTREAM_BUSY");
+    assert.equal(nonHolderRes.status, 200, "Same-slot account exporting its own conversation must succeed");
+    assert.equal((await nonHolderRes.json()).ok, true);
   } finally {
-    rt.releaseTaskLease("user-a", "cid_export_lease", true);
     await spySrv.close();
     await realSrv.close();
     await pool.shutdownAll();
@@ -1932,110 +1783,6 @@ test("standalone createWorkspaceRouter auto-mounts uploadStreamRelay before 2mb 
 });
 
 // ============================================================================
-// TEST 14 (G3c): POST /api/gemini/task/release text/plain sendBeacon Support
-// ============================================================================
-
-test("POST /api/gemini/task/release supports text/plain sendBeacon JSON payloads, idempotency, cross-slot guard, and 16 KiB bound", async () => {
-  seedIsolatedFixture();
-  const fakeBrowser = createFakeBrowserContext();
-  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 50, fallbackCaptureIntervalMs: 50 });
-
-  const pool = createSlotPool({
-    db,
-    cacheBaseDir: TMP_SHM_DIR,
-    launchContextFn: async () => fakeBrowser.context,
-    reclaimProfileLockFn: async () => ({ killed: [] }),
-    taskBrowser: taskCtrl,
-  });
-
-  const rt = pool.getSlotRuntime("slot-alpha");
-  await rt.ensureReady();
-
-  const app = express();
-  app.use(
-    createWorkspaceRouter({
-      db,
-      slotPool: pool,
-      requireAuth: makeTestAuthMiddleware(),
-      taskBrowserMod: taskCtrl,
-    })
-  );
-
-  const srv = await startTestServer(app);
-  try {
-    pool.registerConversationOwner("cid_beacon_1", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-    // 1. Acquire active Task lease for user-a
-    const tkRes = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_beacon_1" }),
-    });
-    assert.equal(tkRes.status, 200);
-    assert.equal(rt.getTaskLease()?.cid, "cid_beacon_1");
-
-    // 2. Release via text/plain;charset=UTF-8 (navigator.sendBeacon string fallback)
-    const relBeacon1 = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer tok-alice",
-        "Content-Type": "text/plain;charset=UTF-8",
-      },
-      body: JSON.stringify({ cid: "cid_beacon_1", reason: "pagehide" }),
-    });
-    assert.equal(relBeacon1.status, 200);
-    const relBeacon1Json = await relBeacon1.json();
-    assert.equal(relBeacon1Json.ok, true);
-    assert.equal(relBeacon1Json.released, true);
-    assert.equal(relBeacon1Json.alreadyReleased, false);
-    assert.equal(relBeacon1Json.cid, "cid_beacon_1");
-    assert.equal(rt.getTaskLease(), null, "Task lease must be cleared by text/plain sendBeacon release");
-
-    // 3. Repeated text/plain beacon release is strictly idempotent (200 alreadyReleased: true)
-    const relBeacon2 = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer tok-alice",
-        "Content-Type": "text/plain;charset=UTF-8",
-      },
-      body: JSON.stringify({ cid: "cid_beacon_1" }),
-    });
-    assert.equal(relBeacon2.status, 200);
-    const relBeacon2Json = await relBeacon2.json();
-    assert.equal(relBeacon2Json.ok, true);
-    assert.equal(relBeacon2Json.released, true);
-    assert.equal(relBeacon2Json.alreadyReleased, true);
-
-    // 4. Cross-slot slotId inside text/plain JSON payload still rejected with 403 FORBIDDEN
-    const crossBeacon = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer tok-bob",
-        "Content-Type": "text/plain;charset=UTF-8",
-      },
-      body: JSON.stringify({ cid: "cid_beacon_1", slotId: "slot-alpha" }),
-    });
-    assert.equal(crossBeacon.status, 403);
-    assert.equal((await crossBeacon.json()).code, "FORBIDDEN");
-
-    // 5. Oversized (>16 KiB) text/plain payload rejected with 413 UNSUPPORTED_FILE
-    const hugeBeacon = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer tok-alice",
-        "Content-Type": "text/plain;charset=UTF-8",
-      },
-      body: "x".repeat(20 * 1024),
-    });
-    assert.equal(hugeBeacon.status, 413);
-    assert.equal((await hugeBeacon.json()).code, "UNSUPPORTED_FILE");
-  } finally {
-    await srv.close();
-    await pool.shutdownAll();
-  }
-});
-
-
-// ============================================================================
 // TEST 15: Same-Slot Multi-Account Persistent SQLite CID Ownership & Privacy Isolation
 // ============================================================================
 
@@ -2097,12 +1844,6 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
           confirmTurnAction: async (_r, opts, emit) => emit("done", { cid: opts.cid }),
         },
         workspaceFeaturesMod: {
-          getLibrary: async () => ({
-            items: [
-              { id: "lib_a", cid: "e3c4614557b430d2", title: "Alice Doc" },
-              { id: "lib_b", cid: "f9b8123400112233", title: "Alice2 Doc" },
-            ],
-          }),
           getImagesStudio: async () => ({
             items: [
               { mediaId: "img_a", cid: "e3c4614557b430d2" },
@@ -2120,7 +1861,7 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
   let srv2 = null;
 
   try {
-    // 1. Before creating any chat, alice2 sees ZERO conversations & ZERO library items from the shared slot!
+    // 1. Before creating any chat, alice2 sees ZERO conversations from the shared slot!
     const initListB = await fetch(`${srv1.baseUrl}/api/gemini/conversations`, {
       headers: { Authorization: "Bearer tok-alice2" },
     });
@@ -2184,13 +1925,13 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
     assert.deepEqual(listB.pinnedItems, []);
     assert.deepEqual(listB.ownedCids, ["f9b8123400112233"]);
 
-    // 7. Library & Images Studio also isolate per-account CIDs on the shared slot
-    const libB = await (
-      await fetch(`${srv2.baseUrl}/api/gemini/nav/library`, {
+    // 7. Images Studio also isolates per-account CIDs on the shared slot
+    const studioB = await (
+      await fetch(`${srv2.baseUrl}/api/gemini/nav/images`, {
         headers: { Authorization: "Bearer tok-alice2" },
       })
     ).json();
-    assert.deepEqual(libB.items.map((x) => x.id), ["lib_b"]);
+    assert.deepEqual(studioB.items.map((x) => x.mediaId), ["img_b"]);
 
     // 8. Alice2 attempting ANY read/write/stream on Alice's e3c4614557b430d2 OR unowned_google_99 -> 403 FORBIDDEN!
     for (const blockedReq of [
@@ -2202,7 +1943,6 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
       ["POST", "/api/gemini/chat/stream", { cid: "e3c4614557b430d2", prompt: "inject" }],
       ["POST", "/api/gemini/conversations/e3c4614557b430d2/turns/0/edit", { prompt: "inject" }],
       ["POST", "/api/gemini/conversations/e3c4614557b430d2/turns/1/confirm-action", { decision: "allow" }],
-      ["GET", "/api/gemini/task/stream?cid=e3c4614557b430d2"],
     ]) {
       const [method, urlPath, body] = blockedReq;
       const r = await fetch(`${srv2.baseUrl}${urlPath}`, {
@@ -2295,7 +2035,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
 
   const srv = await startTestServer(app);
   try {
-    // 1. Start a new Task stream (no cid yet!) and immediately abort client socket as if user switched window
+    // 1. Start a new chat stream (legacy mode:"task" coerces to chat; no cid yet!) and abort client socket
     const clientAbort = new AbortController();
     const streamPromise = fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
       method: "POST",
@@ -2324,7 +2064,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
     assert.ok(pendingRow, "Pending pre-cid job must be visible in GET /conversations");
     assert.equal(pendingRow.isGenerating, true);
     assert.equal(pendingRow.isPending, true);
-    assert.equal(pendingRow.mode, "task");
+    assert.equal(pendingRow.mode, "chat", "legacy task mode must coerce to chat");
     assert.equal(pendingRow.model, "neon");
 
     // 3. GET /chat/stream/:reqId/status returns cid="" & isGenerating=true for owner, 403 for other user, 404 for unknown
@@ -2336,7 +2076,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
     assert.equal(statusPending.ok, true);
     assert.equal(statusPending.cid, "");
     assert.equal(statusPending.isGenerating, true);
-    assert.equal(statusPending.mode, "task");
+    assert.equal(statusPending.mode, "chat", "legacy task mode must coerce to chat");
     assert.equal(statusPending.model, "neon");
 
     const statusForbidden = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_pending_live_1/status`, {
@@ -2551,634 +2291,6 @@ test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行
   } finally {
     await srv.close().catch(() => {});
     await pool.shutdownAll().catch(() => {});
-  }
-});
-
-test("Native Gemini Remote Browser: 自动打开并仅裁剪 <vnc-viewer> canvas、偏移映射坐标、自动接管/Give back 并触发实时 conversation_sync", async () => {
-  const { chromium } = await import("playwright");
-  seedIsolatedFixture();
-
-  const browser = await chromium.launch({
-    headless: true,
-    args: [
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      ...(process.platform === "linux" && process.arch === "arm64" ? ["--no-zygote"] : []),
-    ],
-  });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  const page = await context.newPage();
-
-  // Serve a faithful mock of Gemini's native Computer / <vnc-viewer> / Take over / Give back / Resume DOM
-  await page.route("https://gemini.google.com/app/cid_vnc_1", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "text/html; charset=utf-8",
-      body: `<!doctype html>
-<html>
-<head><title>微信文章风格复刻分析 - Google Gemini</title>
-<style>
-  body { margin: 0; font-family: sans-serif; width: 1280px; height: 800px; position: relative; }
-  .sidebar { position: fixed; left: 0; top: 0; width: 220px; height: 800px; background: #eee; }
-  .chat { position: fixed; left: 220px; top: 0; width: 320px; height: 800px; background: #fff; }
-  computer-use-action-menu { position: fixed; right: 20px; top: 16px; }
-  .remy-computer-use-menu { position: fixed; right: 20px; top: 56px; background: #fff; border: 1px solid #ccc; display: none; }
-  .remy-computer-use-menu.open { display: block; }
-  computer-use-panel { display: none; position: fixed; left: 560px; top: 80px; width: 680px; height: 560px; background: #fafafa; }
-  computer-use-panel.open { display: block; }
-  computer-use-panel.fullscreen-panel { left: 0; top: 0; width: 1280px; height: 800px; }
-  vnc-viewer canvas { display: block; position: absolute; left: 40px; top: 60px; width: 600px; height: 480px; background: #1a73e8; }
-  computer-use-panel.fullscreen-panel vnc-viewer canvas { left: 200px; top: 100px; width: 880px; height: 640px; }
-  button[data-test-id="relinquish-control-button"] { display: none; position: fixed; right: 24px; top: 16px; width: 100px; height: 36px; }
-  computer-use-panel.fullscreen-panel button[data-test-id="relinquish-control-button"] { display: inline-block; }
-  button[data-test-id="stop-button"] { display: none; width: 32px; height: 32px; }
-  body.generating button[data-test-id="stop-button"] { display: inline-block; }
-</style>
-</head>
-<body>
-  <div class="sidebar">Sidebar</div>
-  <div class="chat">
-    <user-query><p class="query-text-line">看看这篇文章</p></user-query>
-    <model-response><div class="markdown">请先完成人机验证</div></model-response>
-    <div id="resumed-turns"></div>
-    <input-area-v2><button data-test-id="stop-button" aria-label="Stop response">Stop</button></input-area-v2>
-  </div>
-  <remy-plan-pill><button class="remy-plan-pill">Waiting</button></remy-plan-pill>
-  <computer-use-action-menu>
-    <button data-test-id="remy-combined-metadata-button" aria-label="Open remote browser and remote computer menu">Computer</button>
-  </computer-use-action-menu>
-  <div class="remy-computer-use-menu" role="menu">
-    <button role="menuitem" id="open-rb">View remote browser</button>
-  </div>
-  <computer-use-panel id="cup">
-    <div class="container is-remy" id="cup-inner">
-      <div class="floating-container">
-        <div class="iframe-container">
-          <vnc-viewer>
-            <div data-test-id="vnc-viewer-screen">
-              <canvas id="vnc-canvas" width="600" height="480" tabindex="-1"></canvas>
-            </div>
-          </vnc-viewer>
-        </div>
-      </div>
-      <div data-test-id="scrim" class="scrim">
-        <button data-test-id="take-control-button">Take over task</button>
-      </div>
-      <button data-test-id="relinquish-control-button">Give back</button>
-    </div>
-  </computer-use-panel>
-  <script>
-    window.__canvasClicks = [];
-    window.__takeoverClicked = false;
-    window.__giveBackClicked = false;
-    const canvas = document.getElementById("vnc-canvas");
-    const ctx2d = canvas.getContext("2d");
-    ctx2d.fillStyle = "#1060b8";
-    ctx2d.fillRect(0, 0, 600, 480);
-    canvas.addEventListener("click", (e) => {
-      window.__canvasClicks.push({ clientX: Math.round(e.clientX), clientY: Math.round(e.clientY) });
-    });
-    document.querySelector('[data-test-id="remy-combined-metadata-button"]').addEventListener("click", () => {
-      document.querySelector(".remy-computer-use-menu").classList.add("open");
-    });
-    document.getElementById("open-rb").addEventListener("click", () => {
-      document.querySelector(".remy-computer-use-menu").classList.remove("open");
-      document.getElementById("cup").classList.add("open");
-    });
-    document.querySelector('[data-test-id="take-control-button"]').addEventListener("click", () => {
-      window.__takeoverClicked = true;
-      document.getElementById("cup").classList.add("fullscreen-panel");
-      document.getElementById("cup-inner").classList.add("in-control");
-    });
-    document.querySelector('[data-test-id="relinquish-control-button"]').addEventListener("click", () => {
-      window.__giveBackClicked = true;
-      document.getElementById("cup").classList.remove("fullscreen-panel");
-      document.getElementById("cup-inner").classList.remove("in-control");
-      document.body.classList.add("generating");
-      document.querySelector(".remy-plan-pill").textContent = "Thinking";
-      document.getElementById("resumed-turns").innerHTML =
-        '<user-query><p class="query-text-line">Resume</p></user-query>' +
-        '<model-response><div class="markdown">验证通过，已继续分析公众号文章样式！</div></model-response>';
-      setTimeout(() => {
-        document.body.classList.remove("generating");
-        document.querySelector(".remy-plan-pill").textContent = "Complete";
-      }, 900);
-    });
-  </script>
-</body>
-</html>`,
-    });
-  });
-
-  await page.route("https://gemini.google.com/app/other_hello_chat", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "text/html; charset=utf-8",
-      body: `<!doctype html><html><body><user-query><p>你好</p></user-query><model-response><div class="markdown">你好！有什么我可以帮你的？</div></model-response></body></html>`,
-    });
-  });
-
-  // Start Chrome on an unrelated plain conversation ("你好", no Computer button!) to verify auto-navigation to cid_vnc_1
-  await page.goto("https://gemini.google.com/app/other_hello_chat", { waitUntil: "domcontentloaded" });
-
-  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 5000 });
-  const pool = createSlotPool({
-    db,
-    cacheBaseDir: TMP_SHM_DIR,
-    launchContextFn: async () => context,
-    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
-    reclaimProfileLockFn: async () => ({ killed: [] }),
-    taskBrowser: taskCtrl,
-  });
-  const rt = pool.getSlotRuntime("slot-alpha");
-  rt.context = context;
-  rt.page = page;
-  rt.getPageForCid = () => page;
-  pool.registerConversationOwner("other_hello_chat", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-  pool.registerConversationOwner("cid_vnc_1", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-
-  const app = express();
-  app.use(
-    createWorkspaceRouter({
-      db,
-      slotPool: pool,
-      requireAuth: makeTestAuthMiddleware(),
-      taskBrowserMod: taskCtrl,
-      sseHeartbeatIntervalMs: 5000,
-    })
-  );
-  const srv = await startTestServer(app);
-
-  try {
-    // 0. SECURITY BOUNDARY TEST: Plain Gemini conversation WITHOUT cloud browser MUST NEVER leak raw host browser frames or allow takeover!
-    const hostGuardAbort = new AbortController();
-    const guardSse = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=other_hello_chat`, {
-      headers: { Authorization: "Bearer tok-alice" },
-      signal: hostGuardAbort.signal,
-    });
-    assert.equal(guardSse.status, 200);
-    const guardReader = guardSse.body.getReader();
-    const guardDec = new TextDecoder();
-    let guardBuf = "";
-    let sawWaitingStatus = false;
-    let leakedHostFrame = false;
-    const guardDeadline = Date.now() + 3000;
-    while (!sawWaitingStatus && Date.now() < guardDeadline) {
-      const { value, done } = await guardReader.read();
-      if (done) break;
-      guardBuf += guardDec.decode(value, { stream: true });
-      const blocks = guardBuf.split("\n\n");
-      guardBuf = blocks.pop() || "";
-      for (const b of blocks) {
-        if (b.includes("event: frame")) leakedHostFrame = true;
-        if (b.includes("event: status")) {
-          const dl = b.split("\n").find((l) => l.startsWith("data: "));
-          if (dl) {
-            const parsed = JSON.parse(dl.slice(6));
-            if (parsed.mode === "waiting_remote_browser" && parsed.clearFrame === true) {
-              sawWaitingStatus = true;
-            }
-          }
-        }
-      }
-    }
-    assert.equal(sawWaitingStatus, true, "无云端浏览器的 Gemini 会话必须进入 waiting_remote_browser 安全隔离态");
-    assert.equal(leakedHostFrame, false, "严禁在无云端浏览器时推送宿主机 Gemini 页面画面（防越权）");
-
-    // Takeover on raw host Gemini page MUST be hard-blocked with 409 and leave ZERO lease!
-    const blockedTk = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "other_hello_chat" }),
-    });
-    assert.equal(blockedTk.status, 409, "无官方云端浏览器时必须硬拦截接管请求，严禁操控宿主机谷歌账号");
-    assert.equal(rt.getTaskLease(), null, "拦截接管后不得残留任何租约");
-
-    const blockedIn = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "other_hello_chat", type: "click", nx: 0.1, ny: 0.1 }),
-    });
-    assert.equal(blockedIn.status, 403, "未处于隔离裁剪态时输入必须返回 403");
-
-    hostGuardAbort.abort();
-    await guardReader.cancel().catch(() => {});
-    await new Promise((r) => setTimeout(r, 80));
-
-    // 1. Open GET /api/gemini/task/stream?cid=cid_vnc_1 -> auto-navigates from other_hello_chat, opens Remote browser and crops ONLY <vnc-viewer> canvas (600x480)!
-    const streamAbort = new AbortController();
-    const sseRes = await fetch(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_1`, {
-      headers: { Authorization: "Bearer tok-alice" },
-      signal: streamAbort.signal,
-    });
-    assert.equal(sseRes.status, 200);
-    const reader = sseRes.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    let firstCroppedFrame = null;
-    const deadline = Date.now() + 8000;
-    while (!firstCroppedFrame && Date.now() < deadline) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const parts = buf.split("\n\n");
-      buf = parts.pop() || "";
-      for (const block of parts) {
-        if (block.includes("event: frame")) {
-          const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
-          if (dataLine) {
-            const parsed = JSON.parse(dataLine.slice(6));
-            if (parsed.cropMode === "remote_browser") {
-              firstCroppedFrame = parsed;
-              break;
-            }
-          }
-        }
-      }
-    }
-    assert.ok(firstCroppedFrame, "必须自动打开 Gemini 原生 Remote browser 并推送裁剪后的 remote_browser 帧");
-    assert.equal(firstCroppedFrame.mode, "remote_browser_clip");
-    assert.equal(firstCroppedFrame.width, 600, "裁剪宽度必须精确等于 <vnc-viewer> canvas 宽度 (600)，而非整页 1280");
-    assert.equal(firstCroppedFrame.height, 480, "裁剪高度必须精确等于 <vnc-viewer> canvas 高度 (480)，而非整页 800");
-
-    // 2. POST /api/gemini/task/takeover -> automatically clicks Gemini native "Take over task" (fullscreen canvas at 200,100 880x640)
-    const tkRes = await fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_vnc_1" }),
-    });
-    assert.equal(tkRes.status, 200);
-    const tkBody = await tkRes.json();
-    assert.equal(tkBody.nativeTakeover, true, "接管时必须自动触发 Gemini 原生 Take over task");
-    assert.equal(await page.evaluate(() => window.__takeoverClicked), true);
-
-    // 3. POST /api/gemini/task/input click at center (nx: 0.5, ny: 0.5) -> maps to (200 + 440 = 640, 100 + 320 = 420) on canvas!
-    const inRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_vnc_1", type: "click", nx: 0.5, ny: 0.5 }),
-    });
-    assert.equal(inRes.status, 200);
-    const clicks = await page.evaluate(() => window.__canvasClicks);
-    assert.equal(clicks.length, 1, "点击必须精确命中原生云端浏览器 <vnc-viewer> canvas");
-    assert.ok(Math.abs(clicks[0].clientX - 640) <= 2 && Math.abs(clicks[0].clientY - 420) <= 2, `Expected ~(640,420), got ${JSON.stringify(clicks[0])}`);
-
-    // 3b. SECURITY: Host-escape browser shortcut (Ctrl+L) MUST be blocked with 403 FORBIDDEN!
-    const ctrlLRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_vnc_1", type: "key", key: "l", ctrlKey: true }),
-    });
-    assert.equal(ctrlLRes.status, 403, "宿主机浏览器逃逸快捷键 Ctrl+L 必须返回 403 拦截");
-
-    // 3c. SECURITY: Out-of-bounds click coordinates MUST stay strictly clamped inside <vnc-viewer> canvas!
-    const oobRes = await fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_vnc_1", type: "click", x: -500, y: -500 }),
-    });
-    assert.equal(oobRes.status, 200);
-    const clicksAfterOob = await page.evaluate(() => window.__canvasClicks);
-    assert.equal(clicksAfterOob.length, 2, "越界负坐标必须被严格钳制在云端浏览器 canvas 内部，不可点击宿主机侧边栏");
-    assert.ok(clicksAfterOob[1].clientX >= 200 && clicksAfterOob[1].clientY >= 100);
-
-    // 4. POST /api/gemini/task/release (while panel open) -> automatically clicks Gemini native "Give back", triggers Resume & returns watchRequestId!
-    const relRes = await fetch(`${srv.baseUrl}/api/gemini/task/release`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: "cid_vnc_1", reason: "user" }),
-    });
-    assert.equal(relRes.status, 200);
-    const relBody = await relRes.json();
-    assert.equal(relBody.relinquishedNative, true, "交还 AI 继续时必须自动点击 Gemini 原生 Give back");
-    assert.equal(await page.evaluate(() => window.__giveBackClicked), true);
-    assert.ok(relBody.watchRequestId && relBody.watchRequestId.startsWith("watch_"), "交还后必须返回 watchRequestId 以低开销实时同步后续对话");
-
-    // Now close task/stream (simulating user closing right panel after clicking 交还 AI 继续)
-    streamAbort.abort();
-    await reader.cancel().catch(() => {});
-
-    // 5. Subscribe to GET /api/gemini/chat/stream/:watchRequestId -> receives live conversation_sync with resumed turn and finishes with done!
-    const watchRes = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/${encodeURIComponent(relBody.watchRequestId)}?afterSeq=0`, {
-      headers: { Authorization: "Bearer tok-alice" },
-    });
-    assert.equal(watchRes.status, 200);
-    const watchText = await watchRes.text();
-    assert.ok(watchText.includes("event: conversation_sync"), "后台监听流必须推送 conversation_sync 实时更新");
-    assert.ok(watchText.includes("验证通过，已继续分析公众号文章样式"), "conversation_sync 必须包含续跑后的新回复内容");
-    assert.ok(watchText.includes("event: done"), "生成结束后监听流必须自动终止并推送 done（零常驻负载）");
-  } finally {
-    await taskCtrl.disposeTaskBrowser("slot-alpha").catch(() => {});
-    await srv.close().catch(() => {});
-    await pool.shutdownAll().catch(() => {});
-    await browser.close().catch(() => {});
-  }
-});
-
-test("Real Chromium multi-tab concurrency: per-(slotId, cid) isolated Computer streams, concurrent takeovers, zero tab leaks, and strict hasComputerUse alignment", async () => {
-  seedIsolatedFixture();
-  const { chromium } = await import("playwright");
-  const { getConversation } = await import("../src/slot-conversations.mjs");
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-
-  const makeMockGeminiPage = ({ cid, buttonKind, canvasW, canvasH, hasComputerButton = true }) => `<!doctype html>
-<html>
-<head><title>Task ${cid} - Google Gemini</title><style>
-  html, body { margin: 0; padding: 0; width: 1280px; height: 800px; font-family: sans-serif; }
-  .top-bar { position: fixed; top: 8px; right: 16px; display: flex; gap: 8px; }
-  computer-use-panel { display: none; position: fixed; left: 560px; top: 80px; width: ${canvasW}px; height: ${canvasH}px; }
-  computer-use-panel.open { display: block; }
-  vnc-viewer canvas { display: block; width: ${canvasW}px; height: ${canvasH}px; background: #1e293b; }
-</style></head>
-<body>
-  <div class="top-bar">
-    ${
-      hasComputerButton
-        ? buttonKind === "direct"
-          ? `<button data-test-id="remy-computer-use-button" aria-label="Open remote browser and remote computer menu">Computer</button>`
-          : `<button data-test-id="remy-combined-metadata-button" aria-label="Open remote browser">Computer</button>`
-        : ""
-    }
-    <remy-plan-pill><button>Complete</button></remy-plan-pill>
-  </div>
-  <main>
-    <user-query><div class="query-text">Task prompt ${cid}</div></user-query>
-    <model-response><div class="markdown">Task reply ${cid}</div></model-response>
-  </main>
-  <input-area-v2><button data-test-id="bard-mode-menu-button">Neon</button></input-area-v2>
-  <div class="remy-computer-use-menu" style="display:none;position:fixed;right:24px;top:52px;">
-    <button role="menuitem" id="open-rb">View remote browser</button>
-  </div>
-  <computer-use-panel id="cup">
-    <vnc-viewer>
-      <div data-test-id="vnc-viewer-screen"><canvas id="vnc-canvas" width="${canvasW}" height="${canvasH}"></canvas></div>
-    </vnc-viewer>
-    <button data-test-id="take-control-button">Take over task</button>
-    <button data-test-id="relinquish-control-button" style="display:none;">Give back</button>
-  </computer-use-panel>
-  <script>
-    window.__cid = ${JSON.stringify(cid)};
-    window.__clicks = [];
-    window.__takeover = false;
-    const cup = document.getElementById("cup");
-    const canvas = document.getElementById("vnc-canvas");
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = ${JSON.stringify(canvasW === 600 ? "#0f766e" : "#4338ca")};
-    ctx.fillRect(0, 0, ${canvasW}, ${canvasH});
-    canvas.addEventListener("click", (ev) => window.__clicks.push({ cid: window.__cid, x: ev.clientX, y: ev.clientY }));
-    const directBtn = document.querySelector('button[data-test-id="remy-computer-use-button"]');
-    if (directBtn) {
-      directBtn.addEventListener("click", () => {
-        setTimeout(() => cup.classList.add("open"), 280);
-      });
-    }
-    const comboBtn = document.querySelector('button[data-test-id="remy-combined-metadata-button"]');
-    if (comboBtn) {
-      comboBtn.addEventListener("click", () => {
-        document.querySelector(".remy-computer-use-menu").style.display = "block";
-      });
-    }
-    document.getElementById("open-rb").addEventListener("click", () => {
-      document.querySelector(".remy-computer-use-menu").style.display = "none";
-      cup.classList.add("open");
-    });
-    document.querySelector('button[data-test-id="take-control-button"]').addEventListener("click", () => {
-      window.__takeover = true;
-      cup.classList.add("in-control");
-      document.querySelector('button[data-test-id="relinquish-control-button"]').style.display = "inline-block";
-    });
-    document.querySelector('button[data-test-id="relinquish-control-button"]').addEventListener("click", () => {
-      window.__takeover = false;
-      cup.classList.remove("in-control");
-      document.querySelector('button[data-test-id="relinquish-control-button"]').style.display = "none";
-    });
-  </script>
-</body>
-</html>`;
-
-  await context.route("https://gemini.google.com/app/**", async (route) => {
-    const url = route.request().url();
-    if (url.includes("/app/cid_vnc_a")) {
-      await route.fulfill({
-        status: 200,
-        contentType: "text/html; charset=utf-8",
-        body: makeMockGeminiPage({ cid: "cid_vnc_a", buttonKind: "direct", canvasW: 600, canvasH: 480 }),
-      });
-      return;
-    }
-    if (url.includes("/app/cid_vnc_b")) {
-      await route.fulfill({
-        status: 200,
-        contentType: "text/html; charset=utf-8",
-        body: makeMockGeminiPage({ cid: "cid_vnc_b", buttonKind: "menu", canvasW: 500, canvasH: 400 }),
-      });
-      return;
-    }
-    if (url.includes("/app/cid_plain_task")) {
-      await route.fulfill({
-        status: 200,
-        contentType: "text/html; charset=utf-8",
-        body: makeMockGeminiPage({
-          cid: "cid_plain_task",
-          buttonKind: "none",
-          canvasW: 400,
-          canvasH: 300,
-          hasComputerButton: false,
-        }),
-      });
-      return;
-    }
-    await route.fulfill({
-      status: 200,
-      contentType: "text/html; charset=utf-8",
-      body: "<html><body><main>Idle primary Gemini page</main></body></html>",
-    });
-  });
-
-  const primaryPage = await context.newPage();
-  await primaryPage.goto("https://gemini.google.com/app/cid_other_busy", { waitUntil: "domcontentloaded" });
-
-  const taskCtrl = createTaskBrowserController({ heartbeatIntervalMs: 5000 });
-  const pool = createSlotPool({
-    db,
-    cacheBaseDir: TMP_SHM_DIR,
-    maxConcurrentTabs: 4,
-    launchContextFn: async () => context,
-    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
-    reclaimProfileLockFn: async () => ({ killed: [] }),
-    taskBrowser: taskCtrl,
-  });
-  const rt = pool.getSlotRuntime("slot-alpha");
-  rt.context = context;
-  rt.page = primaryPage;
-
-  pool.registerConversationOwner("cid_vnc_a", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-  pool.registerConversationOwner("cid_vnc_b", { slotId: "slot-alpha", userId: "user-a2", isTemp: false });
-  pool.registerConversationOwner("cid_plain_task", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
-
-  const app = express();
-  app.use(
-    createWorkspaceRouter({
-      db,
-      slotPool: pool,
-      requireAuth: makeTestAuthMiddleware(),
-      taskBrowserMod: taskCtrl,
-      sseHeartbeatIntervalMs: 5000,
-    })
-  );
-  const srv = await startTestServer(app);
-
-  const readFirstCroppedFrame = async (url, token, abortCtrl) => {
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: abortCtrl.signal,
-    });
-    assert.equal(res.status, 200);
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    const deadline = Date.now() + 9000;
-    while (Date.now() < deadline) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      const blocks = buf.split("\n\n");
-      buf = blocks.pop() || "";
-      for (const block of blocks) {
-        if (block.includes("event: frame")) {
-          const dl = block.split("\n").find((l) => l.startsWith("data: "));
-          if (dl) {
-            const parsed = JSON.parse(dl.slice(6));
-            if (parsed.cropMode === "remote_browser") {
-              return { frame: parsed, reader };
-            }
-          }
-        }
-      }
-    }
-    throw new Error(`Timed out waiting for cropped remote_browser frame from ${url}`);
-  };
-
-  const acA = new AbortController();
-  const acB = new AbortController();
-  let readerA = null;
-  let readerB = null;
-  try {
-    // 1. Verify strict hasComputerUse alignment via real Chromium getConversation!
-    const plainTaskConv = await getConversation(rt, { userId: "user-a", cid: "cid_plain_task", force: true });
-    assert.equal(plainTaskConv.mode, "task", "无云端浏览器的任务仍需保持 Task 模式");
-    assert.equal(plainTaskConv.model, "neon", "任务模型 Neon 必须保持");
-    assert.equal(plainTaskConv.taskMeta?.planStatusText, "Complete");
-    assert.equal(
-      plainTaskConv.taskMeta?.hasComputerUse,
-      false,
-      "官方无 Computer 按钮的任务绝不可伪造 hasComputerUse: true"
-    );
-
-    const browserTaskConv = await getConversation(rt, { userId: "user-a", cid: "cid_vnc_a", force: true });
-    assert.equal(browserTaskConv.mode, "task");
-    assert.equal(
-      browserTaskConv.taskMeta?.hasComputerUse,
-      true,
-      "官方存在 remy-computer-use-button 时必须识别 hasComputerUse: true"
-    );
-
-    // Move primaryPage back to another busy conversation and mark primary slot busy!
-    await primaryPage.goto("https://gemini.google.com/app/cid_other_busy", { waitUntil: "domcontentloaded" });
-    rt._runningEntry = { id: 999, cid: "cid_other_busy" };
-    assert.equal(rt.busy, true);
-
-    // 2. Open BOTH cid_vnc_a (User A, direct remy-computer-use-button) AND cid_vnc_b (User A2, combined button) IN PARALLEL while primary slot is busy!
-    const [resA, resB] = await Promise.all([
-      readFirstCroppedFrame(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_a`, "tok-alice", acA),
-      readFirstCroppedFrame(`${srv.baseUrl}/api/gemini/task/stream?cid=cid_vnc_b`, "tok-alice2", acB),
-    ]);
-    readerA = resA.reader;
-    readerB = resB.reader;
-
-    assert.equal(resA.frame.width, 600, "cid_vnc_a 必须独立裁剪为 600x480");
-    assert.equal(resA.frame.height, 480);
-    assert.equal(resB.frame.width, 500, "cid_vnc_b 必须独立裁剪为 500x400");
-    assert.equal(resB.frame.height, 400);
-    assert.equal(context.pages().length, 3, "必须为 cid_vnc_a 和 cid_vnc_b 分别打开独立专用标签页（共 3 页）");
-    assert.ok(primaryPage.url().includes("cid_other_busy"), "主标签页不得被后台 Computer 浏览打断或跳转");
-
-    // 3. Concurrent independent takeovers on the SAME slot for DIFFERENT cids BOTH succeed (200)!
-    const [tkA, tkB] = await Promise.all([
-      fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-        method: "POST",
-        headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-        body: JSON.stringify({ cid: "cid_vnc_a" }),
-      }),
-      fetch(`${srv.baseUrl}/api/gemini/task/takeover`, {
-        method: "POST",
-        headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
-        body: JSON.stringify({ cid: "cid_vnc_b" }),
-      }),
-    ]);
-    assert.equal(tkA.status, 200, "用户 A 接管 cid_vnc_a 必须成功");
-    assert.equal(tkB.status, 200, "同一槽位用户 A2 并发接管 cid_vnc_b 必须同时成功（无跨会话锁冲突）");
-
-    // 4. Same-cid mutex (409) & non-owner release rejection (403) remain strictly enforced!
-    await assert.rejects(
-      () => taskCtrl.takeoverTask(rt, { userId: "user-a2", cid: "cid_vnc_a" }),
-      (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-    );
-    await assert.rejects(
-      () => taskCtrl.releaseTask(rt, { userId: "user-a2", cid: "cid_vnc_a" }),
-      (err) => err.status === 403 && err.code === "FORBIDDEN"
-    );
-
-    // 5. Concurrent input forwarding routes clicks to the EXACT isolated tab with zero cross-talk!
-    const [inA, inB] = await Promise.all([
-      fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-        method: "POST",
-        headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
-        body: JSON.stringify({ cid: "cid_vnc_a", type: "click", nx: 0.5, ny: 0.5 }),
-      }),
-      fetch(`${srv.baseUrl}/api/gemini/task/input`, {
-        method: "POST",
-        headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
-        body: JSON.stringify({ cid: "cid_vnc_b", type: "click", nx: 0.5, ny: 0.5 }),
-      }),
-    ]);
-    assert.equal(inA.status, 200);
-    assert.equal(inB.status, 200);
-
-    const tabA = rt.findOpenPageForCid("cid_vnc_a");
-    const tabB = rt.findOpenPageForCid("cid_vnc_b");
-    assert.ok(tabA && tabB && tabA !== tabB && tabA !== primaryPage && tabB !== primaryPage);
-    const clicksA = await tabA.evaluate(() => window.__clicks);
-    const clicksB = await tabB.evaluate(() => window.__clicks);
-    assert.equal(clicksA.length, 1, "Tab A 必须收到且仅收到用户 A 的点击");
-    assert.equal(clicksA[0].cid, "cid_vnc_a");
-    assert.equal(clicksB.length, 1, "Tab B 必须收到且仅收到用户 A2 的点击");
-    assert.equal(clicksB[0].cid, "cid_vnc_b");
-
-    // 6. Disconnect both streams -> BOTH dedicated tabs close cleanly with ZERO tab leak!
-    rt._runningEntry = null;
-    acA.abort();
-    acB.abort();
-    await readerA.cancel().catch(() => {});
-    await readerB.cancel().catch(() => {});
-
-    const closeDeadline = Date.now() + 3000;
-    while (context.pages().length > 1 && Date.now() < closeDeadline) {
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    assert.equal(context.pages().length, 1, "关闭所有 Computer 观察流后必须自动回收专用标签页，零泄漏");
-    assert.equal(rt.getAllTaskLeases().length, 0, "断开后所有接管锁必须自动释放");
-  } finally {
-    rt._runningEntry = null;
-    acA.abort();
-    acB.abort();
-    await readerA?.cancel?.().catch(() => {});
-    await readerB?.cancel?.().catch(() => {});
-    await taskCtrl.disposeTaskBrowser("slot-alpha").catch(() => {});
-    await srv.close().catch(() => {});
-    await pool.shutdownAll().catch(() => {});
-    await browser.close().catch(() => {});
   }
 });
 

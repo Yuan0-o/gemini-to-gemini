@@ -4,11 +4,9 @@
  * 1. 单文件取消上传断流（DELETE /api/gemini/upload/:uploadId）并完整保留正文与其他已完成附件；
  * 2. 单文件失败脱敏错误、重新上传（全新 uploadId）与移除附件独立状态机；
  * 3. 代码文件夹逐文件流式推送（峰值并发 === 1）与粘贴/拖拽事件；
- * 4. 对话/任务双模式（保留 @property 氛围光效节点）、三行图像模式、+ 工具与模型三档菜单、停止生成、排队取消与草稿同步/临时对话隔离；
- * 5. Task 面板与分屏画布双向互斥切换及画布脏数据自动暂存；
- * 6. Task 实时只读 GET SSE 帧渲染与瞬断自动重连轻提示；
- * 7. Task 接管态真实视口比例坐标换算、点击/双击/拖拽/滚轮/键盘/粘贴转发、403 租约失效回退，以及关闭/Esc/切页/切会话/pagehide 自动单飞释放锁；
- * 8. M11 全量文件静态安全、词库与解耦边界合规扫描。
+ * 4. 对话模式（旧 task 强制回落 chat、Carbon 过滤）、三行图像模式、+ 工具与模型三档菜单、停止生成、排队取消与草稿同步/临时对话隔离；
+ * 8. M11 全量文件静态安全、词库与解耦边界合规扫描；
+ * 9. 上传进度保活输入框与畸形草稿过滤回归。
  */
 
 import test from "node:test";
@@ -39,16 +37,6 @@ import {
   resolveAvailableModels,
   toPersistableAttachments,
 } from "../src/features/composer.js";
-
-import {
-  DEFAULT_REMOTE_VIEWPORT,
-  TASK_PANEL_OVERLAY_ID,
-  buildKeyInputPayload,
-  computeContainedRect,
-  createTaskPanel,
-  mapClientPointToViewport,
-  parseTaskFramePayload,
-} from "../src/features/task-panel.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -795,7 +783,7 @@ test("3. 代码文件夹过滤忽略目录并严格逐文件顺序流式推送�
 // ============================================================================
 // 测试组 4：双模式光效、图像三行、+ 菜单与模型三档、停止生成/取消排队与草稿/临时对话隔离
 // ============================================================================
-test("4. 双模式切换保留光效节点、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
+test("4. 对话模式（旧 task 回落 chat、Carbon 过滤）、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
   const { doc, win } = createFakeDom();
   const storage = createMemoryStorage();
   const store = createAppStore({
@@ -863,18 +851,17 @@ test("4. 双模式切换保留光效节点、三行图像创作、菜单 LIFO Es
     },
   });
 
-  // 1) 双模式切换：原地保留 glowEl 节点并自动规避 auto 模型
+  // 1) 旧 task 模式强制回落 chat；Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 3);
   assert.equal(COMPOSER_TOOL_ITEMS.length, 6);
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);
   composer.setMode("task");
-  assert.equal(glowEl.classList.contains("mode-task"), true);
-  assert.equal(store.getState().mode, "task");
-  assert.notEqual(store.getState().model, "auto");
-  assert.equal(resolveAvailableModels([], "task").some((m) => m.id === "auto"), false);
-
-  composer.setMode("chat");
   assert.equal(glowEl.classList.contains("mode-task"), false);
+  assert.equal(store.getState().mode, "chat");
+  assert.equal(resolveAvailableModels([{ id: "carbon" }, { id: "neon" }]).some((m) => m.id === "carbon"), false);
+  assert.equal(resolveAvailableModels([]).some((m) => m.id === "carbon"), false);
+  composer.setModel("carbon");
+  assert.equal(store.getState().model, "auto");
 
   // 2) 开启 image_gen 切入三行图像创作模式并可切换画幅与格式
   composer.toggleTool("image_gen");
@@ -951,462 +938,9 @@ test("4. 双模式切换保留光效节点、三行图像创作、菜单 LIFO Es
   store.destroy();
 });
 
-// ============================================================================
-// 测试组 5：Task 面板与分屏画布双向互斥切换
-// ============================================================================
-test("5. Task 面板与分屏画布双向互斥切换（开任务暂存并收起画布，开画布收起任务并自动释放接管锁）", async () => {
-  const { doc, win } = createFakeDom();
-  const drafts = createDraftStore({ storage: createMemoryStorage() });
-  const store = createAppStore({
-    doc,
-    win,
-    themeStorage: createMemoryStorage(),
-    initialState: { user: { id: "u5", role: "user" }, cid: "conv-mutex" },
-  });
-  const overlays = createOverlayManager({ doc, win, autoAttach: true });
-
-  const canvasCloseReasons = [];
-  const unregCanvasHook = store.registerPanelLifecycleHooks({
-    onBeforeCloseCanvas: (snap) => {
-      canvasCloseReasons.push(snap.reason);
-      if (snap.canvasState.dirty) {
-        drafts.saveCanvasDraft(snap.cid, {
-          canvasId: snap.canvasState.canvasId,
-          title: snap.canvasState.title,
-          content: snap.canvasState.content,
-          upstreamContent: snap.canvasState.upstreamContent,
-        });
-      }
-    },
-  });
-
-  const releasedCids = [];
-  let streamAbortedCount = 0;
-  const mockApi = {
-    openTaskStream() {
-      return {
-        abort() {
-          streamAbortedCount += 1;
-        },
-        done: Promise.resolve(),
-      };
-    },
-    async takeoverTask({ cid }) {
-      return { ok: true, cid, leaseOwner: "u5" };
-    },
-    async releaseTask({ cid }) {
-      releasedCids.push(cid);
-      return { ok: true };
-    },
-    sendTaskInput: async () => ({ ok: true }),
-    stopGeneration: async () => ({ ok: true }),
-  };
-
-  const splitEl = doc.createElement("div");
-  const panelHost = doc.createElement("div");
-  doc.body.appendChild(splitEl);
-  doc.body.appendChild(panelHost);
-
-  const taskPanel = createTaskPanel({
-    container: panelHost,
-    splitContainer: splitEl,
-    store,
-    overlays,
-    api: mockApi,
-    doc,
-    win,
-  });
-
-  // 1) 先打开分屏画布并编辑脏内容
-  store.openCanvasPanel({
-    canvasId: "cv-mutex",
-    title: "算法代码",
-    content: "v1",
-    upstreamContent: "v1",
-  });
-  store.updateCanvasContent("v2-unsynced", { markDirty: true });
-  assert.equal(store.getState().canvasState.open, true);
-  assert.equal(store.getState().activePanel, PANEL_MODES.CANVAS);
-
-  // 2) 打开 Task 面板 -> 自动触发画布暂存并收起画布
-  const openRes = taskPanel.open({ cid: "conv-mutex" });
-  assert.equal(openRes.opened, true);
-  assert.equal(openRes.closedCanvas, true);
-  assert.equal(store.getState().canvasState.open, false);
-  assert.equal(store.getState().taskPanelState.open, true);
-  assert.equal(store.getState().activePanel, PANEL_MODES.TASK);
-  assert.equal(splitEl.classList.contains("has-remote-browser"), true);
-  assert.deepEqual(canvasCloseReasons, ["task_opened"]);
-  assert.equal(drafts.getCanvasDraft("conv-mutex", "cv-mutex")?.content, "v2-unsynced");
-
-  // 3) 接管 Task 后再打开画布 -> 自动收起 Task 面板、断流并释放接管锁
-  const tk = await taskPanel.takeover();
-  assert.equal(tk.ok, true);
-  assert.equal(taskPanel.getState().takeoverActive, true);
-
-  store.openCanvasPanel({
-    canvasId: "cv-mutex",
-    title: "算法代码",
-    content: "v2-unsynced",
-    upstreamContent: "v1",
-  });
-  await new Promise((r) => setTimeout(r, 10));
-
-  assert.equal(store.getState().canvasState.open, true);
-  assert.equal(store.getState().taskPanelState.open, false);
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(taskPanel.getState().takeoverActive, false);
-  assert.equal(splitEl.classList.contains("has-remote-browser"), false);
-  assert.equal(streamAbortedCount, 1);
-  assert.deepEqual(releasedCids, ["conv-mutex"]);
-
-  unregCanvasHook();
-  taskPanel.destroy();
-  overlays.destroy();
-  store.destroy();
-});
-
-// ============================================================================
-// 测试组 6：Task 实时只读 GET SSE（经真实 M07 apiClient）帧渲染与瞬断自动重连轻提示
-// ============================================================================
-test("6. Task 面板连接 GET /api/gemini/task/stream 渲染实时画面，瞬断自动重连并弹出重连轻提示", async () => {
-  const { doc, win } = createFakeDom();
-  const store = createAppStore({
-    doc,
-    win,
-    themeStorage: createMemoryStorage(),
-    initialState: { user: { id: "u6", role: "user" }, cid: "conv-stream" },
-  });
-  const overlays = createOverlayManager({ doc, win, autoAttach: true });
-  const host = doc.createElement("div");
-  doc.body.appendChild(host);
-
-  let streamFetchCount = 0;
-  const encoder = new TextEncoder();
-
-  const fakeFetch = async (url, init) => {
-    if (String(url).startsWith("/api/gemini/task/stream")) {
-      streamFetchCount += 1;
-      assert.equal(init.method, "GET");
-      if (streamFetchCount === 1) {
-        // 首次连接推一帧后瞬断（无 done 事件）
-        let sent = false;
-        return new Response(
-          new ReadableStream({
-            pull(ctrl) {
-              if (!sent) {
-                sent = true;
-                ctrl.enqueue(
-                  encoder.encode(
-                    'event: frame\ndata: {"image":"AAAA","mimeType":"image/jpeg","width":1440,"height":900,"url":"https://example.com"}\n\n',
-                  ),
-                );
-              } else {
-                ctrl.close();
-              }
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "text/event-stream" } },
-        );
-      }
-      // 重连后推第二帧并保持打开直到 abort
-      return new Response(
-        new ReadableStream({
-          start(ctrl) {
-            ctrl.enqueue(
-              encoder.encode(
-                'event: frame\ndata: {"dataUrl":"data:image/png;base64,BBBB","viewport":{"width":1280,"height":720}}\n\n',
-              ),
-            );
-            init.signal?.addEventListener("abort", () => {
-              try {
-                ctrl.close();
-              } catch {}
-            });
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "text/event-stream" } },
-      );
-    }
-    return new Response(JSON.stringify({ ok: true }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
-  };
-
-  const realApi = createApiClient({
-    fetchImpl: fakeFetch,
-    sleepImpl: async () => {},
-  });
-
-  const statuses = [];
-  const taskPanel = createTaskPanel({
-    container: host,
-    store,
-    overlays,
-    api: realApi,
-    doc,
-    win,
-    maxReconnectAttempts: 3,
-    reconnectBaseDelayMs: 5,
-    onStateChange: (snap) => statuses.push(snap.connectionState),
-  });
-
-  taskPanel.open({ cid: "conv-stream" });
-
-  // 等待瞬断重连完成并渲染第二帧
-  for (let i = 0; i < 40; i += 1) {
-    if (taskPanel.getState().frameUrl === "data:image/png;base64,BBBB") break;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-
-  assert.equal(streamFetchCount, 2);
-  assert.ok(statuses.includes("reconnecting"));
-  assert.equal(taskPanel.getState().connectionState, "connected");
-  assert.equal(taskPanel.getState().frameUrl, "data:image/png;base64,BBBB");
-  assert.deepEqual(taskPanel.getState().viewport, { width: 1280, height: 720 });
-  assert.equal(taskPanel.getState().reconnectNotice, "");
-  assert.ok(overlays.getActiveToasts().some((t) => t.message === UI_COPY.feedback.reconnecting));
-
-  // 验证 parseTaskFramePayload 兼容裸 base64 与完整 dataUrl
-  assert.equal(parseTaskFramePayload("RAWDATA").imageUrl, "data:image/jpeg;base64,RAWDATA");
-  assert.equal(parseTaskFramePayload(null), null);
-
-  await taskPanel.close({ reason: "done_test" });
-  taskPanel.destroy();
-  overlays.destroy();
-  store.destroy();
-});
-
-// ============================================================================
-// 测试组 7：比例坐标映射、完整输入转发、403 租约失效与多路径自动单飞释放锁
-// ============================================================================
-test("7. Task 接管态比例坐标映射、点击/拖拽/滚轮/键入/粘贴转发、403 回退与关闭/Esc/切页/pagehide 自动释放", async () => {
-  // 1) 纯函数：object-fit: contain 留白扣除与比例换算
-  const pillarRect = computeContainedRect({ left: 100, top: 50, width: 1000, height: 400 }, DEFAULT_REMOTE_VIEWPORT);
-  // 1280/800 = 1.6 -> height 400 => width 640, left offset = (1000 - 640)/2 = 180
-  assert.equal(pillarRect.width, 640);
-  assert.equal(pillarRect.height, 400);
-  assert.equal(pillarRect.left, 280);
-  assert.equal(pillarRect.top, 50);
-
-  const center = mapClientPointToViewport(280 + 320, 50 + 200, { left: 100, top: 50, width: 1000, height: 400 }, DEFAULT_REMOTE_VIEWPORT);
-  assert.equal(center.inside, true);
-  assert.equal(center.x, 640);
-  assert.equal(center.y, 400);
-
-  const outside = mapClientPointToViewport(120, 100, { left: 100, top: 50, width: 1000, height: 400 }, DEFAULT_REMOTE_VIEWPORT);
-  assert.equal(outside.inside, false);
-
-  // 键盘过滤：Escape、纯修饰键、Ctrl+V、IME 组合态均返回 null
-  assert.equal(buildKeyInputPayload({ key: "Escape" }, "c1"), null);
-  assert.equal(buildKeyInputPayload({ key: "Shift" }, "c1"), null);
-  assert.equal(buildKeyInputPayload({ key: "v", ctrlKey: true }, "c1"), null);
-  assert.equal(buildKeyInputPayload({ key: "a", isComposing: true }, "c1"), null);
-  assert.deepEqual(buildKeyInputPayload({ key: "a" }, "c1"), { cid: "c1", type: "type", text: "a" });
-  assert.deepEqual(buildKeyInputPayload({ key: "Enter", code: "Enter" }, "c1"), {
-    cid: "c1",
-    type: "key",
-    key: "Enter",
-    code: "Enter",
-    ctrlKey: false,
-    metaKey: false,
-    shiftKey: false,
-    altKey: false,
-  });
-
-  // 2) 接管态交互转发与非接管态拦截
-  const { doc, win } = createFakeDom();
-  const store = createAppStore({
-    doc,
-    win,
-    themeStorage: createMemoryStorage(),
-    initialState: { user: { id: "u7", role: "user" }, cid: "conv-input" },
-  });
-  const overlays = createOverlayManager({ doc, win, autoAttach: true });
-  const host = doc.createElement("div");
-  doc.body.appendChild(host);
-
-  const forwardedInputs = [];
-  const releaseCalls = [];
-  const beaconCalls = [];
-  let force403OnNextInput = false;
-
-  const mockApi = {
-    openTaskStream(_cid, opts) {
-      opts.onStatus?.("open", {});
-      opts.onEvent?.({
-        event: "frame",
-        data: { dataUrl: "data:image/jpeg;base64,FRAME", width: 1280, height: 800 },
-      });
-      return { abort() {}, done: Promise.resolve() };
-    },
-    async takeoverTask({ cid }) {
-      return { ok: true, cid, leaseOwner: "u7" };
-    },
-    async releaseTask({ cid }) {
-      releaseCalls.push(cid);
-      return { ok: true };
-    },
-    async sendTaskInput(payload) {
-      if (force403OnNextInput) {
-        force403OnNextInput = false;
-        throw new ApiError("租约已失效", { status: 403, code: "FORBIDDEN" });
-      }
-      forwardedInputs.push(payload);
-      return { ok: true };
-    },
-    async stopGeneration() {
-      return { ok: true };
-    },
-  };
-
-  const taskPanel = createTaskPanel({
-    container: host,
-    store,
-    overlays,
-    api: mockApi,
-    doc,
-    win,
-    wheelThrottleMs: 10,
-    sendBeaconImpl: (url, body) => {
-      beaconCalls.push({ url, body });
-      return true;
-    },
-  });
-
-  taskPanel.open({ cid: "conv-input" });
-  host.querySelector(".gem-task-frame-img")._rect = { left: 0, top: 0, width: 640, height: 400 };
-
-  // 非接管态严禁转发任何输入
-  assert.equal(taskPanel.handlePointerDown({ clientX: 320, clientY: 200, button: 0 }).accepted, false);
-  assert.equal((await taskPanel.handleKeyDown({ key: "a" })).sent, false);
-  assert.equal(forwardedInputs.length, 0);
-
-  // 点击接管后依次转发点击、双击、拖拽、滚轮、按键与粘贴
-  await taskPanel.takeover();
-  host.querySelector(".gem-task-frame-img")._rect = { left: 0, top: 0, width: 640, height: 400 }; // 精确 2x 缩放
-
-  // 点击 (320, 200) -> 视口 (640, 400)
-  taskPanel.handlePointerDown({ pointerId: 1, clientX: 320, clientY: 200, button: 0 });
-  await taskPanel.handlePointerUp({ pointerId: 1, clientX: 320, clientY: 200, button: 0, detail: 1 });
-
-  // 双击 (160, 100) -> 视口 (320, 200), clickCount: 2
-  taskPanel.handlePointerDown({ pointerId: 11, clientX: 160, clientY: 100, button: 0 });
-  await taskPanel.handlePointerUp({ pointerId: 11, clientX: 160, clientY: 100, button: 0, detail: 2 });
-
-  // 拖拽 (100, 100) -> (200, 150) => 视口 (200, 200) -> (400, 300)
-  taskPanel.handlePointerDown({ pointerId: 2, clientX: 100, clientY: 100, button: 0 });
-  taskPanel.handlePointerMove({ pointerId: 2, clientX: 150, clientY: 125 });
-  await taskPanel.handlePointerUp({ pointerId: 2, clientX: 200, clientY: 150, button: 0 });
-
-  // 滚轮合流
-  const w1 = taskPanel.handleWheel({ clientX: 320, clientY: 200, deltaX: 0, deltaY: 60 });
-  const w2 = taskPanel.handleWheel({ clientX: 320, clientY: 200, deltaX: 10, deltaY: 40 });
-  await Promise.all([w1, w2]);
-
-  // 键盘按键 + 剪贴板粘贴
-  await taskPanel.handleKeyDown({ key: "Enter", code: "Enter" });
-  await taskPanel.handlePaste({ clipboardData: { getData: () => "粘贴测试文本" } });
-
-  assert.equal(forwardedInputs.length, 6);
-  assert.deepEqual(forwardedInputs[0], { cid: "conv-input", type: "click", x: 640, y: 400, button: "left", clickCount: 1 });
-  assert.deepEqual(forwardedInputs[1], { cid: "conv-input", type: "click", x: 320, y: 200, button: "left", clickCount: 2 });
-  assert.deepEqual(forwardedInputs[2], {
-    cid: "conv-input",
-    type: "drag",
-    fromX: 200,
-    fromY: 200,
-    toX: 400,
-    toY: 300,
-    x: 400,
-    y: 300,
-    button: "left",
-  });
-  assert.deepEqual(forwardedInputs[3], { cid: "conv-input", type: "wheel", x: 640, y: 400, deltaX: 10, deltaY: 100 });
-  assert.equal(forwardedInputs[4].type, "key");
-  assert.equal(forwardedInputs[4].key, "Enter");
-  assert.deepEqual(forwardedInputs[5], { cid: "conv-input", type: "paste", text: "粘贴测试文本" });
-
-  // 验证 403 FORBIDDEN 租约失效自动回退只读态
-  force403OnNextInput = true;
-  const lostRes = await taskPanel.handleKeyDown({ key: "x" });
-  assert.equal(lostRes.sent, false);
-  assert.equal(lostRes.reason, "lease_lost");
-  assert.equal(taskPanel.getState().takeoverActive, false);
-
-  // 3) 多路径自动释放接管锁（严格单飞去重，绝不误关下层）
-  // 3a. 点击关闭按钮自动释放锁（单飞去重）
-  await taskPanel.takeover();
-  const beforeCloseBtnRelease = releaseCalls.length;
-  host.querySelector('[data-task-action="close"]').click();
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(releaseCalls.length, beforeCloseBtnRelease + 1);
-
-  // 3b. 存在更高优先级 popover 时按 Esc 仅关 popover，不关 Task 面板
-  taskPanel.open({ cid: "conv-input" });
-  await taskPanel.takeover();
-  let popClosed = false;
-  overlays.register({ id: "temp-pop", type: OVERLAY_TYPES.POPOVER, onClose: () => { popClosed = true; } });
-  await overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
-  assert.equal(popClosed, true);
-  assert.equal(taskPanel.getState().open, true);
-  assert.equal(taskPanel.getState().takeoverActive, true);
-
-  // 再次按 Esc 关闭 Task 面板并释放锁（单飞仅调用 1 次）
-  const beforeEscRelease = releaseCalls.length;
-  await overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(releaseCalls.length, beforeEscRelease + 1);
-
-  // 3c. 切换页面（store.setView）自动释放
-  taskPanel.open({ cid: "conv-input" });
-  await taskPanel.takeover();
-  const beforeViewRelease = releaseCalls.length;
-  store.setView("images");
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(releaseCalls.length, beforeViewRelease + 1);
-
-  // 3c. 切换会话（store.setActiveConversation）自动释放
-  store.setView("chat");
-  taskPanel.open({ cid: "conv-input" });
-  await taskPanel.takeover();
-  const beforeConvRelease = releaseCalls.length;
-  store.setActiveConversation("conv-other");
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(releaseCalls.length, beforeConvRelease + 1);
-
-  // 3d. pagehide 通过 sendBeacon 兜底释放
-  taskPanel.open({ cid: "conv-other" });
-  await taskPanel.takeover();
-  win.dispatchEvent("pagehide");
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(taskPanel.getState().open, false);
-  assert.equal(beaconCalls.length, 1);
-  assert.equal(beaconCalls[0].url, "/api/gemini/task/release");
-
-  // 3e. 暂停任务按钮
-  taskPanel.open({ cid: "conv-other" });
-  const pauseRes = await taskPanel.pauseTask();
-  assert.equal(pauseRes.ok, true);
-  assert.equal(taskPanel.getState().paused, true);
-
-  await taskPanel.close({ reason: "cleanup" });
-  taskPanel.destroy();
-  overlays.destroy();
-  store.destroy();
-});
-
-// ============================================================================
-// 测试组 8：M11 全量文件静态安全、禁用 API 与解耦边界合规扫描
-// ============================================================================
 test("8. M11 源码静态合规扫描（零 TODO/FIXME、零原生弹窗/离开拦截、零重复全局 Esc 监听、零旧架构/禁止兄弟导入）", async () => {
   const m11Files = [
     path.join(WEB_ROOT, "src/features/composer.js"),
-    path.join(WEB_ROOT, "src/features/task-panel.js"),
     path.join(WEB_ROOT, "src/styles/composer-task.css"),
   ];
 
@@ -1439,15 +973,14 @@ test("8. M11 源码静态合规扫描（零 TODO/FIXME、零原生弹窗/离开�
   // 确认样式表保留 @property 氛围光效定义与加载态样式
   const cssContent = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
   assert.ok(cssContent.includes("@property --lm-glow-base"));
-  assert.ok(cssContent.includes(".lm-glow.mode-task"));
-  assert.ok(cssContent.includes(".gem-task-viewport.is-takeover"));
-  assert.ok(cssContent.includes(".gem-task-loading-ico"));
+  assert.ok(!cssContent.includes(".mode-task"), "composer-task.css 不得残留 Task 模式样式");
+  assert.ok(!cssContent.includes(".gem-task-"), "composer-task.css 不得残留 Task 面板样式");
 });
 
 // ============================================================================
-// 测试组 9：实盘审计 5 项定向修复回归验证（原地刷新、在途接管释放、跨会话切换、畸形草稿过滤与 lease 事件）
+// 测试组 9：上传进度原地刷新与畸形草稿过滤回归验证
 // ============================================================================
-test("9. 回归验证：上传进度保活输入框、Task 高频帧原地刷新保焦点与浮层序、在途接管补发释放、跨会话换锁与畸形草稿过滤", async () => {
+test("9. 回归验证：上传进度保活输入框与畸形草稿过滤", async () => {
   // 1) Composer：上传进度原地刷新不重建 textarea（保障中文 IME 组合态），且恢复草稿自动过滤无 uploadPath 畸形项
   {
     const { doc, win } = createFakeDom();
@@ -1533,172 +1066,9 @@ test("9. 回归验证：上传进度保活输入框、Task 高频帧原地刷新
     overlays.destroy();
     store.destroy();
   }
-
-  // 2) TaskPanel：高频帧原地更新不销毁 viewportEl/frameImgEl、保焦点与拖拽不中断、不漂移 overlay seq；兼容 lease 事件与扩展词表
-  {
-    const { doc, win } = createFakeDom();
-    const store = createAppStore({
-      doc,
-      win,
-      themeStorage: createMemoryStorage(),
-      initialState: { user: { id: "u9", role: "user" }, cid: "conv-a" },
-    });
-    const overlays = createOverlayManager({ doc, win, autoAttach: true });
-    const host = doc.createElement("div");
-    doc.body.appendChild(host);
-
-    let streamCallbacks = null;
-    const forwarded = [];
-    const releasedCids = [];
-    const takeoverDeferreds = [];
-
-    const mockApi = {
-      openTaskStream(cid, opts) {
-        streamCallbacks = { cid, opts };
-        opts.onStatus?.("open", {});
-        opts.onEvent?.({
-          event: "frame",
-          data: { dataUrl: "data:image/jpeg;base64,FRAME_1", width: 1280, height: 800, title: "页面1" },
-        });
-        return { abort() {}, done: Promise.resolve() };
-      },
-      takeoverTask({ cid }) {
-        const d = createDeferred();
-        takeoverDeferreds.push({ cid, deferred: d });
-        return d.promise;
-      },
-      async releaseTask({ cid }) {
-        releasedCids.push(cid);
-        return { ok: true };
-      },
-      async sendTaskInput(payload) {
-        forwarded.push(payload);
-        return { ok: true };
-      },
-      async stopGeneration() {
-        return { ok: true };
-      },
-    };
-
-    const taskPanel = createTaskPanel({
-      container: host,
-      store,
-      overlays,
-      api: mockApi,
-      doc,
-      win,
-    });
-
-    taskPanel.open({ cid: "conv-a" });
-    const tkPromise = taskPanel.takeover();
-    takeoverDeferreds.shift().deferred.resolve({ ok: true, cid: "conv-a", leaseOwner: "u9" });
-    await tkPromise;
-
-    // 校验扩展词表状态徽章：正在接管操作
-    assert.equal(host.querySelector(".gem-task-status-label").textContent, "正在接管操作");
-
-    // 在 Task 面板上方注册另一个同优先级 DRAWER（模拟移动端侧边抽屉），校验后续高频帧不会让 Task 面板 seq 越顶
-    let otherDrawerClosed = false;
-    overlays.register({
-      id: "sibling-mobile-drawer",
-      type: OVERLAY_TYPES.DRAWER,
-      onClose: () => {
-        otherDrawerClosed = true;
-      },
-    });
-    const taskSeqBefore = overlays.getStack().find((e) => e.id === TASK_PANEL_OVERLAY_ID)?.seq;
-
-    const vpBefore = host.querySelector(".gem-task-viewport");
-    const imgBefore = host.querySelector(".gem-task-frame-img");
-    imgBefore._rect = { left: 0, top: 0, width: 640, height: 400 };
-    vpBefore.focus();
-    assert.equal(doc.activeElement, vpBefore);
-
-    // 拖拽开始 -> 中途插入高频帧 -> 拖拽结束仍准确产出 drag
-    taskPanel.handlePointerDown({ pointerId: 7, clientX: 100, clientY: 100, button: 0 });
-    streamCallbacks.opts.onEvent({
-      event: "frame",
-      data: { dataUrl: "data:image/jpeg;base64,FRAME_2", width: 1280, height: 800, title: "页面2" },
-    });
-    streamCallbacks.opts.onEvent({
-      event: "frame",
-      data: { dataUrl: "data:image/jpeg;base64,FRAME_3", width: 1280, height: 800, title: "页面3" },
-    });
-    taskPanel.handlePointerMove({ pointerId: 7, clientX: 180, clientY: 160 });
-    await taskPanel.handlePointerUp({ pointerId: 7, clientX: 220, clientY: 180, button: 0 });
-
-    assert.equal(host.querySelector(".gem-task-viewport"), vpBefore);
-    assert.equal(host.querySelector(".gem-task-frame-img"), imgBefore);
-    assert.equal(imgBefore.src, "data:image/jpeg;base64,FRAME_3");
-    assert.equal(imgBefore.alt, "页面3");
-    assert.equal(doc.activeElement, vpBefore);
-    assert.equal(forwarded.length, 1);
-    assert.equal(forwarded[0].type, "drag");
-
-    // 验证 overlay seq 未漂移，Esc 先关上层 sibling-mobile-drawer 而非 Task 面板
-    const taskSeqAfter = overlays.getStack().find((e) => e.id === TASK_PANEL_OVERLAY_ID)?.seq;
-    assert.equal(taskSeqAfter, taskSeqBefore);
-    await overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
-    assert.equal(otherDrawerClosed, true);
-    assert.equal(taskPanel.getState().open, true);
-
-    // 校验 SSE event: lease 释放事件平滑回退只读并提示“已交还 AI 继续”
-    streamCallbacks.opts.onEvent({
-      event: "lease",
-      data: { active: false, released: true },
-    });
-    assert.equal(taskPanel.getState().takeoverActive, false);
-    assert.ok(overlays.getActiveToasts().some((t) => t.message === "已交还 AI 继续"));
-
-    // 3) 跨会话直接 open({ cid: "conv-b" })：自动释放 conv-a 接管锁并清空旧帧与接管态
-    const tk2 = taskPanel.takeover();
-    takeoverDeferreds.shift().deferred.resolve({ ok: true, cid: "conv-a", leaseOwner: "u9" });
-    await tk2;
-    assert.equal(taskPanel.getState().takeoverActive, true);
-
-    const releaseBeforeSwitch = releasedCids.length;
-    // 暂时拦截下一轮 openTaskStream 使其不立即推帧，以便断言旧帧已清空
-    const origOpen = mockApi.openTaskStream;
-    mockApi.openTaskStream = (cid, opts) => {
-      streamCallbacks = { cid, opts };
-      return { abort() {}, done: Promise.resolve() };
-    };
-    taskPanel.open({ cid: "conv-b" });
-    await new Promise((r) => setTimeout(r, 10));
-
-    assert.equal(taskPanel.getState().cid, "conv-b");
-    assert.equal(taskPanel.getState().takeoverActive, false);
-    assert.equal(taskPanel.getState().frameUrl, "");
-    assert.equal(releasedCids.length, releaseBeforeSwitch + 1);
-    assert.equal(releasedCids.at(-1), "conv-a");
-    mockApi.openTaskStream = origOpen;
-
-    // 4) 在途 takeover() 期间关闭面板：早期 release 发出后，待迟到的 takeoverTask resolve 时必须补发幂等 releaseTask
-    const inFlightTk = taskPanel.takeover();
-    const pendingTk = takeoverDeferreds.shift();
-    assert.equal(pendingTk.cid, "conv-b");
-
-    const releaseBeforeInFlightClose = releasedCids.length;
-    await taskPanel.close({ reason: "user_closed_while_taking_over" });
-    assert.equal(releasedCids.length, releaseBeforeInFlightClose + 1);
-    assert.equal(releasedCids.at(-1), "conv-b");
-
-    // 模拟 takeoverTask 在早期 release 之后才到达服务端并成功建租
-    pendingTk.deferred.resolve({ ok: true, cid: "conv-b", leaseOwner: "u9" });
-    const lateResult = await inFlightTk;
-    assert.equal(lateResult.ok, false);
-    assert.equal(taskPanel.getState().takeoverActive, false);
-    // 必须补发第 2 次幂等 releaseTask 防止远端租约泄漏
-    assert.equal(releasedCids.length, releaseBeforeInFlightClose + 2);
-    assert.equal(releasedCids.at(-1), "conv-b");
-
-    taskPanel.destroy();
-    overlays.destroy();
-    store.destroy();
-  }
 });
 
-test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancelled on failure, preserves requestId for retry, and taskPanel pause distinguishes local vs server stop", async () => {
+test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancelled on failure, preserves requestId for retry", async () => {
   const { doc, win } = createFakeDom();
   const store = createAppStore({
     doc,
@@ -1710,9 +1080,7 @@ test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancell
   const overlays = createOverlayManager({ doc, win, autoAttach: true });
 
   const container = doc.createElement("div");
-  const taskHost = doc.createElement("div");
   doc.body.appendChild(container);
-  doc.body.appendChild(taskHost);
 
   const stopRequests = [];
   let failStopWith = null;
@@ -1726,10 +1094,6 @@ test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancell
       }
       return { ok: true, stopped: true };
     },
-    openTaskStream: () => ({ abort() {}, done: Promise.resolve() }),
-    takeoverTask: async () => ({ ok: true }),
-    releaseTask: async () => ({ ok: true }),
-    forwardTaskInput: async () => ({ ok: true }),
   };
 
   // Case A: When parent provides onCancelQueue (exact pattern of main.js:3668), 1 click MUST send strictly 1 stopGeneration request!
@@ -1794,43 +1158,6 @@ test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancell
   assert.equal(stopFailRes.localStopped, true);
   assert.equal(stopFailRes.serverStopped, false);
 
-  // Case D: Task panel pauseTask when server stop fails -> MUST NOT mark paused=true or toast fake '任务已暂停'!
-  const taskPanel = createTaskPanel({
-    container: taskHost,
-    store,
-    overlays,
-    api: mockApi,
-    doc,
-    win,
-    onPauseTask: async ({ requestId, cid }) => {
-      try {
-        await mockApi.stopGeneration({ requestId, cid });
-        return { ok: true, localStopped: true, serverStopped: true, requestId, cid };
-      } catch (err) {
-        return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
-      }
-    },
-  });
-  taskPanel.open({ cid: "conv-q9" });
-  store.beginStream({ userId: "u9b", cid: "conv-q9", requestId: "req-t-004" });
-  const pauseFail = await taskPanel.pauseTask();
-  assert.equal(pauseFail.ok, false);
-  assert.equal(pauseFail.serverStopped, false);
-  assert.equal(taskPanel.getState().paused, false, "taskPanel must NOT claim paused when server stop failed");
-  assert.equal(
-    overlays.getActiveToasts().some((t) => t.message === "任务已暂停"),
-    false,
-    "must NOT toast fake success on failed pause"
-  );
-
-  // When server succeeds -> pauseTask succeeds cleanly with single toast
-  failStopWith = null;
-  const pauseOk = await taskPanel.pauseTask();
-  assert.equal(pauseOk.ok, true);
-  assert.equal(pauseOk.serverStopped, true);
-  assert.equal(taskPanel.getState().paused, true);
-
-  taskPanel.destroy();
   composer.destroy();
   overlays.destroy();
   store.destroy();

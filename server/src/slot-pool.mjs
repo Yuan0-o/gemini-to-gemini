@@ -60,16 +60,8 @@ import {
   approveDeepResearch,
 } from "./slot-chat-actions.mjs";
 import {
-  getLibrary,
   getImagesStudio,
   generateStudioImage,
-  listScheduledTasks,
-  getScheduledTaskDetail,
-  createScheduledTask,
-  updateScheduledTask,
-  runScheduledTaskNow,
-  deleteScheduledTask,
-  computeNextAutoDispatchAt,
   getDailyBrief,
   refreshDailyBrief,
   listGems,
@@ -83,21 +75,7 @@ import {
   deleteSavedInfo,
   listExtensions,
   toggleExtension,
-  listNotebooks,
-  createNotebook,
-  attachNotebookSource,
 } from "./slot-workspace-features.mjs";
-import {
-  DEFAULT_TASK_LEASE_TTL_MS,
-  attachTaskStream,
-  takeoverTask,
-  releaseTask,
-  forwardTaskInput,
-  getTaskBrowserState,
-  forceReleaseTaskForSlot,
-  disposeTaskBrowser,
-} from "./slot-task-browser.mjs";
-
 /**
  * M06B Modular Slot Pool Orchestration Foundation:
  * - Decoupled from admin/login modules via dependency injection and the locked SlotPool operational
@@ -111,7 +89,7 @@ import {
  * - Maintains a 60-second in-memory Google cookie snapshot (zero disk) for lock-free concurrent M01 media
  *   and upload streaming relays.
  * - Upgraded FIFO enqueue() queue with real-time { userId, cid, requestId } aheadCount broadcasts,
- *   immediate AbortSignal dequeue cancellation, and Task takeover non-holder navigation freeze.
+ *   immediate AbortSignal dequeue cancellation.
  * - Unified 8-enum error classification mapper that redacts stacks, paths, and credentials.
  */
 
@@ -120,8 +98,6 @@ export const DEFAULT_COOKIE_SNAPSHOT_TTL_MS = 60_000;
 export const DEFAULT_HEALTH_CACHE_TTL_MS = 60_000;
 export const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
 export const DEFAULT_MAX_SLOT_QUEUE = 30;
-export const DEFAULT_TASK_LEASE_MIN_TTL_MS = 5_000;
-export const DEFAULT_TASK_LEASE_MAX_TTL_MS = 10 * 60_000;
 export const MAX_TEMP_SESSION_IDS = 256;
 export const MAX_OWNERSHIP_ENTRIES = 2000;
 export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
@@ -132,7 +108,6 @@ export const DEFAULT_ULTRA_MODELS = Object.freeze([
   { id: "auto", triggerLabel: "Auto", title: "Auto", subtitle: "Adapts to your needs", taskAllowed: false },
   { id: "hydrogen", triggerLabel: "Hydrogen", title: "Everyday help", subtitle: "4 Hydrogen", taskAllowed: true },
   { id: "neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", taskAllowed: true },
-  { id: "carbon", triggerLabel: "Carbon", title: "Code & complex work", subtitle: "4 Carbon", taskAllowed: true },
 ]);
 
 export const DEFAULT_THINKING_LEVELS = Object.freeze([
@@ -640,9 +615,6 @@ export class GeminiSlotRuntime {
     // Active abort controllers keyed by requestId
     this._abortControllers = new Map();
 
-    // Per-conversation (slotId, cid) Task takeover leases (backward-compatible with slot-level lookups)
-    this._taskLeases = new Map();
-
     // Upgraded FIFO queue with real-time position broadcasting & AbortSignal immediate dequeue
     this._queueWaiters = [];
     this._runningEntry = null;
@@ -657,11 +629,6 @@ export class GeminiSlotRuntime {
     this._cidPageMap = new Map();
     this._cidSerialChains = new Map();
     this._tabPoolWaiters = [];
-    this._dedicatedTaskPages = new Map(); // normCid -> dedicated Page for task remote browser
-    this._dedicatedTaskPageSet = new Set();
-    this._taskBrowserPinnedPages = new Map(); // Page -> active task-stream observer refCount
-    this._activeWatchCids = new Set();
-    this._deferredCloseTabs = new Map(); // normCid -> dedicated Page waiting for resumed-task watch to finish
 
     // Zero-tampering Node-side blob: -> Google HTTPS media mapper (for Nano Banana generated images)
     this._recentGoogleImages = [];
@@ -699,7 +666,6 @@ export class GeminiSlotRuntime {
       googleDisplayName: "",
       googleTier: "",
       runningCids: [],
-      taskModeAvailable: false,
       currentModel: "",
       availableModels: DEFAULT_ULTRA_MODELS,
       thinkingLevels: DEFAULT_THINKING_LEVELS,
@@ -782,14 +748,6 @@ export class GeminiSlotRuntime {
   getPageForCid(cid) {
     const normCid = normalizeCid(cid);
     if (normCid) {
-      const dedicated = this._dedicatedTaskPages.get(normCid);
-      if (dedicated && !this._isSpecificPageClosed(dedicated)) {
-        return dedicated;
-      }
-      const deferred = this._deferredCloseTabs.get(normCid);
-      if (deferred && !this._isSpecificPageClosed(deferred)) {
-        return deferred;
-      }
       const mapped = this._cidPageMap.get(normCid);
       if (mapped && !this._isSpecificPageClosed(mapped)) {
         return mapped;
@@ -801,10 +759,6 @@ export class GeminiSlotRuntime {
   findOpenPageForCid(cid) {
     const normCid = normalizeCid(cid);
     if (!normCid) return null;
-    const dedicated = this._dedicatedTaskPages.get(normCid);
-    if (dedicated && !this._isSpecificPageClosed(dedicated)) return dedicated;
-    const deferred = this._deferredCloseTabs.get(normCid);
-    if (deferred && !this._isSpecificPageClosed(deferred)) return deferred;
     const mapped = this._cidPageMap.get(normCid);
     if (mapped && !this._isSpecificPageClosed(mapped)) {
       try {
@@ -826,206 +780,6 @@ export class GeminiSlotRuntime {
     return null;
   }
 
-  pinTaskBrowserPage(page) {
-    if (!page) return;
-    const count = this._taskBrowserPinnedPages.get(page) || 0;
-    this._taskBrowserPinnedPages.set(page, count + 1);
-  }
-
-  unpinTaskBrowserPage(page) {
-    if (!page) return;
-    const count = this._taskBrowserPinnedPages.get(page) || 0;
-    if (count <= 1) {
-      this._taskBrowserPinnedPages.delete(page);
-    } else {
-      this._taskBrowserPinnedPages.set(page, count - 1);
-    }
-  }
-
-  _isPagePinnedByTaskBrowser(page) {
-    return Boolean(page && (this._taskBrowserPinnedPages.get(page) || 0) > 0);
-  }
-
-  _isPrimaryPageTaskLeased() {
-    this._pruneExpiredTaskLeases();
-    if (this._taskLeases.size === 0) return false;
-    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
-    for (const [key, lease] of this._taskLeases.entries()) {
-      if (!lease || lease.active === false) continue;
-      if (maxTabs <= 1 || key === "__slot__") return true;
-      const dedicated = this._dedicatedTaskPages.get(key);
-      if (!dedicated || dedicated === this.page) return true;
-    }
-    return false;
-  }
-
-  setCidWatchActive(cid, active) {
-    const normCid = normalizeCid(cid);
-    if (!normCid) return;
-    if (active) {
-      this._activeWatchCids.add(normCid);
-      return;
-    }
-    this._activeWatchCids.delete(normCid);
-    const deferred = this._deferredCloseTabs.get(normCid);
-    if (deferred && !this._dedicatedTaskPages.has(normCid)) {
-      this._deferredCloseTabs.delete(normCid);
-      this._dedicatedTaskPageSet.delete(deferred);
-      this.unbindCidPage(normCid, deferred);
-      if (deferred !== this.page && !this._isSpecificPageClosed(deferred)) {
-        try {
-          void deferred.close?.().catch?.(() => {});
-        } catch {}
-      }
-    }
-  }
-
-  async acquireDedicatedTabForCid(cid, { signal = null } = {}) {
-    const normCid = normalizeCid(cid);
-    if (!normCid) {
-      return { page: this.page || null, ownedByCaller: false };
-    }
-    if (signal?.aborted) {
-      throw createAbortError(signal.reason || "USER_STOP");
-    }
-    if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
-    }
-    if (this.isLoginLocked()) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
-    }
-
-    // 1. Reuse existing dedicated tab for this exact cid
-    const existingDedicated = this._dedicatedTaskPages.get(normCid);
-    if (existingDedicated && !this._isSpecificPageClosed(existingDedicated)) {
-      return { page: existingDedicated, ownedByCaller: true };
-    }
-    if (existingDedicated) {
-      this._dedicatedTaskPages.delete(normCid);
-      this._dedicatedTaskPageSet.delete(existingDedicated);
-    }
-
-    // 2. Reclaim a deferred-close dedicated tab still open for this exact cid (e.g. reopened during watch)
-    const deferred = this._deferredCloseTabs.get(normCid);
-    if (deferred && !this._isSpecificPageClosed(deferred)) {
-      this._deferredCloseTabs.delete(normCid);
-      this._dedicatedTaskPages.set(normCid, deferred);
-      this._dedicatedTaskPageSet.add(deferred);
-      this.bindCidPage(normCid, deferred);
-      return { page: deferred, ownedByCaller: true };
-    }
-    if (deferred) {
-      this._deferredCloseTabs.delete(normCid);
-      this._dedicatedTaskPageSet.delete(deferred);
-    }
-
-    // 3. Reuse any open tab ALREADY navigated to /app/<normCid> (e.g. an active streamChatMessage tab)
-    if (this.context && typeof this.context.pages === "function") {
-      try {
-        for (const p of this.context.pages()) {
-          if (!p || this._isSpecificPageClosed(p)) continue;
-          const u = typeof p.url === "function" ? String(p.url() || "") : "";
-          if (u && u.includes(`/app/${normCid}`)) {
-            this.bindCidPage(normCid, p);
-            return { page: p, ownedByCaller: false };
-          }
-        }
-      } catch {}
-    }
-
-    // 4. Open an isolated dedicated tab when multi-tab mode is enabled so different cids never collide!
-    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
-    if (maxTabs > 1 && this.context && typeof this.context.newPage === "function") {
-      const maxDedicated = Math.max(4, maxTabs + 2);
-      // Reap any closed tabs before enforcing cap
-      for (const p of Array.from(this._dedicatedTaskPageSet)) {
-        if (this._isSpecificPageClosed(p)) {
-          this._dedicatedTaskPageSet.delete(p);
-        }
-      }
-      if (this._dedicatedTaskPageSet.size >= maxDedicated) {
-        throw createSlotError(503, "UPSTREAM_BUSY", "当前槽位并发云端浏览器窗口数已达上限，请先关闭其他任务的远程画面");
-      }
-
-      let tab = null;
-      while (this._extraIdlePages.length > 0) {
-        const candidate = this._extraIdlePages.pop();
-        if (
-          candidate &&
-          candidate !== this.page &&
-          !this._isSpecificPageClosed(candidate) &&
-          !this._checkedOutPages.has(candidate) &&
-          !this._dedicatedTaskPageSet.has(candidate) &&
-          !this._isPagePinnedByTaskBrowser(candidate)
-        ) {
-          tab = candidate;
-          break;
-        }
-      }
-      if (!tab) {
-        const createTab = () => this.context.newPage();
-        tab =
-          this.nativeX11Display && typeof this.withX11InputLock === "function"
-            ? await this.withX11InputLock(createTab, { signal })
-            : await createTab();
-        if (typeof tab.setDefaultTimeout === "function") {
-          tab.setDefaultTimeout(30_000);
-        }
-      }
-
-      this._dedicatedTaskPages.set(normCid, tab);
-      this._dedicatedTaskPageSet.add(tab);
-      this.bindCidPage(normCid, tab);
-      if (typeof tab.once === "function") {
-        tab.once("close", () => {
-          if (this._dedicatedTaskPages.get(normCid) === tab) {
-            this._dedicatedTaskPages.delete(normCid);
-          }
-          if (this._deferredCloseTabs.get(normCid) === tab) {
-            this._deferredCloseTabs.delete(normCid);
-          }
-          this._dedicatedTaskPageSet.delete(tab);
-          this._taskBrowserPinnedPages.delete(tab);
-          this.unbindCidPage(normCid, tab);
-        });
-      }
-      return { page: tab, ownedByCaller: true };
-    }
-
-    return { page: this.page || null, ownedByCaller: false };
-  }
-
-  async releaseDedicatedTabForCid(cid, page, { ownedByCaller = false } = {}) {
-    const normCid = normalizeCid(cid);
-    if (normCid && (!page || this._dedicatedTaskPages.get(normCid) === page)) {
-      this._dedicatedTaskPages.delete(normCid);
-    }
-    if (!ownedByCaller || !page || page === this.page) {
-      return { closed: false, deferred: false };
-    }
-    if (normCid && this._activeWatchCids.has(normCid) && !this.disposed && !this._isSpecificPageClosed(page)) {
-      this._deferredCloseTabs.set(normCid, page);
-      return { closed: false, deferred: true };
-    }
-    if (normCid && this._deferredCloseTabs.get(normCid) === page) {
-      this._deferredCloseTabs.delete(normCid);
-    }
-    this._dedicatedTaskPageSet.delete(page);
-    this._taskBrowserPinnedPages.delete(page);
-    if (normCid) {
-      this.unbindCidPage(normCid, page);
-    }
-    if (!this._isSpecificPageClosed(page)) {
-      try {
-        await page.close?.();
-        return { closed: true, deferred: false };
-      } catch {
-        return { closed: false, deferred: false };
-      }
-    }
-    return { closed: true, deferred: false };
-  }
-
   async _acquirePooledPage({ signal = null } = {}) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
@@ -1043,12 +797,10 @@ export class GeminiSlotRuntime {
       throw createAbortError(signal.reason || "USER_STOP");
     }
 
-    // 1. Primary warm page if completely free and not pinned/leased by an active Task browser view or takeover
+    // 1. Primary warm page if completely free
     if (
       !this._primaryPageInUse &&
       !this._runningEntry &&
-      !this._isPagePinnedByTaskBrowser(this.page) &&
-      !this._isPrimaryPageTaskLeased() &&
       this.page &&
       !this._isSpecificPageClosed(this.page)
     ) {
@@ -1060,12 +812,7 @@ export class GeminiSlotRuntime {
     // 2. Reuse a pre-warmed idle extra tab if available
     while (this._extraIdlePages.length > 0) {
       const candidate = this._extraIdlePages.pop();
-      if (
-        candidate &&
-        !this._isSpecificPageClosed(candidate) &&
-        !this._dedicatedTaskPageSet.has(candidate) &&
-        !this._isPagePinnedByTaskBrowser(candidate)
-      ) {
+      if (candidate && !this._isSpecificPageClosed(candidate)) {
         this._checkedOutPages.add(candidate);
         return candidate;
       }
@@ -1524,196 +1271,6 @@ export class GeminiSlotRuntime {
     return this._tempSessions.has(clean);
   }
 
-  _pruneExpiredTaskLeases(now = this.pool.nowFn()) {
-    for (const [k, lease] of Array.from(this._taskLeases.entries())) {
-      if (!lease || lease.active === false || (Number.isFinite(lease.expiresAt) && lease.expiresAt <= now)) {
-        this._taskLeases.delete(k);
-      }
-    }
-  }
-
-  getAllTaskLeases() {
-    this._pruneExpiredTaskLeases();
-    return Array.from(this._taskLeases.values()).map((l) => ({ ...l }));
-  }
-
-  getTaskLease(cid = "") {
-    this._pruneExpiredTaskLeases();
-    if (this._taskLeases.size === 0) return null;
-    const normCid = normalizeCid(cid);
-    if (normCid) {
-      const exact = this._taskLeases.get(normCid) || this._taskLeases.get("__slot__") || null;
-      return exact ? { ...exact } : null;
-    }
-    const slotWide = this._taskLeases.get("__slot__");
-    if (slotWide) return { ...slotWide };
-    const first = this._taskLeases.values().next().value;
-    return first ? { ...first } : null;
-  }
-
-  acquireTaskLease(userId, cid = "", ttlMs = DEFAULT_TASK_LEASE_TTL_MS) {
-    if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用");
-    }
-    if (this.isLoginLocked()) {
-      throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行远程登录验证，暂无法接管任务");
-    }
-    const uid = String(userId ?? "").trim();
-    if (!uid) {
-      throw createSlotError(403, "FORBIDDEN", "缺少有效的用户身份标识");
-    }
-    const now = this.pool.nowFn();
-    this._pruneExpiredTaskLeases(now);
-
-    const normCid = normalizeCid(cid);
-    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
-    let leaseKey = normCid || "__slot__";
-    let existing = null;
-
-    if (normCid) {
-      existing = this._taskLeases.get(normCid) || this._taskLeases.get("__slot__") || null;
-      if (existing && existing.userId !== uid) {
-        throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
-      }
-      // In single-tab mode (maxConcurrentTabs <= 1), only one user can hold the single page at a time
-      if (!existing && maxTabs <= 1) {
-        for (const other of this._taskLeases.values()) {
-          if (other && other.userId !== uid) {
-            throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
-          }
-        }
-      }
-    } else {
-      // Slot-wide lease acquisition (empty cid): reject if any other user holds an active lease
-      for (const other of this._taskLeases.values()) {
-        if (other && other.userId !== uid) {
-          throw createSlotError(409, "UPSTREAM_BUSY", "当前任务窗口已由其他用户接管，请稍后再试");
-        }
-        if (other && other.userId === uid && !existing) {
-          existing = other;
-          if (other.cid) leaseKey = other.cid;
-        }
-      }
-    }
-
-    const effectiveTtlMs = clamp(
-      Number(ttlMs) || DEFAULT_TASK_LEASE_TTL_MS,
-      DEFAULT_TASK_LEASE_MIN_TTL_MS,
-      DEFAULT_TASK_LEASE_MAX_TTL_MS
-    );
-    const resolvedCid = normCid || existing?.cid || "";
-    if (resolvedCid && leaseKey === "__slot__") {
-      leaseKey = resolvedCid;
-    }
-    const lease = {
-      active: true,
-      slotId: this.slotId,
-      userId: uid,
-      cid: resolvedCid,
-      acquiredAt: existing ? existing.acquiredAt : now,
-      renewedAt: now,
-      expiresAt: now + effectiveTtlMs,
-      ttlMs: effectiveTtlMs,
-    };
-    this._taskLeases.set(leaseKey, lease);
-    return {
-      ok: true,
-      ...lease,
-    };
-  }
-
-  releaseTaskLease(userId = "", cid = "", force = false) {
-    this._pruneExpiredTaskLeases();
-    const uid = String(userId ?? "").trim();
-    const normCid = normalizeCid(cid);
-
-    if (this._taskLeases.size === 0) {
-      return {
-        ok: true,
-        slotId: this.slotId,
-        cid: normCid,
-        released: true,
-        alreadyReleased: true,
-      };
-    }
-
-    // Force-release ALL leases on this slot when cid is empty (e.g. suspendSlotForLogin / close)
-    if (force && !normCid) {
-      const first = this._taskLeases.values().next().value;
-      this._taskLeases.clear();
-      return {
-        ok: true,
-        slotId: this.slotId,
-        cid: first?.cid || "",
-        released: true,
-        alreadyReleased: false,
-      };
-    }
-
-    // Specific cid targeted
-    if (normCid) {
-      const key = this._taskLeases.has(normCid) ? normCid : this._taskLeases.has("__slot__") ? "__slot__" : "";
-      const existing = key ? this._taskLeases.get(key) : null;
-      if (!existing) {
-        return {
-          ok: true,
-          slotId: this.slotId,
-          cid: normCid,
-          released: true,
-          alreadyReleased: true,
-        };
-      }
-      if (!force && (!uid || existing.userId !== uid)) {
-        throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
-      }
-      this._taskLeases.delete(key);
-      return {
-        ok: true,
-        slotId: this.slotId,
-        cid: existing.cid || normCid,
-        released: true,
-        alreadyReleased: false,
-      };
-    }
-
-    // Non-force release with empty cid (e.g. panel-close beacon): release all leases held by uid
-    let releasedCid = "";
-    let releasedCount = 0;
-    for (const [k, lease] of Array.from(this._taskLeases.entries())) {
-      if (uid && lease.userId === uid) {
-        if (!releasedCid) releasedCid = lease.cid || "";
-        this._taskLeases.delete(k);
-        releasedCount += 1;
-      }
-    }
-    if (releasedCount > 0) {
-      return {
-        ok: true,
-        slotId: this.slotId,
-        cid: releasedCid,
-        released: true,
-        alreadyReleased: false,
-      };
-    }
-
-    // If a slot-wide lease exists and belongs to someone else (or caller lacks uid), block with 403
-    const slotWide = this._taskLeases.get("__slot__");
-    if (slotWide && (!uid || slotWide.userId !== uid)) {
-      throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
-    }
-    if (!uid && this._taskLeases.size > 0) {
-      throw createSlotError(403, "FORBIDDEN", "无权释放其他用户的任务接管锁");
-    }
-
-    return {
-      ok: true,
-      slotId: this.slotId,
-      cid: "",
-      released: true,
-      alreadyReleased: true,
-    };
-  }
-
   // ================= 60s LOCK-FREE MEMORY COOKIE SNAPSHOT =================
 
   updateCookieSnapshot(cookies) {
@@ -1862,44 +1419,6 @@ export class GeminiSlotRuntime {
 
   // ================= UPGRADED FIFO ENQUEUE WITH REAL-TIME QUEUE BROADCAST & ABORT =================
 
-  _assertTaskLeaseAllowsEnqueue(opts = {}) {
-    if (opts.allowDuringTakeover === true) return;
-    this._pruneExpiredTaskLeases();
-    if (this._taskLeases.size === 0) return;
-
-    const callerUserId = String(opts.userId ?? "").trim();
-    const callerCid = normalizeCid(opts.cid);
-    const requiresNav = opts.mutatesPage === true || opts.requiresPageNavigation !== false;
-    if (!requiresNav) return;
-
-    const maxTabs = Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1);
-    for (const [key, lease] of this._taskLeases.entries()) {
-      if (!lease || lease.active === false) continue;
-      const leaseCid = normalizeCid(lease.cid);
-      const usesDedicatedExtraTab =
-        maxTabs > 1 &&
-        key !== "__slot__" &&
-        this._dedicatedTaskPages.has(key) &&
-        this._dedicatedTaskPages.get(key) !== this.page;
-      // If this lease lives on its own isolated extra tab, enqueue() on primary this.page won't touch it
-      // unless the caller is targeting that exact leased conversation!
-      if (usesDedicatedExtraTab && (!callerCid || callerCid !== leaseCid)) {
-        continue;
-      }
-
-      // Non-holder page navigation on primary this.page (or on the same leased cid) is strictly frozen
-      if (callerUserId && callerUserId !== lease.userId) {
-        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，非接管用户页面导航已冻结");
-      }
-      if (!callerUserId && opts.mutatesPage === true) {
-        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位处于任务远程接管中，页面导航已冻结");
-      }
-      if (leaseCid && callerCid && callerCid !== leaseCid) {
-        throw createSlotError(409, "UPSTREAM_BUSY", "当前槽位正在执行另一会话的远程任务接管，请稍后再试");
-      }
-    }
-  }
-
   _emitQueuePositionForEntry(entry, aheadCount, { force = false } = {}) {
     if (!entry || entry.settled) return;
     const safeAhead = Math.max(0, Math.floor(Number(aheadCount) || 0));
@@ -1974,12 +1493,6 @@ export class GeminiSlotRuntime {
     const signal = opts?.signal || null;
     if (signal?.aborted) {
       return Promise.reject(createAbortError(signal.reason || "QUEUE_CANCELLED"));
-    }
-
-    try {
-      this._assertTaskLeaseAllowsEnqueue(opts);
-    } catch (leaseErr) {
-      return Promise.reject(leaseErr);
     }
 
     if (this._queueWaiters.length >= this.pool.maxQueueSize) {
@@ -2071,14 +1584,6 @@ export class GeminiSlotRuntime {
         next.reject(createAbortError(next.signal.reason || "QUEUE_CANCELLED"));
         continue;
       }
-      try {
-        this._assertTaskLeaseAllowsEnqueue(next.opts);
-      } catch (leaseErr) {
-        next.settled = true;
-        next.reject(leaseErr);
-        continue;
-      }
-
       this._runningEntry = next;
       if (next.waited) {
         this._emitQueuePositionForEntry(next, 0, { force: true });
@@ -2873,11 +2378,6 @@ export class GeminiSlotRuntime {
     this._primaryPageInUse = false;
     this._checkedOutPages.clear();
     this._cidPageMap.clear();
-    this._dedicatedTaskPages.clear();
-    this._dedicatedTaskPageSet.clear();
-    this._taskBrowserPinnedPages.clear();
-    this._activeWatchCids.clear();
-    this._deferredCloseTabs.clear();
     this._recentGoogleImages = [];
     this._blobMediaMap?.clear?.();
     const idleExtras = this._extraIdlePages.splice(0, this._extraIdlePages.length);
@@ -2931,15 +2431,6 @@ export class GeminiSlotRuntime {
   async close({ dispose = true, reclaimLock = true } = {}) {
     if (dispose) this.disposed = true;
     this.abortAllActiveRequests("SLOT_CLOSED");
-    try {
-      await this.pool.taskBrowser.forceReleaseTaskForSlot(this, "slot_closed");
-    } catch {}
-    try {
-      await this.pool.taskBrowser.disposeTaskBrowser(this);
-    } catch {}
-    try {
-      this.releaseTaskLease("", "", true);
-    } catch {}
     this.invalidateConvCache(null);
     this._tempSessions.clear();
     await this._closeBrowserOnly({ reclaimLock });
@@ -2955,20 +2446,18 @@ export class GeminiSlotRuntime {
         loginLocked: true,
         queueDepth: this.queueDepth,
         busy: this.busy,
-        taskTakeoverActive: Boolean(this.getTaskLease()),
         lastCheckedAt: new Date().toISOString(),
         error: "当前账号槽位正在进行远程登录验证，请稍后再试",
       };
     }
 
-    // Never block status checks behind a busy stream, queued interactive request, or active task takeover
-    if (!force && (this.busy || this.queueDepth > 0 || this.getTaskLease())) {
+    // Never block status checks behind a busy stream or queued interactive request
+    if (!force && (this.busy || this.queueDepth > 0)) {
       return {
         ...this.lastHealth,
         loginLocked: false,
         queueDepth: this.queueDepth,
         busy: this.busy,
-        taskTakeoverActive: Boolean(this.getTaskLease()),
       };
     }
 
@@ -2982,7 +2471,6 @@ export class GeminiSlotRuntime {
           timeoutMs: 45_000,
           mutatesPage: false,
           requiresPageNavigation: false,
-          allowDuringTakeover: true,
         })
           .catch(() => {})
           .finally(() => {
@@ -2995,7 +2483,6 @@ export class GeminiSlotRuntime {
         loginLocked: false,
         queueDepth: this.queueDepth,
         busy: this.busy,
-        taskTakeoverActive: Boolean(this.getTaskLease()),
       };
     }
 
@@ -3009,7 +2496,6 @@ export class GeminiSlotRuntime {
       timeoutMs: 45_000,
       mutatesPage: false,
       requiresPageNavigation: false,
-      allowDuringTakeover: true,
     }).finally(() => {
       if (this._inFlight.health === p) this._inFlight.health = null;
     });
@@ -3042,7 +2528,7 @@ export class GeminiSlotRuntime {
     }
 
     const curUrl = String(this.page?.url?.() || "");
-    if (!isGeminiAppUrl(curUrl) && !curUrl.includes("/sorry/") && !this.getTaskLease()) {
+    if (!isGeminiAppUrl(curUrl) && !curUrl.includes("/sorry/")) {
       await this.page.goto(GEMINI_APP_URL, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
       if (typeof this.page.waitForSelector === "function") {
         await this.page
@@ -3244,14 +2730,12 @@ export class GeminiSlotRuntime {
       googleTier: signedIn ? this.cachedGoogleProfile.tier || "Ultra" : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
-      taskModeAvailable: signedIn && !captchaBlocked,
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
       availableModels: this.lastModels?.models || DEFAULT_ULTRA_MODELS,
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
       loginLocked: this.isLoginLocked(),
       queueDepth: this.queueDepth,
       busy: this.busy,
-      taskTakeoverActive: Boolean(this.getTaskLease()),
       lastCheckedAt: new Date(this.pool.nowFn()).toISOString(),
       error: nextError,
     };
@@ -3268,7 +2752,7 @@ export class GeminiSlotRuntime {
     if (!force && this.lastModels && (this._runningEntry || this._queueWaiters.length > 0)) {
       return this.lastModels;
     }
-    if (this.isLoginLocked() || this.getTaskLease()) {
+    if (this.isLoginLocked()) {
       return (
         this.lastModels || {
           syncedFromUpstream: false,
@@ -3290,10 +2774,10 @@ export class GeminiSlotRuntime {
         if (!this.page || this._isPageClosed()) {
           return {
             syncedFromUpstream: false,
-            triggerText: "Carbon",
+            triggerText: "Auto",
             models: DEFAULT_ULTRA_MODELS,
             thinkingLevels: DEFAULT_THINKING_LEVELS,
-            activeModel: "carbon",
+            activeModel: "auto",
             activeThinkingLevel: "balanced",
           };
         }
@@ -3303,7 +2787,7 @@ export class GeminiSlotRuntime {
               document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
               Array.from(document.querySelectorAll("button")).find(
                 (b) =>
-                  /\b(Auto|Carbon|Neon|Hydrogen|Gemini)\b/i.test((b.textContent || "").trim()) &&
+                  /\b(Auto|Neon|Hydrogen|Gemini)\b/i.test((b.textContent || "").trim()) &&
                   b.closest("input-area-v2, .input-area-container, main")
               );
             if (!trigger) return null;
@@ -3335,6 +2819,8 @@ export class GeminiSlotRuntime {
                 radio?.getAttribute("aria-checked") === "true" ||
                 el.classList.contains("selected");
               const lowSub = `${subtitle} ${title}`.toLowerCase();
+              // Carbon is Ultra-only; never surface it on this Pro slot.
+              if (lowSub.includes("carbon")) continue;
               let id = title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
               let triggerLabel = title;
               let taskAllowed = true;
@@ -3348,9 +2834,6 @@ export class GeminiSlotRuntime {
               } else if (lowSub.includes("neon")) {
                 id = "neon";
                 triggerLabel = "Neon";
-              } else if (lowSub.includes("carbon")) {
-                id = "carbon";
-                triggerLabel = "Carbon";
               }
               if (checked) activeModel = id;
               models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed });
@@ -3365,18 +2848,22 @@ export class GeminiSlotRuntime {
           scraped && Array.isArray(scraped.models) && scraped.models.length >= 2
             ? {
                 syncedFromUpstream: true,
-                triggerText: scraped.triggerText || "Carbon",
+                triggerText:
+                  scraped.triggerText && !/carbon/i.test(scraped.triggerText) ? scraped.triggerText : "Auto",
                 models: scraped.models,
                 thinkingLevels: DEFAULT_THINKING_LEVELS,
-                activeModel: scraped.activeModel || scraped.models[scraped.models.length - 1].id,
+                activeModel:
+                  scraped.activeModel && scraped.activeModel !== "carbon"
+                    ? scraped.activeModel
+                    : scraped.models[scraped.models.length - 1].id,
                 activeThinkingLevel: "balanced",
               }
             : {
                 syncedFromUpstream: false,
-                triggerText: "Carbon",
+                triggerText: "Auto",
                 models: DEFAULT_ULTRA_MODELS,
                 thinkingLevels: DEFAULT_THINKING_LEVELS,
-                activeModel: "carbon",
+                activeModel: "auto",
                 activeThinkingLevel: "balanced",
               };
 
@@ -3411,7 +2898,6 @@ export class GeminiSlotRuntime {
       googleTier: "",
       googleAvatarUpstreamUrl: "",
       runningCids: [],
-      taskModeAvailable: false,
       lastCheckedAt: new Date(this.pool.nowFn()).toISOString(),
       error: msg,
     };
@@ -3419,7 +2905,6 @@ export class GeminiSlotRuntime {
   }
 
   getStatusSnapshot() {
-    const lease = this.getTaskLease();
     const hasLivePage = Boolean(this.context && this.page && !this._isPageClosed());
     const verifiedSignedInReady = Boolean(
       this.lastHealth.googleSignedIn && !this.disposed && !this.isLoginLocked() && this.enabled
@@ -3445,9 +2930,6 @@ export class GeminiSlotRuntime {
       waitingCount: this.queueDepth,
       pendingCount: this.pendingCount,
       busy: this.busy,
-      taskTakeoverActive: Boolean(lease),
-      taskLeaseOwner: lease?.userId || null,
-      taskLeaseCid: lease?.cid || "",
       browserPid: this.lastHealth.browserPid || null,
       proxyLatencyMs: this.lastHealth.proxyLatencyMs ?? null,
       lastCheckedAt: this.lastHealth.lastCheckedAt || null,
@@ -3502,19 +2984,6 @@ export class SlotPoolManager extends EventEmitter {
     this.reclaimProfileLockFn =
       typeof options.reclaimProfileLockFn === "function" ? options.reclaimProfileLockFn : reclaimProfileLock;
 
-    const bindMethod = (obj, methodName, fallbackFn) =>
-      obj && typeof obj[methodName] === "function" ? obj[methodName].bind(obj) : fallbackFn;
-
-    this.taskBrowser = {
-      attachTaskStream: bindMethod(options.taskBrowser, "attachTaskStream", attachTaskStream),
-      takeoverTask: bindMethod(options.taskBrowser, "takeoverTask", takeoverTask),
-      releaseTask: bindMethod(options.taskBrowser, "releaseTask", releaseTask),
-      forwardTaskInput: bindMethod(options.taskBrowser, "forwardTaskInput", forwardTaskInput),
-      getTaskBrowserState: bindMethod(options.taskBrowser, "getTaskBrowserState", getTaskBrowserState),
-      forceReleaseTaskForSlot: bindMethod(options.taskBrowser, "forceReleaseTaskForSlot", forceReleaseTaskForSlot),
-      disposeTaskBrowser: bindMethod(options.taskBrowser, "disposeTaskBrowser", disposeTaskBrowser),
-    };
-
     // Integrated M03 / M04 / M05 module hooks (zero direct import of M06A)
     this.modules = Object.freeze({
       conversations: {
@@ -3543,15 +3012,8 @@ export class SlotPoolManager extends EventEmitter {
         approveDeepResearch,
       },
       workspaceFeatures: {
-        getLibrary,
         getImagesStudio,
         generateStudioImage,
-        listScheduledTasks,
-        getScheduledTaskDetail,
-        createScheduledTask,
-        updateScheduledTask,
-        runScheduledTaskNow,
-        deleteScheduledTask,
         getDailyBrief,
         refreshDailyBrief,
         listGems,
@@ -3565,11 +3027,7 @@ export class SlotPoolManager extends EventEmitter {
         deleteSavedInfo,
         listExtensions,
         toggleExtension,
-        listNotebooks,
-        createNotebook,
-        attachNotebookSource,
       },
-      taskBrowser: this.taskBrowser,
     });
 
     this.runtimes = new Map();
@@ -3599,9 +3057,6 @@ export class SlotPoolManager extends EventEmitter {
     this._cidOwners = new Map(); // cid -> { slotId, userId, isTemp, updatedAt }
     this._requestOwners = new Map(); // requestId -> { slotId, userId, cid, updatedAt }
     this._internalShares = new Map(); // cid -> { slotId, cid, ownerUserId, createdAt }
-    this._scheduledOwners = new Map(); // `${slotId}:${taskId}` -> record (in-memory mirror/fallback)
-    this._scheduledDispatchInFlight = new Set(); // `${slotId}:${taskId}`
-    this._scheduledSyncRunning = new Set(); // slotId
     this._ensureOwnershipSchema();
 
     // Optional Ubuntu LAN local text-only conversation cache & continuous background sync (ZERO binary media/ZIP on disk!)
@@ -3624,21 +3079,6 @@ export class SlotPoolManager extends EventEmitter {
         void this._runPeriodicLocalTextSync().catch(() => {});
       }, this._localSyncIntervalMs);
       this._localSyncTimer.unref?.();
-    }
-
-    // Exact-minute scheduled task auto-dispatcher: wakes every 15s, 0.1ms SQLite check,
-    // triggers official Gemini "Run now" ONLY when a user's exact-minute task reaches auto_dispatch_at
-    // and binds the delivered conversation cid EXCLUSIVELY to that task's creator userId!
-    this._scheduledDispatchIntervalMs = Math.max(
-      1_000,
-      Number(options.scheduledDispatchIntervalMs ?? process.env.SCHEDULED_DISPATCH_INTERVAL_MS ?? 15_000) || 15_000
-    );
-    this._scheduledDispatchTimer = null;
-    if (options.autoStartScheduledDispatcher !== false) {
-      this._scheduledDispatchTimer = setInterval(() => {
-        void this.runDueScheduledDispatches().catch(() => {});
-      }, this._scheduledDispatchIntervalMs);
-      this._scheduledDispatchTimer.unref?.();
     }
 
     if (this.sharedBrowserMode && this.idleHibernateMs > 0) {
@@ -3745,10 +3185,7 @@ export class SlotPoolManager extends EventEmitter {
         !rt._usesSharedBrowser ||
         rt.busy ||
         rt.queueDepth > 0 ||
-        rt.isLoginLocked() ||
-        rt.getTaskLease() ||
-        rt._dedicatedTaskPageSet.size > 0 ||
-        rt._taskBrowserPinnedPages.size > 0
+        rt.isLoginLocked()
       ) {
         continue;
       }
@@ -3757,10 +3194,7 @@ export class SlotPoolManager extends EventEmitter {
           if (
             !rt.busy &&
             rt.queueDepth === 0 &&
-            !rt.isLoginLocked() &&
-            !rt.getTaskLease() &&
-            rt._dedicatedTaskPageSet.size === 0 &&
-            rt._taskBrowserPinnedPages.size === 0
+            !rt.isLoginLocked()
           ) {
             await rt._closeBrowserOnly({ reclaimLock: false, saveState: true });
           }
@@ -3793,34 +3227,6 @@ export class SlotPoolManager extends EventEmitter {
         );
         CREATE INDEX IF NOT EXISTS idx_shared_internal_cid
           ON shared_internal_conversations(cid);
-        CREATE TABLE IF NOT EXISTS user_scheduled_tasks (
-          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
-          task_id TEXT NOT NULL,
-          user_id TEXT NOT NULL,
-          title TEXT NOT NULL DEFAULT '',
-          prompt TEXT NOT NULL DEFAULT '',
-          schedule_text TEXT NOT NULL DEFAULT '',
-          repeat_mode TEXT NOT NULL DEFAULT 'daily',
-          run_time TEXT NOT NULL DEFAULT '',
-          run_days TEXT NOT NULL DEFAULT '',
-          run_date TEXT NOT NULL DEFAULT '',
-          timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-          status TEXT NOT NULL DEFAULT 'active',
-          thread_cid TEXT NOT NULL DEFAULT '',
-          last_run_cid TEXT NOT NULL DEFAULT '',
-          last_run_subtitle TEXT NOT NULL DEFAULT '',
-          last_run_at INTEGER NULL,
-          has_unread_run INTEGER NOT NULL DEFAULT 0,
-          run_cids_json TEXT NOT NULL DEFAULT '[]',
-          auto_dispatch_at INTEGER NULL,
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL,
-          PRIMARY KEY (slot_id, task_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_user_scheduled_tasks_user_slot
-          ON user_scheduled_tasks(user_id, slot_id, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_user_scheduled_tasks_dispatch
-          ON user_scheduled_tasks(slot_id, status, auto_dispatch_at);
       `);
     } catch {
       // Read-only or mock DB handles fall back cleanly to in-memory map
@@ -4099,657 +3505,12 @@ export class SlotPoolManager extends EventEmitter {
     for (const [k, v] of this._internalShares.entries()) {
       if (v.slotId === sid) this._internalShares.delete(k);
     }
-    for (const [k, v] of this._scheduledOwners.entries()) {
-      if (v.slotId === sid) this._scheduledOwners.delete(k);
-    }
     if (this.db && typeof this.db.prepare === "function") {
       try {
         this.db.prepare("DELETE FROM user_conversations WHERE slot_id = ?").run(sid);
         this.db.prepare("DELETE FROM shared_internal_conversations WHERE slot_id = ?").run(sid);
-        this.db.prepare("DELETE FROM user_scheduled_tasks WHERE slot_id = ?").run(sid);
       } catch {}
     }
-  }
-
-  _normalizeScheduledOwnerRow(row) {
-    if (!row || typeof row !== "object") return null;
-    let runHistory = [];
-    if (Array.isArray(row.runHistory)) {
-      runHistory = row.runHistory;
-    } else if (typeof row.run_cids_json === "string" && row.run_cids_json.trim()) {
-      try {
-        const parsed = JSON.parse(row.run_cids_json);
-        if (Array.isArray(parsed)) runHistory = parsed;
-      } catch {}
-    }
-    const rawDays = row.runDays !== undefined ? row.runDays : row.run_days;
-    const runDays = Array.isArray(rawDays)
-      ? rawDays.map((d) => String(d || "").trim()).filter(Boolean)
-      : typeof rawDays === "string" && rawDays.trim()
-        ? rawDays.split(/[,，、\s]+/).filter(Boolean)
-        : [];
-    const lastRunAtRaw = row.lastRunAt !== undefined ? row.lastRunAt : row.last_run_at;
-    const autoDispatchRaw = row.autoDispatchAt !== undefined ? row.autoDispatchAt : row.auto_dispatch_at;
-    return {
-      slotId: String(row.slotId || row.slot_id || "").trim(),
-      taskId: String(row.taskId || row.task_id || "").trim(),
-      userId: String(row.userId || row.user_id || "").trim(),
-      title: String(row.title || "").trim(),
-      prompt: String(row.prompt || "").trim(),
-      scheduleText: String(row.scheduleText !== undefined ? row.scheduleText : row.schedule_text || "").trim(),
-      repeatMode: String(row.repeatMode !== undefined ? row.repeatMode : row.repeat_mode || "").trim(),
-      runTime: String(row.runTime !== undefined ? row.runTime : row.run_time || "").trim(),
-      runDays,
-      runDate: String(row.runDate !== undefined ? row.runDate : row.run_date || "").trim(),
-      timezone: String(row.timezone || "Asia/Shanghai").trim() || "Asia/Shanghai",
-      status: String(row.status || "active").trim().toLowerCase() === "paused" ? "paused" : "active",
-      threadCid: normalizeCid(row.threadCid !== undefined ? row.threadCid : row.thread_cid || ""),
-      lastRunCid: normalizeCid(row.lastRunCid !== undefined ? row.lastRunCid : row.last_run_cid || ""),
-      lastRunSubtitle: String(
-        row.lastRunSubtitle !== undefined ? row.lastRunSubtitle : row.last_run_subtitle || ""
-      ).trim(),
-      lastRunAt: Number.isFinite(Number(lastRunAtRaw)) && Number(lastRunAtRaw) > 0 ? Number(lastRunAtRaw) : null,
-      hasUnreadRun: Boolean(row.hasUnreadRun !== undefined ? row.hasUnreadRun : row.has_unread_run),
-      runHistory: runHistory
-        .filter((r) => r && r.cid)
-        .map((r) => ({
-          cid: normalizeCid(r.cid),
-          triggeredAt: r.triggeredAt || null,
-          source: String(r.source || "scheduled").slice(0, 24),
-        }))
-        .filter((r) => r.cid)
-        .slice(0, 20),
-      autoDispatchAt:
-        Number.isFinite(Number(autoDispatchRaw)) && Number(autoDispatchRaw) > 0 ? Number(autoDispatchRaw) : null,
-      createdAt: Number(row.createdAt || row.created_at || 0) || this.nowFn(),
-      updatedAt: Number(row.updatedAt || row.updated_at || 0) || this.nowFn(),
-    };
-  }
-
-  getScheduledTaskOwner(taskId, slotId = "") {
-    const tid = String(taskId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    if (!tid) return null;
-    if (sid) {
-      const mem = this._scheduledOwners.get(`${sid}:${tid}`);
-      if (mem) return this._normalizeScheduledOwnerRow(mem);
-    }
-    if (this.db && typeof this.db.prepare === "function") {
-      try {
-        const row = sid
-          ? this.db
-              .prepare("SELECT * FROM user_scheduled_tasks WHERE slot_id = ? AND task_id = ?")
-              .get(sid, tid)
-          : this.db.prepare("SELECT * FROM user_scheduled_tasks WHERE task_id = ? LIMIT 1").get(tid);
-        if (row) {
-          const norm = this._normalizeScheduledOwnerRow(row);
-          if (norm?.slotId && norm?.taskId) {
-            this._scheduledOwners.set(`${norm.slotId}:${norm.taskId}`, norm);
-          }
-          return norm;
-        }
-      } catch {}
-    }
-    if (!sid) {
-      for (const v of this._scheduledOwners.values()) {
-        if (v.taskId === tid) return this._normalizeScheduledOwnerRow(v);
-      }
-    }
-    return null;
-  }
-
-  registerScheduledTaskOwner(
-    taskId,
-    {
-      slotId = "",
-      userId = "",
-      title = undefined,
-      prompt = undefined,
-      scheduleText = undefined,
-      repeatMode = undefined,
-      runTime = undefined,
-      runDays = undefined,
-      runDate = undefined,
-      timezone = undefined,
-      status = undefined,
-      threadCid = undefined,
-      lastRunCid = undefined,
-      lastRunSubtitle = undefined,
-      lastRunAt = undefined,
-      hasUnreadRun = undefined,
-      runEntry = null,
-      autoDispatchAt = undefined,
-    } = {}
-  ) {
-    const tid = String(taskId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    const uid = String(userId ?? "").trim();
-    if (!tid || !sid) return null;
-
-    const existing = this.getScheduledTaskOwner(tid, sid);
-    if (existing && existing.userId && uid && existing.userId !== uid) {
-      // Strictly forbid cross-user scheduled task hijacking on shared Google slots!
-      return null;
-    }
-    const ownerUserId = existing?.userId || uid;
-    if (!ownerUserId) return null;
-
-    const now = this.nowFn();
-    const normThreadCid = threadCid !== undefined ? normalizeCid(threadCid) : existing?.threadCid || "";
-    const normLastRunCid = lastRunCid !== undefined ? normalizeCid(lastRunCid) : existing?.lastRunCid || normThreadCid;
-    const prevHistory = Array.isArray(existing?.runHistory) ? [...existing.runHistory] : [];
-    if (runEntry && runEntry.cid) {
-      const rc = normalizeCid(runEntry.cid);
-      if (rc) {
-        const filtered = prevHistory.filter((x) => x.cid !== rc);
-        filtered.unshift({
-          cid: rc,
-          triggeredAt: runEntry.triggeredAt || new Date(now).toISOString(),
-          source: String(runEntry.source || "scheduled").slice(0, 24),
-        });
-        prevHistory.length = 0;
-        prevHistory.push(...filtered.slice(0, 20));
-      }
-    }
-    const nextRunDays =
-      runDays !== undefined
-        ? Array.isArray(runDays)
-          ? runDays.map((d) => String(d || "").trim()).filter(Boolean)
-          : String(runDays || "")
-              .split(/[,，、\s]+/)
-              .filter(Boolean)
-        : existing?.runDays || [];
-    const nextAutoDispatchAt =
-      autoDispatchAt !== undefined
-        ? Number.isFinite(Number(autoDispatchAt)) && Number(autoDispatchAt) > 0
-          ? Number(autoDispatchAt)
-          : null
-        : existing?.autoDispatchAt ?? null;
-    const nextLastRunAt =
-      lastRunAt !== undefined
-        ? Number.isFinite(Number(lastRunAt)) && Number(lastRunAt) > 0
-          ? Number(lastRunAt)
-          : typeof lastRunAt === "string" && Date.parse(lastRunAt)
-            ? Date.parse(lastRunAt)
-            : null
-        : existing?.lastRunAt ?? null;
-
-    const next = {
-      slotId: sid,
-      taskId: tid,
-      userId: ownerUserId,
-      title: title !== undefined && String(title).trim() ? String(title).trim().slice(0, 160) : existing?.title || "",
-      prompt:
-        prompt !== undefined && String(prompt).trim() ? String(prompt).trim().slice(0, 4000) : existing?.prompt || "",
-      scheduleText:
-        scheduleText !== undefined && String(scheduleText).trim()
-          ? String(scheduleText).trim().slice(0, 160)
-          : existing?.scheduleText || "",
-      repeatMode:
-        repeatMode !== undefined && String(repeatMode).trim()
-          ? String(repeatMode).trim().toLowerCase().slice(0, 24)
-          : existing?.repeatMode || "",
-      runTime: runTime !== undefined ? String(runTime || "").trim().slice(0, 16) : existing?.runTime || "",
-      runDays: nextRunDays,
-      runDate: runDate !== undefined ? String(runDate || "").trim().slice(0, 16) : existing?.runDate || "",
-      timezone:
-        timezone !== undefined && String(timezone).trim()
-          ? String(timezone).trim().slice(0, 64)
-          : existing?.timezone || "Asia/Shanghai",
-      status:
-        status !== undefined
-          ? String(status).trim().toLowerCase() === "paused"
-            ? "paused"
-            : "active"
-          : existing?.status || "active",
-      threadCid: normThreadCid || existing?.threadCid || "",
-      lastRunCid: normLastRunCid || existing?.lastRunCid || normThreadCid || "",
-      lastRunSubtitle:
-        lastRunSubtitle !== undefined ? String(lastRunSubtitle || "").trim().slice(0, 200) : existing?.lastRunSubtitle || "",
-      lastRunAt: nextLastRunAt,
-      hasUnreadRun: hasUnreadRun !== undefined ? Boolean(hasUnreadRun) : Boolean(existing?.hasUnreadRun),
-      runHistory: prevHistory,
-      autoDispatchAt: nextAutoDispatchAt,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    };
-
-    this._scheduledOwners.set(`${sid}:${tid}`, next);
-    this._pruneBoundedMap(this._scheduledOwners);
-
-    if (this.db && typeof this.db.prepare === "function") {
-      try {
-        this.db
-          .prepare(
-            `INSERT INTO user_scheduled_tasks(
-               slot_id, task_id, user_id, title, prompt, schedule_text,
-               repeat_mode, run_time, run_days, run_date, timezone, status,
-               thread_cid, last_run_cid, last_run_subtitle, last_run_at,
-               has_unread_run, run_cids_json, auto_dispatch_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(slot_id, task_id) DO UPDATE SET
-               title = excluded.title,
-               prompt = excluded.prompt,
-               schedule_text = excluded.schedule_text,
-               repeat_mode = excluded.repeat_mode,
-               run_time = excluded.run_time,
-               run_days = excluded.run_days,
-               run_date = excluded.run_date,
-               timezone = excluded.timezone,
-               status = excluded.status,
-               thread_cid = excluded.thread_cid,
-               last_run_cid = excluded.last_run_cid,
-               last_run_subtitle = excluded.last_run_subtitle,
-               last_run_at = excluded.last_run_at,
-               has_unread_run = excluded.has_unread_run,
-               run_cids_json = excluded.run_cids_json,
-               auto_dispatch_at = excluded.auto_dispatch_at,
-               updated_at = excluded.updated_at
-             WHERE user_scheduled_tasks.user_id = excluded.user_id`
-          )
-          .run(
-            next.slotId,
-            next.taskId,
-            next.userId,
-            next.title,
-            next.prompt,
-            next.scheduleText,
-            next.repeatMode,
-            next.runTime,
-            next.runDays.join(","),
-            next.runDate,
-            next.timezone,
-            next.status,
-            next.threadCid,
-            next.lastRunCid,
-            next.lastRunSubtitle,
-            next.lastRunAt,
-            next.hasUnreadRun ? 1 : 0,
-            JSON.stringify(next.runHistory),
-            next.autoDispatchAt,
-            next.createdAt,
-            next.updatedAt
-          );
-      } catch {}
-    }
-
-    // Bind any linked conversation IDs EXCLUSIVELY to this task's creator userId!
-    if (next.threadCid) {
-      this.registerConversationOwner(next.threadCid, { slotId: sid, userId: ownerUserId, isTemp: false });
-    }
-    if (next.lastRunCid && next.lastRunCid !== next.threadCid) {
-      this.registerConversationOwner(next.lastRunCid, { slotId: sid, userId: ownerUserId, isTemp: false });
-    }
-    return next;
-  }
-
-  listUserScheduledTaskRecords(userId, slotId) {
-    const uid = String(userId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    if (!uid || !sid) return [];
-    const byId = new Map();
-    if (this.db && typeof this.db.prepare === "function") {
-      try {
-        const rows = this.db
-          .prepare("SELECT * FROM user_scheduled_tasks WHERE user_id = ? AND slot_id = ? ORDER BY updated_at DESC")
-          .all(uid, sid);
-        for (const r of rows) {
-          const norm = this._normalizeScheduledOwnerRow(r);
-          if (norm?.taskId) {
-            byId.set(norm.taskId, norm);
-            this._scheduledOwners.set(`${sid}:${norm.taskId}`, norm);
-          }
-        }
-      } catch {}
-    }
-    for (const v of this._scheduledOwners.values()) {
-      if (v.slotId === sid && v.userId === uid && !byId.has(v.taskId)) {
-        byId.set(v.taskId, this._normalizeScheduledOwnerRow(v));
-      }
-    }
-    return Array.from(byId.values());
-  }
-
-  reconcileUpstreamScheduledTasks(slotId, upstreamTasks = [], { currentUserId = "" } = {}) {
-    const sid = String(slotId ?? "").trim();
-    const uid = String(currentUserId ?? "").trim();
-    if (!sid || !Array.isArray(upstreamTasks)) return { visibleTasks: [], unreadCount: 0, newlyDelivered: 0 };
-
-    const visibleTasks = [];
-    let newlyDelivered = 0;
-
-    for (const rawTask of upstreamTasks) {
-      if (!rawTask || !rawTask.id) continue;
-      const tid = String(rawTask.id).trim();
-      const upstreamCid = normalizeCid(rawTask.cid || "");
-      const upstreamSub = String(rawTask.subtitle || "").trim();
-      const upstreamStatus = rawTask.enabled === false || rawTask.status === "paused" ? "paused" : "active";
-
-      let ownerRec = this.getScheduledTaskOwner(tid, sid);
-      // Safe legacy auto-claim: ONLY if task has NO owner yet AND its upstream threadCid is ALREADY
-      // strictly owned by a user in user_conversations (zero leak for unowned/other-user tasks!).
-      if (!ownerRec && upstreamCid) {
-        const cidOwner = this.getConversationOwner(upstreamCid, sid);
-        if (cidOwner?.userId) {
-          ownerRec = this.registerScheduledTaskOwner(tid, {
-            slotId: sid,
-            userId: cidOwner.userId,
-            title: rawTask.title || "",
-            prompt: rawTask.prompt || "",
-            scheduleText: rawTask.schedule || rawTask.cadence || "",
-            status: upstreamStatus,
-            threadCid: upstreamCid,
-            lastRunCid: upstreamCid,
-            lastRunSubtitle: upstreamSub,
-            runEntry: { cid: upstreamCid, source: "chat_linked" },
-          });
-        }
-      }
-
-      if (!ownerRec || !ownerRec.userId) {
-        // Strictly fail-closed: unowned upstream tasks are NEVER exposed to any user!
-        continue;
-      }
-
-      // Detect newly delivered run from Google's cloud scheduler and attribute strictly to ownerRec.userId!
-      const newCidAppeared = Boolean(
-        upstreamCid && upstreamCid !== ownerRec.threadCid && upstreamCid !== ownerRec.lastRunCid
-      );
-      const subIndicatesNewRun = Boolean(
-        upstreamSub &&
-          ownerRec.lastRunSubtitle &&
-          upstreamSub !== ownerRec.lastRunSubtitle &&
-          /last run|ran|completed|running|刚刚|上次|已完成|运行中/i.test(upstreamSub)
-      );
-      const runDelivered = newCidAppeared || subIndicatesNewRun;
-      if (runDelivered) {
-        newlyDelivered += 1;
-        const targetInvalidateCid = upstreamCid || ownerRec.lastRunCid || ownerRec.threadCid;
-        if (targetInvalidateCid) {
-          this.localTextCache?.invalidateConversationText?.(sid, targetInvalidateCid);
-        }
-      }
-
-      const updatedRec =
-        this.registerScheduledTaskOwner(tid, {
-          slotId: sid,
-          userId: ownerRec.userId,
-          title: rawTask.title || ownerRec.title,
-          prompt: rawTask.prompt && rawTask.prompt !== rawTask.title ? rawTask.prompt : undefined,
-          scheduleText: ownerRec.scheduleText || rawTask.schedule || rawTask.cadence || "",
-          status: upstreamStatus,
-          threadCid: upstreamCid || ownerRec.threadCid,
-          lastRunCid: newCidAppeared ? upstreamCid : ownerRec.lastRunCid || upstreamCid || ownerRec.threadCid,
-          lastRunSubtitle: upstreamSub || ownerRec.lastRunSubtitle,
-          lastRunAt: runDelivered ? this.nowFn() : ownerRec.lastRunAt,
-          hasUnreadRun: runDelivered ? true : ownerRec.hasUnreadRun,
-          ...(newCidAppeared ? { runEntry: { cid: upstreamCid, source: "google_cloud" } } : {}),
-          ...(upstreamStatus === "paused" ? { autoDispatchAt: null } : {}),
-        }) || ownerRec;
-
-      if (uid && updatedRec.userId !== uid) {
-        continue;
-      }
-
-      const bestCid = updatedRec.lastRunCid || upstreamCid || updatedRec.threadCid || "";
-      visibleTasks.push({
-        ...rawTask,
-        title: rawTask.title || updatedRec.title,
-        prompt: updatedRec.prompt || rawTask.prompt || rawTask.title,
-        schedule: updatedRec.scheduleText || rawTask.schedule || rawTask.cadence,
-        cadence: updatedRec.scheduleText || rawTask.cadence || rawTask.schedule,
-        ...(upstreamSub ? { subtitle: upstreamSub } : {}),
-        ...(updatedRec.repeatMode ? { repeatMode: updatedRec.repeatMode } : {}),
-        ...(updatedRec.runTime ? { runTime: updatedRec.runTime } : {}),
-        ...(updatedRec.runDays.length > 0 ? { runDays: updatedRec.runDays } : {}),
-        ...(updatedRec.runDate ? { runDate: updatedRec.runDate } : {}),
-        timezone: updatedRec.timezone || rawTask.timezone || "Asia/Shanghai",
-        cid: bestCid,
-        threadCid: updatedRec.threadCid || upstreamCid || "",
-        lastRunCid: bestCid,
-        lastRunAt: updatedRec.lastRunAt ? new Date(updatedRec.lastRunAt).toISOString() : rawTask.lastRunAt || null,
-        nextRunAt: updatedRec.autoDispatchAt
-          ? new Date(updatedRec.autoDispatchAt).toISOString()
-          : rawTask.nextRunAt || null,
-        ...(updatedRec.autoDispatchAt ? { autoDispatchAt: updatedRec.autoDispatchAt, exactMinute: true } : {}),
-        hasUnreadRun: Boolean(updatedRec.hasUnreadRun),
-        runHistory: updatedRec.runHistory || [],
-        ownerUserId: updatedRec.userId,
-      });
-    }
-
-    const unreadCount = visibleTasks.filter((t) => t.hasUnreadRun).length;
-    return { visibleTasks, unreadCount, newlyDelivered };
-  }
-
-  markScheduledTaskRunRead(taskId, { slotId = "", userId = "" } = {}) {
-    const tid = String(taskId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    const uid = String(userId ?? "").trim();
-    if (!tid || !sid || !uid) return false;
-    const owner = this.getScheduledTaskOwner(tid, sid);
-    if (!owner || owner.userId !== uid) return false;
-    this.registerScheduledTaskOwner(tid, { slotId: sid, userId: uid, hasUnreadRun: false });
-    return true;
-  }
-
-  markScheduledTaskReadByCid(cid, { slotId = "", userId = "" } = {}) {
-    const normCid = normalizeCid(cid);
-    const sid = String(slotId ?? "").trim();
-    const uid = String(userId ?? "").trim();
-    if (!normCid || !sid || !uid) return 0;
-    const list = this.listUserScheduledTaskRecords(uid, sid);
-    let cleared = 0;
-    for (const rec of list) {
-      if (rec.hasUnreadRun && (rec.lastRunCid === normCid || rec.threadCid === normCid)) {
-        this.registerScheduledTaskOwner(rec.taskId, { slotId: sid, userId: uid, hasUnreadRun: false });
-        cleared += 1;
-      }
-    }
-    return cleared;
-  }
-
-  countUserUnreadScheduledRuns(userId, slotId) {
-    return this.listUserScheduledTaskRecords(userId, slotId).filter((r) => r.hasUnreadRun).length;
-  }
-
-  deleteScheduledTaskOwner(taskId, slotId = "") {
-    const tid = String(taskId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    if (!tid) return false;
-    let removed = false;
-    if (sid) {
-      removed = this._scheduledOwners.delete(`${sid}:${tid}`);
-    } else {
-      for (const [k, v] of this._scheduledOwners.entries()) {
-        if (v.taskId === tid) {
-          this._scheduledOwners.delete(k);
-          removed = true;
-        }
-      }
-    }
-    if (this.db && typeof this.db.prepare === "function") {
-      try {
-        const info = sid
-          ? this.db.prepare("DELETE FROM user_scheduled_tasks WHERE slot_id = ? AND task_id = ?").run(sid, tid)
-          : this.db.prepare("DELETE FROM user_scheduled_tasks WHERE task_id = ?").run(tid);
-        if (Number(info?.changes || 0) > 0) removed = true;
-      } catch {}
-    }
-    return removed;
-  }
-
-  async syncSlotScheduledTasks(slotId) {
-    const sid = String(slotId || "").trim();
-    if (!sid || this._shuttingDown || this._scheduledSyncRunning.has(sid)) return { ok: false, skipped: true };
-    const rt = this.runtimes.get(sid);
-    if (!rt || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || rt.getTaskLease()) {
-      return { ok: false, skipped: true };
-    }
-    this._scheduledSyncRunning.add(sid);
-    try {
-      const listFn = this.modules?.workspaceFeatures?.listScheduledTasks;
-      if (typeof listFn !== "function") return { ok: false, skipped: true };
-      const res = await listFn(rt, { userId: "", status: "all" });
-      const items = Array.isArray(res?.items) ? res.items : [];
-      const rec = this.reconcileUpstreamScheduledTasks(sid, items);
-      return { ok: true, count: items.length, newlyDelivered: rec.newlyDelivered };
-    } catch {
-      return { ok: false };
-    } finally {
-      this._scheduledSyncRunning.delete(sid);
-    }
-  }
-
-  async runDueScheduledDispatches() {
-    if (this._shuttingDown) return { dispatched: [] };
-    const now = this.nowFn();
-    const dueRows = [];
-    if (this.db && typeof this.db.prepare === "function") {
-      try {
-        const rows = this.db
-          .prepare(
-            "SELECT * FROM user_scheduled_tasks WHERE status = 'active' AND auto_dispatch_at IS NOT NULL AND auto_dispatch_at <= ? ORDER BY auto_dispatch_at ASC LIMIT 5"
-          )
-          .all(now);
-        for (const r of rows) {
-          const norm = this._normalizeScheduledOwnerRow(r);
-          if (norm?.slotId && norm?.taskId && norm?.userId) dueRows.push(norm);
-        }
-      } catch {}
-    }
-    if (dueRows.length === 0) return { dispatched: [] };
-
-    const dispatched = [];
-    for (const rec of dueRows) {
-      if (this._shuttingDown) break;
-      const lockKey = `${rec.slotId}:${rec.taskId}`;
-      if (this._scheduledDispatchInFlight.has(lockKey)) continue;
-      if (this.loginLocks.has(rec.slotId)) continue;
-
-      const rt = this.getSlotRuntime(rec.slotId, { allowDuringLogin: false, createIfMissing: true });
-      if (!rt || rt.isLoginLocked() || rt.getTaskLease()) continue;
-
-      this._scheduledDispatchInFlight.add(lockKey);
-      try {
-        const runFn = this.modules?.workspaceFeatures?.runScheduledTaskNow;
-        if (typeof runFn !== "function") continue;
-        const runRes = await runFn(rt, {
-          userId: rec.userId,
-          id: rec.taskId,
-          titleHint: rec.title,
-        });
-        const runCid = normalizeCid(runRes?.cid || "");
-        const triggeredMs = this.nowFn();
-        const isOnce = rec.repeatMode === "once";
-        const nextDispatchAt = isOnce ? null : computeNextAutoDispatchAt(rec, triggeredMs);
-
-        if (runCid) {
-          // CRITICAL: Strictly attribute the delivered scheduled conversation to the task creator ONLY!
-          this.registerConversationOwner(runCid, {
-            slotId: rec.slotId,
-            userId: rec.userId,
-            isTemp: false,
-          });
-          // Seed conversation list cache immediately so the owner sees it right at the top of their sidebar
-          if (this.localTextCache?.enabled) {
-            try {
-              const curList = this.localTextCache.getConversationList(rec.slotId) || { items: [], pinnedItems: [] };
-              const rest = (curList.items || []).filter((it) => normalizeCid(it?.cid || it?.id) !== runCid);
-              rest.unshift({
-                cid: runCid,
-                id: runCid,
-                title: rec.title || "定时任务结果",
-                pinned: false,
-                isGenerating: true,
-                updatedAt: triggeredMs,
-                url: `https://gemini.google.com/app/${runCid}`,
-                isTemp: false,
-              });
-              this.localTextCache.saveConversationList(rec.slotId, {
-                items: rest,
-                pinnedItems: curList.pinnedItems || [],
-              });
-              this.onLocalListSynced?.(rec.slotId);
-            } catch {}
-          } else {
-            this.onLocalListSynced?.(rec.slotId);
-          }
-        }
-
-        this.registerScheduledTaskOwner(rec.taskId, {
-          slotId: rec.slotId,
-          userId: rec.userId,
-          status: isOnce ? "paused" : "active",
-          threadCid: rec.threadCid || runCid,
-          lastRunCid: runCid || rec.lastRunCid,
-          lastRunAt: triggeredMs,
-          hasUnreadRun: true,
-          autoDispatchAt: nextDispatchAt,
-          ...(runCid ? { runEntry: { cid: runCid, triggeredAt: new Date(triggeredMs).toISOString(), source: "auto_schedule" } } : {}),
-        });
-
-        // For one-shot exact-minute tasks, pause the upstream Google hourly placeholder (which is >=1h ahead)
-        // after Gemini has streamed the reply so it never double-fires or interrupts the live tab early!
-        if (isOnce && typeof this.modules?.workspaceFeatures?.updateScheduledTask === "function") {
-          setTimeout(() => {
-            if (this._shuttingDown) return;
-            void this.modules.workspaceFeatures
-              .updateScheduledTask(rt, {
-                userId: rec.userId,
-                id: rec.taskId,
-                titleHint: rec.title,
-                patch: { status: "paused", enabled: false },
-              })
-              .catch(() => {});
-          }, 35_000).unref?.();
-        }
-
-        // Background cache refresh once Gemini finishes replying into runCid
-        if (runCid && typeof this.modules?.conversations?.getConversation === "function") {
-          setTimeout(() => {
-            if (this._shuttingDown) return;
-            void this.modules.conversations
-              .getConversation(rt, { userId: rec.userId, cid: runCid, force: true })
-              .then((conv) => {
-                if (conv && this.localTextCache?.enabled && Array.isArray(conv.turns) && conv.turns.length > 0 && !conv.isUpstreamGenerating) {
-                  this.localTextCache.saveConversationText(rec.slotId, runCid, {
-                    userId: rec.userId,
-                    title: conv.title && conv.title !== "Gemini" ? conv.title : rec.title || "定时任务结果",
-                    turns: conv.turns,
-                    taskMeta: conv.taskMeta || null,
-                    model: conv.model || "neon",
-                    mode: conv.mode || "task",
-                  });
-                }
-              })
-              .catch(() => {});
-          }, 25_000).unref?.();
-        }
-
-        dispatched.push({ slotId: rec.slotId, taskId: rec.taskId, userId: rec.userId, cid: runCid });
-      } catch (err) {
-        // Defer retry by 90s on transient error (or clear if upstream deleted/404)
-        const status = Number(err?.status || 0);
-        if (status === 404) {
-          this.registerScheduledTaskOwner(rec.taskId, {
-            slotId: rec.slotId,
-            userId: rec.userId,
-            status: "paused",
-            autoDispatchAt: null,
-          });
-        } else {
-          this.registerScheduledTaskOwner(rec.taskId, {
-            slotId: rec.slotId,
-            userId: rec.userId,
-            autoDispatchAt: this.nowFn() + 90_000,
-          });
-        }
-      } finally {
-        this._scheduledDispatchInFlight.delete(lockKey);
-      }
-    }
-    return { dispatched };
   }
 
   registerInternalShare(cid, { slotId = "", userId = "" } = {}) {
@@ -4997,9 +3758,6 @@ export class SlotPoolManager extends EventEmitter {
         waitingCount: 0,
         pendingCount: 0,
         busy: false,
-        taskTakeoverActive: false,
-        taskLeaseOwner: null,
-        taskLeaseCid: "",
         browserPid: null,
         proxyLatencyMs: null,
         lastCheckedAt: null,
@@ -5007,7 +3765,6 @@ export class SlotPoolManager extends EventEmitter {
         health: {
           online: false,
           googleSignedIn: false,
-          taskModeAvailable: false,
         },
       };
     });
@@ -5018,7 +3775,6 @@ export class SlotPoolManager extends EventEmitter {
     const queueDepth = slots.reduce((sum, s) => sum + (Number(s.queueDepth) || 0), 0);
     const totalPending = slots.reduce((sum, s) => sum + (Number(s.pendingCount) || 0), 0);
     const activeTasks = slots.filter((s) => s.busy).length;
-    const activeTaskLeases = slots.filter((s) => s.taskTakeoverActive).length;
     return {
       ok: true,
       slots,
@@ -5026,7 +3782,6 @@ export class SlotPoolManager extends EventEmitter {
       totalQueued: queueDepth,
       totalPending,
       activeTasks,
-      activeTaskLeases,
       loginLockedSlots: slots.filter((s) => s.loginLocked).length,
       onlineSlotsCount: slots.filter((s) => s.online).length,
       signedInSlotsCount: slots.filter((s) => s.googleSignedIn).length,
@@ -5035,13 +3790,12 @@ export class SlotPoolManager extends EventEmitter {
   }
 
   /**
-   * Atomic 6-step login drain sequence required by M06A SlotLoginManager & M06B contract:
+   * Atomic 5-step login drain sequence required by M06A SlotLoginManager & M06B contract:
    * 1. Set login lock (immediately rejects new queued write tasks)
    * 2. Abort all active & queued requests on this slot
-   * 3. Force-release Task takeover lease via M05 forceReleaseTaskForSlot & disposeTaskBrowser
-   * 4. Close resident Chromium context & wipe 60s memory cookie snapshot
-   * 5. Clean /dev/shm/gemini-chrome-cache-<slotId>
-   * 6. Reclaim stale profile lock files via proxy-net.mjs reclaimProfileLock
+   * 3. Close resident Chromium context & wipe 60s memory cookie snapshot
+   * 4. Clean /dev/shm/gemini-chrome-cache-<slotId>
+   * 5. Reclaim stale profile lock files via proxy-net.mjs reclaimProfileLock
    */
   async suspendSlotForLogin(slotId) {
     const id = String(slotId ?? "").trim();
@@ -5067,29 +3821,16 @@ export class SlotPoolManager extends EventEmitter {
         rt._loginLocked = true;
         // Step 2: abort active & queued requests
         abortedRequests = rt.abortAllActiveRequests("SLOT_LOGIN_SUSPENDED");
-        // Step 3: force-release Task lease & dispose Task browser stream
-        try {
-          await this.taskBrowser.forceReleaseTaskForSlot(rt, "slot_suspended");
-        } catch {}
-        try {
-          await this.taskBrowser.disposeTaskBrowser(rt);
-        } catch {}
-        try {
-          rt.releaseTaskLease("", "", true);
-        } catch {}
-        // Step 4 & 5: close resident Chromium, clear cookie snapshot & /dev/shm cache
+        // Step 3 & 4: close resident Chromium, clear cookie snapshot & /dev/shm cache
         await rt._closeBrowserOnly({ reclaimLock: false });
       } else {
-        try {
-          await this.taskBrowser.disposeTaskBrowser(id);
-        } catch {}
         removeSlotCacheDir(this.cacheBaseDir, id);
       }
 
       // Ensure /dev/shm cache dir is removed even if rt did not exist
       const cacheCleaned = removeSlotCacheDir(this.cacheBaseDir, id);
 
-      // Step 6: reclaim stale profile lock files & orphaned Chromium PIDs
+      // Step 5: reclaim stale profile lock files & orphaned Chromium PIDs
       let lockReclaim = { killed: [] };
       if (profileDir) {
         lockReclaim = await this.reclaimProfileLockFn(profileDir).catch(() => ({ killed: [] }));
@@ -5168,7 +3909,6 @@ export class SlotPoolManager extends EventEmitter {
             proxyUrl: maskProxyUrl(rt.getProxyUrl()),
             googleSignedIn: true,
             googleAccount: nextAccount,
-            taskModeAvailable: Boolean(rt.enabled),
             lastCheckedAt: checkedAtIso,
             error: null,
           };
@@ -5207,9 +3947,6 @@ export class SlotPoolManager extends EventEmitter {
         await rt.close({ dispose: true, reclaimLock: true });
         this.runtimes.delete(id);
       } else {
-        try {
-          await this.taskBrowser.disposeTaskBrowser(id);
-        } catch {}
         removeSlotCacheDir(this.cacheBaseDir, id);
         if (profileDir) {
           await this.reclaimProfileLockFn(profileDir).catch(() => {});
@@ -5249,16 +3986,12 @@ export class SlotPoolManager extends EventEmitter {
           googleTier: "",
           googleAvatarUpstreamUrl: "",
           runningCids: [],
-          taskModeAvailable: false,
           lastCheckedAt: null,
           error: null,
         };
         await rt.close({ dispose: true, reclaimLock: true });
         this.runtimes.delete(id);
       } else {
-        try {
-          await this.taskBrowser.disposeTaskBrowser(id);
-        } catch {}
         removeSlotCacheDir(this.cacheBaseDir, id);
         if (profileDir) {
           await this.reclaimProfileLockFn(profileDir).catch(() => {});
@@ -5334,10 +4067,6 @@ export class SlotPoolManager extends EventEmitter {
       clearInterval(this._localSyncTimer);
       this._localSyncTimer = null;
     }
-    if (this._scheduledDispatchTimer) {
-      clearInterval(this._scheduledDispatchTimer);
-      this._scheduledDispatchTimer = null;
-    }
     const slotIds = new Set(this.runtimes.keys());
     try {
       const rows = this.db.prepare("SELECT id FROM gemini_slots").all();
@@ -5355,9 +4084,6 @@ export class SlotPoolManager extends EventEmitter {
           this.runtimes.delete(slotId);
           stoppedCount += 1;
         } else {
-          try {
-            await this.taskBrowser.disposeTaskBrowser(slotId);
-          } catch {}
           removeSlotCacheDir(this.cacheBaseDir, slotId);
         }
       }).catch(() => {});
@@ -5390,7 +4116,7 @@ export class SlotPoolManager extends EventEmitter {
     if (!rt || rt.disposed || !rt.context || !rt.page || rt._isPageClosed()) {
       return { ok: false, skipped: true };
     }
-    if (!rt.lastHealth?.googleSignedIn || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || rt.getTaskLease()) {
+    if (!rt.lastHealth?.googleSignedIn || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked()) {
       return { ok: false, skipped: true };
     }
 
@@ -5417,8 +4143,7 @@ export class SlotPoolManager extends EventEmitter {
         !this._shuttingDown &&
         !rt.busy &&
         rt.queueDepth === 0 &&
-        !rt.isLoginLocked() &&
-        !rt.getTaskLease()
+        !rt.isLoginLocked()
       ) {
         // Prioritize owned cids from user_conversations ordered by most recently updated
         let ownedRows = [];
@@ -5435,7 +4160,7 @@ export class SlotPoolManager extends EventEmitter {
         });
 
         for (const cid of needSync) {
-          if (this._shuttingDown || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || rt.getTaskLease()) {
+          if (this._shuttingDown || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked()) {
             break;
           }
           const uid = ownerByCid.get(cid) || "";
@@ -5480,21 +4205,6 @@ export class SlotPoolManager extends EventEmitter {
     for (const [slotId] of Array.from(this.runtimes.entries())) {
       if (this._shuttingDown) break;
       await this.syncSlotLocalTextCache(slotId, { maxConvs: 2, includeList: true }).catch(() => {});
-      // Also check whether Google's cloud scheduler delivered new runs for any user-owned tasks on this slot
-      const hasOwnedTasks = (() => {
-        if (!this.db || typeof this.db.prepare !== "function") return false;
-        try {
-          const r = this.db
-            .prepare("SELECT COUNT(*) AS cnt FROM user_scheduled_tasks WHERE slot_id = ? AND status = 'active'")
-            .get(slotId);
-          return Number(r?.cnt || 0) > 0;
-        } catch {
-          return false;
-        }
-      })();
-      if (hasOwnedTasks && !this._shuttingDown) {
-        await this.syncSlotScheduledTasks(slotId).catch(() => {});
-      }
     }
   }
 
@@ -5565,7 +4275,6 @@ export class SlotPoolManager extends EventEmitter {
           row.proxy_override || this.configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)
         )
       ),
-      health: { online: false, googleSignedIn: false, taskModeAvailable: false },
     };
   }
 }

@@ -3,7 +3,6 @@
  * - Gems 助手：内置助手与自定义助手独立分区，支持自定义新建/编辑模态框、内置只读保护、高危删除二次确认与“使用此助手对话”。
  * - 已保存的信息（承接“个性化定制”直达）：偏好条目增删改与“已启用/已停用”开关及失败原子回滚。
  * - 扩展应用：Workspace/YouTube/Maps 等实时开关、单项单飞与失败原子回滚。
- * - 笔记本：真实笔记本列表、真实新建模态框、来源摘要预览与“挂载到当前对话”一键挂入上下文。
  * - 全部 12 类空态严格复用 M07 ui-copy.js 中文引导语与直接行动入口。
  */
 
@@ -24,19 +23,15 @@ export const PERSONALIZATION_VIEWS = Object.freeze([
   "gems",
   "saved-info",
   "extensions",
-  "notebooks",
 ]);
 
 export const GEM_MODAL_OVERLAY_ID = "gem-personalization-gem-modal";
 export const SAVED_INFO_MODAL_OVERLAY_ID = "gem-personalization-saved-info-modal";
-export const NOTEBOOK_MODAL_OVERLAY_ID = "gem-personalization-notebook-modal";
 
 export const PERSONALIZATION_EXTENDED_COPY = Object.freeze({
   builtInSection: "内置助手",
   customSection: "自定义助手",
   useGemChat: "使用此助手对话",
-  attachToCurrentChat: "挂载到当前对话",
-  attachedToCurrentChat: "已挂载至当前对话",
   editGem: "编辑 Gem 助手",
   editSavedInfo: "编辑偏好信息",
 });
@@ -78,12 +73,6 @@ export const WORKSPACE_EMPTY_STATE_SPECS = Object.freeze({
     icon: "canvas",
     actionLabel: UI_COPY.composer.canvasCollab,
   }),
-  noScheduledTasks: Object.freeze({
-    key: "noScheduledTasks",
-    message: UI_COPY.emptyStates.noScheduledTasks,
-    icon: "scheduled",
-    actionLabel: UI_COPY.workspace.newScheduledTask,
-  }),
   noDailyBrief: Object.freeze({
     key: "noDailyBrief",
     message: UI_COPY.emptyStates.noDailyBrief,
@@ -101,18 +90,6 @@ export const WORKSPACE_EMPTY_STATE_SPECS = Object.freeze({
     message: UI_COPY.emptyStates.noSavedInfo,
     icon: "customize",
     actionLabel: UI_COPY.workspace.addSavedInfo,
-  }),
-  noNotebooks: Object.freeze({
-    key: "noNotebooks",
-    message: UI_COPY.emptyStates.noNotebooks,
-    icon: "notebook",
-    actionLabel: UI_COPY.workspace.newNotebook,
-  }),
-  noLibraryItems: Object.freeze({
-    key: "noLibraryItems",
-    message: UI_COPY.emptyStates.noLibraryItems,
-    icon: "library",
-    actionLabel: UI_COPY.nav.newChat,
   }),
 });
 
@@ -226,39 +203,11 @@ function normalizeExtensionItem(raw) {
   };
 }
 
-function normalizeNotebookItem(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const id = normalizeText(raw.id ?? raw.notebookId);
-  if (!id) return null;
-  const notebookId = normalizeText(raw.notebookId ?? id) || id;
-  const rawSources = Array.isArray(raw.sources) ? raw.sources : [];
-  const sources = rawSources
-    .filter((s) => s && typeof s === "object")
-    .map((s, idx) => ({
-      sourceId: normalizeText(s.sourceId ?? s.id) || `src_${idx}`,
-      title: normalizeText(s.title ?? s.name) || `来源 ${idx + 1}`,
-      kind: normalizeText(s.kind ?? s.type) || "document",
-      summary: normalizeText(s.summary ?? s.snippet ?? s.excerpt),
-      url: normalizeText(s.url),
-    }));
-  const count = Number.isInteger(Number(raw.sourceCount))
-    ? Math.max(sources.length, Number(raw.sourceCount))
-    : sources.length;
-  return {
-    ...raw,
-    id,
-    notebookId,
-    title: normalizeText(raw.title ?? raw.name) || "未命名笔记本",
-    description: normalizeText(raw.description ?? raw.summary),
-    sources,
-    sourceCount: count,
-  };
-}
 
 export function renderWorkspaceEmptyState(
   doc,
   {
-    emptyKey = "noLibraryItems",
+    emptyKey = "noHistory",
     iconSvg = "",
     actionLabel = undefined,
     onAction = null,
@@ -266,7 +215,7 @@ export function renderWorkspaceEmptyState(
   } = {},
 ) {
   if (!doc || typeof doc.createElement !== "function") return null;
-  const spec = WORKSPACE_EMPTY_STATE_SPECS[emptyKey] || WORKSPACE_EMPTY_STATE_SPECS.noLibraryItems;
+  const spec = WORKSPACE_EMPTY_STATE_SPECS[emptyKey] || WORKSPACE_EMPTY_STATE_SPECS.noHistory;
   const message = UI_COPY.emptyStates[spec.key] || spec.message;
   const resolvedIcon = iconSvg || Icons[spec.icon] || Icons.sparkleOutline;
   const resolvedAction = actionLabel !== undefined ? actionLabel : spec.actionLabel;
@@ -312,7 +261,6 @@ export function createPersonalizationViews(options = {}) {
     initialView = "saved-info",
     autoLoad = true,
     onStartGemChat = null,
-    onAttachNotebook = null,
     onBack = null,
     onStateChange = null,
   } = options || {};
@@ -326,7 +274,6 @@ export function createPersonalizationViews(options = {}) {
     gems: 0,
     "saved-info": 0,
     extensions: 0,
-    notebooks: 0,
   };
 
   const gemsState = {
@@ -351,19 +298,9 @@ export function createPersonalizationViews(options = {}) {
     error: null,
   };
 
-  const notebooksState = {
-    items: [],
-    loaded: false,
-    loading: false,
-    error: null,
-    previewNotebookId: "",
-    attachedNotebookIds: new Set(),
-  };
-
   const pendingGemIds = new Set();
   const pendingSavedInfoIds = new Set();
   const pendingExtensionIds = new Set();
-  const pendingNotebookIds = new Set();
 
   let activeModalBackdropEl = null;
   let activeModalOverlayId = "";
@@ -410,9 +347,6 @@ export function createPersonalizationViews(options = {}) {
     closeActiveModal(SAVED_INFO_MODAL_OVERLAY_ID);
   }
 
-  function closeNotebookModal() {
-    closeActiveModal(NOTEBOOK_MODAL_OVERLAY_ID);
-  }
 
   function insertItemAt(list, item, index) {
     const copy = cloneList(list);
@@ -1197,308 +1131,6 @@ export function createPersonalizationViews(options = {}) {
     }
   }
 
-  // ===== 4. 笔记本 =====
-  async function loadNotebooks({ force = false } = {}) {
-    if (destroyed) return { ok: false, items: [] };
-    if (notebooksState.loaded && !force && !notebooksState.error) {
-      return { ok: true, items: cloneList(notebooksState.items) };
-    }
-
-    const seq = ++viewSeq.notebooks;
-    notebooksState.loading = true;
-    notebooksState.error = null;
-    render();
-
-    try {
-      const res = await api.listNotebooks();
-      if (destroyed || seq !== viewSeq.notebooks) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const rawItems = Array.isArray(res?.items)
-        ? res.items
-        : Array.isArray(res?.notebooks)
-          ? res.notebooks
-          : Array.isArray(res)
-            ? res
-            : [];
-      notebooksState.items = rawItems.map(normalizeNotebookItem).filter(Boolean);
-      notebooksState.loaded = true;
-      notebooksState.loading = false;
-      notebooksState.error = null;
-      render();
-      emitStateChange();
-      return { ok: true, items: cloneList(notebooksState.items) };
-    } catch (err) {
-      if (destroyed || seq !== viewSeq.notebooks) {
-        return { ok: false, stale: true, items: [] };
-      }
-      const translated = translateLocalError(err, "notebooks");
-      notebooksState.loading = false;
-      notebooksState.error = translated;
-      render();
-      emitStateChange();
-      return { ok: false, items: cloneList(notebooksState.items), error: translated };
-    }
-  }
-
-  function openNotebookModal() {
-    closeActiveModal();
-    activeModalOverlayId = NOTEBOOK_MODAL_OVERLAY_ID;
-
-    let backdropEl = null;
-    if (doc && typeof doc.createElement === "function") {
-      const backdrop = doc.createElement("div");
-      backdrop.className = "gem-ws-modal-backdrop";
-      backdrop.setAttribute("data-overlay-backdrop", NOTEBOOK_MODAL_OVERLAY_ID);
-      backdrop.setAttribute("data-notebook-modal", "create");
-
-      const card = doc.createElement("div");
-      card.className = "gem-ws-modal-card";
-      card.setAttribute("role", "dialog");
-      card.setAttribute("aria-modal", "true");
-
-      const header = doc.createElement("div");
-      header.className = "gem-ws-modal-header";
-      const titleEl = doc.createElement("h3");
-      titleEl.className = "gem-ws-modal-title";
-      titleEl.textContent = UI_COPY.workspace.newNotebook;
-      const closeBtn = doc.createElement("button");
-      closeBtn.type = "button";
-      closeBtn.className = "gem-ws-icon-btn";
-      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
-      setIconHtml(closeBtn, Icons.close);
-      closeBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeNotebookModal();
-      });
-      header.appendChild(titleEl);
-      header.appendChild(closeBtn);
-
-      const form = doc.createElement("form");
-      form.className = "gem-ws-modal-form";
-
-      const titleInput = doc.createElement("input");
-      titleInput.type = "text";
-      titleInput.name = "title";
-      titleInput.className = "gem-ws-input";
-      titleInput.setAttribute("placeholder", "输入笔记本标题");
-      titleInput.setAttribute("data-notebook-title-input", "true");
-
-      const descInput = doc.createElement("textarea");
-      descInput.name = "description";
-      descInput.className = "gem-ws-textarea";
-      descInput.setAttribute("rows", "3");
-      descInput.setAttribute("placeholder", "填写笔记本主题与资料说明（可选）");
-
-      const sourcesInput = doc.createElement("textarea");
-      sourcesInput.name = "sources";
-      sourcesInput.className = "gem-ws-textarea";
-      sourcesInput.setAttribute("rows", "3");
-      sourcesInput.setAttribute("placeholder", "初始参考来源（每行一条标题或链接，可选）");
-
-      const footer = doc.createElement("div");
-      footer.className = "gem-ws-modal-footer";
-
-      const cancelBtn = doc.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
-      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
-      cancelBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeNotebookModal();
-      });
-
-      const saveBtn = doc.createElement("button");
-      saveBtn.type = "submit";
-      saveBtn.className = "gem-ws-btn gem-ws-btn--primary";
-      saveBtn.textContent = UI_COPY.workspace.save;
-
-      footer.appendChild(cancelBtn);
-      footer.appendChild(saveBtn);
-      form.appendChild(titleInput);
-      form.appendChild(descInput);
-      form.appendChild(sourcesInput);
-      form.appendChild(footer);
-
-      form.addEventListener("submit", (ev) => {
-        ev.preventDefault?.();
-        const rawLines = String(sourcesInput.value || "")
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        const sources = rawLines.map((line) =>
-          /^https?:\/\//i.test(line) ? { title: line, url: line } : { title: line },
-        );
-        void submitNotebookForm({
-          title: titleInput.value,
-          description: descInput.value,
-          sources,
-        });
-      });
-
-      card.appendChild(header);
-      card.appendChild(form);
-      backdrop.appendChild(card);
-      const host = doc.body || containerEl;
-      host?.appendChild?.(backdrop);
-      activeModalBackdropEl = backdrop;
-      backdropEl = backdrop;
-      titleInput.focus?.();
-    }
-
-    overlays?.register?.({
-      id: NOTEBOOK_MODAL_OVERLAY_ID,
-      type: OVERLAY_TYPES.MODAL,
-      closeOnEsc: true,
-      closeOnBackdrop: false,
-      backdropEl,
-      onClose: () => {
-        activeModalOverlayId = "";
-        if (activeModalBackdropEl) {
-          activeModalBackdropEl.remove?.();
-          activeModalBackdropEl = null;
-        }
-      },
-    });
-  }
-
-  async function submitNotebookForm(formData = {}) {
-    const title = normalizeText(formData.title);
-    const description = normalizeText(formData.description);
-    const sources = Array.isArray(formData.sources) ? formData.sources : [];
-    if (!title) {
-      return { ok: false, error: { message: "请输入笔记本标题" } };
-    }
-    const lockKey = "__create_notebook__";
-    if (pendingNotebookIds.has(lockKey)) return { ok: false, busy: true };
-
-    const tempId = generateLocalId("nb_tmp");
-    const optimistic = normalizeNotebookItem({
-      id: tempId,
-      notebookId: tempId,
-      title,
-      description,
-      sources,
-    });
-    pendingNotebookIds.add(lockKey);
-    notebooksState.items = [optimistic, ...notebooksState.items];
-    render();
-
-    try {
-      const res = await api.createNotebook({ title, description, sources });
-      const raw = res?.notebook || res?.item || res;
-      const saved = normalizeNotebookItem({
-        id: raw?.id || raw?.notebookId || generateLocalId("nb"),
-        title,
-        description,
-        sources,
-        ...(raw && typeof raw === "object" ? raw : {}),
-      });
-      const hasTemp = notebooksState.items.some((nb) => nb.id === tempId);
-      notebooksState.items = hasTemp
-        ? notebooksState.items.map((nb) => (nb.id === tempId ? saved : nb))
-        : [saved, ...notebooksState.items];
-      notebooksState.previewNotebookId = saved.id;
-      closeNotebookModal();
-      overlays?.toast?.(UI_COPY.confirmToast.saved, { type: "success" });
-      render();
-      emitStateChange();
-      return { ok: true, notebook: saved };
-    } catch (err) {
-      notebooksState.items = notebooksState.items.filter((nb) => nb.id !== tempId);
-      const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
-      render();
-      emitStateChange();
-      return { ok: false, rolledBack: true, error: translated };
-    } finally {
-      pendingNotebookIds.delete(lockKey);
-    }
-  }
-
-  function selectNotebookPreview(notebookId) {
-    const target = normalizeText(notebookId);
-    notebooksState.previewNotebookId =
-      notebooksState.previewNotebookId === target ? "" : target;
-    render();
-    emitStateChange();
-  }
-
-  async function attachNotebookToChat(notebookId, { cid = "", sourceIds = [] } = {}) {
-    const targetId = normalizeText(notebookId);
-    if (!targetId) return { ok: false };
-    const notebook =
-      notebooksState.items.find((nb) => nb.id === targetId || nb.notebookId === targetId) ||
-      null;
-    const resolvedId = notebook?.notebookId || targetId;
-    if (pendingNotebookIds.has(resolvedId)) return { ok: false, busy: true };
-
-    const targetCid = normalizeText(cid || store.getState().cid);
-    const wasAttached = notebooksState.attachedNotebookIds.has(resolvedId);
-
-    pendingNotebookIds.add(resolvedId);
-    render();
-
-    try {
-      const res = await api.attachNotebookSource(resolvedId, {
-        cid: targetCid,
-        sourceIds: Array.isArray(sourceIds) ? sourceIds : [],
-      });
-      notebooksState.attachedNotebookIds.add(resolvedId);
-      const attachedSources = Array.isArray(res?.attachedSources)
-        ? res.attachedSources
-        : notebook?.sources || [];
-      const attachedCount = Number.isFinite(Number(res?.attachedCount))
-        ? Number(res.attachedCount)
-        : attachedSources.length;
-      const contextSummary = String(res?.contextSummary ?? "");
-
-      overlays?.toast?.(PERSONALIZATION_EXTENDED_COPY.attachedToCurrentChat, {
-        type: "success",
-      });
-
-      try {
-        onAttachNotebook?.({
-          notebookId: resolvedId,
-          cid: targetCid,
-          attachedSources,
-          contextSummary,
-          notebook,
-        });
-      } catch {
-        // 忽略外部回调异常
-      }
-
-      store.setView("chat", {
-        notebookId: resolvedId,
-        attachedNotebook: {
-          notebookId: resolvedId,
-          title: notebook?.title || "",
-          attachedCount,
-          contextSummary,
-        },
-      });
-      render();
-      emitStateChange();
-      return {
-        ok: true,
-        attachedCount,
-        contextSummary,
-      };
-    } catch (err) {
-      if (!wasAttached) {
-        notebooksState.attachedNotebookIds.delete(resolvedId);
-      }
-      const translated = translateLocalError(err, "mutation");
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
-      render();
-      emitStateChange();
-      return { ok: false, rolledBack: true, error: translated };
-    } finally {
-      pendingNotebookIds.delete(resolvedId);
-    }
-  }
-
   function resolveGemAccent(gem, idx = 0) {
     const rawColor = normalizeText(gem?.color || "").toLowerCase();
     const id = normalizeText(gem?.gemId || gem?.id || "").toLowerCase();
@@ -1506,7 +1138,7 @@ export function createPersonalizationViews(options = {}) {
       return { tone: "blue", svg: Icons.code || Icons.sparkleOutline };
     }
     if (rawColor === "amber" || id.includes("story") || id.includes("book")) {
-      return { tone: "amber", svg: Icons.notebook || Icons.sparkleOutline };
+      return { tone: "amber", svg: Icons.sparkleOutline };
     }
     if (rawColor === "pink" || id.includes("brain") || id.includes("idea")) {
       return { tone: "pink", svg: Icons.bolt || Icons.sparkleOutline };
@@ -1971,117 +1603,6 @@ export function createPersonalizationViews(options = {}) {
     shell.appendChild(grid);
   }
 
-  function renderNotebooksView(shell) {
-    shell.appendChild(
-      createHeader(
-        UI_COPY.nav.notebooks,
-        {
-          label: UI_COPY.workspace.newNotebook,
-          attr: "data-notebooks-create",
-          onClick: () => openNotebookModal(),
-        },
-        "将多份研究资料、文档与笔记整理为结构化知识库，一键挂载到对话中进行深度分析。",
-      ),
-    );
-
-    const errStrip = createErrorStrip(notebooksState.error, () => void loadNotebooks({ force: true }));
-    if (errStrip) shell.appendChild(errStrip);
-
-    if (notebooksState.items.length === 0 && !notebooksState.loading) {
-      const empty = renderWorkspaceEmptyState(doc, {
-        emptyKey: "noNotebooks",
-        actionLabel: UI_COPY.workspace.newNotebook,
-        onAction: () => openNotebookModal(),
-      });
-      if (empty) shell.appendChild(empty);
-      return;
-    }
-
-    const grid = doc.createElement("div");
-    grid.className = "gem-ws-notebook-grid";
-
-    for (const nb of notebooksState.items) {
-      const isExpanded = notebooksState.previewNotebookId === nb.id;
-      const isAttached = notebooksState.attachedNotebookIds.has(nb.notebookId);
-
-      const card = doc.createElement("article");
-      card.className = isExpanded ? "gem-ws-card gem-ws-notebook-card is-expanded" : "gem-ws-card gem-ws-notebook-card";
-      card.setAttribute("data-notebook-id", nb.notebookId);
-      card.setAttribute("data-attached", isAttached ? "true" : "false");
-
-      const h4 = doc.createElement("h4");
-      h4.className = "gem-ws-card-title";
-      h4.textContent = nb.title;
-
-      const meta = doc.createElement("p");
-      meta.className = "gem-ws-card-desc";
-      meta.textContent = nb.description || `共 ${nb.sourceCount} 份参考来源`;
-
-      const actions = doc.createElement("div");
-      actions.className = "gem-ws-card-actions";
-
-      const previewBtn = doc.createElement("button");
-      previewBtn.type = "button";
-      previewBtn.className = "gem-ws-btn gem-ws-btn--ghost";
-      previewBtn.setAttribute("data-notebook-preview", nb.id);
-      previewBtn.textContent = isExpanded ? "收起来源摘要" : `查看来源摘要（${nb.sourceCount}）`;
-      previewBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        selectNotebookPreview(nb.id);
-      });
-
-      const attachBtn = doc.createElement("button");
-      attachBtn.type = "button";
-      attachBtn.className = "gem-ws-btn gem-ws-btn--primary";
-      attachBtn.setAttribute("data-notebook-attach", nb.notebookId);
-      attachBtn.disabled = pendingNotebookIds.has(nb.notebookId);
-      attachBtn.textContent = isAttached
-        ? PERSONALIZATION_EXTENDED_COPY.attachedToCurrentChat
-        : PERSONALIZATION_EXTENDED_COPY.attachToCurrentChat;
-      attachBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        void attachNotebookToChat(nb.notebookId);
-      });
-
-      actions.appendChild(previewBtn);
-      actions.appendChild(attachBtn);
-
-      card.appendChild(h4);
-      card.appendChild(meta);
-      card.appendChild(actions);
-
-      if (isExpanded) {
-        const previewPanel = doc.createElement("div");
-        previewPanel.className = "gem-ws-notebook-sources";
-        previewPanel.setAttribute("data-notebook-sources", nb.notebookId);
-
-        if (nb.sources.length === 0) {
-          const none = doc.createElement("p");
-          none.className = "gem-ws-meta-sub";
-          none.textContent = "暂未添加来源摘要";
-          previewPanel.appendChild(none);
-        } else {
-          for (const src of nb.sources) {
-            const row = doc.createElement("div");
-            row.className = "gem-ws-source-item";
-            const sTitle = doc.createElement("strong");
-            sTitle.textContent = src.title;
-            const sSum = doc.createElement("p");
-            sSum.textContent = src.summary || src.url || "";
-            row.appendChild(sTitle);
-            if (sSum.textContent) row.appendChild(sSum);
-            previewPanel.appendChild(row);
-          }
-        }
-        card.appendChild(previewPanel);
-      }
-
-      grid.appendChild(card);
-    }
-
-    shell.appendChild(grid);
-  }
-
   function render() {
     if (destroyed || !containerEl || !doc || typeof doc.createElement !== "function") return;
     containerEl.innerHTML = "";
@@ -2093,7 +1614,6 @@ export function createPersonalizationViews(options = {}) {
     if (activeView === "gems") renderGemsView(shell);
     else if (activeView === "saved-info") renderSavedInfoView(shell);
     else if (activeView === "extensions") renderExtensionsView(shell);
-    else if (activeView === "notebooks") renderNotebooksView(shell);
 
     containerEl.appendChild(shell);
   }
@@ -2102,7 +1622,6 @@ export function createPersonalizationViews(options = {}) {
     if (activeView === "gems") return loadGems({ force });
     if (activeView === "saved-info") return loadSavedInfo({ force });
     if (activeView === "extensions") return loadExtensions({ force });
-    if (activeView === "notebooks") return loadNotebooks({ force });
     return { ok: true };
   }
 
@@ -2168,14 +1687,6 @@ export function createPersonalizationViews(options = {}) {
         loaded: extensionsState.loaded,
         error: extensionsState.error ? { ...extensionsState.error } : null,
       }),
-      notebooks: Object.freeze({
-        items: cloneList(notebooksState.items),
-        loading: notebooksState.loading,
-        loaded: notebooksState.loaded,
-        error: notebooksState.error ? { ...notebooksState.error } : null,
-        previewNotebookId: notebooksState.previewNotebookId,
-        attachedNotebookIds: Array.from(notebooksState.attachedNotebookIds),
-      }),
     });
   }
 
@@ -2185,7 +1696,6 @@ export function createPersonalizationViews(options = {}) {
     viewSeq.gems += 1;
     viewSeq["saved-info"] += 1;
     viewSeq.extensions += 1;
-    viewSeq.notebooks += 1;
     closeActiveModal();
     if (unsubscribeStore) {
       unsubscribeStore();
@@ -2214,12 +1724,6 @@ export function createPersonalizationViews(options = {}) {
     deleteSavedInfo,
     loadExtensions,
     toggleExtension,
-    loadNotebooks,
-    openNotebookModal,
-    closeNotebookModal,
-    submitNotebookForm,
-    selectNotebookPreview,
-    attachNotebookToChat,
     getState,
     destroy,
   };

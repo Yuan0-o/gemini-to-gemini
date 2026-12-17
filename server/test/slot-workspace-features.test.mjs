@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -13,60 +12,33 @@ import { signMediaToken, verifyMediaToken } from "../src/relay-provider.mjs";
 import { normalizeExtractedTurn } from "../src/turn-extractor.mjs";
 import {
   GEMINI_FEATURE_URLS,
-  LIBRARY_FILTERS,
-  SCHEDULED_STATUS_FILTERS,
   STUDIO_ASPECT_RATIOS,
   STUDIO_IMAGE_STYLES,
   assertWorkspaceNavigationAllowed,
-  attachNotebookSource,
   buildStudioImagePrompt,
   classifyWorkspaceError,
   createGem,
-  createNotebook,
   createSavedInfo,
-  createScheduledTask,
   deleteGem,
   deleteSavedInfo,
-  deleteScheduledTask,
   generateStudioImage,
   getDailyBrief,
   getImagesStudio,
-  getLibrary,
   listExtensions,
   listGems,
-  listNotebooks,
   listSavedInfo,
-  listScheduledTasks,
   normalizeDailyBriefDto,
   normalizeExtensionDto,
   normalizeGemDto,
-  normalizeLibraryFilter,
   normalizeLibraryItem,
-  normalizeNotebookDto,
   normalizeSavedInfoDto,
-  normalizeScheduledStatusFilter,
-  normalizeScheduledTaskDto,
   normalizeStudioImageParams,
   refreshDailyBrief,
   toggleExtension,
   updateGem,
   updateSavedInfo,
-  updateScheduledTask,
   upsertSavedInfo,
 } from "../src/slot-workspace-features.mjs";
-import {
-  DEFAULT_TASK_VIEWPORT,
-  createTaskBrowserController,
-  disposeTaskBrowser,
-  forwardTaskInput,
-  getTaskBrowserState,
-  isTaskNavigationFrozen,
-  mapProportionalPoint,
-  normalizeTaskInputPayload,
-  releaseTask,
-  takeoverTask,
-} from "../src/slot-task-browser.mjs";
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SRC_DIR = path.resolve(__dirname, "../src");
@@ -80,8 +52,6 @@ before(() => {
 });
 
 after(async () => {
-  await disposeTaskBrowser("slot-default-1");
-  await disposeTaskBrowser("slot-task-1");
   if (tempDataDir && fs.existsSync(tempDataDir)) {
     try {
       fs.rmSync(tempDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -97,7 +67,6 @@ function createMockRuntime({
   loginLocked = false,
   queuePosition = null,
 } = {}) {
-  let activeLease = null;
   const abortedRequests = new Map();
   const clearedAborts = [];
   const invalidatedCids = [];
@@ -108,9 +77,6 @@ function createMockRuntime({
     page,
     context,
     _loginLocked: loginLocked,
-    _setLease(lease) {
-      activeLease = lease;
-    },
     _abortedRequests: abortedRequests,
     _clearedAborts: clearedAborts,
     _invalidatedCids: invalidatedCids,
@@ -168,29 +134,6 @@ function createMockRuntime({
     },
     isLoginLocked() {
       return Boolean(runtime._loginLocked);
-    },
-    acquireTaskLease(userId, cid, ttlMs = 120_000) {
-      const now = Date.now();
-      if (activeLease && activeLease.expiresAt > now && activeLease.userId !== userId) {
-        return { ok: false };
-      }
-      activeLease = {
-        ok: true,
-        userId,
-        cid: String(cid || ""),
-        acquiredAt: now,
-        expiresAt: now + ttlMs,
-      };
-      return { ...activeLease };
-    },
-    releaseTaskLease(userId, cid, force = false) {
-      if (!activeLease) return { released: true };
-      if (!force && activeLease.userId !== userId) return { released: false };
-      activeLease = null;
-      return { released: true };
-    },
-    getTaskLease() {
-      return activeLease ? { ...activeLease } : null;
     },
   };
   return runtime;
@@ -266,165 +209,8 @@ function createScriptedPage(handler) {
   };
 }
 
-function createMockSsePair({ writableNeedDrain = false } = {}) {
-  const req = new EventEmitter();
-  const res = new EventEmitter();
-  res.headers = {};
-  res.chunks = [];
-  res.writableEnded = false;
-  res.destroyed = false;
-  res.writableNeedDrain = writableNeedDrain;
-  res.setHeader = (k, v) => {
-    res.headers[k.toLowerCase()] = v;
-  };
-  res.flushHeaders = () => {
-    res.flushed = true;
-  };
-  res.write = (chunk) => {
-    res.chunks.push(String(chunk));
-    return !res.writableNeedDrain;
-  };
-  res.end = () => {
-    res.writableEnded = true;
-    res.emit("close");
-  };
-  return { req, res };
-}
-
-function parseSseChunks(chunks) {
-  const raw = chunks.join("");
-  const events = [];
-  let heartbeats = 0;
-  for (const block of raw.split("\n\n")) {
-    const trimmed = block.trim();
-    if (!trimmed) continue;
-    if (trimmed === ": keep-alive") {
-      heartbeats += 1;
-      continue;
-    }
-    let eventName = "message";
-    let dataLine = "";
-    for (const line of trimmed.split("\n")) {
-      if (line.startsWith("event:")) eventName = line.slice(6).trim();
-      if (line.startsWith("data:")) dataLine += line.slice(5).trim();
-    }
-    if (dataLine) {
-      events.push({ event: eventName, data: JSON.parse(dataLine) });
-    }
-  }
-  return { events, heartbeats };
-}
-
 // ============================================================================
-// 1. Library Aggregation & DTO Normalization
-// ============================================================================
-
-test("getLibrary aggregates /library and history, excludes temp sessions, signs M01 tokens, and filters all 6 enums", async () => {
-  const page = createScriptedPage(() => [
-    {
-      kind: "image",
-      title: "夕阳海滩",
-      upstreamUrl: "https://lh3.googleusercontent.com/gg/img-sunset-1",
-      width: 1024,
-      height: 1024,
-      cid: "c_hist_1",
-    },
-    {
-      kind: "video",
-      title: "海浪航拍",
-      upstreamUrl: "https://lh3.googleusercontent.com/gg/vid-wave-1",
-      posterUrl: "https://lh3.googleusercontent.com/gg/vid-poster-1",
-      durationSec: 12,
-      cid: "c_hist_2",
-    },
-    {
-      kind: "audio",
-      title: "钢琴独奏",
-      upstreamUrl: "https://lh3.googleusercontent.com/gg/aud-piano-1",
-      durationSec: 45,
-      cid: "c_hist_3",
-    },
-    {
-      kind: "canvas",
-      title: "React 仪表盘",
-      canvasId: "cv_dash_1",
-      language: "tsx",
-      cid: "c_hist_4",
-    },
-    {
-      kind: "image",
-      title: "不应暴露的临时图",
-      upstreamUrl: "https://lh3.googleusercontent.com/gg/temp-secret",
-      cid: "c_temp_99",
-    },
-    {
-      kind: "image",
-      title: "非法外链图",
-      upstreamUrl: "https://evil.example.com/steal.png",
-      cid: "c_hist_5",
-    },
-    {
-      kind: "image",
-      title: "旧版base64图",
-      upstreamUrl: "data:image/png;base64,AAAA",
-      cid: "c_hist_6",
-    },
-  ]);
-
-  const runtime = createMockRuntime({
-    slotId: "slot-lib-1",
-    page,
-    tempCids: new Set(["c_temp_99"]),
-  });
-
-  const historyItems = [
-    {
-      kind: "document",
-      title: "季度产品路线图.pdf",
-      subtitle: "PDF 文档",
-      cid: "c_hist_doc",
-    },
-    {
-      kind: "document",
-      title: "临时对话草稿",
-      cid: "c_temp_99",
-    },
-  ];
-
-  const allRes = await getLibrary(runtime, { userId: "user-a", filter: "all", historyItems });
-  assert.equal(page.visitedUrls[0], GEMINI_FEATURE_URLS.library);
-  assert.equal(allRes.ok, true);
-  assert.equal(allRes.filter, "all");
-  assert.deepEqual(allRes.counts, { all: 5, image: 1, video: 1, audio: 1, document: 1, canvas: 1 });
-  assert.equal(allRes.items.length, 5);
-  // Temp session items and untrusted/data URLs must be stripped
-  assert.equal(allRes.items.some((it) => it.cid === "c_temp_99"), false);
-
-  const imgItem = allRes.items.find((it) => it.kind === "image");
-  assert.match(imgItem.streamUrl, /^\/api\/gemini\/media\/[A-Za-z0-9_-]+$/);
-  assert.equal(imgItem.cid, "c_hist_1");
-  const token = imgItem.streamUrl.replace("/api/gemini/media/", "");
-  const payload = verifyMediaToken(token, { secretHex: TEST_SECRET_HEX });
-  assert.equal(payload.u, "user-a");
-  assert.equal(payload.s, "slot-lib-1");
-  assert.equal(payload.url, "https://lh3.googleusercontent.com/gg/img-sunset-1");
-
-  // Verify every fixed filter enum works
-  for (const kind of LIBRARY_FILTERS.filter((k) => k !== "all")) {
-    const filtered = await getLibrary(runtime, { userId: "user-a", filter: kind, historyItems });
-    assert.equal(filtered.filter, kind);
-    assert.equal(filtered.items.length, 1);
-    assert.equal(filtered.items[0].kind, kind);
-  }
-
-  // Invalid filter & missing userId
-  assert.throws(() => normalizeLibraryFilter("invalid_kind"), (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE");
-  await assert.rejects(() => getLibrary(runtime, { userId: "", filter: "all" }), (err) => err.status === 403 && err.code === "FORBIDDEN");
-  assert.equal(normalizeLibraryItem({ kind: "image", upstreamUrl: "data:image/png;base64,abc" }), null);
-});
-
-// ============================================================================
-// 2. Images Studio Portfolio, Reference Validation & Streaming SSE Triplets
+// 1. Images Studio Portfolio, Reference Validation & Streaming SSE Triplets
 // ============================================================================
 
 test("getImagesStudio & normalizeStudioImageParams enforce token user/slot binding and reject legacy base64", async () => {
@@ -683,98 +469,10 @@ test("generateStudioImage relays reference media via 10808, emits strict {userId
 });
 
 // ============================================================================
-// 3. Scheduled Tasks CRUD & Status Filter & Write Failure Rollback Signal
+// 2-5. Daily Brief, Gems, Saved Info (/saved-info), Extensions
 // ============================================================================
 
-test("Scheduled Tasks support all/active/paused filtering, CRUD validation, and verbatim upstream write errors", async () => {
-  const tasks = [
-    { id: "st_1", title: "早间科技简报", prompt: "汇总 AI 动态", schedule: "每天 08:00", status: "active", enabled: true },
-    { id: "st_2", title: "周报整理", prompt: "整理本周进度", schedule: "每周五 18:00", status: "paused", enabled: false },
-  ];
-  let failCreate = false;
-
-  const page = createScriptedPage(({ arg }) => {
-    if (arg && arg.prompt && !arg.id && !arg.patch) {
-      if (failCreate) {
-        return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "上游写入被限流" };
-      }
-      const created = { id: "st_3", ...arg };
-      tasks.push(created);
-      return { ok: true, task: created };
-    }
-    if (arg && arg.id && arg.patch) {
-      const idx = tasks.findIndex((t) => t.id === arg.id);
-      if (idx === -1) return { ok: false, status: 404, code: "NOT_FOUND", message: "任务不存在" };
-      tasks[idx] = { ...tasks[idx], ...arg.patch };
-      return { ok: true, task: tasks[idx] };
-    }
-    if (typeof arg === "string") {
-      const idx = tasks.findIndex((t) => t.id === arg);
-      if (idx === -1) return { ok: false, status: 404, code: "NOT_FOUND", message: "任务不存在" };
-      tasks.splice(idx, 1);
-      return { ok: true, id: arg, deleted: true };
-    }
-    return tasks.map((t) => ({ ...t }));
-  });
-
-  const runtime = createMockRuntime({ slotId: "slot-sched-1", page });
-
-  const listAll = await listScheduledTasks(runtime, { userId: "user-a", status: "all" });
-  assert.equal(page.visitedUrls[0], GEMINI_FEATURE_URLS.scheduled);
-  assert.deepEqual(listAll.counts, { all: 2, active: 1, paused: 1 });
-  assert.equal(listAll.items.length, 2);
-
-  const listActive = await listScheduledTasks(runtime, { userId: "user-a", status: "active" });
-  assert.equal(listActive.items.length, 1);
-  assert.equal(listActive.items[0].id, "st_1");
-
-  const listPaused = await listScheduledTasks(runtime, { userId: "user-a", status: "paused" });
-  assert.equal(listPaused.items.length, 1);
-  assert.equal(listPaused.items[0].id, "st_2");
-
-  assert.throws(() => normalizeScheduledStatusFilter("running"), (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE");
-  assert.deepEqual(SCHEDULED_STATUS_FILTERS, ["all", "active", "paused"]);
-
-  const created = await createScheduledTask(runtime, {
-    userId: "user-a",
-    title: "每日汇率",
-    prompt: "播报美元人民币汇率",
-    schedule: "每天 09:00",
-  });
-  assert.equal(created.task.id, "st_3");
-  assert.equal(created.task.status, "active");
-
-  // Write failure must throw verbatim for frontend rollback
-  failCreate = true;
-  await assert.rejects(
-    () => createScheduledTask(runtime, { userId: "user-a", prompt: "失败测试", schedule: "每天 10:00" }),
-    (err) => err.status === 503 && err.code === "UPSTREAM_BUSY" && /限流/.test(err.message)
-  );
-  failCreate = false;
-
-  const paused = await updateScheduledTask(runtime, { userId: "user-a", id: "st_1", patch: { status: "paused" } });
-  assert.equal(paused.task.status, "paused");
-  assert.equal(paused.task.enabled, false);
-
-  await assert.rejects(
-    () => updateScheduledTask(runtime, { userId: "user-a", id: "st_1", patch: { status: "broken" } }),
-    (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE"
-  );
-
-  const deleted = await deleteScheduledTask(runtime, { userId: "user-a", id: "st_2" });
-  assert.equal(deleted.deleted, true);
-
-  await assert.rejects(
-    () => deleteScheduledTask(runtime, { userId: "user-a", id: "st_nonexistent" }),
-    (err) => err.status === 404 && err.code === "NOT_FOUND"
-  );
-});
-
-// ============================================================================
-// 4-8. Daily Brief, Gems, Saved Info (/saved-info), Extensions, Notebooks
-// ============================================================================
-
-test("Daily Brief, Gems, Saved Info, Extensions, and Notebooks enforce official routes, DTO normalization, and CRUD guards", async () => {
+test("Daily Brief, Gems, Saved Info, and Extensions enforce official routes, DTO normalization, and CRUD guards", async () => {
   let briefRefreshed = false;
   let briefFailRefresh = false;
   const gemsStore = [
@@ -786,19 +484,6 @@ test("Daily Brief, Gems, Saved Info, Extensions, and Notebooks enforce official 
     { id: "ext_workspace", key: "google_workspace", name: "Google Workspace", enabled: true },
     { id: "ext_youtube", key: "youtube", name: "YouTube", enabled: false },
   ];
-  const nbStore = [
-    {
-      id: "nb_1",
-      notebookId: "nb_1",
-      title: "架构研究笔记",
-      description: "核心设计资料",
-      sources: [
-        { sourceId: "src_1", title: "RFC-001", kind: "document", summary: "纯流式中转架构规范" },
-        { sourceId: "src_2", title: "测试报告", kind: "document", summary: "端到端压测数据" },
-      ],
-    },
-  ];
-
   const page = createScriptedPage(({ url, arg }) => {
     if (url.includes("/daily-brief")) {
       if (arg === undefined && briefFailRefresh) {
@@ -878,15 +563,6 @@ test("Daily Brief, Gems, Saved Info, Extensions, and Notebooks enforce official 
         return { ok: true, extension: { ...ext } };
       }
       return extStore.map((x) => ({ ...x }));
-    }
-
-    if (url.includes("/notebooks")) {
-      if (arg && arg.title) {
-        const created = { id: "nb_2", notebookId: "nb_2", ...arg, sources: arg.sources || [] };
-        nbStore.push(created);
-        return { ok: true, notebook: created };
-      }
-      return nbStore.map((x) => ({ ...x }));
     }
 
     if (url.includes("/app/")) {
@@ -977,362 +653,12 @@ test("Daily Brief, Gems, Saved Info, Extensions, and Notebooks enforce official 
     (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE"
   );
 
-  // 8. Notebooks & Source Attachment
-  page.visitedUrls.length = 0;
-  const nbs = await listNotebooks(runtime, { userId: "user-a" });
-  assert.equal(page.visitedUrls[0], GEMINI_FEATURE_URLS.notebooks);
-  assert.equal(nbs.items[0].sourceCount, 2);
-
-  const createdNb = await createNotebook(runtime, { userId: "user-a", title: "前端渲染研究" });
-  assert.equal(createdNb.notebook.id, "nb_2");
-
-  const attached = await attachNotebookSource(runtime, {
-    userId: "user-a",
-    id: "nb_1",
-    cid: "c_target_chat",
-    sourceIds: ["src_1"],
-  });
-  assert.equal(attached.attachedCount, 1);
-  assert.equal(attached.attachedSources[0].sourceId, "src_1");
-  assert.match(attached.contextSummary, /RFC-001/);
-  assert.ok(runtime._invalidatedCids.includes("c_target_chat"));
-
   // Pure DTO helpers sanity
-  assert.equal(normalizeScheduledTaskDto({ title: "T", enabled: false }).status, "paused");
   assert.equal(normalizeDailyBriefDto({}).isEmpty, true);
   assert.equal(normalizeGemDto({ name: "BuiltIn", isBuiltIn: true }).deletable, false);
   assert.equal(normalizeSavedInfoDto({ content: "Pref" }).enabled, true);
   assert.equal(normalizeExtensionDto({ name: "YouTube", enabled: 1 }).enabled, true);
-  assert.equal(normalizeNotebookDto({ title: "NB" }).sourceCount, 0);
   assert.equal(classifyWorkspaceError(new Error("socks5h 10808 ECONNREFUSED")).code, "PROXY_10808_ERROR");
-});
-
-// ============================================================================
-// 9. Task Remote Browser: CDP Screencast, Auto-Degradation, Multi-Observer & Keep-Alive
-// ============================================================================
-
-test("Task browser streams via CDP Page.startScreencast, coalesces slow observer backpressure, heartbeats, and stops on last disconnect", async () => {
-  const cdp = new EventEmitter();
-  const sentCommands = [];
-  cdp.send = async (method, params = {}) => {
-    sentCommands.push({ method, params });
-    return {};
-  };
-  cdp.detach = async () => {
-    sentCommands.push({ method: "detach" });
-  };
-
-  const page = createScriptedPage(() => null);
-  const runtime = createMockRuntime({
-    slotId: "slot-cdp-1",
-    page,
-    context: {
-      async newCDPSession() {
-        return cdp;
-      },
-    },
-  });
-
-  const controller = createTaskBrowserController({
-    heartbeatIntervalMs: 35,
-    cdpMinFrameIntervalMs: 16,
-    cdpStartupTimeoutMs: 500,
-  });
-
-  const obsFast = createMockSsePair({ writableNeedDrain: false });
-  const obsSlow = createMockSsePair({ writableNeedDrain: true });
-
-  await controller.attachTaskStream(runtime, obsFast.req, obsFast.res, { userId: "user-a", cid: "c_task_1" });
-  await controller.attachTaskStream(runtime, obsSlow.req, obsSlow.res, { userId: "user-b", cid: "c_task_1" });
-
-  assert.equal(obsFast.res.headers["content-type"], "text/event-stream; charset=utf-8");
-  assert.equal(sentCommands.filter((c) => c.method === "Page.startScreencast").length, 1);
-
-  // Emit two frames rapidly (> min interval apart)
-  cdp.emit("Page.screencastFrame", {
-    sessionId: 11,
-    data: Buffer.from("frame-one").toString("base64"),
-    metadata: { deviceWidth: 1280, deviceHeight: 800 },
-  });
-  await new Promise((r) => setTimeout(r, 25));
-  cdp.emit("Page.screencastFrame", {
-    sessionId: 12,
-    data: Buffer.from("frame-two").toString("base64"),
-    metadata: { deviceWidth: 1280, deviceHeight: 800 },
-  });
-
-  // Wait for at least one keep-alive heartbeat
-  await new Promise((r) => setTimeout(r, 50));
-
-  const acks = sentCommands.filter((c) => c.method === "Page.screencastFrameAck").map((c) => c.params.sessionId);
-  assert.deepEqual(acks, [11, 12]);
-
-  const fastParsed = parseSseChunks(obsFast.res.chunks);
-  assert.ok(fastParsed.heartbeats >= 1, "expected >=1 keep-alive heartbeat");
-  const fastFrames = fastParsed.events.filter((e) => e.event === "frame");
-  assert.equal(fastFrames.length, 2);
-  assert.equal(fastFrames[0].data.mode, "cdp");
-
-  // Slow observer had writableNeedDrain=true, so it coalesced and sends ONLY latest frame upon drain
-  const slowBeforeDrain = parseSseChunks(obsSlow.res.chunks).events.filter((e) => e.event === "frame");
-  assert.equal(slowBeforeDrain.length, 0);
-  obsSlow.res.writableNeedDrain = false;
-  obsSlow.res.emit("drain");
-  const slowAfterDrain = parseSseChunks(obsSlow.res.chunks).events.filter((e) => e.event === "frame");
-  assert.equal(slowAfterDrain.length, 1);
-  assert.ok(slowAfterDrain[0].data.dataUrl.includes(Buffer.from("frame-two").toString("base64")));
-
-  // Disconnect observer 1 -> stream stays alive for observer 2
-  obsFast.req.emit("close");
-  assert.equal(controller.getTaskBrowserState(runtime).observerCount, 1);
-  assert.equal(sentCommands.some((c) => c.method === "Page.stopScreencast"), false);
-
-  // Disconnect last observer -> stops CDP screencast & detaches cleanly
-  obsSlow.req.emit("close");
-  await new Promise((r) => setTimeout(r, 25));
-  assert.equal(controller.getTaskBrowserState(runtime).observerCount, 0);
-  assert.equal(controller.getTaskBrowserState(runtime).mode, "idle");
-  assert.equal(sentCommands.some((c) => c.method === "Page.stopScreencast"), true);
-  assert.equal(sentCommands.some((c) => c.method === "detach"), true);
-});
-
-test("Task browser auto-degrades to throttled screenshot capture when CDP is unavailable or fails", async () => {
-  const page = createScriptedPage(() => null);
-  const runtime = createMockRuntime({
-    slotId: "slot-fallback-1",
-    page,
-    context: {
-      async newCDPSession() {
-        throw new Error("CDP disabled in this browser context");
-      },
-    },
-  });
-
-  const controller = createTaskBrowserController({
-    heartbeatIntervalMs: 200,
-    fallbackCaptureIntervalMs: 35,
-  });
-
-  const { req, res } = createMockSsePair();
-  await controller.attachTaskStream(runtime, req, res, { userId: "user-a", cid: "c_fb_1" });
-  await new Promise((r) => setTimeout(r, 85));
-
-  const state = controller.getTaskBrowserState(runtime);
-  assert.equal(state.mode, "fallback_screenshot");
-  assert.equal(state.streaming, true);
-
-  const parsed = parseSseChunks(res.chunks);
-  const frames = parsed.events.filter((e) => e.event === "frame");
-  assert.ok(frames.length >= 2, `expected >=2 fallback frames, got ${frames.length}`);
-  assert.equal(frames[0].data.mode, "fallback_screenshot");
-
-  req.emit("close");
-  await new Promise((r) => setTimeout(r, 20));
-  const countAtClose = page.actions.filter((a) => a.kind === "screenshot").length;
-  await new Promise((r) => setTimeout(r, 90));
-  const countLater = page.actions.filter((a) => a.kind === "screenshot").length;
-  assert.equal(countLater, countAtClose, "fallback capture timer must stop after all observers disconnect");
-});
-
-// ============================================================================
-// 10. Task Takeover Mutex, Navigation Freeze, Proportional Input, 403, Auto-Release & Idempotency
-// ============================================================================
-
-test("Task takeover enforces single-owner mutex, freezes navigation, scales inputs, blocks non-owner 403, auto-releases & is idempotent", async () => {
-  const page = createScriptedPage(() => []);
-  page.setViewport({ width: 1280, height: 800 });
-  const runtime = createMockRuntime({ slotId: "slot-task-1", page });
-
-  // Pure coordinate & payload checks
-  assert.deepEqual(
-    mapProportionalPoint({ x: 320, y: 200 }, { width: 1280, height: 800 }, { width: 640, height: 400 }),
-    { x: 640, y: 400 }
-  );
-  assert.deepEqual(
-    mapProportionalPoint({ nx: 0.5, ny: 0.25 }, DEFAULT_TASK_VIEWPORT),
-    { x: 640, y: 200 }
-  );
-  assert.throws(
-    () => normalizeTaskInputPayload({ type: "eval_js" }, DEFAULT_TASK_VIEWPORT),
-    (err) => err.status === 400 && err.code === "FORBIDDEN"
-  );
-
-  // 1. User A acquires takeover lease
-  const leaseA = await takeoverTask(runtime, { userId: "user-a", cid: "c_task_9", ttlMs: 120_000 });
-  assert.equal(leaseA.ok, true);
-  assert.equal(leaseA.takeoverActive, true);
-  assert.equal(leaseA.leaseOwner, "user-a");
-  assert.equal(isTaskNavigationFrozen(runtime), true);
-
-  // 2. Concurrent secondary navigation on same slot is frozen -> 409 UPSTREAM_BUSY
-  assert.throws(() => assertWorkspaceNavigationAllowed(runtime), (err) => err.status === 409 && err.code === "UPSTREAM_BUSY");
-  await assert.rejects(
-    () => listScheduledTasks(runtime, { userId: "user-a" }),
-    (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-  );
-
-  // 3. User B cannot hijack takeover lease -> 409 UPSTREAM_BUSY
-  await assert.rejects(
-    () => takeoverTask(runtime, { userId: "user-b", cid: "c_task_9" }),
-    (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-  );
-
-  // 4. Non-owner User B forwarding input or releasing -> 403 FORBIDDEN (lease stays intact!)
-  await assert.rejects(
-    () => forwardTaskInput(runtime, { userId: "user-b", cid: "c_task_9", type: "click", x: 100, y: 100 }),
-    (err) => err.status === 403 && err.code === "FORBIDDEN"
-  );
-  await assert.rejects(
-    () => releaseTask(runtime, { userId: "user-b", cid: "c_task_9" }),
-    (err) => err.status === 403 && err.code === "FORBIDDEN"
-  );
-  assert.equal(page.actions.length, 0);
-  assert.equal(getTaskBrowserState(runtime).leaseOwner, "user-a");
-
-  // 5. Owner User A forwards all 6 interaction types with proportional viewport scaling
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "click",
-    x: 320,
-    y: 200,
-    viewportWidth: 640,
-    viewportHeight: 400,
-    button: "left",
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "dblclick",
-    nx: 0.25,
-    ny: 0.5,
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "drag",
-    fromX: 100,
-    fromY: 100,
-    toX: 300,
-    toY: 250,
-    steps: 6,
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "wheel",
-    x: 500,
-    y: 400,
-    deltaX: 0,
-    deltaY: 240,
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "key",
-    key: "a",
-    ctrlKey: true,
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "type",
-    text: "hello",
-  });
-  await forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_task_9",
-    type: "paste",
-    text: "剪贴板中文粘贴",
-  });
-
-  assert.deepEqual(
-    page.actions.map((a) => a.kind),
-    ["click", "dblclick", "move", "down", "move", "up", "move", "wheel", "press", "type", "insertText"]
-  );
-  assert.equal(page.actions[0].x, 640);
-  assert.equal(page.actions[0].y, 400);
-  assert.equal(page.actions[1].x, 320);
-  assert.equal(page.actions[1].y, 400);
-  assert.equal(page.actions[8].chord, "Control+a");
-  assert.equal(page.actions[9].text, "hello");
-  assert.equal(page.actions[10].text, "剪贴板中文粘贴");
-
-  // 6. Panel close / route-switch beacon with empty cid releases owner lease cleanly
-  const rel1 = await releaseTask(runtime, { userId: "user-a", cid: "", reason: "route_beacon" });
-  assert.equal(rel1.ok, true);
-  assert.equal(rel1.released, true);
-  assert.equal(rel1.alreadyReleased, false);
-  assert.equal(isTaskNavigationFrozen(runtime), false);
-
-  // 7. Strict idempotency on repeated releases
-  const rel2 = await releaseTask(runtime, { userId: "user-a", cid: "c_task_9" });
-  const rel3 = await releaseTask(runtime, { userId: "user-b", cid: "" });
-  assert.equal(rel2.ok, true);
-  assert.equal(rel2.released, true);
-  assert.equal(rel2.alreadyReleased, true);
-  assert.equal(rel3.ok, true);
-  assert.equal(rel3.alreadyReleased, true);
-
-  // 8. Idle timeout auto-release + SSE broadcast
-  const controller = createTaskBrowserController({ leaseTtlMs: 70, heartbeatIntervalMs: 500 });
-  const sse = createMockSsePair();
-  await controller.attachTaskStream(runtime, sse.req, sse.res, { userId: "user-a", cid: "c_idle_1" });
-  await controller.takeoverTask(runtime, { userId: "user-a", cid: "c_idle_1", ttlMs: 70 });
-  assert.equal(controller.getTaskBrowserState(runtime).takeoverActive, true);
-
-  await new Promise((r) => setTimeout(r, 140));
-  assert.equal(controller.getTaskBrowserState(runtime).takeoverActive, false);
-  const idleEvents = parseSseChunks(sse.res.chunks).events.filter((e) => e.event === "lease");
-  assert.ok(idleEvents.some((e) => e.data.expired === true && e.data.status === "expired"));
-  sse.req.emit("close");
-
-  // 9. Owner SSE disconnect auto-release
-  const sseOwner = createMockSsePair();
-  const sseWatcher = createMockSsePair();
-  await controller.attachTaskStream(runtime, sseOwner.req, sseOwner.res, { userId: "user-a", cid: "c_disc_1" });
-  await controller.attachTaskStream(runtime, sseWatcher.req, sseWatcher.res, { userId: "user-b", cid: "c_disc_1" });
-  await controller.takeoverTask(runtime, { userId: "user-a", cid: "c_disc_1", ttlMs: 120_000 });
-  assert.equal(controller.getTaskBrowserState(runtime).leaseOwner, "user-a");
-
-  sseOwner.req.emit("close");
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(controller.getTaskBrowserState(runtime).takeoverActive, false);
-  const watcherLeaseEvents = parseSseChunks(sseWatcher.res.chunks).events.filter((e) => e.event === "lease");
-  assert.ok(watcherLeaseEvents.some((e) => e.data.released === true && e.data.reason === "sse_disconnected"));
-  sseWatcher.req.emit("close");
-
-  // 10. Login lock blocks takeover & workspace navigation
-  runtime._loginLocked = true;
-  await assert.rejects(
-    () => controller.takeoverTask(runtime, { userId: "user-a", cid: "c_lock" }),
-    (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-  );
-  runtime._loginLocked = false;
-
-  // 11. Drag failure still executes mouse.up in finally (no stuck mouse button)
-  const flakyPage = createScriptedPage({ failMoveAt: { x: 400 } });
-  const flakyRuntime = createMockRuntime({ slotId: "slot-flaky-drag", page: flakyPage });
-  await controller.takeoverTask(flakyRuntime, { userId: "user-a", cid: "c_drag_err" });
-  await assert.rejects(
-    () =>
-      controller.forwardTaskInput(flakyRuntime, {
-        userId: "user-a",
-        cid: "c_drag_err",
-        type: "drag",
-        fromX: 50,
-        fromY: 50,
-        toX: 400,
-        toY: 200,
-      }),
-    /simulated move error/
-  );
-  assert.deepEqual(
-    flakyPage.actions.map((a) => a.kind),
-    ["move", "down", "move", "up"]
-  );
-  await controller.disposeTaskBrowser(flakyRuntime);
-  await controller.disposeTaskBrowser(runtime);
 });
 
 test("generateStudioImage handles stop/abort cleanly and emits triplet error on upstream failure", async () => {
@@ -1387,14 +713,14 @@ test("generateStudioImage handles stop/abort cleanly and emits triplet error on 
 });
 
 // ============================================================================
-// 11. Static Decoupling & Security Compliance Verification
+// 3. Static Decoupling & Security Compliance Verification
 // ============================================================================
 
 test("M05 source files strictly obey module decoupling, zero TODO/FIXME, and zero legacy/disk persistence rules", () => {
   const forbiddenPattern =
     /slot-conversations\.mjs|slot-chat-actions\.mjs|slot-pool\.mjs|slot-login-wizard\.mjs|admin-routes\.mjs|workspace-routes\.mjs|db\.mjs|\bTODO\b|\bFIXME\b|inlineFiles|cloudflare-worker|control\.db/;
 
-  for (const filename of ["slot-workspace-features.mjs", "slot-task-browser.mjs"]) {
+  for (const filename of ["slot-workspace-features.mjs"]) {
     const content = fs.readFileSync(path.join(SRC_DIR, filename), "utf8");
     assert.equal(
       forbiddenPattern.test(content),
@@ -1405,8 +731,8 @@ test("M05 source files strictly obey module decoupling, zero TODO/FIXME, and zer
 });
 
 // ============================================================================
-// 12. Rework Gap Closure: Guards (503/409), Token Verification, Chunked 10808,
-//     Heartbeat/DOM Errors, Full M11 Input Coverage & Zero Timer/Socket Leaks
+// 4. Rework Gap Closure: Guards (503), Token Verification, Chunked 10808,
+//     Heartbeat/DOM Errors & Zero Timer/Socket Leaks
 // ============================================================================
 
 function craftEncryptedTokenWithPayload(payloadObj, secretHex = TEST_SECRET_HEX) {
@@ -1419,7 +745,7 @@ function craftEncryptedTokenWithPayload(payloadObj, secretHex = TEST_SECRET_HEX)
   return Buffer.concat([Buffer.from([1]), iv, enc, tag]).toString("base64url");
 }
 
-test("assertWorkspaceNavigationAllowed returns 503 on login lock, allows inactive leases, and freezes non-owner with 409", async () => {
+test("assertWorkspaceNavigationAllowed returns 503 on login lock", async () => {
   const page = createScriptedPage(() => []);
   const runtime = createMockRuntime({ slotId: "slot-guard-1", page, loginLocked: true });
 
@@ -1429,28 +755,11 @@ test("assertWorkspaceNavigationAllowed returns 503 on login lock, allows inactiv
     (err) => err.status === 503 && err.code === "UPSTREAM_BUSY"
   );
   await assert.rejects(
-    () => getLibrary(runtime, { userId: "user-a", filter: "all" }),
+    () => getImagesStudio(runtime, { userId: "user-a" }),
     (err) => err.status === 503 && err.code === "UPSTREAM_BUSY"
   );
   runtime._loginLocked = false;
-
-  // Inactive lease (active: false) must NOT freeze navigation
-  runtime._setLease({ active: false, userId: "user-a", cid: "c_1", expiresAt: Date.now() + 60_000 });
   assert.doesNotThrow(() => assertWorkspaceNavigationAllowed(runtime));
-
-  // Active lease -> default freezes navigation (409 UPSTREAM_BUSY); allowLeaseOwner permits only lease holder
-  runtime._setLease({ active: true, userId: "user-a", cid: "c_1", expiresAt: Date.now() + 60_000 });
-  assert.throws(
-    () => assertWorkspaceNavigationAllowed(runtime),
-    (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-  );
-  assert.throws(
-    () => assertWorkspaceNavigationAllowed(runtime, { userId: "user-b", allowLeaseOwner: true }),
-    (err) => err.status === 409 && err.code === "UPSTREAM_BUSY"
-  );
-  assert.doesNotThrow(() =>
-    assertWorkspaceNavigationAllowed(runtime, { userId: "user-a", allowLeaseOwner: true })
-  );
 });
 
 test("normalizeLibraryItem verifies existing media tokens strictly and normalizeExtensionDto signs Google icons", async () => {
@@ -1942,146 +1251,10 @@ test("generateStudioImage enforces chunked/length validation, destroys upstream 
   );
 });
 
-test("Task browser supports all M11 inputs (Space, Ctrl+Shift+Z, double_click, mouse*, scroll), rejects empty coords, respects inactive lease & custom TTL, and leaks zero timers on dispose", async () => {
-  // T1 & T2 pure normalization checks
-  assert.deepEqual(normalizeTaskInputPayload({ type: "key", key: " " }, DEFAULT_TASK_VIEWPORT), {
-    type: "key",
-    key: "Space",
-    chord: "Space",
-  });
-  assert.deepEqual(
-    normalizeTaskInputPayload({ type: "keydown", key: "Z", ctrlKey: true, shiftKey: true }, DEFAULT_TASK_VIEWPORT),
-    { type: "key", key: "Z", chord: "Control+Shift+Z" }
-  );
-  assert.deepEqual(
-    normalizeTaskInputPayload({ type: "press", key: "p", metaKey: true, shiftKey: true }, DEFAULT_TASK_VIEWPORT),
-    { type: "key", key: "p", chord: "Meta+Shift+p" }
-  );
-  assert.deepEqual(
-    normalizeTaskInputPayload({ type: "double_click", x: 100, y: 200 }, DEFAULT_TASK_VIEWPORT),
-    { type: "dblclick", x: 100, y: 200, button: "left", clickCount: 2 }
-  );
-  assert.deepEqual(
-    normalizeTaskInputPayload({ type: "scroll", deltaX: 10, deltaY: -120 }, DEFAULT_TASK_VIEWPORT),
-    { type: "wheel", x: 640, y: 400, deltaX: 10, deltaY: -120 }
-  );
-  assert.throws(
-    () => mapProportionalPoint({ x: "", y: 100 }, DEFAULT_TASK_VIEWPORT),
-    (err) => err.status === 400 && err.code === "FORBIDDEN"
-  );
-  assert.throws(
-    () => mapProportionalPoint({ x: null, y: null }, DEFAULT_TASK_VIEWPORT),
-    (err) => err.status === 400 && err.code === "FORBIDDEN"
-  );
-  assert.throws(
-    () => normalizeTaskInputPayload({ type: "click", nx: "", ny: 0.5 }, DEFAULT_TASK_VIEWPORT),
-    (err) => err.status === 400 && err.code === "FORBIDDEN"
-  );
-
-  // T3 inactive lease (active: false)
-  const page = createScriptedPage(() => null);
-  const runtime = createMockRuntime({ slotId: "slot-m11-all", page });
-  runtime._setLease({ active: false, userId: "user-a", cid: "c_inact", expiresAt: Date.now() + 60_000 });
-  assert.equal(isTaskNavigationFrozen(runtime), false);
-  assert.equal(getTaskBrowserState(runtime).takeoverActive, false);
-  const idempInactive = await releaseTask(runtime, { userId: "user-b", cid: "c_inact" });
-  assert.equal(idempInactive.ok, true);
-  assert.equal(idempInactive.alreadyReleased, true);
-
-  // Full M11 input forwarding + custom ttlMs preservation + lastFrame viewport fallback (T5)
-  const ttlCalls = [];
-  const origAcquire = runtime.acquireTaskLease.bind(runtime);
-  runtime.acquireTaskLease = (u, c, ttl) => {
-    ttlCalls.push(ttl);
-    return origAcquire(u, c, ttl);
-  };
-  page.viewportSize = () => null;
-
-  const cdp = new EventEmitter();
-  cdp.send = async () => ({});
-  cdp.detach = async () => {};
-  runtime.context = { async newCDPSession() { return cdp; } };
-
-  const controller = createTaskBrowserController({
-    leaseTtlMs: 120_000,
-    heartbeatIntervalMs: 30,
-    disconnectReleaseGraceMs: 40,
-  });
-  const sse = createMockSsePair();
-  await controller.attachTaskStream(runtime, sse.req, sse.res, { userId: "user-a", cid: "c_m11" });
-  cdp.emit("Page.screencastFrame", {
-    sessionId: 1,
-    data: Buffer.from("vp-frame").toString("base64"),
-    metadata: { deviceWidth: 1000, deviceHeight: 500 },
-  });
-
-  await controller.takeoverTask(runtime, { userId: "user-a", cid: "c_m11", ttlMs: 45_000 });
-  const mdownRes = await controller.forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_m11",
-    type: "mousedown",
-    nx: 0.5,
-    ny: 0.5,
-  });
-  assert.deepEqual(mdownRes.viewport, { width: 1000, height: 500 });
-  assert.equal(ttlCalls[ttlCalls.length - 1], 45_000);
-
-  await controller.forwardTaskInput(runtime, { userId: "user-a", cid: "c_m11", type: "mousemove", x: 100, y: 120 });
-  await controller.forwardTaskInput(runtime, { userId: "user-a", cid: "c_m11", type: "mouseup", x: 100, y: 120 });
-  await controller.forwardTaskInput(runtime, { userId: "user-a", cid: "c_m11", type: "double_click", x: 50, y: 60 });
-  await controller.forwardTaskInput(runtime, { userId: "user-a", cid: "c_m11", type: "scroll", deltaX: 0, deltaY: 80 });
-  await controller.forwardTaskInput(runtime, { userId: "user-a", cid: "c_m11", type: "keydown", key: " " });
-  await controller.forwardTaskInput(runtime, {
-    userId: "user-a",
-    cid: "c_m11",
-    type: "press",
-    key: "Z",
-    ctrlKey: true,
-    shiftKey: true,
-  });
-
-  assert.deepEqual(
-    page.actions.map((a) => a.kind),
-    ["move", "down", "move", "move", "up", "dblclick", "move", "wheel", "press", "press"]
-  );
-  assert.equal(page.actions[0].x, 500);
-  assert.equal(page.actions[0].y, 250);
-  assert.equal(page.actions[8].chord, "Space");
-  assert.equal(page.actions[9].chord, "Control+Shift+Z");
-
-  // T4: disposeTaskBrowser with disconnectReleaseGraceMs > 0 leaves zero dangling timers and does not fire post-dispose release
-  let releaseCalledAfterDispose = false;
-  const origRelease = runtime.releaseTaskLease.bind(runtime);
-  runtime.releaseTaskLease = (...args) => {
-    releaseCalledAfterDispose = true;
-    return origRelease(...args);
-  };
-
-  await controller.disposeTaskBrowser(runtime);
-  assert.equal(controller._slots.size, 0);
-  const chunksAtDispose = sse.res.chunks.length;
-  await new Promise((r) => setTimeout(r, 90));
-  assert.equal(releaseCalledAfterDispose, false, "disconnectGraceTimer must not fire after disposeTaskBrowser");
-  assert.equal(sse.res.chunks.length, chunksAtDispose, "heartbeatTimer must not fire after disposeTaskBrowser");
-
-  // T4: req 'aborted' cleans up observer heartbeat immediately
-  const sseAborted = createMockSsePair();
-  await controller.attachTaskStream(runtime, sseAborted.req, sseAborted.res, {
-    userId: "user-c",
-    cid: "c_abort",
-    heartbeatIntervalMs: 25,
-  });
-  sseAborted.req.emit("aborted");
-  const chunksAtAbort = sseAborted.res.chunks.length;
-  await new Promise((r) => setTimeout(r, 70));
-  assert.equal(sseAborted.res.chunks.length, chunksAtAbort, "heartbeat must stop on req aborted");
-  await controller.disposeTaskBrowser(runtime);
-});
-
 test("Extended static compliance: zero node:fs, res.text(), disk write APIs, or raw selector interpolation", () => {
   const extendedForbidden = /node:fs|res\.text\(|writeFile|createWriteStream/;
   const rawSelectorInterpolation = /document\.querySelector\(\s*`\[data-[^`]*\$\{/;
-  for (const filename of ["slot-workspace-features.mjs", "slot-task-browser.mjs"]) {
+  for (const filename of ["slot-workspace-features.mjs"]) {
     const content = fs.readFileSync(path.join(SRC_DIR, filename), "utf8");
     assert.equal(
       extendedForbidden.test(content),

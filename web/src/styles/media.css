@@ -1177,29 +1177,15 @@ html.dark .gem-lb-info-prompt {
     flex: 1 1 100%;
   }
 
-  /* Official mobile Library (off_mob_library.png) displays Media in a 2-column grid */
-  .gem-ws-library-official .gem-mg-row {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
+  
 
-  .gem-ws-library-official .gem-mg-row--tail-partial {
-    max-width: none;
-  }
+  
 
-  .gem-ws-library-official .gem-mg-tile {
-    flex: none;
-    width: 100%;
-  }
+  
 
-  .gem-ws-library-official .gem-mg-tile-frame {
-    aspect-ratio: 1 / 1;
-  }
+  
 
-  .gem-ws-library-official .gem-mg-img {
-    object-fit: cover;
-  }
+  
 
   .gem-mg-action-btn .gem-mg-btn-label {
     display: none;

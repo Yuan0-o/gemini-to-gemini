@@ -45,7 +45,7 @@ export const MUTATION_FALLBACK_POLL_MS = 80;
 export const DEFAULT_CHAT_TIMEOUT_MS = 180_000;
 export const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 
-export const VALID_CHAT_MODES = Object.freeze(["chat", "task"]);
+export const VALID_CHAT_MODES = Object.freeze(["chat"]);
 export const VALID_THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const VALID_CHAT_TOOLS = Object.freeze([
   "deep_research",
@@ -291,27 +291,6 @@ function assertRuntimeAvailable(runtime, { cid = "", userId = "", requiresPageNa
   }
   if (typeof runtime.isLoginLocked === "function" && runtime.isLoginLocked()) {
     throw createRelayError(503, "UPSTREAM_BUSY", "当前账号槽位正在执行远程登录验证，请稍后再试");
-  }
-  if (requiresPageNavigation && typeof runtime.getTaskLease === "function") {
-    const lease = runtime.getTaskLease();
-    if (lease && typeof lease === "object" && lease.active !== false) {
-      const notExpired = !lease.expiresAt || Number(lease.expiresAt) > Date.now();
-      const leaseCid = normalizeCid(lease.cid);
-      const targetCid = normalizeCid(cid);
-      const leaseUserId = String(lease.userId || "").trim();
-      const targetUserId = String(userId || "").trim();
-      if (notExpired && (leaseCid || leaseUserId)) {
-        const differentCid = !targetCid || (leaseCid && leaseCid !== targetCid);
-        const differentUser = Boolean(leaseUserId && targetUserId && leaseUserId !== targetUserId);
-        if (differentCid || differentUser) {
-          throw createRelayError(
-            409,
-            "UPSTREAM_BUSY",
-            "当前槽位正在执行其他会话的任务远程接管，请先交还控制权后再试"
-          );
-        }
-      }
-    }
   }
 }
 
@@ -1633,7 +1612,7 @@ export async function runPageStreamingLoop({
   }
 
   // Normal completion: one final read with interactive GenUI frame resolution.
-  // In Task Mode, official Gemini often mounts post-completion widgets (<remy-scheduled-task-chip>,
+  // Official Gemini often mounts post-completion widgets (<remy-scheduled-task-chip>,
   // <follow-up>, <remy-output-artifact-card>) ~600–2000ms after the text & Complete pill appear.
   // Poll briefly (exiting the instant a widget mounts) so they are never dropped from done or cache.
   let finalTurn = activeRecord.latestTurn;
@@ -2157,8 +2136,7 @@ async function configurePageComposer(
   page,
   {
     cid = "",
-    mode = "chat",
-    model = "",
+    model: rawModel = "",
     thinkingLevel = "",
     tools = [],
     temporary = false,
@@ -2168,6 +2146,7 @@ async function configurePageComposer(
   } = {}
 ) {
   if (!page || isPageClosed(page)) return;
+  const model = String(rawModel || "").trim().toLowerCase() === "carbon" ? "auto" : rawModel;
 
   // 1. Temporary chat toggle (when starting new temp chat)
   if (temporary) {
@@ -2183,9 +2162,9 @@ async function configurePageComposer(
       .catch(() => {});
   }
 
-  // Helper: ensure Chat / Task mode button on Google Gemini composer is genuinely pressed (idempotent & fast)
+  // Helper: ensure the Chat mode button on Google Gemini composer is genuinely pressed (idempotent & fast)
   const ensureComposerMode = async (targetMode) => {
-    if (cid || (targetMode !== "task" && targetMode !== "chat")) return;
+    if (cid || targetMode !== "chat") return;
     const modeState = await page
       .evaluate((tm) => {
         const isVis = (el) => {
@@ -2225,18 +2204,11 @@ async function configurePageComposer(
         const candidates = Array.from(
           document.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]')
         ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list") && isVis(el));
-        const matcher =
-          tm === "task"
-            ? (el) => {
-                const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-                const t = String(el.textContent || "").trim().toLowerCase();
-                return dm === "task" || t === "task" || t === "任务" || t === "任务模式";
-              }
-            : (el) => {
-                const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-                const t = String(el.textContent || "").trim().toLowerCase();
-                return dm === "chat" || t === "chat" || t === "对话" || t === "对话模式";
-              };
+        const matcher = (el) => {
+          const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+          const t = String(el.textContent || "").trim().toLowerCase();
+          return dm === "chat" || t === "chat" || t === "对话" || t === "对话模式";
+        };
         const tab = candidates.find(matcher);
         if (!tab) return { found: false, alreadyActive: false };
         if (isActiveEl(tab)) return { found: true, alreadyActive: true };
@@ -2255,7 +2227,7 @@ async function configurePageComposer(
     // Fallback to Playwright locator click if DOM query missed shadow/late-hydrated toggle
     if (typeof page.locator === "function") {
       try {
-        const modeRe = targetMode === "task" ? /^\s*(Task|任务|任务模式)\s*$/i : /^\s*(Chat|对话|对话模式)\s*$/i;
+        const modeRe = /^\s*(Chat|对话|对话模式)\s*$/i;
         const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: modeRe }).first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
           await btnLoc.click({ timeout: 2500 });
@@ -2265,16 +2237,16 @@ async function configurePageComposer(
     }
   };
 
-  // 2. Chat / Task mode switch (on new conversation)
-  await ensureComposerMode(mode);
+  // 2. Force Chat mode (on new conversation)
+  await ensureComposerMode("chat");
 
-  // 3. Model & Thinking level (idempotent: skip clicking if already selected; NEVER open Thinking level in Task mode; always close overlays)
+  // 3. Model & Thinking level (idempotent: skip clicking if already selected; always close overlays)
   const cleanModel = skipModelSwitch ? "" : String(model || "").trim();
-  const cleanThinking = mode === "task" ? "" : normalizeThinkingLevel(thinkingLevel);
+  const cleanThinking = normalizeThinkingLevel(thinkingLevel);
   if (cleanModel || cleanThinking) {
     const switchRes = await page
       .evaluate(
-        async ({ wantedModel, wantedThinking, thinkingWords, isTaskMode }) => {
+        async ({ wantedModel, wantedThinking, thinkingWords }) => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
           let changedModel = false;
           let openedMenu = false;
@@ -2294,8 +2266,7 @@ async function configurePageComposer(
               Boolean(trigger) &&
               ((w === "auto" && currentTriggerText.includes("auto")) ||
                 (w === "hydrogen" && currentTriggerText.includes("hydrogen")) ||
-                (w === "neon" && currentTriggerText.includes("neon")) ||
-                (w === "carbon" && currentTriggerText.includes("carbon")));
+                (w === "neon" && currentTriggerText.includes("neon")));
 
             if (!alreadyActive) {
               const directModel = Array.from(
@@ -2336,7 +2307,7 @@ async function configurePageComposer(
             }
           }
 
-          if (!isTaskMode && wantedThinking && Array.isArray(thinkingWords) && thinkingWords.length > 0) {
+          if (wantedThinking && Array.isArray(thinkingWords) && thinkingWords.length > 0) {
             const directThinking = document.querySelector(
               `button[data-thinking-level="${wantedThinking}"], [role="menuitemradio"][data-thinking-level="${wantedThinking}"]`
             );
@@ -2386,7 +2357,6 @@ async function configurePageComposer(
           wantedModel: cleanModel,
           wantedThinking: cleanThinking,
           thinkingWords: cleanThinking ? THINKING_LEVEL_MATCHERS[cleanThinking] || [] : [],
-          isTaskMode: mode === "task",
         }
       )
       .catch(() => ({ changedModel: false, openedMenu: false }));
@@ -2402,14 +2372,14 @@ async function configurePageComposer(
       }
     }
     if (switchRes?.changedModel) {
-      // Re-verify Chat/Task toggle stayed pressed ONLY if we actually switched models
-      await ensureComposerMode(mode);
+      // Re-verify Chat toggle stayed pressed ONLY if we actually switched models
+      await ensureComposerMode("chat");
     }
   }
 
   // 4. Tools idempotent toggle
   const normTools = Array.isArray(tools) ? tools : [];
-  if (mode !== "task" && normTools.length > 0) {
+  if (normTools.length > 0) {
     for (const toolId of normTools) {
       const matchers = TOOL_LABEL_MATCHERS[toolId] || [toolId];
       await page
@@ -2926,8 +2896,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     cid = "",
     requestId: rawRequestId = "",
     prompt = "",
-    mode: rawMode = "chat",
-    model = "",
+    model: rawModel = "",
     thinkingLevel: rawThinkingLevel = "balanced",
     tools: rawTools = [],
     uploads: rawUploads = [],
@@ -2955,10 +2924,10 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道");
   }
 
-  const mode = String(rawMode || "chat").trim().toLowerCase();
-  if (!VALID_CHAT_MODES.includes(mode)) {
-    throw createRelayError(400, "FORBIDDEN", `不支持的对话模式（仅允许 ${VALID_CHAT_MODES.join(" / ")}）`);
-  }
+  // Agent/task mode was removed: every send is a chat send, and the
+  // Ultra-only Carbon model coerces to Auto.
+  const mode = "chat";
+  const model = String(rawModel || "").trim().toLowerCase() === "carbon" ? "auto" : rawModel;
 
   const rawThinkingStr = String(rawThinkingLevel ?? "").trim();
   const thinkingLevel = rawThinkingStr ? normalizeThinkingLevel(rawThinkingStr) : "";
@@ -3040,7 +3009,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   });
 
   const effectiveTimeoutMs =
-    Number(timeoutMs) > 0 ? Number(timeoutMs) : mode === "task" ? DEFAULT_TASK_TIMEOUT_MS : DEFAULT_CHAT_TIMEOUT_MS;
+    Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_CHAT_TIMEOUT_MS;
 
   let observerHandle = null;
   let wakeup = null;
@@ -3089,7 +3058,6 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             auto: "1d44b34bcaa1c04d",
             hydrogen: "56fdd199312815e2",
             neon: "797f3d0293f288ad",
-            carbon: "95a4c0abcba24364",
           };
           const normModelKey = String(model || "").trim().toLowerCase();
           const matchedModelEntry = Array.isArray(runtime.lastModels?.models)
@@ -3218,9 +3186,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           }
 
           const requestedModelLower = String(model || "").trim().toLowerCase();
-          // Default unspecified Chat Mode turns to 'auto' (so Task Mode's 'neon' never bleeds into Chat),
-          // while always honoring explicit user model choices including Neon and Carbon.
-          const effectivePageModel = mode === "chat" && !requestedModelLower ? "auto" : model;
+          // Default unspecified turns to 'auto', while honoring explicit
+          // user model choices (Hydrogen / Neon).
+          const effectivePageModel = !requestedModelLower ? "auto" : model;
 
           const nativeX11Display = /gemini\.google\.com/i.test(String(page.url?.() || ""))
             ? String(activeRt.nativeX11Display || "").trim()
@@ -3234,7 +3202,6 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           const nonImageTools = normalizedTools.filter((t) => t !== "image_gen");
           const needsComposerDomConfig =
             !nativeX11Display ||
-            mode === "task" ||
             isTemporary ||
             nonImageTools.length > 0 ||
             (Boolean(thinkingLevel) && normalizeThinkingLevel(thinkingLevel) !== "balanced");
@@ -3242,14 +3209,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           if (needsComposerDomConfig) {
             await configurePageComposer(page, {
               cid: initialCid,
-              mode,
               model: effectivePageModel,
               thinkingLevel,
               tools: nativeX11Display ? nonImageTools : normalizedTools,
               temporary: isTemporary,
               imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
               imageFormat: nativeX11Display ? "" : imageFormat,
-              skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+              skipModelSwitch: Boolean(nativeX11Display),
             });
           }
 
@@ -3298,7 +3264,6 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           }
 
           const isRealGeminiChat =
-            mode === "chat" &&
             !canUsePageNativeAttach &&
             /gemini\.google\.com/i.test(String(page.url?.() || ""));
           const maxSubmitAttempts = isRealGeminiChat ? 2 : 1;
@@ -3323,11 +3288,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             tripletEmitter.emitEvent("status", {
               stage: attempt > 1 ? "retrying" : "streaming",
               message:
-                attempt > 1
-                  ? "上游模型通道暂无响应，正在自动重新发送…"
-                  : mode === "task"
-                    ? "正在同步任务执行环境…"
-                    : "正在生成回复…",
+                attempt > 1 ? "上游模型通道暂无响应，正在自动重新发送…" : "正在生成回复…",
             });
 
             const streamStartedAt = Date.now();
@@ -3335,11 +3296,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               await x11SubmitPromptOnPage(page, {
                 display: nativeX11Display,
                 promptText,
-                mode,
+                mode: "chat",
                 model: effectivePageModel,
-                enableImageTool: mode !== "task" && hasImageGenTool,
-                imageAspectRatio: mode !== "task" && hasImageGenTool ? imageAspectRatio : "",
-                imageFormat: mode !== "task" && hasImageGenTool ? imageFormat : "",
+                enableImageTool: hasImageGenTool,
+                imageAspectRatio: hasImageGenTool ? imageAspectRatio : "",
+                imageFormat: hasImageGenTool ? imageFormat : "",
                 withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
                 signal: controller.signal,
               });
@@ -3347,7 +3308,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               await submitPromptOnPage(page, promptText);
             }
 
-            const isSlowReasoningModel = /^(?:neon|carbon|pro|thinking|deep)/i.test(
+            const isSlowReasoningModel = /^(?:neon|pro|thinking|deep)/i.test(
               String(effectivePageModel || model || "").trim()
             );
             try {
@@ -3363,12 +3324,12 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 timeoutMs: effectiveTimeoutMs,
                 stallTimeoutMs: isRealGeminiChat ? (hasImageGenTool ? 65_000 : isSlowReasoningModel ? 45_000 : 28_000) : 0,
                 expectChange: false,
-                stableTicksRequired: mode === "task" ? 4 : 2,
+                stableTicksRequired: 2,
                 readSnapshot: () =>
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
                     beforeModelCount,
-                    isTaskMode: mode === "task",
+                    isTaskMode: false,
                     elapsedMs: Date.now() - streamStartedAt,
                   }),
               });
@@ -3399,14 +3360,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   if (needsComposerDomConfig) {
                     await configurePageComposer(page, {
                       cid: initialCid,
-                      mode,
                       model: effectivePageModel,
                       thinkingLevel,
                       tools: nativeX11Display ? nonImageTools : normalizedTools,
                       temporary: isTemporary,
                       imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
                       imageFormat: nativeX11Display ? "" : imageFormat,
-                      skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+                      skipModelSwitch: Boolean(nativeX11Display),
                     });
                   }
                   continue;

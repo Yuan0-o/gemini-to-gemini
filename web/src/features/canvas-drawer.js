@@ -2,7 +2,6 @@
  * 桌面分屏与移动端抽屉式画布工作台（M10 Frontend-Canvas）。
  * - 严格解耦：严禁直接 import 文档渲染模块，非交互文档预览完全经构造参数 renderMarkdown 回调注入。
  * - 接入 M07 app-store / draft-store / overlay-manager / api-client：
- *   1) 与 Task 远程画面面板互斥（打开画布自动收起 Task 面板并触发 releaseTask 释放上游接管锁）；
  *   2) 支持“实时预览”与“源代码”无缝双态切换、行内编辑、Undo/Redo、全屏展开与桌面可拖拽分屏；
  *   3) 非临时会话自动按 cid 暂存未提交修改至 sessionStorage（顶部展示“已暂存未提交修改”与“放弃未同步修改”一键回滚），临时对话严格零落存；
  *   4) “同步修改到对话”经 POST SSE 实时流式写回上游，严格校验 { userId, cid, requestId } 三元组防串台，失败原子回滚并保留用户草稿；
@@ -446,8 +445,6 @@ export function createCanvasDrawer(options = {}) {
     Number.isFinite(Number(options.draftDebounceMs)) && Number(options.draftDebounceMs) >= 0
       ? Number(options.draftDebounceMs)
       : 200;
-  const autoReleaseTaskOnOpen = options.autoReleaseTaskOnOpen !== false;
-  const onReleaseTask = typeof options.onReleaseTask === "function" ? options.onReleaseTask : null;
   const onSynced = typeof options.onSynced === "function" ? options.onSynced : null;
   const onClose = typeof options.onClose === "function" ? options.onClose : null;
   const triggerDownload =
@@ -1215,22 +1212,6 @@ export function createCanvasDrawer(options = {}) {
     return splitRatio;
   }
 
-  function triggerTaskRelease(taskCid) {
-    try {
-      const releasePromise = onReleaseTask
-        ? onReleaseTask({ cid: taskCid, reason: "canvas_opened" })
-        : typeof api?.releaseTask === "function"
-          ? api.releaseTask({ cid: taskCid })
-          : null;
-      if (releasePromise && typeof releasePromise.catch === "function") {
-        releasePromise.catch(() => {
-          // 释放任务接管锁失败不阻断画布开启
-        });
-      }
-    } catch {
-      // 忽略同步释放异常
-    }
-  }
 
   function abortInFlightOpen() {
     openEpoch += 1;
@@ -1316,13 +1297,6 @@ export function createCanvasDrawer(options = {}) {
     closeExportMenu();
 
     const prevStoreState = store.getState();
-    const wasTaskActive = Boolean(
-      prevStoreState?.taskPanelState?.open || prevStoreState?.taskPanelState?.takeoverActive,
-    );
-    const taskCid = String(
-      prevStoreState?.taskPanelState?.cid || prevStoreState?.cid || "",
-    ).trim();
-
     const effectiveCid = String(cid !== undefined ? cid : (prevStoreState?.cid ?? "")).trim();
     const effectiveTemporary = Boolean(
       isTemporary !== undefined
@@ -1363,7 +1337,7 @@ export function createCanvasDrawer(options = {}) {
     isOpen = true;
     lastRenderedSandboxKey = "";
 
-    // 写入 appStore 互斥态（内部自动关闭 taskPanelState）
+    // 写入 appStore 画布展开态
     store.openCanvasPanel({
       canvasId: currentCanvasId,
       title: currentTitle,
@@ -1377,11 +1351,7 @@ export function createCanvasDrawer(options = {}) {
       dirty: currentDirty,
     });
 
-    let releasedTask = false;
-    if (wasTaskActive && autoReleaseTaskOnOpen) {
-      releasedTask = true;
-      triggerTaskRelease(taskCid || effectiveCid);
-    }
+    const releasedTask = false;
 
     // 注册浮层栈（DRAWER 优先级 100），由 overlayManager 统一管理 Escape 与遮罩关闭
     overlays.register({
@@ -1976,7 +1946,7 @@ export function createCanvasDrawer(options = {}) {
     });
   }
 
-  // 订阅 M07 app-store：1) 画布关闭前生命周期钩子立即免拦暂存；2) 主题三态联动沙箱；3) 外部关闭（如打开 Task/切路由）同步回收资源
+  // 订阅 M07 app-store：1) 画布关闭前生命周期钩子立即免拦暂存；2) 主题三态联动沙箱；3) 外部关闭（如切路由）同步回收资源
   const unregisterLifecycleHooks = store.registerPanelLifecycleHooks({
     onBeforeCloseCanvas: () => {
       flushPendingDraft();

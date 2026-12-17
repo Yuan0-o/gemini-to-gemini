@@ -1,7 +1,7 @@
 /**
  * 前端核心状态机（M07 Frontend-Core）。
  * 集中管理认证与角色、三态主题（light/dark/system）、路由视图、防串台流式三元组守卫、
- * 排队态、模型/思考深度/工具开关、画布与 Task 远程面板互斥展开态及会话列表。
+ * 排队态、模型/思考深度/工具开关、画布展开态及会话列表。
  */
 
 export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
@@ -9,7 +9,7 @@ export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
 export const COMPOSER_PREFS_STORAGE_KEY = "gem_ui_composer_prefs_v1";
 export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
-export const CHAT_MODES = Object.freeze(["chat", "task"]);
+export const CHAT_MODES = Object.freeze(["chat"]);
 export const SUPPORTED_TOOLS = Object.freeze([
   "deep_research",
   "canvas",
@@ -20,11 +20,8 @@ export const SUPPORTED_TOOLS = Object.freeze([
 ]);
 export const WORKSPACE_VIEWS = Object.freeze([
   "chat",
-  "library",
   "images",
   "gems",
-  "notebooks",
-  "scheduled",
   "daily-brief",
   "extensions",
   "personalization",
@@ -35,7 +32,6 @@ export const WORKSPACE_VIEWS = Object.freeze([
 export const PANEL_MODES = Object.freeze({
   NONE: "none",
   CANVAS: "canvas",
-  TASK: "task",
 });
 
 const THEME_COLOR_LIGHT = "#ffffff";
@@ -70,17 +66,6 @@ function createInitialCanvasState() {
   };
 }
 
-function createInitialTaskPanelState() {
-  return {
-    open: false,
-    cid: "",
-    takeoverActive: false,
-    paused: false,
-    connectionState: "idle",
-    leaseOwner: null,
-    statusText: "",
-  };
-}
 
 export function normalizeThinkingLevel(raw) {
   const val = String(raw ?? "").trim().toLowerCase();
@@ -102,6 +87,15 @@ function normalizeRole(user) {
 
 function normalizeId(value) {
   return String(value ?? "").trim();
+}
+
+export function sanitizeModelId(id) {
+  const clean = String(id ?? "").trim();
+  return clean.toLowerCase() === "carbon" ? "auto" : clean;
+}
+
+function sanitizeChatMode(mode) {
+  return mode === "task" ? "chat" : mode;
 }
 
 function generateFallbackId(prefix) {
@@ -225,13 +219,9 @@ export function createAppStore(options = {}) {
 
   const listeners = new Set();
   const canvasCloseHooks = new Set();
-  const taskCloseHooks = new Set();
 
   if (typeof options.onBeforeCloseCanvas === "function") {
     canvasCloseHooks.add(options.onBeforeCloseCanvas);
-  }
-  if (typeof options.onBeforeCloseTask === "function") {
-    taskCloseHooks.add(options.onBeforeCloseTask);
   }
 
   const storedTheme = safeReadThemeStorage(themeStorage);
@@ -263,10 +253,19 @@ export function createAppStore(options = {}) {
       const raw = themeStorage?.getItem?.(COMPOSER_PREFS_STORAGE_KEY);
       if (!raw) return { mode: "", model: "", byCid: {} };
       const parsed = JSON.parse(raw);
+      const rawByCid = parsed?.byCid && typeof parsed.byCid === "object" ? parsed.byCid : {};
+      const byCid = {};
+      for (const [cidKey, entry] of Object.entries(rawByCid)) {
+        byCid[cidKey] =
+          entry && typeof entry === "object"
+            ? { ...entry, mode: sanitizeChatMode(entry.mode), model: sanitizeModelId(entry.model) }
+            : entry;
+      }
+      const cleanMode = sanitizeChatMode(parsed?.mode);
       return {
-        mode: CHAT_MODES.includes(parsed?.mode) ? parsed.mode : "",
-        model: String(parsed?.model ?? "").trim(),
-        byCid: parsed?.byCid && typeof parsed.byCid === "object" ? parsed.byCid : {},
+        mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
+        model: sanitizeModelId(parsed?.model),
+        byCid,
       };
     } catch {
       return { mode: "", model: "", byCid: {} };
@@ -281,15 +280,16 @@ export function createAppStore(options = {}) {
 
   function recordConversationPrefs(cid, { mode = "", model = "" } = {}) {
     const cleanCid = normalizeId(cid);
-    const cleanMode = CHAT_MODES.includes(mode) ? mode : "";
-    const cleanModel = String(model ?? "").trim();
+    const coercedMode = sanitizeChatMode(mode);
+    const cleanMode = CHAT_MODES.includes(coercedMode) ? coercedMode : "";
+    const cleanModel = sanitizeModelId(model);
     if (!cleanCid || (!cleanMode && !cleanModel)) return;
     const prefs = readComposerPrefs();
     const byCid = { ...(prefs.byCid || {}) };
     const prev = byCid[cleanCid] && typeof byCid[cleanCid] === "object" ? byCid[cleanCid] : {};
     byCid[cleanCid] = {
-      mode: cleanMode || prev.mode || "",
-      model: cleanModel || prev.model || "",
+      mode: cleanMode || sanitizeChatMode(prev.mode) || "",
+      model: cleanModel || sanitizeModelId(prev.model) || "",
       at: Date.now(),
     };
     const keys = Object.keys(byCid);
@@ -308,9 +308,10 @@ export function createAppStore(options = {}) {
     const prefs = readComposerPrefs();
     const entry = prefs.byCid?.[cleanCid];
     if (!entry || typeof entry !== "object") return null;
+    const cleanMode = sanitizeChatMode(entry.mode);
     return {
-      mode: CHAT_MODES.includes(entry.mode) ? entry.mode : "",
-      model: String(entry.model ?? "").trim(),
+      mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
+      model: sanitizeModelId(entry.model),
     };
   }
 
@@ -324,7 +325,6 @@ export function createAppStore(options = {}) {
     user: initialUser,
     role: normalizeRole(initialUser),
     updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
-    unreadScheduledCount: Math.max(0, Number(initial.unreadScheduledCount) || 0),
     slotStatus: initial.slotStatus ?? null,
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
@@ -350,9 +350,9 @@ export function createAppStore(options = {}) {
     conversationsError: initial.conversationsError ?? null,
     activeStream: createIdleStream(0),
     queueState: null,
-    mode: CHAT_MODES.includes(initial.mode) ? initial.mode : persistedPrefs.mode || "chat",
-    model: String(initial.model ?? "") || persistedPrefs.model || "",
-    models: Array.isArray(initial.models) ? [...initial.models] : [],
+    mode: CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode || "chat",
+    model: sanitizeModelId(initial.model) || persistedPrefs.model || "",
+    models: Array.isArray(initial.models) ? initial.models.filter((m) => String(m?.id ?? m ?? "").trim().toLowerCase() !== "carbon") : [],
     thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
     tools: Array.isArray(initial.tools)
       ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t))
@@ -360,7 +360,6 @@ export function createAppStore(options = {}) {
     activeGemId: initial.activeGemId ? normalizeId(initial.activeGemId) : null,
     activePanel: PANEL_MODES.NONE,
     canvasState: createInitialCanvasState(),
-    taskPanelState: createInitialTaskPanelState(),
   };
 
   function emit(prevState) {
@@ -500,7 +499,6 @@ export function createAppStore(options = {}) {
       patch.activeTurns = [];
       patch.cid = "";
       patch.updateInfo = null;
-      patch.unreadScheduledCount = 0;
     } else if (prevUserId && prevUserId !== nextUserId) {
       streamEpoch += 1;
       patch.activeStream = createIdleStream(streamEpoch);
@@ -508,7 +506,6 @@ export function createAppStore(options = {}) {
       patch.activeTurns = [];
       patch.cid = "";
       patch.updateInfo = null;
-      patch.unreadScheduledCount = 0;
     } else if (nextRole !== "admin") {
       patch.updateInfo = null;
     }
@@ -587,12 +584,6 @@ export function createAppStore(options = {}) {
     });
   }
 
-  function setUnreadScheduledCount(count) {
-    const next = Math.max(0, Math.floor(Number(count) || 0));
-    if (state.unreadScheduledCount !== next) {
-      commit({ unreadScheduledCount: next });
-    }
-  }
 
   function setRelayMeta(relay) {
     commit({ relay: relay && typeof relay === "object" ? { ...state.relay, ...relay } : state.relay });
@@ -617,37 +608,14 @@ export function createAppStore(options = {}) {
     });
   }
 
-  function closeTaskPanel({ reason = "user" } = {}) {
-    if (!state.taskPanelState.open && !state.taskPanelState.takeoverActive) return;
-    const snapshot = {
-      cid: state.taskPanelState.cid || state.cid,
-      takeoverActive: Boolean(state.taskPanelState.takeoverActive),
-      leaseOwner: state.taskPanelState.leaseOwner,
-      reason,
-    };
-    const nextTask = {
-      ...state.taskPanelState,
-      open: false,
-      takeoverActive: false,
-      leaseOwner: null,
-      connectionState: "idle",
-    };
-    commit({
-      taskPanelState: nextTask,
-      activePanel: state.activePanel === PANEL_MODES.TASK ? PANEL_MODES.NONE : state.activePanel,
-    });
-    invokeHooks(taskCloseHooks, snapshot);
-  }
 
   function clearSession() {
-    closeTaskPanel({ reason: "logout" });
     closeCanvasPanel({ reason: "logout" });
     streamEpoch += 1;
     commit({
       user: null,
       role: "guest",
       updateInfo: null,
-      unreadScheduledCount: 0,
       slotStatus: null,
       view: "chat",
       viewParams: {},
@@ -669,8 +637,7 @@ export function createAppStore(options = {}) {
       activeGemId: null,
       activePanel: PANEL_MODES.NONE,
       canvasState: createInitialCanvasState(),
-      taskPanelState: createInitialTaskPanelState(),
-    });
+      });
   }
 
   function setThemeMode(mode) {
@@ -692,7 +659,6 @@ export function createAppStore(options = {}) {
       throw new RangeError(`不支持的工作区视图: ${String(view)}`);
     }
     if (view !== "chat") {
-      closeTaskPanel({ reason: "route_change" });
       closeCanvasPanel({ reason: "route_change" });
     }
     commit({
@@ -716,9 +682,6 @@ export function createAppStore(options = {}) {
     const nextTempId = nextTemp ? (normalizeId(tempId) || nextCid || generateFallbackId("temp")) : null;
     const cidChanged = nextCid !== state.cid || nextTemp !== state.isTemporary;
 
-    if (cidChanged && state.taskPanelState.open) {
-      closeTaskPanel({ reason: "conversation_change" });
-    }
     if (cidChanged && state.canvasState.open) {
       closeCanvasPanel({ reason: "conversation_change" });
     }
@@ -740,9 +703,6 @@ export function createAppStore(options = {}) {
   }
 
   function startNewConversation({ temporary = false, tempId = null } = {}) {
-    if (state.taskPanelState.open) {
-      closeTaskPanel({ reason: "new_conversation" });
-    }
     if (state.canvasState.open) {
       closeCanvasPanel({ reason: "new_conversation" });
     }
@@ -969,6 +929,7 @@ export function createAppStore(options = {}) {
   }
 
   function setMode(mode) {
+    mode = sanitizeChatMode(mode);
     if (!CHAT_MODES.includes(mode)) {
       throw new RangeError(`不支持的输入模式: ${String(mode)}`);
     }
@@ -981,7 +942,7 @@ export function createAppStore(options = {}) {
   }
 
   function setModel(modelId) {
-    const cleanModel = String(modelId ?? "").trim();
+    const cleanModel = sanitizeModelId(modelId);
     if (cleanModel) {
       const prefs = readComposerPrefs();
       writeComposerPrefs({ ...prefs, model: cleanModel });
@@ -993,7 +954,11 @@ export function createAppStore(options = {}) {
   }
 
   function setModels(models) {
-    commit({ models: Array.isArray(models) ? [...models] : [] });
+    commit({
+      models: Array.isArray(models)
+        ? models.filter((m) => String(m?.id ?? m ?? "").trim().toLowerCase() !== "carbon")
+        : [],
+    });
   }
 
   function setThinkingLevel(level) {
@@ -1031,19 +996,14 @@ export function createAppStore(options = {}) {
     commit({ activeGemId: gemId ? normalizeId(gemId) : null });
   }
 
-  function registerPanelLifecycleHooks({ onBeforeCloseCanvas, onBeforeCloseTask } = {}) {
+  function registerPanelLifecycleHooks({ onBeforeCloseCanvas } = {}) {
     if (typeof onBeforeCloseCanvas === "function") canvasCloseHooks.add(onBeforeCloseCanvas);
-    if (typeof onBeforeCloseTask === "function") taskCloseHooks.add(onBeforeCloseTask);
     return () => {
       if (typeof onBeforeCloseCanvas === "function") canvasCloseHooks.delete(onBeforeCloseCanvas);
-      if (typeof onBeforeCloseTask === "function") taskCloseHooks.delete(onBeforeCloseTask);
     };
   }
 
   function openCanvasPanel(canvasPayload = {}) {
-    if (state.taskPanelState.open || state.taskPanelState.takeoverActive) {
-      closeTaskPanel({ reason: "canvas_opened" });
-    }
     const content = String(canvasPayload.content ?? "");
     const upstreamContent =
       canvasPayload.upstreamContent !== undefined
@@ -1100,52 +1060,9 @@ export function createAppStore(options = {}) {
     });
   }
 
-  function openTaskPanel(taskPayload = {}) {
-    if (state.canvasState.open) {
-      closeCanvasPanel({ reason: "task_opened" });
-    }
-    const nextTask = {
-      open: true,
-      cid: normalizeId(taskPayload.cid ?? state.cid),
-      takeoverActive: Boolean(taskPayload.takeoverActive),
-      paused: Boolean(taskPayload.paused),
-      connectionState: String(taskPayload.connectionState ?? "connecting"),
-      leaseOwner: taskPayload.leaseOwner ?? null,
-      statusText: String(taskPayload.statusText ?? ""),
-    };
-    commit({
-      activePanel: PANEL_MODES.TASK,
-      taskPanelState: nextTask,
-    });
-  }
 
-  function setTaskTakeover(active, leaseOwner = null) {
-    commit({
-      taskPanelState: {
-        ...state.taskPanelState,
-        takeoverActive: Boolean(active),
-        leaseOwner: active ? (leaseOwner ?? state.user?.id ?? null) : null,
-      },
-    });
-  }
 
-  function setTaskPaused(paused) {
-    commit({
-      taskPanelState: {
-        ...state.taskPanelState,
-        paused: Boolean(paused),
-      },
-    });
-  }
 
-  function setTaskConnectionState(connState) {
-    commit({
-      taskPanelState: {
-        ...state.taskPanelState,
-        connectionState: String(connState ?? "idle"),
-      },
-    });
-  }
 
   function destroy() {
     destroyed = true;
@@ -1159,7 +1076,6 @@ export function createAppStore(options = {}) {
     mediaQueryListener = null;
     listeners.clear();
     canvasCloseHooks.clear();
-    taskCloseHooks.clear();
   }
 
   setupSystemThemeListener();
@@ -1176,7 +1092,6 @@ export function createAppStore(options = {}) {
     removeOwnedCid,
     setSlotStatus,
     setUpdateInfo,
-    setUnreadScheduledCount,
     setRelayMeta,
     clearSession,
     setThemeMode,
@@ -1214,11 +1129,6 @@ export function createAppStore(options = {}) {
     setCanvasMode,
     setCanvasFullscreen,
     closeCanvasPanel,
-    openTaskPanel,
-    setTaskTakeover,
-    setTaskPaused,
-    setTaskConnectionState,
-    closeTaskPanel,
     destroy,
   };
 }

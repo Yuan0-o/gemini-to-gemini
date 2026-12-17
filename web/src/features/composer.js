@@ -80,14 +80,12 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
     triggerLabel: "Auto",
     title: "Auto",
     subtitle: "Adapts to your needs",
-    taskAllowed: false,
   }),
   Object.freeze({
     id: "hydrogen",
     triggerLabel: "Hydrogen",
     title: "Everyday help",
     subtitle: "4 Hydrogen",
-    taskAllowed: true,
   }),
   Object.freeze({
     id: "neon",
@@ -95,14 +93,6 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
     title: "Deeper analysis",
     subtitle: "4 Neon",
     badge: "New",
-    taskAllowed: true,
-  }),
-  Object.freeze({
-    id: "carbon",
-    triggerLabel: "Carbon",
-    title: "Code & complex work",
-    subtitle: "4 Carbon",
-    taskAllowed: true,
   }),
 ]);
 
@@ -432,13 +422,11 @@ function normalizeModelEntry(raw) {
   const triggerLabel = String(raw.triggerLabel ?? raw.shortName ?? raw.label ?? raw.title ?? id).trim();
   const title = String(raw.title ?? raw.label ?? triggerLabel).trim();
   const subtitle = String(raw.subtitle ?? raw.description ?? "").trim();
-  const taskAllowed = raw.taskAllowed !== undefined ? Boolean(raw.taskAllowed) : id.toLowerCase() !== "auto";
   return {
     id,
     triggerLabel,
     title,
     subtitle,
-    taskAllowed,
   };
 }
 
@@ -448,16 +436,11 @@ export function resolveAvailableModels(models = [], mode = "chat") {
   const seen = new Set();
   for (const item of source) {
     const clean = normalizeModelEntry(item);
-    if (!clean || seen.has(clean.id)) continue;
+    if (!clean || clean.id.toLowerCase() === "carbon" || seen.has(clean.id)) continue;
     seen.add(clean.id);
     normalized.push(clean);
   }
-  const baseList = normalized.length > 0 ? normalized : [...DEFAULT_COMPOSER_MODELS];
-  if (mode === "task") {
-    const filtered = baseList.filter((m) => m.taskAllowed !== false);
-    return filtered.length > 0 ? filtered : baseList;
-  }
-  return baseList;
+  return normalized.length > 0 ? normalized : [...DEFAULT_COMPOSER_MODELS];
 }
 
 function resolveObjectUrlApi(win) {
@@ -592,13 +575,9 @@ export function createComposer(options = {}) {
   let actionBtnEl = null;
   let micBtnEl = null;
   let pillEl = null;
-  let modeSegEl = null;
-  let modeChatBtnEl = null;
-  let modeTaskBtnEl = null;
   let modelNameEl = null;
   let rootEl = null;
   let dragDepth = 0;
-  let taskAutoSwitchedModel = false;
   let submitting = false;
 
   function nextItemId() {
@@ -623,10 +602,6 @@ export function createComposer(options = {}) {
     const currentId = String(state.model ?? "").trim();
     const matched = available.find((m) => m.id === currentId);
     if (matched) return matched;
-    if (state.mode === "task") {
-      const neonDefault = available.find((m) => m.id === "neon");
-      return neonDefault || available[0];
-    }
     const autoDefault = available.find((m) => m.id === "auto");
     return autoDefault || available.find((m) => m.id === "neon") || available[0];
   }
@@ -768,7 +743,6 @@ export function createComposer(options = {}) {
     if (!ambientGlowEl) return;
     const mode = store.getState().mode;
     if (ambientGlowEl.classList && typeof ambientGlowEl.classList.toggle === "function") {
-      ambientGlowEl.classList.toggle("mode-task", mode === "task");
       ambientGlowEl.classList.toggle("chat-active", hasMessages);
     }
     if (typeof ambientGlowEl.setAttribute === "function") {
@@ -1343,7 +1317,6 @@ export function createComposer(options = {}) {
 
     openMenu = "plus";
     const resolvedAnchor = anchorEl || rootEl?.querySelector?.('[data-composer-action="open-plus"]') || null;
-    const isTaskMode = store.getState().mode === "task";
     let moreToolsExpanded = false;
 
     mountPopoverContainer(COMPOSER_PLUS_OVERLAY_ID, resolvedAnchor, (pop) => {
@@ -1361,10 +1334,6 @@ export function createComposer(options = {}) {
           triggerHiddenPicker(action.id);
         });
         pop.appendChild(btn);
-      }
-
-      if (isTaskMode) {
-        return;
       }
 
       const divider = doc.createElement("div");
@@ -1446,7 +1415,6 @@ export function createComposer(options = {}) {
     mountPopoverContainer(COMPOSER_MODEL_OVERLAY_ID, resolvedAnchor, (pop) => {
       pop.classList.add("gem-model-popover-official");
       const st = store.getState();
-      const isTaskMode = st.mode === "task";
       const models = resolveAvailableModels(st.models, st.mode);
       const activeModel = getEffectiveModel(st);
       const activeThinking = normalizeThinkingLevel(st.thinkingLevel);
@@ -1484,60 +1452,58 @@ export function createComposer(options = {}) {
         pop.appendChild(btn);
       }
 
-      // 官网依据：Task 模式模型下拉仅展示 3 个模型（无 Auto、无 Thinking level）；Chat 模式在分割线下方展示可展开 Thinking level
-      if (!isTaskMode) {
-        const divider = doc.createElement("div");
-        divider.className = "gem-popover-divider";
-        pop.appendChild(divider);
+      const divider = doc.createElement("div");
+      divider.className = "gem-popover-divider";
+      pop.appendChild(divider);
 
-        const tlTrigger = doc.createElement("button");
-        tlTrigger.type = "button";
-        tlTrigger.className = "gem-popover-item gem-thinking-trigger";
-        tlTrigger.setAttribute("aria-expanded", "false");
-        tlTrigger.setAttribute("data-thinking-toggle", "true");
-        tlTrigger.appendChild(createIconSpan(doc, "gem-popover-left-check", ""));
-        tlTrigger.appendChild(createTextSpan(doc, "gem-popover-label", "Thinking level"));
-        const tlCaret = createIconSpan(doc, "gem-thinking-caret", Icons.chevronDown);
-        tlTrigger.appendChild(tlCaret);
+      const tlTrigger = doc.createElement("button");
+      tlTrigger.type = "button";
+      tlTrigger.className = "gem-popover-item gem-thinking-trigger";
+      tlTrigger.setAttribute("aria-expanded", "false");
+      tlTrigger.setAttribute("data-thinking-toggle", "true");
+      tlTrigger.appendChild(createIconSpan(doc, "gem-popover-left-check", ""));
+      tlTrigger.appendChild(createTextSpan(doc, "gem-popover-label", "Thinking level"));
+      const tlCaret = createIconSpan(doc, "gem-thinking-caret", Icons.chevronDown);
+      tlTrigger.appendChild(tlCaret);
 
-        const tlList = doc.createElement("div");
-        tlList.className = "gem-thinking-submenu";
-        tlList.setAttribute("role", "radiogroup");
-        tlList.setAttribute("aria-label", UI_COPY.composer.thinkingDepthLabel);
-        tlList.hidden = true;
+      const tlList = doc.createElement("div");
+      tlList.className = "gem-thinking-submenu";
+      tlList.setAttribute("role", "radiogroup");
+      tlList.setAttribute("aria-label", UI_COPY.composer.thinkingDepthLabel);
+      tlList.hidden = true;
 
-        for (const opt of THINKING_LEVEL_OPTIONS) {
-          const isSelected = activeThinking === opt.id;
-          const btn = doc.createElement("button");
-          btn.type = "button";
-          btn.className = `gem-popover-item is-official-model-row gem-thinking-opt-row${isSelected ? " is-selected" : ""}`;
-          btn.setAttribute("role", "menuitemradio");
-          btn.setAttribute("data-thinking-level", opt.id);
-          btn.setAttribute("aria-checked", String(isSelected));
-          btn.appendChild(createIconSpan(doc, "gem-popover-left-check", isSelected ? Icons.check : ""));
-          const copyWrap = doc.createElement("span");
-          copyWrap.className = "gem-popover-model-copy";
-          copyWrap.appendChild(createTextSpan(doc, "gem-popover-label", opt.label));
-          copyWrap.appendChild(createTextSpan(doc, "gem-popover-sub", opt.subtitle));
-          btn.appendChild(copyWrap);
-          btn.addEventListener("click", () => {
-            setThinkingLevel(opt.id);
-            closeModelMenu();
-          });
-          tlList.appendChild(btn);
-        }
-
-        tlTrigger.addEventListener("click", (ev) => {
-          ev.stopPropagation?.();
-          thinkingExpanded = !thinkingExpanded;
-          tlTrigger.setAttribute("aria-expanded", String(thinkingExpanded));
-          tlTrigger.classList.toggle("is-expanded", thinkingExpanded);
-          tlList.hidden = !thinkingExpanded;
+      for (const opt of THINKING_LEVEL_OPTIONS) {
+        const isSelected = activeThinking === opt.id;
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = `gem-popover-item is-official-model-row gem-thinking-opt-row${isSelected ? " is-selected" : ""}`;
+        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("data-thinking-level", opt.id);
+        btn.setAttribute("aria-checked", String(isSelected));
+        btn.appendChild(createIconSpan(doc, "gem-popover-left-check", isSelected ? Icons.check : ""));
+        const copyWrap = doc.createElement("span");
+        copyWrap.className = "gem-popover-model-copy";
+        copyWrap.appendChild(createTextSpan(doc, "gem-popover-label", opt.label));
+        copyWrap.appendChild(createTextSpan(doc, "gem-popover-sub", opt.subtitle));
+        btn.appendChild(copyWrap);
+        btn.addEventListener("click", () => {
+          setThinkingLevel(opt.id);
+          closeModelMenu();
         });
-
-        pop.appendChild(tlTrigger);
-        pop.appendChild(tlList);
+        tlList.appendChild(btn);
       }
+
+      tlTrigger.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        thinkingExpanded = !thinkingExpanded;
+        tlTrigger.setAttribute("aria-expanded", String(thinkingExpanded));
+        tlTrigger.classList.toggle("is-expanded", thinkingExpanded);
+        tlList.hidden = !thinkingExpanded;
+      });
+
+      pop.appendChild(tlTrigger);
+
+        pop.appendChild(tlList);
     });
 
     render();
@@ -1641,60 +1607,25 @@ export function createComposer(options = {}) {
     const snap = computeSnapshot();
     const nextMode = stateOverride?.mode || snap.mode;
     rootEl.setAttribute("data-mode", nextMode);
-    if (pillEl.classList && typeof pillEl.classList.toggle === "function") {
-      pillEl.classList.toggle("is-task-mode", nextMode === "task");
-    }
-    if (modeSegEl) {
-      modeSegEl.setAttribute("data-mode", nextMode);
-      modeSegEl.style?.setProperty?.("--gem-active-index", nextMode === "task" ? "1" : "0");
-    }
-    if (modeChatBtnEl) {
-      modeChatBtnEl.className = `gem-mode-seg-btn mode-seg-btn${nextMode === "chat" ? " active" : ""}`;
-      modeChatBtnEl.setAttribute("aria-selected", String(nextMode === "chat"));
-    }
-    if (modeTaskBtnEl) {
-      modeTaskBtnEl.className = `gem-mode-seg-btn mode-seg-btn${nextMode === "task" ? " active" : ""}`;
-      modeTaskBtnEl.setAttribute("aria-selected", String(nextMode === "task"));
-    }
     if (modelNameEl) {
       modelNameEl.textContent = snap.modelMeta?.triggerLabel || UI_COPY.composer.selectModel;
     }
     if (textareaEl && !hasMessages && !snap.isImageMode) {
-      textareaEl.placeholder = nextMode === "task" ? "描述一个任务" : UI_COPY.composer.askGemini;
+      textareaEl.placeholder = UI_COPY.composer.askGemini;
     }
     updateInteractiveButtonStates();
     return true;
   }
 
   function setMode(mode) {
+    if (mode === "task") mode = "chat";
     if (!CHAT_MODES.includes(mode)) {
       throw new RangeError(`不支持的输入模式: ${String(mode)}`);
     }
     const prevMode = store.getState().mode;
     store.setMode(mode);
-    const st = store.getState();
-    const hadTools = Array.isArray(st.tools) && st.tools.length > 0;
-    if (mode === "task") {
-      if (hadTools) {
-        store.setTools([]);
-      }
-      const taskModels = resolveAvailableModels(st.models, "task");
-      const currentAllowed = taskModels.some((m) => m.id === st.model);
-      if (!currentAllowed && taskModels[0]) {
-        const preferredTask = taskModels.find((m) => m.id === "neon") || taskModels[0];
-        store.setModel(preferredTask.id);
-        taskAutoSwitchedModel = true;
-      }
-    } else if (mode === "chat" && taskAutoSwitchedModel) {
-      const chatModels = resolveAvailableModels(st.models, "chat");
-      const autoModel = chatModels.find((m) => m.id === "auto");
-      if (autoModel) {
-        store.setModel(autoModel.id);
-      }
-      taskAutoSwitchedModel = false;
-    }
     syncAmbientGlow();
-    if (hadTools || !syncModeInPlace(store.getState())) {
+    if (!syncModeInPlace(store.getState())) {
       render();
     }
     notifyStateChange();
@@ -1708,9 +1639,9 @@ export function createComposer(options = {}) {
   }
 
   function setModel(modelId) {
-    const cleanId = String(modelId ?? "").trim();
-    if (!cleanId) return;
-    taskAutoSwitchedModel = false;
+    const rawId = String(modelId ?? "").trim();
+    if (!rawId) return;
+    const cleanId = rawId.toLowerCase() === "carbon" ? "auto" : rawId;
     store.setModel(cleanId);
     closeModelMenu();
     render();
@@ -2306,7 +2237,6 @@ export function createComposer(options = {}) {
     const pill = doc.createElement("div");
     pill.className = [
       "gem-composer-pill",
-      snap.mode === "task" ? "is-task-mode" : "",
       snap.isImageMode ? "is-image-mode" : "",
       isDragOver ? "is-dragover" : "",
       text.includes("\n") ? "is-multiline" : "",
@@ -2402,9 +2332,7 @@ export function createComposer(options = {}) {
       ? "描述你想生成的画面…"
       : hasMessages
         ? "继续追问…"
-        : snap.mode === "task"
-          ? "描述一个任务"
-          : UI_COPY.composer.askGemini;
+        : UI_COPY.composer.askGemini;
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
     ta.addEventListener("input", () => {
       setText(ta.value, { syncDraft: true, immediateDraft: false });
@@ -2585,48 +2513,6 @@ export function createComposer(options = {}) {
 
     dock.appendChild(pill);
 
-    // 3. 首屏对话/任务双模式切换滑块（有消息后隐藏，支持原地平滑滑动过渡动画）
-    modeSegEl = null;
-    modeChatBtnEl = null;
-    modeTaskBtnEl = null;
-    if (!hasMessages) {
-      const segWrap = doc.createElement("div");
-      segWrap.className = "gem-mode-seg mode-seg-wrap";
-      segWrap.setAttribute("data-mode", snap.mode);
-      segWrap.setAttribute("role", "tablist");
-      segWrap.style?.setProperty?.("--gem-active-index", snap.mode === "task" ? "1" : "0");
-
-      const slider = doc.createElement("span");
-      slider.className = "gem-mode-seg-slider mode-seg-slider";
-      slider.setAttribute("aria-hidden", "true");
-      segWrap.appendChild(slider);
-
-      const chatBtn = doc.createElement("button");
-      chatBtn.type = "button";
-      chatBtn.className = `gem-mode-seg-btn mode-seg-btn${snap.mode === "chat" ? " active" : ""}`;
-      chatBtn.setAttribute("role", "tab");
-      chatBtn.setAttribute("aria-selected", String(snap.mode === "chat"));
-      chatBtn.setAttribute("data-mode-btn", "chat");
-      chatBtn.textContent = UI_COPY.composer.chatMode;
-      chatBtn.addEventListener("click", () => setMode("chat"));
-
-      const taskBtn = doc.createElement("button");
-      taskBtn.type = "button";
-      taskBtn.className = `gem-mode-seg-btn mode-seg-btn${snap.mode === "task" ? " active" : ""}`;
-      taskBtn.setAttribute("role", "tab");
-      taskBtn.setAttribute("aria-selected", String(snap.mode === "task"));
-      taskBtn.setAttribute("data-mode-btn", "task");
-      taskBtn.textContent = UI_COPY.composer.taskMode;
-      taskBtn.addEventListener("click", () => setMode("task"));
-
-      segWrap.appendChild(chatBtn);
-      segWrap.appendChild(taskBtn);
-      dock.appendChild(segWrap);
-      modeSegEl = segWrap;
-      modeChatBtnEl = chatBtn;
-      modeTaskBtnEl = taskBtn;
-    }
-
     dock.appendChild(fileInputEl);
     dock.appendChild(imageInputEl);
     dock.appendChild(folderInputEl);
@@ -2752,9 +2638,6 @@ export function createComposer(options = {}) {
     actionBtnEl = null;
     micBtnEl = null;
     pillEl = null;
-    modeSegEl = null;
-    modeChatBtnEl = null;
-    modeTaskBtnEl = null;
     modelNameEl = null;
   }
 

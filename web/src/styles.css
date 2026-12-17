@@ -278,23 +278,13 @@ html.dark .btn-primary { color: #131314; }
     --lm-glow-x 650ms cubic-bezier(0.2, 0, 0, 1),
     --lm-glow-y 650ms cubic-bezier(0.2, 0, 0, 1);
 }
-.lm-glow.mode-task {
-  --lm-glow-base: rgba(49, 134, 255, 0.44);
-  --lm-glow-mid: rgba(82, 89, 253, 0.34);
-  --lm-glow-edge: rgba(150, 157, 255, 0.12);
-  --lm-glow-x: 62%;
-  --lm-glow-y: 52%;
-}
+
 html.dark .lm-glow {
   --lm-glow-base: rgba(66, 133, 244, 0.22);
   --lm-glow-mid: rgba(120, 175, 255, 0.11);
   --lm-glow-edge: rgba(66, 133, 244, 0.02);
 }
-html.dark .lm-glow.mode-task {
-  --lm-glow-base: rgba(49, 134, 255, 0.24);
-  --lm-glow-mid: rgba(82, 89, 253, 0.22);
-  --lm-glow-edge: rgba(150, 157, 255, 0.05);
-}
+
 .lm-glow::before {
   content: "";
   position: absolute;
@@ -315,9 +305,7 @@ html.dark .lm-glow.mode-task {
   animation: lmGlowBreath 8s ease-in-out infinite alternate;
   transition: opacity 420ms ease, transform 650ms cubic-bezier(0.2, 0, 0, 1);
 }
-.lm-glow.mode-task::before {
-  transform: translate(-50%, -50%) scale(1.06);
-}
+
 .lm-glow::after {
   content: "";
   position: absolute;
@@ -537,29 +525,6 @@ html.dark .sidebar { border-right-color: rgba(255, 255, 255, 0.05); }
   font-weight: 500;
 }
 
-.side-notebooks-wrap {
-  padding: 14px 0 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.side-notebooks-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 4px 10px 4px 12px;
-  border-radius: 9999px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-  text-align: left;
-  transition: background 0.12s;
-}
-.side-notebooks-hdr:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
 .side-nb-chev {
   display: inline-flex;
   align-items: center;
@@ -848,8 +813,7 @@ html.dark .desktop-top-right {
   text-align: center;
   transition: opacity 180ms ease, transform 240ms cubic-bezier(0.2, 0, 0, 1);
 }
-.zero-title.mode-fading,
-.suggestions-list.mode-fading {
+.zero-title.mode-fading {
   opacity: 0;
   transform: translateY(4px);
 }
@@ -886,9 +850,7 @@ html.dark .desktop-top-right {
 html.dark .chat-pane.has-messages .composer-dock::before {
   background: linear-gradient(to bottom, rgba(19, 19, 20, 0) 0%, var(--stage-surface) 92%);
 }
-.chat-pane.has-messages .mode-seg-wrap {
-  display: none !important;
-}
+
 .scroll-bottom-btn {
   position: absolute;
   top: -40px;
@@ -1123,11 +1085,9 @@ html.dark .chat-pane.has-messages .composer-dock::before {
   color: #ffffff;
   transition: background 240ms cubic-bezier(0.2, 0, 0, 1), transform 0.12s;
 }
-.composer-pill.mode-task .composer-action-btn.send-ready {
-  background: var(--primary);
-}
+
 html.dark .composer-action-btn.send-ready { color: #131314; }
-html.dark .composer-pill.mode-task .composer-action-btn.send-ready { color: #131314; }
+
 .composer-action-btn.stop-ready {
   background: var(--on-surface);
   color: var(--surface);
@@ -1135,87 +1095,8 @@ html.dark .composer-pill.mode-task .composer-action-btn.send-ready { color: #131
 .mobile-live-btn { display: none; }
 
 /* ========= Segmented Chat | Task Pill (1:1 Official .gem-segmented-button-row + Gliding Slider) ========= */
-.mode-seg-wrap {
-  position: relative;
-  display: inline-grid;
-  grid-template-columns: 1fr 1fr;
-  align-items: center;
-  height: 40px;
-  padding: 2px;
-  border-radius: 9999px;
-  margin-top: 14px;
-  background: var(--seg-track-bg);
-}
-html.dark .mode-seg-wrap {
-  background: var(--seg-track-bg);
-}
-.mode-seg-slider {
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  width: calc(50% - 2px);
-  border-radius: 9999px;
-  background: var(--seg-active-bg);
-  box-shadow: var(--seg-active-shadow);
-  transform: translateX(0%);
-  transition: transform 300ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 300ms ease;
-  pointer-events: none;
-  z-index: 0;
-}
-html.dark .mode-seg-slider {
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
-}
-.mode-seg-wrap[data-mode="task"] .mode-seg-slider {
-  transform: translateX(100%);
-}
-.mode-seg-btn {
-  position: relative;
-  z-index: 1;
-  height: 36px;
-  min-width: 58px;
-  padding: 0 16px;
-  border-radius: 9999px;
-  font-family: var(--font-display);
-  font-size: 14px;
-  font-weight: 400;
-  color: var(--on-surface-variant);
-  transition: color 220ms ease;
-  text-align: center;
-}
-.mode-seg-btn:hover { color: var(--on-surface-strong); }
-.mode-seg-btn.active {
-  color: var(--on-surface-strong);
-  font-weight: 500;
-}
 
 /* ========= Desktop 3-Row Suggestion List (1:1 with Official Ultra final_step_101.png) ========= */
-.suggestions-list {
-  width: min(636px, 100%);
-  margin-top: 22px;
-  padding: 0 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  transition: opacity 180ms ease, transform 240ms cubic-bezier(0.2, 0, 0, 1);
-}
-.suggestion-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  height: 46px;
-  padding: 0 14px;
-  border-radius: 9999px;
-  font-size: 14.5px;
-  color: var(--on-surface);
-  text-align: left;
-  transition: background 0.15s;
-}
-.suggestion-row svg { flex-shrink: 0; color: var(--on-surface-variant); }
-.suggestion-row:hover {
-  background: rgba(255, 255, 255, 0.72);
-}
-html.dark .suggestion-row:hover { background: var(--surface-hover); }
 
 /* ========= Active Chat Messages Thread (1:1 Official Luminous LR26 Conversation) ========= */
 .thread-scroll {
@@ -2066,29 +1947,7 @@ html.dark .gem-gen-img-btn:hover {
 }
 
 /* 1:1 Official Gemini Task "Remote browser" Split Panel (>= 960px Side-by-Side / <= 959px Clean Full Card Below Header) */
-.workspace-split.has-remote-browser .chat-pane {
-  flex: 0 0 min(468px, 40%);
-  max-width: 488px;
-}
-.workspace-split.has-remote-browser .thread-scroll {
-  padding: 54px 20px 24px;
-}
-.workspace-split.has-remote-browser .thread-inner {
-  max-width: 100%;
-}
-.workspace-split.has-remote-browser .composer-dock {
-  padding: 8px 16px 10px;
-}
-.remote-browser-pane {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  padding: 20px 24px 20px 8px;
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  z-index: 2;
-}
+
 .rb-panel-card {
   flex: 1;
   min-height: 0;
@@ -2753,10 +2612,7 @@ table.m3-table th {
   pointer-events: none;
   animation: rbPulse 0.45s ease-out forwards;
 }
-@keyframes rbPulse {
-  from { transform: translate(-50%, -50%) scale(0.5); opacity: 1; }
-  to { transform: translate(-50%, -50%) scale(1.6); opacity: 0; }
-}
+
 .rb-quick-bar {
   display: flex;
   align-items: center;
@@ -2836,109 +2692,10 @@ table.m3-table th {
 }
 
 /* =========================================================================
-   1:1 OFFICIAL GEMINI SECONDARY ROUTES (/library, /images, /scheduled, /daily-brief)
+   1:1 OFFICIAL GEMINI SECONDARY ROUTES (/images, /daily-brief)
    ========================================================================= */
-.gem-route-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  position: relative;
-  z-index: 1;
-  padding: 24px 28px 48px;
-}
-.gem-route-scroll.gem-route-centered {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  min-height: 100%;
-}
-.gem-route-h1 {
-  margin: 0 0 28px;
-  font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 400;
-  line-height: 32px;
-  color: var(--on-surface);
-}
 
-/* /library (step_226_shot_1.png) */
-.gem-library-wrap {
-  width: 100%;
-  max-width: 760px;
-  margin: 0 auto;
-}
-.gem-lib-h2 {
-  margin: 0 0 14px;
-  font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.gem-lib-doc-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.gem-lib-doc-card {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 16px 20px;
-  border-radius: 16px;
-  background: var(--surface-dim);
-  color: var(--on-surface);
-  text-align: left;
-  transition: background 0.14s ease;
-}
-.gem-lib-doc-card:hover { background: var(--surface-active-pill); }
-.gem-lib-doc-card.is-skeleton { opacity: 0.72; cursor: default; }
-.gem-lib-doc-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--on-surface-variant);
-  flex-shrink: 0;
-}
-.gem-lib-doc-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-.gem-lib-doc-title {
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.gem-lib-doc-sub {
-  font-size: 12.5px;
-  color: var(--on-surface-muted);
-}
-.gem-lib-empty-inline {
-  font-size: 14px;
-  color: var(--on-surface-muted);
-  padding: 10px 0;
-}
-.gem-lib-media-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 40px 20px;
-  text-align: center;
-  font-size: 13.5px;
-  color: var(--on-surface-muted);
-}
-.gem-lib-media-empty-icon {
-  color: var(--on-surface-variant);
-  display: inline-flex;
-}
+
 .gem-media-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
@@ -3106,91 +2863,6 @@ table.m3-table th {
   display: block;
 }
 
-/* /scheduled (step_226_shot_3.png) */
-.gem-scheduled-wrap {
-  width: 100%;
-  max-width: 708px;
-  margin: 24px auto 0;
-}
-.gem-sched-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.gem-sched-filter-pill {
-  height: 36px;
-  padding: 0 16px;
-  border-radius: 9999px;
-  background: var(--surface-dim);
-  color: var(--on-surface);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13.5px;
-  font-weight: 500;
-}
-.gem-sched-sub {
-  margin: 0 0 22px;
-  font-size: 14px;
-  color: var(--on-surface-variant);
-}
-.gem-dotted-link {
-  text-decoration: underline dotted var(--on-surface-muted);
-  text-underline-offset: 3px;
-}
-.gem-sched-input-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 32px;
-}
-.gem-sched-pill {
-  flex: 1;
-  height: 56px;
-  border-radius: 9999px;
-  background: var(--surface-bright);
-  box-shadow: var(--composer-shadow);
-  padding: 0 12px 0 22px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.gem-sched-pill input {
-  flex: 1;
-  border: none !important;
-  box-shadow: none !important;
-  background: transparent !important;
-  padding: 0;
-  font-size: 15px;
-}
-.gem-sched-create-btn {
-  width: 48px;
-  height: 48px;
-  border-radius: 9999px;
-  background: var(--surface-dim);
-  color: var(--on-surface);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  transition: background 0.14s;
-}
-.gem-sched-create-btn:hover { background: var(--surface-active-pill); }
-.gem-sched-sec-label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-  margin-bottom: 12px;
-}
-.gem-sched-card {
-  background: var(--surface-bright);
-  border-radius: 24px;
-  padding: 6px 24px;
-  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.03);
-}
-/* Legacy .gem-sched-row superseded by 1:1 official Scheduled styles in styles/workspace-views.css */
 
 /* /daily-brief (step_226_shot_4.png) */
 .gem-brief-hero {
@@ -3340,7 +3012,7 @@ table.m3-table th {
     z-index: 50;
   }
 
-  /* Narrow/Mobile Top Header (Exact 60px: = Hamburger + "Gemini Carbon v" + Context Controls) */
+  /* Narrow/Mobile Top Header (Exact 60px: = Hamburger + model label + Context Controls) */
   .mobile-header {
     display: flex;
     align-items: center;
@@ -3459,22 +3131,15 @@ table.m3-table th {
   }
 
   /* 1:1 Narrow/Mobile Remote Browser & Canvas Card — Flows Cleanly BELOW .mobile-header (ZERO Scrim, ZERO Overlap!) */
-  .workspace-split.has-remote-browser,
-  .workspace-split.has-canvas {
+  
+  .workspace-split.has-canvas  {
     background: var(--surface-low);
   }
-  .workspace-split.has-remote-browser .chat-pane,
-  .workspace-split.has-canvas .chat-pane {
+  
+  .workspace-split.has-canvas .chat-pane  {
     display: none !important;
   }
-  .remote-browser-pane {
-    flex: 1;
-    width: 100%;
-    height: 100%;
-    padding: 16px 24px 24px;
-    position: relative;
-    background: transparent;
-  }
+  
   .canvas-drawer {
     flex: 1;
     width: calc(100% - 32px);
@@ -3564,7 +3229,7 @@ table.m3-table th {
     max-width: 480px;
     margin: 0;
   }
-  .suggestions-list { display: none; }
+  
 
   /* Bottom Dock (Chat | Task ABOVE the 80px border-radius: 40px floating pill composer!) */
   .composer-dock {
@@ -3582,15 +3247,8 @@ table.m3-table th {
   html.dark .chat-pane.has-messages .composer-dock::before {
     background: linear-gradient(to bottom, rgba(19, 19, 20, 0) 0%, var(--stage-surface) 92%);
   }
-  .mode-seg-wrap {
-    margin-top: 0;
-    margin-bottom: 16px;
-    background: rgba(255, 255, 255, 0.55);
-    backdrop-filter: blur(10px);
-  }
-  html.dark .mode-seg-wrap {
-    background: rgba(255, 255, 255, 0.08);
-  }
+  
+  
   .composer-pill {
     width: 100%;
     max-width: 100%;
@@ -3627,9 +3285,7 @@ table.m3-table th {
     font-size: 15.5px;
   }
   .ai-content-col { font-size: 15.5px; }
-  .remote-browser-pane {
-    padding: 12px 18px 18px;
-  }
+  
   .gem-images-opt-row {
     grid-template-columns: 1fr 1fr;
     gap: 8px;
@@ -3669,7 +3325,7 @@ table.m3-table th {
   }
 
   /* Mobile Admin View */
-  .page-scroll, .gem-route-scroll { padding: 16px 16px 28px; }
+  .page-scroll { padding: 16px 16px 28px; }
   .modal-bg { padding: 10px; }
   .modal-card { padding: 16px; border-radius: 20px; max-height: 92dvh; }
   .modal-card.wide-modal { max-width: 100%; padding: 14px; }
@@ -3963,11 +3619,6 @@ table.m3-table th {
   flex: 0 0 auto;
 }
 
-.gem-task-host {
-  flex: 1 1 46%;
-  max-width: 56%;
-}
-
 .gem-view-host {
   position: relative;
   z-index: 2;
@@ -4058,8 +3709,7 @@ html.dark #app .gem-ws-sidebar.is-collapsed {
   gap: 2px;
 }
 
-.gem-ws-sidebar.is-collapsed .gem-ws-notebooks-heading,
-.gem-ws-sidebar.is-collapsed .gem-ws-profile-meta {
+.gem-ws-sidebar.is-collapsed .gem-ws-profile-meta  {
   display: none !important;
 }
 
@@ -4167,20 +3817,6 @@ html.dark .gem-ws-nav-item.is-active {
 
 .gem-ws-more-group.is-expanded {
   display: flex;
-}
-
-.gem-ws-notebooks-sec {
-  margin-top: 6px;
-  padding-top: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.gem-ws-notebooks-heading {
-  margin: 2px 12px;
-  font-size: 12px;
-  font-weight: 500;
 }
 
 .gem-ws-section-head-row {
@@ -4410,12 +4046,6 @@ html.dark .desktop-top-right {
   color: var(--on-surface-muted, #5f6368);
 }
 
-.mobile-hdr-icon-btn.mobile-hdr-task-circle {
-  width: 30px;
-  height: 30px;
-  background: var(--surface-dim, #f2f0f0);
-}
-
 .mobile-hdr-icon-btn.is-active {
   background: var(--surface-active-pill);
   color: var(--on-surface-strong);
@@ -4485,20 +4115,6 @@ html.dark .desktop-top-right {
   font-size: 36px;
   line-height: 44px;
   font-weight: 400;
-}
-
-.gem-zero-suggestions {
-  width: min(660px, 100%);
-  margin-top: 22px;
-  padding: 0 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-
-.gem-zero-suggestions[hidden],
-.chat-pane.has-messages .gem-zero-suggestions {
-  display: none !important;
 }
 
 #app .gem-composer-pill {
@@ -4654,101 +4270,6 @@ html.dark .workspace-split.has-canvas {
   white-space: nowrap;
 }
 
-/* 6. Secondary Pages Official Showcase Cards (Scheduled & Daily Brief) */
-.gem-ws-official-hero {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  margin-bottom: 18px;
-}
-
-.gem-ws-beta-pill {
-  align-self: flex-start;
-  padding: 2px 10px;
-  border-radius: 9999px;
-  background: var(--surface-active-pill);
-  color: var(--on-surface-variant);
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.gem-ws-hero-sub {
-  margin: 0;
-  font-size: 14.5px;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-quick-task-pill {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 12px 10px 18px;
-  border-radius: 9999px;
-  background: var(--surface-bright, #ffffff);
-  border: 1px solid var(--outline-low);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
-  cursor: pointer;
-}
-
-.gem-ws-quick-task-placeholder {
-  flex: 1;
-  color: var(--on-surface-muted);
-  font-size: 14.5px;
-}
-
-.gem-ws-sug-heading {
-  margin: 8px 0 2px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-sug-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 12px;
-}
-
-.gem-ws-sug-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 16px;
-  border-radius: 18px;
-  background: var(--surface-bright);
-  border: 1px solid var(--outline-low);
-  text-align: left;
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), border-color 160ms ease;
-}
-
-.gem-ws-sug-card:hover {
-  background: var(--surface-hover);
-  border-color: var(--outline-variant);
-}
-
-html.dark .gem-ws-sug-card:hover {
-  background: #2b2d30;
-}
-
-.gem-ws-sug-card-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-
-.gem-ws-sug-card-desc {
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--on-surface-variant);
-}
-
-.gem-ws-sug-card-meta {
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--on-surface-muted);
-  font-weight: 500;
-}
 
 .gem-ws-brief-showcase {
   max-width: 560px;
@@ -4810,62 +4331,8 @@ html.dark .gem-ws-sug-card:hover {
 }
 
 /* Official Gemini hides suggestions in Chat zero-state and shows them ONLY in Task zero-state */
-#app .chat-pane[data-mode="chat"] .gem-zero-suggestions {
-  display: none !important;
-}
 
 /* Official Computer dropdown popover ([🖥 View remote browser]) */
-.gem-computer-popover-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 95;
-  background: transparent;
-}
-
-.gem-computer-popover {
-  position: fixed;
-  z-index: 96;
-  min-width: 210px;
-  padding: 6px;
-  border-radius: 16px;
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.06);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-html.dark .gem-computer-popover {
-  background: #1e1f20;
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-}
-
-.gem-computer-popover-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--on-surface, #1f1f1f);
-  font-size: 14px;
-  font-weight: 400;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 140ms ease;
-}
-
-.gem-computer-popover-item:hover {
-  background: rgba(0, 0, 0, 0.045);
-}
-
-html.dark .gem-computer-popover-item:hover {
-  background: rgba(255, 255, 255, 0.08);
-}
 
 .gem-ws-collapse-ico-desktop {
   display: inline-flex;
@@ -4968,8 +4435,8 @@ html.dark .gem-computer-popover-item:hover {
     opacity: 0.72;
   }
 
-  .gem-task-host,
-  .gem-canvas-host {
+  
+  .gem-canvas-host  {
     flex: 1 1 100%;
     max-width: 100%;
     width: 100%;
@@ -5019,25 +4486,11 @@ html.dark .gem-computer-popover-item:hover {
   }
 
   /* Official mobile Task zero-state shows 3 suggestion rows cleanly ABOVE the [Chat | Task] pill & composer */
-  #app .chat-pane.is-empty[data-mode="task"] .gem-composer-host {
-    display: flex;
-    flex-direction: column;
-  }
+  
 
-  #app .chat-pane.is-empty[data-mode="task"] .gem-zero-suggestions {
-    display: flex !important;
-    order: -1;
-    width: 100%;
-    max-width: 340px;
-    margin: 0 auto 20px;
-    padding: 0 12px;
-    gap: 2px;
-  }
+  
 
-  #app .chat-pane.is-empty[data-mode="task"] .gem-zero-suggestions .suggestion-row {
-    font-size: 14.5px;
-    padding: 8px 6px;
-  }
+  
 
   .gem-composer-host {
     padding: 4px 12px max(14px, env(safe-area-inset-bottom));
@@ -5163,8 +4616,7 @@ html.dark .gem-computer-popover-item:hover {
   transform-origin: top right;
 }
 
-.gem-canvas-workbench,
-.gem-task-panel {
+.gem-canvas-workbench {
   animation: gemDrawerSlideIn 240ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
@@ -5172,8 +4624,7 @@ html.dark .gem-computer-popover-item:hover {
 .gem-img-result-img,
 .gem-img-tpl-img,
 .gem-lb-img,
-.gem-lib-media-grid-wrap img,
-.gem-gen-image-card img {
+.gem-gen-image-card img  {
   animation: gemImageReveal 260ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
@@ -5198,13 +4649,11 @@ html.dark .gem-computer-popover-item:hover {
   .gem-popover-menu,
   .gem-studio-opt-popover,
   .gem-canvas-workbench,
-  .gem-task-panel,
   .gem-mg-img,
   .gem-img-result-img,
   .gem-img-tpl-img,
   .gem-lb-img,
-  .gem-lib-media-grid-wrap img,
-  .gem-gen-image-card img {
+  .gem-gen-image-card img   {
     animation: none !important;
   }
 }
