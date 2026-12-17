@@ -23,6 +23,7 @@ jobs:
         run: |
           npm --prefix server ci --no-audit --no-fund
           npm --prefix web ci --no-audit --no-fund
+          npx --prefix server playwright install chromium
       - name: Web tests and build
         run: |
           npm --prefix web test
