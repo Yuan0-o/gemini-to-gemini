@@ -1,0 +1,108 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  detectPreviewType,
+  parseCsvPreview,
+  truncateTextPreview,
+  createPreviewHistory,
+  fileExtension,
+} from "../src/features/attachment-preview.js";
+import { partitionUserAttachments } from "../src/render/turn-renderer.js";
+
+test("preview type detection by extension and mime", () => {
+  assert.equal(detectPreviewType({ name: "cat.png", mimeType: "image/png" }).type, "image");
+  assert.equal(detectPreviewType({ name: "clip.mp4", mimeType: "" }).type, "video");
+  assert.equal(detectPreviewType({ name: "song.mp3", mimeType: "audio/mpeg" }).type, "audio");
+  assert.equal(detectPreviewType({ name: "paper.pdf", mimeType: "application/octet-stream" }).type, "pdf");
+  assert.equal(detectPreviewType({ name: "README.md", mimeType: "text/plain" }).type, "markdown");
+  assert.equal(detectPreviewType({ name: "data.csv", mimeType: "" }).type, "csv");
+  assert.equal(detectPreviewType({ name: "data.tsv", mimeType: "" }).delimiter, "\t");
+  assert.deepEqual(detectPreviewType({ name: "main.py", mimeType: "application/octet-stream" }),
+    { type: "code", language: "python" });
+  assert.deepEqual(detectPreviewType({ name: "app.tsx", mimeType: "" }),
+    { type: "code", language: "typescript" });
+  // HTML previews as code, never executed.
+  assert.equal(detectPreviewType({ name: "page.html", mimeType: "text/html" }).type, "code");
+  assert.equal(detectPreviewType({ name: "notes.txt", mimeType: "text/plain" }).type, "text");
+  assert.equal(detectPreviewType({ name: "report.docx", mimeType: "" }).type, "office");
+  assert.equal(detectPreviewType({ name: "sheet.xlsx", mimeType: "" }).type, "office");
+  assert.equal(detectPreviewType({ name: "bundle.zip", mimeType: "" }).type, "archive");
+  assert.equal(detectPreviewType({ name: "firmware.bin", mimeType: "application/octet-stream" }).type, "unknown");
+  assert.equal(fileExtension("Dockerfile"), "dockerfile");
+  assert.equal(detectPreviewType({ name: "Dockerfile", mimeType: "" }).type, "code");
+});
+
+test("csv preview parsing handles quotes, delimiters, bounds", () => {
+  const { rows, truncated } = parseCsvPreview('a,b\n"x,y","he said ""hi"""\n1,2\n');
+  assert.deepEqual(rows, [["a", "b"], ["x,y", 'he said "hi"'], ["1", "2"]]);
+  assert.equal(truncated, false);
+  const many = parseCsvPreview(Array.from({ length: 600 }, (_, i) => `${i}`).join("\n"));
+  assert.equal(many.rows.length, 500);
+  assert.equal(many.truncated, true);
+  const tsv = parseCsvPreview("a\tb\n1\t2", { delimiter: "\t" });
+  assert.deepEqual(tsv.rows, [["a", "b"], ["1", "2"]]);
+});
+
+test("text preview truncation keeps line bound and reports total", () => {
+  const src = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n");
+  const out = truncateTextPreview(src);
+  assert.equal(out.lines.length, 4000);
+  assert.equal(out.totalLines, 5000);
+  assert.equal(out.truncated, true);
+  assert.equal(truncateTextPreview("a\nb").truncated, false);
+});
+
+function fakeWin() {
+  const listeners = new Map();
+  const stack = [{ state: null, url: "https://x.test/#/chat/c1" }];
+  const win = {
+    location: { href: "https://x.test/#/chat/c1" },
+    history: {
+      get state() { return stack[stack.length - 1].state; },
+      pushState(state, _t, url) { stack.push({ state, url }); },
+      back() {
+        if (stack.length > 1) stack.pop();
+        for (const fn of listeners.get("popstate") || []) fn();
+      },
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    _stack: stack,
+    _firePop() { for (const fn of listeners.get("popstate") || []) fn(); },
+  };
+  return win;
+}
+
+test("preview history: back closes preview, close button goes through history", () => {
+  const win = fakeWin();
+  let closed = 0;
+  const ctl = createPreviewHistory({ win, onPopClose: () => { closed += 1; } });
+  ctl.push();
+  assert.equal(win._stack.length, 2);
+  assert.equal(win._stack[1].url, "https://x.test/#/chat/c1"); // same URL: conversation untouched
+  // Phone/browser back:
+  win.history.back();
+  assert.equal(closed, 1);
+  assert.equal(ctl.active, false);
+
+  // Visible back button: requestClose issues history.back, pop closes once.
+  const ctl2 = createPreviewHistory({ win, onPopClose: () => { closed += 1; } });
+  ctl2.push();
+  assert.equal(ctl2.requestClose(), true);
+  assert.equal(closed, 2);
+  assert.equal(win._stack.length, 1);
+});
+
+test("attachmentsMeta fallback keeps history attachments visible", () => {
+  const meta = [{ name: "report.pdf", mimeType: "application/pdf", size: 1234, kind: "file" }];
+  const fromMeta = partitionUserAttachments([], meta);
+  assert.equal(fromMeta.fileAttachments.length, 1);
+  assert.equal(fromMeta.fileAttachments[0].name, "report.pdf");
+  const real = [{ name: "a.txt", mimeType: "text/plain", size: 3, kind: "file", streamUrl: "/api/gemini/media/tok" }];
+  const fromReal = partitionUserAttachments(real, meta);
+  assert.equal(fromReal.fileAttachments.length, 1);
+  assert.equal(fromReal.fileAttachments[0].name, "a.txt");
+});

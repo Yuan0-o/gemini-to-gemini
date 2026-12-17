@@ -26,6 +26,7 @@ import {
   translateError,
 } from "../core/api-client.js";
 import { Icons } from "../icons.js";
+import { openAttachmentPreview } from "./attachment-preview.js";
 import { resolveRecognitionLanguage } from "../core/speech.js";
 import {
   allowedModelIdsForTier,
@@ -429,6 +430,7 @@ export function toPersistableAttachments(items = []) {
       mimeType: String(item.mimeType ?? "application/octet-stream").trim() || "application/octet-stream",
       size: Number.isFinite(sizeNum) && sizeNum >= 0 ? Math.floor(sizeNum) : 0,
       kind: String(item.kind ?? classifyAttachmentKind(item.name, item.mimeType)),
+      uploadStage: String(item.uploadStage || (uploadPath.startsWith("staged://") ? "staged" : "google")),
       status: ATTACHMENT_STATUS.UPLOADED,
     });
   }
@@ -651,6 +653,7 @@ export function createComposer(options = {}) {
       source: item.source,
       sequential: Boolean(item.sequential),
       previewUrl: item.previewUrl,
+      uploadStage: item.uploadStage || "",
     };
   }
 
@@ -914,6 +917,7 @@ export function createComposer(options = {}) {
         item.progress = 100;
         item.progressLabel = formatUploadProgress(100);
         item.uploadPath = String(res?.uploadPath ?? item.uploadPath ?? "").trim();
+        item.uploadStage = String(res?.stage || (item.uploadPath.startsWith("staged://") ? "staged" : "google")).trim();
         if (res?.name) item.name = String(res.name);
         if (res?.mimeType) item.mimeType = String(res.mimeType);
         if (Number.isFinite(Number(res?.size)) && Number(res.size) >= 0) {
@@ -2063,7 +2067,21 @@ export function createComposer(options = {}) {
 
   function buildAttachmentCapsuleElement(item) {
     const capsule = doc.createElement("div");
-    capsule.className = `gem-attach-capsule is-${item.status}`;
+    const isStagedOnly = item.status === ATTACHMENT_STATUS.UPLOADED &&
+      (item.uploadStage === "staged" || String(item.uploadPath || "").startsWith("staged://"));
+    capsule.className = `gem-attach-capsule is-${item.status}${isStagedOnly ? " is-staged" : ""}`;
+    capsule.title = "Preview attachment";
+    capsule.addEventListener("click", (ev) => {
+      if (ev.target?.closest?.("button")) return;
+      openAttachmentPreview({
+        attachment: {
+          name: item.name, mimeType: item.mimeType, size: item.size,
+          blob: item._fileRef instanceof Blob ? item._fileRef : null,
+          previewUrl: item.previewUrl || "",
+        },
+        cid: currentCid, apiClient: api, overlayManager: overlays, doc, win,
+      });
+    });
     capsule.setAttribute("data-attachment-id", item.itemId);
     capsule.setAttribute("data-upload-id", item.uploadId);
     capsule.setAttribute("data-attachment-status", item.status);
@@ -2097,6 +2115,11 @@ export function createComposer(options = {}) {
     } else if (item.status === ATTACHMENT_STATUS.FAILED) {
       subEl.className = "gem-attach-error";
       subEl.textContent = item.error || UI_COPY.feedback.serviceUnavailable;
+    } else if (isStagedOnly) {
+      // Bytes are on our server only; Google receives the file when the
+      // message is sent and the send waits for upstream confirmation.
+      subEl.className = "gem-attach-sub";
+      subEl.textContent = `${formatFileSize(item.size)} · On server, sends to Gemini with your message`;
     } else {
       subEl.className = "gem-attach-sub";
       subEl.textContent = formatFileSize(item.size);

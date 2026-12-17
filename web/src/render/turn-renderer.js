@@ -33,9 +33,9 @@ import {
   createUserImageThumbnails,
   formatByteSize,
   isSafeMediaStreamUrl,
-  buildMediaDirectDownloadUrl,
 } from "../features/media-gallery.js";
 import { Icons, geminiSparkleSvg } from "../icons.js";
+import { openAttachmentPreview } from "../features/attachment-preview.js";
 import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
 import {
   RENDER_EXTENDED_COPY,
@@ -300,6 +300,9 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     userAttachments: Array.isArray(src.userAttachments)
       ? src.userAttachments.map((a) => ({ ...(a || {}) }))
       : [],
+    attachmentsMeta: Array.isArray(src.attachmentsMeta)
+      ? src.attachmentsMeta.map((a) => ({ ...(a || {}) }))
+      : [],
     drafts: {
       activeIndex,
       totalCount,
@@ -419,15 +422,18 @@ export function extractSpeakableText(markdown = "") {
 /**
  * Split user attachments precisely into image attachments (rendered by M08 createUserImageThumbnails) and other file-pill attachments.
  */
-export function partitionUserAttachments(userAttachments = []) {
+export function partitionUserAttachments(userAttachments = [], attachmentsMeta = []) {
   const imageAttachments = [];
   const localImageAttachments = [];
   const fileAttachments = [];
-  if (!Array.isArray(userAttachments)) {
+  const source = Array.isArray(userAttachments) && userAttachments.length > 0
+    ? userAttachments
+    : (Array.isArray(attachmentsMeta) ? attachmentsMeta : []);
+  if (!Array.isArray(source)) {
     return { imageAttachments, localImageAttachments, fileAttachments };
   }
 
-  for (const raw of userAttachments) {
+  for (const raw of source) {
     if (!raw || typeof raw !== "object") continue;
     const kind = String(raw.kind ?? "").trim().toLowerCase();
     const mimeType = String(raw.mimeType ?? "").trim().toLowerCase();
@@ -1122,6 +1128,7 @@ export function createTurnRenderer(options = {}) {
     // User historical uploaded-image thumbnails (M08 createUserImageThumbnails), current-turn local upload previews and non-image file pills
     const { imageAttachments, localImageAttachments, fileAttachments } = partitionUserAttachments(
       turn.userAttachments,
+      turn.attachmentsMeta,
     );
     if (imageAttachments.length > 0) {
       const thumbsCtrl = createUserImageThumbnails({
@@ -1152,6 +1159,12 @@ export function createTurnRenderer(options = {}) {
         img.src = photo.previewUrl;
         img.alt = photo.name || "Uploaded image";
         img.loading = "eager";
+        img.addEventListener("click", () => {
+          openAttachmentPreview({
+            attachment: { name: photo.name, mimeType: photo.mimeType, mediaId: photo.mediaId, previewUrl: photo.previewUrl },
+            cid: currentCid, apiClient: api, overlayManager: overlays, doc, win,
+          });
+        });
         localPhotosWrap.appendChild(img);
       }
       inner.appendChild(localPhotosWrap);
@@ -1162,15 +1175,17 @@ export function createTurnRenderer(options = {}) {
       filesWrap.className = "gem-user-files";
       filesWrap.setAttribute("role", "list");
       for (const file of fileAttachments) {
-        const downloadUrl = file.streamUrl ? buildMediaDirectDownloadUrl(file.streamUrl) : "";
-        const pill = downloadUrl ? doc.createElement("a") : doc.createElement("div");
+        const pill = doc.createElement("button");
+        pill.type = "button";
         pill.className = "gem-user-file-pill";
         pill.setAttribute("role", "listitem");
-        if (downloadUrl) {
-          pill.href = downloadUrl;
-          pill.setAttribute("href", downloadUrl);
-          pill.setAttribute("download", file.name);
-        }
+        pill.setAttribute("aria-label", `Preview ${file.name}`);
+        pill.addEventListener("click", () => {
+          openAttachmentPreview({
+            attachment: file,
+            cid: currentCid, apiClient: api, overlayManager: overlays, doc, win,
+          });
+        });
 
         const iconSpan = doc.createElement("span");
         iconSpan.className = "gem-user-file-pill-icon";
