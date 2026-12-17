@@ -1228,7 +1228,7 @@ test("M12-5: 图像创作台（参考图流式上传/取消/重试与 POST SSE �
   assert.equal(validateStudioSseEvent({ userId: "u2", requestId: "r1" }, { userId: "u1", requestId: "r1" }), false);
   assert.ok(IMAGE_STUDIO_ASPECT_RATIOS.includes("16:9"));
   assert.ok(IMAGE_STUDIO_STYLES.some((s) => s.key === "cinematic"));
-  assert.equal(SECONDARY_EXTENDED_COPY.startGenerate, "开始生成");
+  assert.equal(SECONDARY_EXTENDED_COPY.startGenerate, "Generate");
 
   secondary.destroy();
   await customLightbox.destroy();

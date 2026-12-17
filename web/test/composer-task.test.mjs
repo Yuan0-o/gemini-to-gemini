@@ -463,7 +463,7 @@ test("1. 单文件取消上传立即调用 DELETE 断流，仅移除该附件并
   const attB = midState.attachments.find((a) => a.name === "large-video.mp4");
   assert.equal(attB.status, ATTACHMENT_STATUS.UPLOADING);
   assert.equal(attB.progress, 42);
-  assert.equal(attB.progressLabel, "正在流式上传（42%）");
+  assert.equal(attB.progressLabel, "Uploading (42%)");
   assert.equal(composer.canSubmit(), false);
 
   // 3) 点击“取消上传”取消文件 B

@@ -302,7 +302,8 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/
   store2.setModel("carbon");
   assert.equal(store2.getState().model, "auto");
   composer.setModel("carbon");
-  assert.equal(composer.getState().model, "auto");
+  assert.equal(store2.getState().model, "auto", "composer setModel(carbon) 必须消毒为 auto");
+  assert.equal(composer.getState().model, "neon", "无 auto 项时有效模型回落 Neon，绝不为 Carbon");
 
   // 旧 task 模式强制回落 chat，Chat 工具保留
   store2.toggleTool("deep_research");
@@ -790,8 +791,8 @@ test("Audit #11: 分享链接剪贴板写入失败时不误报「链接已复制
   assert.equal(res.copied, false);
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].type, "warning");
-  assert.ok(!toasts[0].message.includes("链接已复制"), "复制失败绝不可误报链接已复制");
-  assert.ok(toasts[0].message.includes("手动复制"));
+  assert.ok(!toasts[0].message.includes("Link copied"), "复制失败绝不可误报链接已复制");
+  assert.ok(toasts[0].message.includes("copy it manually"));
 
   renderer.destroy();
   store.destroy();
@@ -843,16 +844,16 @@ test("Audit #12: 图像创作空输入框麦克风按钮无障碍标签为「语
   const micBtn = host.querySelector('[data-studio-generate="true"]');
   const promptEl = host.querySelector('[data-studio-prompt="true"]');
   assert.ok(micBtn && promptEl);
-  assert.equal(micBtn.getAttribute("aria-label"), "语音输入", "空输入时麦克风按钮不可误标为开始生成");
+  assert.equal(micBtn.getAttribute("aria-label"), "Voice input", "空输入时麦克风按钮不可误标为开始生成");
 
   // 点击麦克风启动语音听写，收到结果后写入输入框并将按钮切换为「开始生成」
   micBtn.click();
   assert.ok(lastRec && lastRec.started, "点击麦克风应启动浏览器语音听写");
-  assert.equal(micBtn.getAttribute("aria-label"), "停止语音输入");
+  assert.equal(micBtn.getAttribute("aria-label"), "Stop voice input");
 
   lastRec.onresult({ results: [[{ transcript: "一只在星空下的赛博朋克猫" }]] });
   assert.equal(promptEl.value, "一只在星空下的赛博朋克猫");
-  assert.equal(micBtn.getAttribute("aria-label"), "开始生成");
+  assert.equal(micBtn.getAttribute("aria-label"), "Generate");
 
   secondary.destroy();
   overlays.destroy();
@@ -914,7 +915,7 @@ test("Audit #13: 退出登录请求未送达服务端时不假退出且保留本
   assert.equal(onLogoutCalled, 0, "服务端未确认退出时绝不可触发本地退出回调");
   assert.equal(store.getState().user?.id, "u13", "用户状态应保留以便重试");
   assert.equal(drafts.loadDraft("")?.text, "未发完的重要草稿");
-  assert.ok(toasts.some((t) => t.type === "error" && t.message.includes("未能送达")));
+  assert.ok(toasts.some((t) => t.type === "error" && t.message.includes("did not reach the server")));
 
   failNetwork = false;
   const okRes = await sidebar.logout();
@@ -1166,8 +1167,8 @@ test("交互组件透传：remy-elicitation-card 单选/多选/多步/自定义�
 
   const norm = normalizeInteractiveCardsList(cards);
   assert.equal(norm.length, 3);
-  assert.equal(norm[0].elicitation.questions[0].customInputPlaceholder, "添加其他回答");
-  assert.equal(norm[0].elicitation.questions[2].customInputPlaceholder, "输入您的回答");
+  assert.equal(norm[0].elicitation.questions[0].customInputPlaceholder, "Add something else");
+  assert.equal(norm[0].elicitation.questions[2].customInputPlaceholder, "Your answer");
   assert.equal(norm[1].nonBlocking, true);
   assert.equal(norm[2].nonBlocking, true);
 
@@ -1188,7 +1189,7 @@ test("交互组件透传：remy-elicitation-card 单选/多选/多步/自定义�
   strip.element.querySelector('[data-elicit-option-index="0"]').click();
   strip.element.querySelector('[data-elicit-option-index="1"]').click();
   const nextBtn = strip.element.querySelector('[data-elicit-submit="next"]');
-  assert.equal(nextBtn?.textContent, "下一步");
+  assert.equal(nextBtn?.textContent, "Next");
   nextBtn.click();
   assert.equal(strip.element.querySelector(".gem-elicit-page-text")?.textContent, "3/3");
 
@@ -1198,7 +1199,7 @@ test("交互组件透传：remy-elicitation-card 单选/多选/多步/自定义�
   customInput.value = "上海出发，2人";
   customInput.dispatchEvent({ type: "input" });
   const submitBtn = strip.element.querySelector('[data-elicit-submit="submit"]');
-  assert.equal(submitBtn?.textContent, "提交");
+  assert.equal(submitBtn?.textContent, "Submit");
   submitBtn.click();
 
   assert.equal(triggered.length, 1);

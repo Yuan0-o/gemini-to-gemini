@@ -1198,7 +1198,7 @@ EOF</code></pre>
     // 4. <gmail-v2>
     const gmail = modelTurn.interactiveCards.find((c) => c.sourceTag === "gmail-v2");
     assert.ok(gmail, "<gmail-v2> draft must be extracted cleanly");
-    assert.equal(gmail.title, "Gmail 草稿");
+    assert.equal(gmail.title, "Gmail draft");
     assert.ok(!gmail.body.includes("HIDDEN_EXPORT_SHOULD_NOT_LEAK"));
     assert.ok(gmail.body.includes("test@example.com"));
     assert.deepEqual(gmail.actions.map((a) => a.label), ["Send via Gmail"]);

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
@@ -619,7 +620,7 @@ test("3. 异常捕获桥模板、五重 postMessage 校验与降级切换断言"
   const degradedState = sandbox.getState();
   assert.equal(degradedState.status, "degraded");
   assert.equal(degradedState.degradedMessage, UI_COPY.canvasMedia.sandboxRestricted);
-  assert.equal(degradedState.degradedMessage, "当前预览在安全沙箱中受限，可切换至源代码查看");
+  assert.equal(degradedState.degradedMessage, "This preview is restricted in the security sandbox. Switch to source code to view it.");
   assert.equal(degradedState.errors.length, MAX_SANDBOX_ERRORS_PER_RENDER);
   assert.equal(degradedCount, 1);
 
@@ -734,7 +735,27 @@ test("4. 真实 Chromium 沙箱实测：CSP 拦截外链外泄、阻断同源 Co
       process.platform === "linux"
         ? (process.arch === "arm64" ? ["--no-sandbox", "--no-zygote"] : ["--no-sandbox"])
         : [];
-    browser = await chromium.launch({ headless: true, args: launchArgs });
+    const launchOptions = { headless: true, args: launchArgs };
+    // If the Playwright-bundled browser build is not installed (version skew
+    // between the server package and the local browser cache), fall back to
+    // the newest locally installed Chromium instead of failing to launch.
+    if (!fs.existsSync(chromium.executablePath())) {
+      const browsersRoot =
+        process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(os.homedir(), ".cache", "ms-playwright");
+      const candidates = [];
+      if (fs.existsSync(browsersRoot)) {
+        for (const entry of fs.readdirSync(browsersRoot).sort().reverse()) {
+          candidates.push(
+            path.join(browsersRoot, entry, "chrome-headless-shell-linux64", "chrome-headless-shell"),
+            path.join(browsersRoot, entry, "chrome-linux64", "chrome"),
+            path.join(browsersRoot, entry, "chrome-linux", "chrome"),
+          );
+        }
+      }
+      const fallbackExecutable = candidates.find((candidate) => fs.existsSync(candidate));
+      if (fallbackExecutable) launchOptions.executablePath = fallbackExecutable;
+    }
+    browser = await chromium.launch(launchOptions);
     const context = await browser.newContext();
     const page = await context.newPage();
 
@@ -798,7 +819,7 @@ test("4. 真实 Chromium 沙箱实测：CSP 拦截外链外泄、阻断同源 Co
     assert.equal(exfilHits.length, 0, "CSP 必须彻底拦截沙箱内所有外链外泄请求");
     assert.equal(exfilResult.attrCheck.valid, true);
     assert.equal(exfilResult.status, "degraded");
-    assert.equal(exfilResult.degradedText, "当前预览在安全沙箱中受限，可切换至源代码查看");
+    assert.equal(exfilResult.degradedText, "This preview is restricted in the security sandbox. Switch to source code to view it.");
     assert.ok(exfilResult.errorTypes.includes("csp_violation"));
     assert.equal(exfilResult.sourceSwitchTriggered, 1);
 
@@ -951,8 +972,8 @@ test("4. 真实 Chromium 沙箱实测：CSP 拦截外链外泄、阻断同源 Co
 
     assert.equal(drawerE2e.hasInjectedMd, true);
     assert.equal(drawerE2e.stashVisible, true);
-    assert.ok(drawerE2e.stashText.includes("已暂存未提交修改"));
-    assert.ok(drawerE2e.stashText.includes("放弃未同步修改"));
+    assert.ok(drawerE2e.stashText.includes("Unsynced changes stashed"));
+    assert.ok(drawerE2e.stashText.includes("Discard unsynced changes"));
     assert.equal(drawerE2e.menuOpenBeforeEsc, true);
     assert.deepEqual(drawerE2e.afterFirstEsc, { exportMenuOpen: false, drawerOpen: true });
     assert.deepEqual(drawerE2e.afterSecondEsc, {

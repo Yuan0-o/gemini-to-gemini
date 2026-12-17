@@ -511,14 +511,16 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
       const md = mr.querySelector(".markdown");
       const th = mr.querySelector(".thought-text");
 
-      // Stream incremental chunks every 35ms (much faster than the 500ms fallback poll in test!)
+      // Stream incremental chunks spaced ~180ms apart (still much faster than the 500ms
+      // fallback poll in test, so >=2 deltas proves MutationObserver push; spacing
+      // is wide enough that a loaded CI runner cannot coalesce both chunks).
       setTimeout(() => {
         th.textContent = "先梳理核心公式与数据来源。";
       }, 30);
 
       setTimeout(() => {
         md.innerHTML = "<p>第一段结论：质能方程 $$E = mc^2$$。</p>";
-      }, 70);
+      }, 80);
 
       setTimeout(() => {
         md.innerHTML = "<p>第一段结论：质能方程 $$E = mc^2$$。</p><p>第二段补充：附带参考与多媒体结果。</p>";
@@ -530,7 +532,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
           '<generated-image><img src="https://lh3.googleusercontent.com/rd-gg/m04-img-01=s0" alt="Generated scene" width="1024" height="768"></generated-image>';
         mr.querySelector(".plan-box").innerHTML =
           '<deep-research-plan data-status="pending_approval" data-title="物理研究计划"><ol><li>检索文献</li><li>核对公式</li></ol><button data-action="start">开始研究</button></deep-research-plan>';
-      }, 115);
+      }, 260);
 
       setTimeout(() => {
         // Mount a dynamic GenUI iframe (empty srcdoc, populated via contentDocument)
@@ -550,7 +552,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
         actions.innerHTML = '<button data-test-id="regenerate">Regenerate</button>';
         mr.appendChild(actions);
         stopBtn.style.display = "none";
-      }, 160);
+      }, 420);
     });
   </script>
 </body>
@@ -580,21 +582,13 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
       (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE"
     );
 
-    // 1b. Invalid thinkingLevel / mode rejected with 400
+    // 1b. Invalid thinkingLevel rejected with 400. (Mode is not validated:
+    // Agent/task mode was removed and every send coerces to chat — see 1d.)
     await assert.rejects(
       () =>
         streamChatMessage(
           runtime,
           { userId: "u-alice", prompt: "hi", thinkingLevel: "ultra-turbo" },
-          () => {}
-        ),
-      (err) => err.status === 400
-    );
-    await assert.rejects(
-      () =>
-        streamChatMessage(
-          runtime,
-          { userId: "u-alice", prompt: "hi", mode: "invalid-mode" },
           () => {}
         ),
       (err) => err.status === 400
@@ -1990,10 +1984,10 @@ test("M04.10 approveDeepResearch validates actions and handles start, edit & can
 });
 
 // ============================================================================
-// 11. Concurrency Isolation, Login Lock (503), Task Lease (409) & Static Gate
+// 11. Concurrency Isolation, Login Lock (503) & Static Gate
 // ============================================================================
 
-test("M04.11 enforces multi-slot concurrency isolation, login/task lock guards & strict static compliance", async () => {
+test("M04.11 enforces multi-slot concurrency isolation, login lock guards & strict static compliance", async () => {
   const ctx1 = await sharedBrowser.newContext();
   const ctx2 = await sharedBrowser.newContext();
   const page1 = await ctx1.newPage();

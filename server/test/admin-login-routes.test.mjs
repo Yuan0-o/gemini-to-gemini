@@ -878,7 +878,7 @@ test("Remote login guarantees cleanup & resumeSlotAfterLogin on launch error, un
       const startP = srv.loginManager.startLogin(srv.ctx.slotId, srv.ctx.adminId);
       await new Promise((r) => setTimeout(r, 25));
       const stopRes = await srv.loginManager.stopLogin(srv.ctx.slotId, { reason: "pagehide" });
-      await assert.rejects(startP, /取消/);
+      await assert.rejects(startP, /Sign-in session cancelled/);
       assert.equal(stopRes.ok, true);
       assert.equal(srv.loginManager.hasActiveSession(srv.ctx.slotId), false);
       assert.deepEqual(srv.slotPool.suspendCalls, [srv.ctx.slotId]);
@@ -1070,7 +1070,7 @@ test("Overview aggregation, 10808 proxy test diagnostics, users CRUD & slots CRU
     assert.equal(pOk.status, 200);
     assert.equal(pOk.json.ok, true);
     assert.equal(pOk.json.latencyMs, 52);
-    assert.equal(pOk.json.message, "连通正常（延迟 52 毫秒）");
+    assert.equal(pOk.json.message, "Connected (latency 52 ms)");
 
     proxyShouldSucceed = false;
     const pFail = await rawHttpRequest(srv.baseUrl, "POST", "/api/admin/proxy/test", {

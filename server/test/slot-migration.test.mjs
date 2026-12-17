@@ -76,7 +76,7 @@ test("multi-hop lazy migration A(#1) -> B(#11, 3 turns) -> C(#23) -> back to A(#
   assert.equal(hop1.localConvId, "1");
   assert.equal(hop1.upstreamConvId, "11");
   assert.equal(hop1.migrationGen, 1);
-  assert.equal(hop1.routeMeta.badgeLabel, "槽位 B · 官网 ID: 11（已接续 1 次）");
+  assert.equal(hop1.routeMeta.badgeLabel, "槽位 B · Upstream ID: 11 (continued 1 time)");
 
   // 2 more normal turns on Slot B (total 3 turns on Slot B)
   for (let i = 2; i <= 3; i += 1) {
@@ -126,7 +126,7 @@ test("multi-hop lazy migration A(#1) -> B(#11, 3 turns) -> C(#23) -> back to A(#
       assert.equal(req.slotId, "slot_a");
       assert.equal(req.upstreamConvId, "", "switching back to A MUST create brand-new upstream conversation, never reuse #1");
       assert.equal(req.isMigrationInjection, true);
-      assert.ok(req.prompt.includes("历史云端附件：design.png") || req.prompt.includes("槽位 C 已接续"));
+      assert.ok(req.prompt.includes("Historical cloud attachment: design.png") || req.prompt.includes("槽位 C 已接续"));
       // Verify ZERO nested [SLOT_MIGRATION_CONTEXT] inside the flat packed prompt!
       const matches = req.prompt.match(/\[SLOT_MIGRATION_CONTEXT\]/g) || [];
       assert.equal(matches.length, 1, "flat packer must NEVER nest previous migration injections");
@@ -138,7 +138,7 @@ test("multi-hop lazy migration A(#1) -> B(#11, 3 turns) -> C(#23) -> back to A(#
   assert.equal(hop3.localConvId, "1");
   assert.equal(hop3.upstreamConvId, "35");
   assert.equal(hop3.migrationGen, 3);
-  assert.equal(hop3.routeMeta.badgeLabel, "槽位 A · 官网 ID: 35（已接续 3 次）");
+  assert.equal(hop3.routeMeta.badgeLabel, "槽位 A · Upstream ID: 35 (continued 3 times)");
   assert.equal(hop3.routeMeta.chainText, "槽位 A:#1 → 槽位 B:#11 → 槽位 C:#23 → 槽位 A:#35");
   assert.equal(hop3.routeMeta.migrationChain.length, 4);
 
@@ -180,7 +180,7 @@ test("flat packer enforces strict <=20KB ceiling even with 50KB history + cloud 
 
   const packed = mgr.packFlatMigrationContext("big_1", "请根据以上所有内容给出最终结论");
   assert.ok(packed.bytes <= MAX_MIGRATION_CONTEXT_BYTES, `expected <= 20480 bytes, got ${packed.bytes}`);
-  assert.ok(packed.text.includes("历史云端附件：spec.pdf"));
+  assert.ok(packed.text.includes("Historical cloud attachment: spec.pdf"));
   assert.ok(packed.text.includes("请根据以上所有内容给出最终结论"));
 });
 
@@ -467,7 +467,7 @@ test("Group3-#10a: recent PDF attachment metadata (no content) is preserved befo
     "recent turn PDF filename MUST appear in packed migration context!"
   );
   assert.ok(
-    packed.text.includes("跨槽位不可直接读取"),
+    packed.text.includes("not directly readable across slots"),
     "packed migration context MUST include cross-slot non-readable attachment explanation"
   );
 });

@@ -1574,13 +1574,23 @@ test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-c
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 
-  // Stub page.evaluate so real M04 openCanvas clickCanvasChipIfNeeded + extractOpenCanvasPanel succeed cleanly
-  let evalStep = 0;
-  fakeBrowser.page.url = () => "https://gemini.google.com/app/cid_export_fallback";
+  // Stub page.evaluate so real M04 openCanvas clickCanvasChipIfNeeded + extractOpenCanvasPanel succeed cleanly.
+  // Dispatch on the evaluate argument shape, not call order: exporting a
+  // different cid first runs an SPA-navigation evaluate (string cid arg),
+  // which must not consume the click/extract steps.
+  let fakePageUrl = "https://gemini.google.com/app/cid_export_fallback";
+  fakeBrowser.page.url = () => fakePageUrl;
+  fakeBrowser.page.goto = async (url) => {
+    fakePageUrl = String(url);
+  };
   fakeBrowser.page.waitForFunction = async () => {};
-  fakeBrowser.page.evaluate = async () => {
-    evalStep += 1;
-    if (evalStep % 2 === 1) {
+  fakeBrowser.page.evaluate = async (_fn, arg) => {
+    if (typeof arg === "string") {
+      // SPA conversation-link navigation probe: no link in the fake DOM,
+      // so navigatePageIfNeeded falls through to page.goto.
+      return false;
+    }
+    if (arg && typeof arg === "object" && "wantedId" in arg) {
       return { ok: true, alreadyOpen: true };
     }
     return {
@@ -1703,7 +1713,7 @@ test("standalone createWorkspaceRouter auto-mounts uploadStreamRelay before 2mb 
   try {
     // 1. Auto-mounted POST /api/gemini/upload/stream handles request BEFORE express.json({ limit: "2mb" }):
     //    Sending invalid JSON with Content-Type: application/json + invalid X-Upload-Id MUST hit M01 uploadStreamRelay
-    //    (400 UNSUPPORTED_FILE "无效的上传任务标识"), NOT express.json (400 FORBIDDEN) and NOT 404 NOT_FOUND.
+    //    (400 UNSUPPORTED_FILE "Invalid upload task identifier"), NOT express.json (400 FORBIDDEN) and NOT 404 NOT_FOUND.
     const preJsonUploadRes = await fetch(`${srv.baseUrl}/api/gemini/upload/stream`, {
       method: "POST",
       headers: {
@@ -1718,7 +1728,7 @@ test("standalone createWorkspaceRouter auto-mounts uploadStreamRelay before 2mb 
     const preJsonUploadJson = await preJsonUploadRes.json();
     assert.equal(preJsonUploadJson.ok, false);
     assert.equal(preJsonUploadJson.code, "UNSUPPORTED_FILE");
-    assert.match(preJsonUploadJson.error || "", /上传任务标识/);
+    assert.match(preJsonUploadJson.error || "", /Invalid upload task identifier/);
 
     // 2. Auto-mounted DELETE /api/gemini/upload/:uploadId reaches uploadStreamRelay (404 NOT_FOUND for unknown uploadId)
     const delUnknownRes = await fetch(`${srv.baseUrl}/api/gemini/upload/upl_does_not_exist`, {
@@ -1728,7 +1738,7 @@ test("standalone createWorkspaceRouter auto-mounts uploadStreamRelay before 2mb 
     assert.equal(delUnknownRes.status, 404);
     const delUnknownJson = await delUnknownRes.json();
     assert.equal(delUnknownJson.code, "NOT_FOUND");
-    assert.match(delUnknownJson.error || "", /上传任务/);
+    assert.match(delUnknownJson.error || "", /No in-progress upload task was found/);
 
     // 3. Cross-slot override via X-Slot-Id header or ?slotId= query param on pre-JSON upload & media routes -> 403 FORBIDDEN
     const bobMediaToken = signMediaToken({

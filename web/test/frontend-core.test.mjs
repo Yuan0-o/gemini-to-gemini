@@ -186,80 +186,66 @@ function makeSseStream(chunks, { errorAfterChunks = null } = {}) {
 // =========================================================================
 // 1. 全站中文词库 (ui-copy.js)
 // =========================================================================
-test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占位词", () => {
+test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占位词", () => {
   const expectedLexiconStrings = [
-    // 顶部与侧边栏 (26)
-    "发起新对话", "临时对话", "搜索对话", "展开侧边栏", "收起侧边栏",
-    "图像创作", "Gems 助手", "每日简报", "扩展应用", "个性化定制", "已保存的信息", "管理控制台",
-    "已置顶", "近期对话", "加载更多对话", "重命名", "置顶",
-    "取消置顶", "删除对话", "浅色模式", "深色模式", "跟随系统", "退出登录",
-    // 输入区与流式上传 (22)
-    "问问 Gemini", "输入你的问题，或拖入图片与文件…", "选择模型",
-    "思考深度：快速 / 均衡 / 深度思考", "添加文件与工具", "上传本地文件", "上传图片",
-    "导入代码文件夹", "深度研究", "画布协作", "生成图像", "生成视频", "生成音乐",
-    "引导式学习", "发送", "停止生成", "正在流式上传（{progress}%）",
-    "取消上传", "重新上传", "移除附件",
-    // 流式态与回复操控 (31)
-    "正在思考…", "已思考 {seconds} 秒", "展开思考过程", "收起思考过程",
-    "正在生成回复…", "正在检索相关来源…", "正在生成图像，请稍候…",
-    "正在生成视频，请稍候…", "正在创作音频，请稍候…", "已停止生成，已为你保留当前内容",
-    "复制", "已复制到剪贴板", "朗读回复", "停止朗读", "编辑提问", "重新生成",
-    "查看其他草稿（{current}/{total}）",
-    "调整回复：更简短 / 更详细 / 更简洁 / 更通俗 / 更专业",
-    "有帮助", "没帮助", "感谢反馈", "已撤销反馈", "分享对话", "链接已复制",
-    "引用来源（{count}）", "复制代码", "开启自动换行", "关闭自动换行",
-    "开始研究", "调整研究计划", "取消研究",
-    // 画布预览与多媒体 (21)
-    "打开画布", "收起画布", "实时预览", "源代码", "全屏查看",
-    "下载原图", "复制图片", "图片已复制", "下载视频", "下载音频",
-    "导出文件", "同步修改到对话", "放弃未同步修改", "已暂存未提交修改",
-    "以此图为参考继续创作", "跳转原对话",
-    "当前预览在安全沙箱中受限，可切换至源代码查看",
-    // 二级工作区操作 (11)
-    "立即刷新", "创建 Gem 助手", "新增偏好信息", "已启用", "已停用", "编辑", "保存", "返回", "关闭",
-    // 空态与场景引导 (12)
-    "你好，今天想聊点什么？",
-    "暂无历史对话，发送第一条消息开始交流吧",
-    "未找到匹配的对话记录",
-    "当前为临时对话：记录不会保存至历史列表，离开后自动清除",
-    "还没有生成的图像，试试描述你想看到的画面",
-    "暂无可展示的画布内容",
-    "今日简报暂未生成，点击立即刷新获取摘要",
-    "暂无自定义 Gems，点击创建你的专属助手",
-    "暂无已保存的偏好信息",
-    // 排队与异常反馈 (12)
-    "当前使用人数较多，正在排队处理（前方还有 {count} 位），可随时取消",
-    "取消排队",
-    "网络连接短暂波动，正在自动重连…",
-    "本次响应超时，点击即可原地重试",
-    "上游服务暂时繁忙，请稍后再试",
-    "当前绑定账号登录已失效，请联系管理员重新验证",
-    "服务通道暂时不可用，请稍后重试",
-    "媒体链接已过期，正在为你重新拉取…",
-    "资源加载失败，点击重试",
-    "文件格式不支持或超出当前限制，请更换后重试",
-    "操作未完成，已恢复先前状态，请重试",
-    "点击重试",
-    // 高危确认与轻提示 (12)
-    "确认删除该对话？删除后将无法恢复",
-    "确认删除该 Gem 助手？",
-    "确认删除该用户？删除后将立即断开其会话",
-    "确认重置该槽位登录状态？",
-    "确认重新生成中转密钥？旧密钥将立即失效",
-    "确认", "取消", "对话已删除", "操作已取消", "已保存", "已同步",
-    // 管理后台与通道运维 (19)
-    "系统概览", "账号槽位", "用户管理", "代理与中转", "运行正常",
-    "通道异常", "已登录", "未登录", "启动远程登录", "重新登录验证",
-    "停止远程登录", "检测 10808 代理连通性", "连通正常（延迟 {ms} 毫秒）",
-    "本机 10808 中转通道连接异常，请管理员检查代理服务",
-    "保存配置", "配置已更新生效",
-    "安全提示：中转密钥已脱敏保护，如需变更请点击重新生成",
-    "重新生成密钥", "密钥已轮换生效",
+    // Top bar and sidebar (23)
+    "New chat", "Temporary chat", "Search chats", "Expand sidebar",
+    "Collapse sidebar", "Create images", "Gems", "Daily brief",
+    "Extensions", "Personalization", "Saved info", "Admin console",
+    "Pinned", "Recent", "Load more chats", "Rename",
+    "Pin", "Unpin", "Delete chat", "Light",
+    "Dark", "System", "Log out",
+    // Composer and streaming upload (24)
+    "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking depth: Fast / Balanced / Deep",
+    "Thinking depth", "Fast", "Balanced", "Deep thinking",
+    "Add files and tools", "Upload a file", "Upload an image", "Import a code folder",
+    "Deep Research", "Canvas", "Create image", "Create video",
+    "Create music", "Guided Learning", "Send", "Stop generating",
+    "Uploading ({progress}%)", "Cancel upload", "Upload again", "Remove attachment",
+    // Streaming state and reply controls (37)
+    "Thinking...", "Thought for {seconds} seconds", "Show thinking", "Hide thinking",
+    "Generating reply...", "Searching sources...", "Creating your image, please wait...", "Creating your video, please wait...",
+    "Creating your audio, please wait...", "Generation stopped. What was generated so far has been kept.", "Copy", "Copied to clipboard",
+    "Read aloud", "Stop reading", "Edit prompt", "Regenerate",
+    "View other drafts ({current}/{total})", "Modify response: Shorter / Longer / Simpler / More casual / More professional", "Modify response", "Shorter",
+    "Longer", "Simpler", "More casual", "More professional",
+    "Helpful", "Not helpful", "Thanks for your feedback", "Feedback removed",
+    "Share chat", "Link copied", "Sources ({count})", "Copy code",
+    "Turn on word wrap", "Turn off word wrap", "Start research", "Edit research plan",
+    "Cancel research",
+    // Canvas preview and media (17)
+    "Open canvas", "Close canvas", "Live preview", "Source code",
+    "View fullscreen", "Download original image", "Copy image", "Image copied",
+    "Download video", "Download audio", "Export file", "Sync changes to chat",
+    "Discard unsynced changes", "Unsynced changes stashed", "Remix from this image", "Go to original chat",
+    "This preview is restricted in the security sandbox. Switch to source code to view it.",
+    // Secondary workspace actions (9)
+    "Refresh now", "Create a Gem", "Add saved info", "Enabled",
+    "Disabled", "Edit", "Save", "Back",
+    "Close",
+    // Empty states and guidance (9)
+    "Hi, what would you like to chat about today?", "No chats yet. Send your first message to get started.", "No matching chats found", "Temporary chat: this conversation will not be saved to your history and will be cleared when you leave.",
+    "No images yet. Try describing the picture you want to see.", "No canvas content to show yet", "Today's brief has not been generated yet. Refresh now to get your summary.", "No custom Gems yet. Create your own assistant.",
+    "No saved info yet",
+    // Queue and error feedback (12)
+    "Lots of people are using this right now. You are in the queue ({count} ahead of you). You can cancel anytime.", "Cancel queue", "Connection interrupted. Reconnecting...", "This response timed out. Click to retry.",
+    "The upstream service is busy right now. Please try again later.", "The linked account sign-in has expired. Please ask an administrator to verify it again.", "The service is temporarily unavailable. Please try again later.", "This media link has expired. Fetching it again...",
+    "Failed to load. Click to retry.", "This file type is not supported or exceeds the current limit. Please try a different file.", "That did not finish, so the previous state was restored. Please try again.", "Click to retry",
+    // High-risk confirmations and toasts (11)
+    "Delete this chat? This cannot be undone.", "Delete this Gem?", "Delete this user? Their session will be disconnected immediately.", "Reset the sign-in state for this slot?",
+    "Regenerate the relay secret? The old secret will stop working immediately.", "Confirm", "Cancel", "Chat deleted",
+    "Action cancelled", "Saved", "Synced",
+    // Admin console and channel operations (19)
+    "Overview", "Account slots", "Users", "Proxy and relay",
+    "Healthy", "Channel error", "Signed in", "Not signed in",
+    "Start remote sign-in", "Sign in again to verify", "Stop remote sign-in", "Test 10808 proxy connectivity",
+    "Connected (latency {ms} ms)", "The local 10808 relay channel is not connecting. An administrator should check the proxy service.", "Save settings", "Settings updated",
+    "Security note: the relay secret is masked. To change it, regenerate it.", "Regenerate secret", "Secret rotated",
   ];
 
   const allCopy = new Set(collectAllUiCopyStrings(UI_COPY));
   for (const phrase of expectedLexiconStrings) {
-    assert.ok(allCopy.has(phrase), `UI_COPY 缺少既定中文词条: ${phrase}`);
+    assert.ok(allCopy.has(phrase), `UI_COPY 缺少既定英文词条: ${phrase}`);
   }
 
   assert.equal(Object.keys(UI_COPY.emptyStates).length, 9);
@@ -272,38 +258,46 @@ test("ui-copy: 100% 覆盖全部 9 大分类中文词条且递归冻结、零占
   for (const str of allCopy) {
     assert.ok(str.trim().length > 0);
     assert.doesNotMatch(str, /\b(TODO|FIXME|TBD|placeholder|lorem|ipsum)\b/i);
+    assert.doesNotMatch(str, /[\u4e00-\u9fff]/, `UI_COPY must be English-only: ${str}`);
   }
 });
 
 test("ui-copy: 模板格式化边界值与 5 项高危确认规范校验", () => {
-  assert.equal(formatUploadProgress(-5), "正在流式上传（0%）");
-  assert.equal(formatUploadProgress(0), "正在流式上传（0%）");
-  assert.equal(formatUploadProgress(53.6), "正在流式上传（54%）");
-  assert.equal(formatUploadProgress(120), "正在流式上传（100%）");
-  assert.equal(formatUploadProgress(Number.NaN), "正在流式上传（0%）");
+  assert.equal(formatUploadProgress(-5), "Uploading (0%)");
+  assert.equal(formatUploadProgress(0), "Uploading (0%)");
+  assert.equal(formatUploadProgress(53.6), "Uploading (54%)");
+  assert.equal(formatUploadProgress(120), "Uploading (100%)");
+  assert.equal(formatUploadProgress(Number.NaN), "Uploading (0%)");
 
-  assert.equal(formatThinkingDuration(0), "已思考 0 秒");
-  assert.equal(formatThinkingDuration(-3), "已思考 0 秒");
-  assert.equal(formatThinkingDuration(4.2), "已思考 4.2 秒");
-  assert.equal(formatThinkingDuration(5.0), "已思考 5 秒");
+  assert.equal(formatThinkingDuration(0), "Thought for 0 seconds");
+  assert.equal(formatThinkingDuration(-3), "Thought for 0 seconds");
+  assert.equal(formatThinkingDuration(4.2), "Thought for 4.2 seconds");
+  assert.equal(formatThinkingDuration(5.0), "Thought for 5 seconds");
 
-  assert.equal(formatDraftCounter(2, 3), "查看其他草稿（2/3）");
-  assert.equal(formatDraftCounter(9, 3), "查看其他草稿（3/3）");
-  assert.equal(formatDraftCounter(0, 0), "查看其他草稿（1/1）");
+  assert.equal(formatDraftCounter(2, 3), "View other drafts (2/3)");
+  assert.equal(formatDraftCounter(9, 3), "View other drafts (3/3)");
+  assert.equal(formatDraftCounter(0, 0), "View other drafts (1/1)");
 
-  assert.equal(formatCitationsCount(0), "引用来源（0）");
-  assert.equal(formatCitationsCount(4), "引用来源（4）");
-  assert.equal(formatQueueWaiting(3), "当前使用人数较多，正在排队处理（前方还有 3 位），可随时取消");
-  assert.equal(formatProxyLatency(48.4), "连通正常（延迟 48 毫秒）");
+  assert.equal(formatCitationsCount(0), "Sources (0)");
+  assert.equal(formatCitationsCount(4), "Sources (4)");
+  assert.equal(formatQueueWaiting(3), "Lots of people are using this right now. You are in the queue (3 ahead of you). You can cancel anytime.");
+  assert.equal(formatProxyLatency(48.4), "Connected (latency 48 ms)");
   assert.equal(formatCopy("测试 {a}-{b}", { a: "甲" }), "测试 甲-");
 
+  const expectedConfirmMessages = {
+    deleteConversation: "Delete this chat? This cannot be undone.",
+    deleteGem: "Delete this Gem?",
+    deleteUser: "Delete this user? Their session will be disconnected immediately.",
+    resetSlotLogin: "Reset the sign-in state for this slot?",
+    rotateRelaySecret: "Regenerate the relay secret? The old secret will stop working immediately.",
+  };
   for (const key of HIGH_RISK_ACTION_KEYS) {
     const spec = getHighRiskConfirmSpec(key);
     assert.equal(spec.actionKey, key);
-    assert.equal(spec.confirmText, "确认");
-    assert.equal(spec.cancelText, "取消");
+    assert.equal(spec.confirmText, "Confirm");
+    assert.equal(spec.cancelText, "Cancel");
     assert.equal(spec.danger, true);
-    assert.ok(spec.message.startsWith("确认"));
+    assert.equal(spec.message, expectedConfirmMessages[key]);
   }
   assert.throws(() => getHighRiskConfirmSpec("unknownAction"), RangeError);
 });
@@ -615,7 +609,7 @@ test("overlay-manager: 5 层嵌套按最内层优先 LIFO 逐级收起、防穿�
   // 验证 toast 提示
   const t = mgr.toast(UI_COPY.confirmToast.saved, { durationMs: 60000 });
   assert.equal(mgr.getActiveToasts().length, 1);
-  assert.equal(mgr.getActiveToasts()[0].message, "已保存");
+  assert.equal(mgr.getActiveToasts()[0].message, "Saved");
   t.dismiss();
   assert.equal(mgr.getActiveToasts().length, 0);
 
@@ -1059,11 +1053,11 @@ test("api-client: 8 枚举错误码分级脱敏映射、凭据清洗与拒绝明
   // 验证普通用户与管理员对 PROXY_10808_ERROR 的精确区分文案
   assert.equal(
     translateError({ code: "PROXY_10808_ERROR" }, { role: "user" }).message,
-    "服务通道暂时不可用，请稍后重试",
+    "The service is temporarily unavailable. Please try again later.",
   );
   assert.equal(
     translateError({ code: "PROXY_10808_ERROR" }, { role: "admin" }).message,
-    "本机 10808 中转通道连接异常，请管理员检查代理服务",
+    "The local 10808 relay channel is not connecting. An administrator should check the proxy service.",
   );
 
   // 验证 redactDiagnosticText 与 normalizeErrorCode

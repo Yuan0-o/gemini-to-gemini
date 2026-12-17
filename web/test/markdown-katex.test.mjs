@@ -577,8 +577,8 @@ test("4. GFM del/sup/sub/details/任务列表/列对齐表格完整保留与代�
   assert.match(res.html, /align="left" data-align="left"/);
   assert.match(res.html, /align="center" data-align="center"/);
   assert.match(res.html, /align="right" data-align="right"/);
-  assert.match(res.html, /复制表格/);
-  assert.match(res.html, /导出 CSV/);
+  assert.match(res.html, /Copy table/);
+  assert.match(res.html, /Export CSV/);
   assert.equal(res.tablesCount, 1);
 
   // 验证 RFC 4180 CSV 与 TSV 导出（含逗号、双引号、换行与 UTF-8 BOM）
@@ -753,7 +753,7 @@ test("6. 引用抽屉联动高亮、四类富卡片与深度研究计划审批�
   const drawer = createCitationsDrawer({ citations, doc });
   assert.equal(drawer.getState().expanded, false);
   const toggleBtn = drawer.element.querySelector(".gem-citations-toggle");
-  assert.match(toggleBtn.textContent, /引用来源（2）/);
+  assert.match(toggleBtn.textContent, /Sources \(2\)/);
 
   // 模拟点击正文内联角标 [1] 展开并定位高亮
   assert.equal(drawer.focusCitation(1), true);
@@ -816,9 +816,9 @@ test("6. 引用抽屉联动高亮、四类富卡片与深度研究计划审批�
     onApproveResearch: (payload) => receivedActions.push(payload),
   });
   assert.match(planCard.element.textContent, /18/);
-  assert.match(planCard.element.textContent, /开始研究/);
-  assert.match(planCard.element.textContent, /调整研究计划/);
-  assert.match(planCard.element.textContent, /取消研究/);
+  assert.match(planCard.element.textContent, /Start research/);
+  assert.match(planCard.element.textContent, /Edit research plan/);
+  assert.match(planCard.element.textContent, /Cancel research/);
 
   // 调整研究计划 -> 取消编辑（零请求）-> 再编辑并保存提交
   planCard.enterEditMode();
@@ -1167,8 +1167,8 @@ test("8. 上游写动作失败原子回滚、点赞撤销 none、分享可见范
   assert.equal(overlays.has(SHARE_MODAL_OVERLAY_ID), true);
   assert.equal(overlays.getTop().type, OVERLAY_TYPES.MODAL);
   const modalBackdrop = doc.body.querySelector(".gem-share-backdrop");
-  assert.match(modalBackdrop.textContent, /站内登录成员可见/);
-  assert.match(modalBackdrop.textContent, /公开链接任何人可查看/);
+  assert.match(modalBackdrop.textContent, /Visible to signed-in members/);
+  assert.match(modalBackdrop.textContent, /Anyone with the public link can view/);
 
   const sh1 = await renderer.executeShare("internal_link");
   assert.equal(sh1.ok, true);
@@ -1648,7 +1648,7 @@ test("12. turn-renderer 统一四阶段流式净化、乐观流式思考框实�
     citations: [{ index: 1, title: "参考来源", url: "https://example.com" }],
   });
   const toggleBtn = citeDrawer.element.querySelector(".gem-citations-toggle");
-  assert.match(toggleBtn.textContent, /引用来源（1）/);
+  assert.match(toggleBtn.textContent, /Sources \(1\)/);
   assert.equal(toggleBtn.getAttribute("aria-label"), RENDER_EXTENDED_COPY.expandSources);
   assert.equal(toggleBtn.getAttribute("title"), RENDER_EXTENDED_COPY.expandSources);
   citeDrawer.setExpanded(true);

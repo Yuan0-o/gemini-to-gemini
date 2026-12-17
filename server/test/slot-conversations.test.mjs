@@ -1055,7 +1055,7 @@ describe("M03 slot-conversations engine", () => {
     }
   });
 
-  test("concurrency guards (login lock, Task lease, auth expiry, concurrent getConversation coalescing) & static compliance", async () => {
+  test("concurrency guards (login lock, auth expiry, concurrent getConversation coalescing) & static compliance", async () => {
     const { context, page } = await createOfflineTestPage(browser);
 
     let gotoCount = 0;

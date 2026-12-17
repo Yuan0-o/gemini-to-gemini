@@ -429,7 +429,7 @@ function createMockAdminApi(overrides = {}) {
         latencyMs: 42,
         httpStatus: 204,
         error: null,
-        message: "连通正常（延迟 42 毫秒）",
+        message: "Connected (latency 42 ms)",
       };
     },
     async listAdminSlots() {
@@ -719,15 +719,15 @@ test("2. 系统概览展示与 10808 代理延迟探活（正常延迟 / 异常�
   assert.equal(consoleCtrl.getState().overview.activeUploads, 2);
   assert.equal(consoleCtrl.getState().overview.queueDepth, 1);
   assert.equal(consoleCtrl.getState().overview.signedInSlotsCount, 1);
-  assert.equal(container.textContent.includes("运行正常"), true);
+  assert.equal(container.textContent.includes("Healthy"), true);
   assert.ok(container.querySelector("[data-admin-unauth-guide='true']"), "未登录槽位应呈现一键引导横幅");
 
   // 正常探活输出精确延迟文案
   await consoleCtrl.setTab("relay");
   const okProbe = await consoleCtrl.testProxy10808();
   assert.equal(okProbe.ok, true);
-  assert.equal(okProbe.message, "连通正常（延迟 42 毫秒）");
-  assert.equal(container.textContent.includes("连通正常（延迟 42 毫秒）"), true);
+  assert.equal(okProbe.message, "Connected (latency 42 ms)");
+  assert.equal(container.textContent.includes("Connected (latency 42 ms)"), true);
 
   // 异常探活输出精确诊断文案
   probeShouldFail = true;
@@ -1406,7 +1406,7 @@ test("8. M13 全量源码静态安全与合规校验（零 Stub、零离开拦�
   assert.deepEqual(ADMIN_TABS, ["overview", "slots", "users", "relay"]);
   assert.equal(isStrictAdminUser({ role: "admin" }), true);
   assert.equal(isStrictAdminUser({ role: "user" }), false);
-  assert.equal(formatProxyProbeResult({ ok: true, latencyMs: 18 }).message, "连通正常（延迟 18 毫秒）");
+  assert.equal(formatProxyProbeResult({ ok: true, latencyMs: 18 }).message, "Connected (latency 18 ms)");
 });
 
 test("9. 账号槽位删除（M07 二次确认取消不触发、确认后调用 deleteAdminSlot 并移除槽位）与无闪屏持久外壳切换", async () => {
@@ -1542,7 +1542,7 @@ test("10. remote-login-view 拒绝 accounts.google.com/accountchooser 伪造 sig
   assert.equal(receivedBroadcasts.length, 0);
   const badgeAfterFake = rloginContainer.querySelector("[data-rlogin-badge='true']");
   assert.ok(badgeAfterFake, "远程登录状态徽标 [data-rlogin-badge='true'] 必须存在");
-  assert.notEqual(badgeAfterFake.textContent.trim(), "已登录");
+  assert.notEqual(badgeAfterFake.textContent.trim(), "Signed in");
 
   // 1b. isPlausibleSignedInPayload 直接校验：拒绝非 Gemini 域名 / 非 app 营销页 / consent & myaccount，但兼容省略 url
   assert.equal(isPlausibleSignedInPayload({ type: "signed_in", state: "signed_in" }), true);
