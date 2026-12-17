@@ -9,6 +9,11 @@ export DISPLAY="${DISPLAY:-:77}"
 export CHROME_NATIVE_X11="${CHROME_NATIVE_X11:-1}"
 
 mkdir -p "$DATA_DIR" /tmp/.X11-unix
+
+# Remove stale Chrome singleton locks from a previous container instance.
+# The lock records a PID from the old container; reclaiming it blindly can
+# kill an unrelated process (e.g. Xvfb) after a container swap.
+rm -f "$DATA_DIR"/slots/*/profile/SingletonLock "$DATA_DIR"/slots/*/profile/SingletonSocket "$DATA_DIR"/slots/*/profile/SingletonCookie 2>/dev/null || true
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 
 # Clean up any stale X11 lock left over from an abrupt container stop

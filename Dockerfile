@@ -33,7 +33,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LOCAL_TEXT_SYNC_INTERVAL_MS=90000 \
     SLOT_MAX_CONCURRENT_TABS=6 \
     SHARED_BROWSER=0 \
-    SLOT_IDLE_HIBERNATE_MS=0
+    SLOT_IDLE_HIBERNATE_MS=0 \
+    UPDATE_CHECK_DISABLED=1
 
 # Install X11 virtual display, genuine OS input/clipboard tools, CJK fonts, gosu, tini, and Chrome libs
 RUN apt-get update && apt-get install -y --no-install-recommends \

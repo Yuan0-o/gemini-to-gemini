@@ -1,7 +1,7 @@
 services:
   gemini-to-gemini:
-    # x86_64/amd64 使用 :latest；ARM64/aarch64（Oracle ARM、树莓派 5 等）请改为 mumuemhaha/gemini-to-gemini:latest-arm64
-    image: mumuemhaha/gemini-to-gemini:latest
+    image: ghcr.io/yuan0-o/gemini-to-gemini:latest
+    stop_grace_period: 30s
     container_name: gemini-to-gemini
     restart: unless-stopped
     shm_size: "1gb"
@@ -10,18 +10,11 @@ services:
     volumes:
       - ./data:/app/data
     environment:
-      # 节点类型：master（默认，主节点，含用户前端+后台管理） | slave（从节点，仅保留后台管理端）
       NODE_TYPE: "master"
       PORT: "18848"
-      # 留空表示直连本机原始网络；如需代理可填 http://host.docker.internal:7890 或 socks5h://...
       DEFAULT_PROXY: ""
-      # 首次初始化管理员账号密码（默认 user / password，⚠️ 上线后一定一定要第一时间修改用户名和密码！）
       ADMIN_INIT_USER: "user"
       ADMIN_INIT_PASSWORD: "password"
-      # 原生桌面 Chrome + X11 引擎（默认开启，完整支持所有模型与图片上传/Nano Banana）
       CHROME_NATIVE_X11: "1"
       LOCAL_TEXT_CACHE: "1"
       SLOT_MAX_CONCURRENT_TABS: "6"
-    # Linux 宿主机如需访问宿主机本地代理，可取消下行注释：
-    # extra_hosts:
-    #   - "host.docker.internal:host-gateway"
