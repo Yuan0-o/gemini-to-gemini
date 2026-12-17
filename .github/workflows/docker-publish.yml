@@ -18,15 +18,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Server deps first: a web sandbox test resolves playwright from server/.
+      - name: Install dependencies
+        run: |
+          npm --prefix server ci --no-audit --no-fund
+          npm --prefix web ci --no-audit --no-fund
       - name: Web tests and build
         run: |
-          npm --prefix web ci --no-audit --no-fund
           npm --prefix web test
           npm --prefix web run build
       - name: Server tests
-        run: |
-          npm --prefix server ci --no-audit --no-fund
-          npm --prefix server test
+        run: npm --prefix server test
 
   build-push:
     needs: test
