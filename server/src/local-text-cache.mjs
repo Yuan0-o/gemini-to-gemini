@@ -172,7 +172,6 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       interactiveCards: Array.isArray(t?.interactiveCards) ? t.interactiveCards : [],
       waitingForUser: t?.waitingForUser && typeof t.waitingForUser === "object" ? t.waitingForUser : null,
       goalStatus: t?.goalStatus || null,
-      ...(Array.isArray(t?.autoApprovals) && t.autoApprovals.length > 0 ? { autoApprovals: t.autoApprovals } : {}),
       turnActions: t?.turnActions || {
         canEdit: role === "user",
         canRedo: role === "model",

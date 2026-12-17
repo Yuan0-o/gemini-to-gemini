@@ -4871,26 +4871,6 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     role === "model" ? normalizeWaitingForUser(src.waitingForUser, interactiveCards, actionConfirmation, rawGoalStatus) : null;
   const goalStatus =
     rawGoalStatus || (waitingForUser?.active ? { status: "waiting", label: waitingForUser.message || "Waiting for your input" } : null);
-  const autoApprovals =
-    role === "model" && Array.isArray(src.autoApprovals)
-      ? src.autoApprovals
-          .filter((a) => a && typeof a === "object")
-          .slice(0, 60)
-          .map((a, idx) => ({
-            id: String(a.id || `aa_${idx + 1}`),
-            index: Number.isInteger(a.index) ? a.index : idx + 1,
-            targetType: String(a.targetType || "interactive_card"),
-            category: String(a.category || "browserActuation"),
-            categoryLabel: String(a.categoryLabel || ""),
-            shortLabel: String(a.shortLabel || ""),
-            riskTag: String(a.riskTag || ""),
-            title: String(a.title || "操作确认"),
-            actionLabel: String(a.actionLabel || "Allow"),
-            sourceTag: String(a.sourceTag || ""),
-            commandPreview: String(a.commandPreview || "").slice(0, 140),
-            timestamp: Number(a.timestamp) || 0,
-          }))
-      : [];
 
   // Turn actions
   const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};
@@ -4939,7 +4919,6 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     interactiveCards,
     waitingForUser,
     goalStatus,
-    ...(autoApprovals.length > 0 ? { autoApprovals } : {}),
     turnActions,
   };
 }

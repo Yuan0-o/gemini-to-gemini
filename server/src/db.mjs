@@ -3,7 +3,6 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { normalizeAutoApprovalConfig } from "./auto-approval.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -176,88 +175,9 @@ db.exec(`
   }
 }
 
-export function ensureBridgeAndMigrationSchema(targetDb) {
+export function ensureMigrationSchema(targetDb) {
   if (!targetDb || typeof targetDb.exec !== "function") return;
   targetDb.exec(`
-    CREATE TABLE IF NOT EXISTS bridge_hosts (
-      host_id TEXT PRIMARY KEY,
-      owner_user_id TEXT NOT NULL,
-      device_name TEXT NOT NULL DEFAULT '',
-      os_version TEXT NOT NULL DEFAULT '',
-      workspace_dir TEXT NOT NULL DEFAULT '',
-      permission_mode TEXT NOT NULL DEFAULT 'workspace_standard'
-        CHECK (permission_mode IN ('read_only', 'workspace_standard', 'full_unrestricted')),
-      access_scope TEXT NOT NULL DEFAULT 'owner_only'
-        CHECK (access_scope IN ('owner_only', 'any_caller')),
-      paused INTEGER NOT NULL DEFAULT 0,
-      host_secret_salt TEXT NOT NULL,
-      host_secret_hash TEXT NOT NULL,
-      secret_version INTEGER NOT NULL DEFAULT 1,
-      transport_mode TEXT NOT NULL DEFAULT 'http_poll'
-        CHECK (transport_mode IN ('http_poll', 'sse', 'wss')),
-      status TEXT NOT NULL DEFAULT 'offline'
-        CHECK (status IN ('online', 'offline')),
-      last_seen_at INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_bridge_hosts_owner
-      ON bridge_hosts(owner_user_id, updated_at DESC);
-
-    CREATE TABLE IF NOT EXISTS bridge_tokens (
-      token_id TEXT PRIMARY KEY,
-      host_id TEXT NOT NULL REFERENCES bridge_hosts(host_id) ON DELETE CASCADE,
-      owner_user_id TEXT NOT NULL,
-      token_type TEXT NOT NULL CHECK (token_type IN ('tmp', 'perm')),
-      label TEXT NOT NULL DEFAULT '',
-      token_prefix TEXT NOT NULL,
-      token_mask TEXT NOT NULL,
-      token_salt TEXT NOT NULL,
-      token_hash TEXT NOT NULL UNIQUE,
-      permission_mode_override TEXT DEFAULT NULL
-        CHECK (permission_mode_override IS NULL OR permission_mode_override IN ('read_only', 'workspace_standard', 'full_unrestricted')),
-      access_scope_override TEXT DEFAULT NULL
-        CHECK (access_scope_override IS NULL OR access_scope_override IN ('owner_only', 'any_caller')),
-      expires_at INTEGER DEFAULT NULL,
-      revoked_at INTEGER DEFAULT NULL,
-      last_used_at INTEGER DEFAULT NULL,
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_bridge_tokens_host
-      ON bridge_tokens(host_id, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_bridge_tokens_hash
-      ON bridge_tokens(token_hash);
-
-    CREATE TABLE IF NOT EXISTS bridge_call_nonces (
-      host_id TEXT NOT NULL,
-      nonce TEXT NOT NULL,
-      expires_at INTEGER NOT NULL,
-      PRIMARY KEY (host_id, nonce)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_bridge_nonces_exp
-      ON bridge_call_nonces(expires_at);
-
-    CREATE TABLE IF NOT EXISTS bridge_audit_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      call_id TEXT NOT NULL,
-      host_id TEXT NOT NULL,
-      token_id TEXT NOT NULL DEFAULT '',
-      caller_user_id TEXT NOT NULL DEFAULT '',
-      local_conv_id TEXT NOT NULL DEFAULT '',
-      action TEXT NOT NULL,
-      status TEXT NOT NULL,
-      exit_code INTEGER DEFAULT NULL,
-      duration_ms INTEGER NOT NULL DEFAULT 0,
-      reason TEXT NOT NULL DEFAULT '',
-      created_at INTEGER NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_bridge_audit_host_time
-      ON bridge_audit_logs(host_id, created_at DESC);
-
     CREATE TABLE IF NOT EXISTS logical_conversations (
       local_conv_id TEXT PRIMARY KEY,
       owner_user_id TEXT NOT NULL,
@@ -329,12 +249,6 @@ export function ensureBridgeAndMigrationSchema(targetDb) {
     }
   } catch {}
 
-  try {
-    const btCols = new Set(targetDb.prepare("PRAGMA table_info(bridge_tokens)").all().map((c) => c.name));
-    if (btCols.size > 0 && !btCols.has("workspace_dir")) {
-      targetDb.exec("ALTER TABLE bridge_tokens ADD COLUMN workspace_dir TEXT NOT NULL DEFAULT '';");
-    }
-  } catch {}
 
   try {
     const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
@@ -344,50 +258,7 @@ export function ensureBridgeAndMigrationSchema(targetDb) {
   } catch {}
 }
 
-export function getUserPreferences(targetDb = db, userId = "") {
-  const cleanUid = String(userId ?? "").trim();
-  const fallback = {
-    autoApproval: normalizeAutoApprovalConfig(null),
-  };
-  if (!targetDb || typeof targetDb.prepare !== "function" || !cleanUid) {
-    return fallback;
-  }
-  try {
-    const row = targetDb.prepare("SELECT preferences_json FROM users WHERE id = ?").get(cleanUid);
-    if (!row || !row.preferences_json) return fallback;
-    const parsed = JSON.parse(String(row.preferences_json));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
-    return {
-      autoApproval: normalizeAutoApprovalConfig(parsed.autoApproval),
-    };
-  } catch {
-    return fallback;
-  }
-}
-
-export function updateUserPreferences(targetDb = db, userId = "", patch = {}) {
-  const cleanUid = String(userId ?? "").trim();
-  const current = getUserPreferences(targetDb, cleanUid);
-  const src = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
-  const next = {
-    ...current,
-    ...(src.autoApproval !== undefined ? { autoApproval: normalizeAutoApprovalConfig(src.autoApproval) } : {}),
-  };
-  if (targetDb && typeof targetDb.prepare === "function" && cleanUid) {
-    try {
-      const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
-      if (uCols.size > 0 && !uCols.has("preferences_json")) {
-        targetDb.exec("ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}';");
-      }
-    } catch {}
-    targetDb
-      .prepare("UPDATE users SET preferences_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(next), new Date().toISOString(), cleanUid);
-  }
-  return next;
-}
-
-ensureBridgeAndMigrationSchema(db);
+ensureMigrationSchema(db);
 
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");

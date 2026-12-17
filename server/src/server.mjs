@@ -5,8 +5,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import express from "express";
-import { db, NODE_TYPE, getConfig, setConfig, verifyPassword, getUserPreferences, updateUserPreferences } from "./db.mjs";
-import { AUTO_APPROVAL_CATEGORY_KEYS, normalizeAutoApprovalConfig } from "./auto-approval.mjs";
+import { db, NODE_TYPE, getConfig, setConfig, verifyPassword } from "./db.mjs";
 import { waitForProxyReady, testProxyUpstream, normalizeProxyUrl, maskProxyUrl } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
@@ -19,9 +18,6 @@ import { slotPool } from "./slot-pool.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
-import { createBridgeStore } from "./bridge-store.mjs";
-import { createBridgeGateway } from "./bridge-gateway.mjs";
-import { createBridgeRouter } from "./bridge-routes.mjs";
 import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
   CLUSTER_KEY_HEADER,
@@ -393,7 +389,6 @@ export function createServerRuntime({
           error: "当前账号绑定的从节点已被停用或删除，请联系管理员重新分配槽位",
         });
       }
-      const userPrefs = getUserPreferences(dbInstance, req.user.id);
       clusterManager.proxyHttpRequestToSlave(req, res, {
         node,
         targetPath: req.originalUrl,
@@ -401,7 +396,6 @@ export function createServerRuntime({
           [CLUSTER_USER_ID_HEADER]: req.user.id,
           [CLUSTER_USER_ROLE_HEADER]: req.user.role,
           [CLUSTER_SLOT_ID_HEADER]: rSlotId,
-          "x-user-auto-approval": JSON.stringify(userPrefs.autoApproval),
         },
       });
     });
@@ -427,22 +421,9 @@ export function createServerRuntime({
         normalizeProxyUrl(slotRow?.proxy_override || getCfg("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
     });
 
-  // --- Single-Master Local Bridge Gateway & Multi-Slot Seamless Migration Engine ---
-  const bridgeStore = createBridgeStore(dbInstance);
-  const bridgeGateway = createBridgeGateway({
-    bridgeStore,
-    nodeType: resolvedNodeType,
-  });
+  // --- Multi-Slot Seamless Migration Engine ---
   const migrationManager = createConversationMigrationManager({
     dbHandle: dbInstance,
-    bridgeStore,
-    bridgeGateway,
-  });
-  const bridgeRouter = createBridgeRouter({
-    bridgeStore,
-    bridgeGateway,
-    requireAuth,
-    nodeType: resolvedNodeType,
   });
 
   const workspaceRouter = createWorkspaceRouter({
@@ -451,8 +432,6 @@ export function createServerRuntime({
     requireAuth: workspaceRequireAuth,
     mediaStreamRelay,
     uploadStreamRelay,
-    bridgeStore,
-    bridgeGateway,
     migrationManager,
     sseHeartbeatIntervalMs: 4_000,
     ...(workspaceRouterOverrides || {}),
@@ -463,8 +442,6 @@ export function createServerRuntime({
     slotPool: slotPoolInstance,
     loginManager: slotLoginManager,
     clusterManager,
-    bridgeStore,
-    bridgeGateway,
     nodeType: resolvedNodeType,
     requireAuth,
     requireAdmin,
@@ -497,10 +474,6 @@ export function createServerRuntime({
       !req.path.startsWith("/api/gemini/upload/") &&
       !req.path.startsWith("/api/cluster/v1/") &&
       !req.path.startsWith("/api/admin/cluster/nodes/") &&
-      !req.path.startsWith("/api/bridge/poll") &&
-      !req.path.startsWith("/api/bridge/v1/file") &&
-      !req.path.startsWith("/api/bridge/v1/upload") &&
-      !req.path.startsWith("/api/bridge/internal/") &&
       !req.path.includes("/stream") &&
       !req.path.includes("/generated-file")
     ) {
@@ -679,7 +652,6 @@ export function createServerRuntime({
   //      and retires legacy /api/relay/* endpoints with 404 NOT_FOUND.
   //    - adminRouter mounts sendBeacon-compatible POST /api/admin/slots/:id/login/stop BEFORE its 2mb JSON parser
   //      and retires legacy admin relay & plaintext config endpoints with 404 NOT_FOUND.
-  app.use(bridgeRouter);
   app.use(workspaceRouter);
   app.use(adminRouter);
 
@@ -805,8 +777,6 @@ export function createServerRuntime({
         remoteSlotId: isRemote ? remoteSlotId : "",
       }) || null;
 
-    const preferences = getUserPreferences(dbInstance, req.user.id);
-
     res.json({
       ok: true,
       nodeType: resolvedNodeType,
@@ -825,7 +795,6 @@ export function createServerRuntime({
         slotName,
         slotEnabled,
       },
-      preferences,
       relay: {
         provider: RELAY_PROVIDER_LOCAL_10808,
         mode: RELAY_MODE_LOCAL_10808,
@@ -834,46 +803,6 @@ export function createServerRuntime({
       },
     });
   });
-
-  app.get("/api/auth/preferences", requireAuth, (req, res) => {
-    const preferences = getUserPreferences(dbInstance, req.user.id);
-    res.json({
-      ok: true,
-      preferences,
-    });
-  });
-
-  const handleUpdatePreferences = (req, res) => {
-    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
-    const hasTopLevelAutoApprovalFields =
-      body.mode !== undefined ||
-      body.categories !== undefined ||
-      AUTO_APPROVAL_CATEGORY_KEYS.some((k) => body[k] !== undefined);
-    const patch = {};
-    if (body.autoApproval !== undefined) {
-      patch.autoApproval = normalizeAutoApprovalConfig(body.autoApproval);
-    } else if (hasTopLevelAutoApprovalFields) {
-      patch.autoApproval = normalizeAutoApprovalConfig(body);
-    }
-    try {
-      const preferences =
-        Object.keys(patch).length > 0
-          ? updateUserPreferences(dbInstance, req.user.id, patch)
-          : getUserPreferences(dbInstance, req.user.id);
-      res.json({
-        ok: true,
-        preferences,
-      });
-    } catch (err) {
-      res.status(500).json({
-        ok: false,
-        code: "PREFERENCES_SAVE_FAILED",
-        error: "保存用户偏好设置失败，请稍后重试",
-      });
-    }
-  };
-  app.put("/api/auth/preferences", requireAuth, handleUpdatePreferences);
-  app.patch("/api/auth/preferences", requireAuth, handleUpdatePreferences);
 
   // 5. Unknown /api/* routes return structured 404 JSON
   app.use("/api", (req, res) => {
@@ -985,15 +914,12 @@ export function createServerRuntime({
   function stopBackgroundTimers() {
     clearInterval(cleanupTimer);
     clusterManager.stopBackgroundSync();
-    bridgeGateway.dispose();
   }
 
   return {
     app,
     nodeType: resolvedNodeType,
     clusterManager,
-    bridgeStore,
-    bridgeGateway,
     migrationManager,
     slotPool: slotPoolInstance,
     slotLoginManager,
@@ -1037,15 +963,8 @@ export async function boot({
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
 
-  // Optional WSS reverse channel for Windows Local Bridge EXE (auto-falls back to HTTP Long-Polling if blocked)
+  // No WebSocket endpoints remain; reject upgrade requests explicitly.
   server.on("upgrade", (req, socket) => {
-    try {
-      const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
-      if (pathname === "/api/bridge/ws") {
-        runtime.bridgeGateway.handleWebSocketUpgrade(req, socket);
-        return;
-      }
-    } catch {}
     socket.destroy();
   });
 

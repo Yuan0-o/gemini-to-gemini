@@ -1,12 +1,6 @@
-import fs from "node:fs";
 import { defineConfig } from "vite";
 
-const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
-
 export default defineConfig({
-  define: {
-    __GTG_APP_VERSION__: JSON.stringify(pkg.version || "1.5.6"),
-  },
   build: {
     target: "es2020",
     cssCodeSplit: true,

@@ -20,10 +20,9 @@ import { renderMarkdownPipeline } from "./render/markdown-katex.js";
 import { createTurnRenderer } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
-import { createSidebar, isDesktopAppBridgeAvailable } from "./features/sidebar.js";
+import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
-import { createBridgeSettingsView, createRouteBadgeController, formatRouteBadgeLabel } from "./features/bridge-settings.js";
-import { isRunningInsideNativeClient, openClientDownloadModal } from "./features/client-download-modal.js";
+import { createRouteBadgeController, formatRouteBadgeLabel } from "./features/route-badge.js";
 
 const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions", "notebooks"]);
 const COMPUTER_POPOVER_OVERLAY_ID = "gem-computer-action-popover";
@@ -118,7 +117,6 @@ const ROUTE_VIEW_SET = new Set([
   ...SECONDARY_VIEWS,
   ...PERSONALIZATION_VIEWS,
   "personalization",
-  "bridge",
   "admin",
 ]);
 
@@ -132,7 +130,6 @@ const VIEW_TITLE_MAP = Object.freeze({
   "saved-info": UI_COPY.nav.savedInfo,
   extensions: UI_COPY.nav.extensions,
   notebooks: UI_COPY.nav.notebooks,
-  bridge: "本地桥接与令牌",
   admin: UI_COPY.nav.adminConsole,
 });
 
@@ -239,7 +236,6 @@ function createAppController() {
   let composerCtrl = null;
   let secondaryViewsCtrl = null;
   let personalizationViewsCtrl = null;
-  let bridgeSettingsCtrl = null;
   let adminConsoleCtrl = null;
   let remoteLoginCtrl = null;
   const routeBadgeCtrl = createRouteBadgeController({ overlays: overlayManager });
@@ -635,9 +631,6 @@ function createAppController() {
       personalizationViewsCtrl?.destroy?.();
     } catch {}
     try {
-      bridgeSettingsCtrl?.destroy?.();
-    } catch {}
-    try {
       adminConsoleCtrl?.destroy?.();
     } catch {}
     try {
@@ -656,7 +649,6 @@ function createAppController() {
     composerCtrl = null;
     secondaryViewsCtrl = null;
     personalizationViewsCtrl = null;
-    bridgeSettingsCtrl = null;
     adminConsoleCtrl = null;
     dom = null;
     activeGemName = "";
@@ -975,9 +967,6 @@ function createAppController() {
         }
         syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
-        if (me.preferences?.autoApproval) {
-          appStore.setAutoApproval(me.preferences.autoApproval);
-        }
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
@@ -1053,19 +1042,6 @@ function createAppController() {
       await personalizationViewsCtrl.mount(dom.personalizationHostEl);
     }
     return personalizationViewsCtrl;
-  }
-
-  async function ensureBridgeSettingsView() {
-    if (bridgeSettingsCtrl) return bridgeSettingsCtrl;
-    bridgeSettingsCtrl = createBridgeSettingsView({
-      store: appStore,
-      overlays: overlayManager,
-      api,
-      onBack: () => {
-        activateView("chat");
-      },
-    });
-    return bridgeSettingsCtrl;
   }
 
   async function ensureAdminConsole() {
@@ -1459,24 +1435,6 @@ function createAppController() {
     desktopAdminBtn.appendChild(desktopAdminIco);
     desktopAdminBtn.appendChild(desktopAdminLbl);
 
-    const desktopGetAppBtn = document.createElement("button");
-    desktopGetAppBtn.type = "button";
-    desktopGetAppBtn.className = "top-pill-btn gem-get-app-btn";
-    desktopGetAppBtn.title = "下载 GTG Windows / Android 客户端";
-    desktopGetAppBtn.setAttribute("aria-label", "获取客户端");
-    desktopGetAppBtn.setAttribute("data-top-action", "get-app");
-    desktopGetAppBtn.hidden = isRunningInsideNativeClient(window);
-    const desktopGetAppIco = document.createElement("span");
-    desktopGetAppIco.className = "gem-inline-ico";
-    setIconHtml(desktopGetAppIco, Icons.download);
-    const desktopGetAppLbl = document.createElement("span");
-    desktopGetAppLbl.textContent = "获取客户端";
-    desktopGetAppBtn.appendChild(desktopGetAppIco);
-    desktopGetAppBtn.appendChild(desktopGetAppLbl);
-    desktopGetAppBtn.addEventListener("click", () => {
-      openClientDownloadModal({ overlays: overlayManager, doc: document });
-    });
-
     const desktopTempBtn = document.createElement("button");
     desktopTempBtn.type = "button";
     desktopTempBtn.className = "top-icon-circle-btn";
@@ -1497,7 +1455,6 @@ function createAppController() {
     desktopTopRightEl.appendChild(desktopTaskBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
-    desktopTopRightEl.appendChild(desktopGetAppBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
     desktopTopRightEl.appendChild(desktopAdminBtn);
 
@@ -1633,17 +1590,12 @@ function createAppController() {
     personalizationHostEl.className = "gem-view-host";
     personalizationHostEl.hidden = true;
 
-    const bridgeHostEl = document.createElement("section");
-    bridgeHostEl.className = "gem-view-host";
-    bridgeHostEl.hidden = true;
-
     const adminHostEl = document.createElement("section");
     adminHostEl.className = "gem-view-host";
     adminHostEl.hidden = true;
 
     mainStageEl.appendChild(secondaryHostEl);
     mainStageEl.appendChild(personalizationHostEl);
-    mainStageEl.appendChild(bridgeHostEl);
     mainStageEl.appendChild(adminHostEl);
 
     appShell.appendChild(sidebarHostEl);
@@ -1735,7 +1687,6 @@ function createAppController() {
       taskHostEl,
       secondaryHostEl,
       personalizationHostEl,
-      bridgeHostEl,
       adminHostEl,
     };
   }
@@ -1949,14 +1900,12 @@ function createAppController() {
     const hasActiveThread = currentTurns.length > 0 || hasCid || Boolean(state.activeStream?.active);
     const isSecondary = SECONDARY_VIEWS.includes(view);
     const isPersonal = PERSONALIZATION_VIEWS.includes(view);
-    const isBridgeView = view === "bridge";
     const isAdminView = view === "admin";
     const mode = state.mode === "task" ? "task" : "chat";
 
     dom.workspaceSplitEl.hidden = !isChat;
     dom.secondaryHostEl.hidden = !isSecondary;
     dom.personalizationHostEl.hidden = !isPersonal;
-    if (dom.bridgeHostEl) dom.bridgeHostEl.hidden = !isBridgeView;
     dom.adminHostEl.hidden = !isAdminView;
 
     // Trigger smooth one-shot enter animation ONLY on actual top-level view switches (zero white flash!)
@@ -1967,11 +1916,9 @@ function createAppController() {
           ? dom.secondaryHostEl
           : isPersonal
             ? dom.personalizationHostEl
-            : isBridgeView
-              ? dom.bridgeHostEl
-              : isAdminView
-                ? dom.adminHostEl
-                : null;
+            : isAdminView
+              ? dom.adminHostEl
+              : null;
       if (targetEl && lastVisibleTopView) {
         targetEl.classList.remove("gem-view-enter");
         void targetEl.offsetWidth;
@@ -2493,12 +2440,6 @@ function createAppController() {
       return;
     }
 
-    if (view === "bridge" && !isDesktopAppBridgeAvailable(window)) {
-      appStore.setView("chat");
-      updateHashSilently("#/chat", { push: false });
-      return;
-    }
-
     if (view !== "chat") {
       // Detach any active chat stream into background poller & abort any pending conversation fetch
       // so leaving immediately after submitting NEVER allows stale SSE/cid adoption to hijack the URL!
@@ -2543,11 +2484,6 @@ function createAppController() {
         } else if (view === "notebooks") {
           void ctrl.loadNotebooks?.();
         }
-      });
-    } else if (view === "bridge") {
-      void ensureBridgeSettingsView().then((ctrl) => {
-        if (!ctrl || appStore.getState().view !== "bridge") return;
-        void ctrl.mount?.(dom.bridgeHostEl);
       });
     } else if (view === "admin") {
       void ensureAdminConsole().then((ctrl) => {
@@ -2739,44 +2675,6 @@ function createAppController() {
           }
           return;
         }
-        if (ev === "bridge_call") {
-          appStore.updateStreamPhase(
-            "streaming",
-            `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
-          );
-          return;
-        }
-        if (ev === "bridge_result") {
-          appStore.updateStreamPhase(
-            "streaming",
-            `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
-          );
-          return;
-        }
-        if (ev === "auto_approved") {
-          const curTurns = turnRenderer?.getTurns?.() || [];
-          const targetIdx =
-            Number.isInteger(data?.turnIndex) && data.turnIndex >= 0
-              ? data.turnIndex
-              : (() => {
-                  for (let i = curTurns.length - 1; i >= 0; i -= 1) {
-                    if (curTurns[i]?.role === "model") return curTurns[i].turnIndex;
-                  }
-                  return -1;
-                })();
-          if (targetIdx >= 0) {
-            turnRenderer.applyStreamEvent(targetIdx, "auto_approved", data);
-          }
-          if (activeConvTaskMeta?.pendingConfirmation) {
-            activeConvTaskMeta = {
-              ...activeConvTaskMeta,
-              pendingConfirmation: false,
-            };
-          }
-          syncChatEmptyState();
-          syncViewVisibility(appStore.getState());
-          return;
-        }
         if (ev === "status") {
           if (data?.message) {
             appStore.updateStreamPhase("streaming", String(data.message));
@@ -2963,20 +2861,6 @@ function createAppController() {
           }
           return;
         }
-        if (ev === "bridge_call") {
-          appStore.updateStreamPhase(
-            "streaming",
-            `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
-          );
-          return;
-        }
-        if (ev === "bridge_result") {
-          appStore.updateStreamPhase(
-            "streaming",
-            `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
-          );
-          return;
-        }
         if (ev === "conversation_sync") {
           applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId: reqId });
           return;
@@ -2986,16 +2870,6 @@ function createAppController() {
           return;
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
-        if (ev === "auto_approved") {
-          if (activeConvTaskMeta?.pendingConfirmation) {
-            activeConvTaskMeta = {
-              ...activeConvTaskMeta,
-              pendingConfirmation: false,
-            };
-          }
-          syncChatEmptyState();
-          syncViewVisibility(appStore.getState());
-        }
         if (ev === "action_confirmation" || ev === "interactive_cards") {
           const hasWaiting =
             Boolean(data?.waitingForUser?.active) ||
@@ -3309,20 +3183,6 @@ function createAppController() {
             }
             return;
           }
-          if (ev === "bridge_call") {
-            appStore.updateStreamPhase(
-              "streaming",
-              `正在调用本机 ${data?.deviceName || "Windows"} 执行 ${data?.action || "bridge"}…`
-            );
-            return;
-          }
-          if (ev === "bridge_result") {
-            appStore.updateStreamPhase(
-              "streaming",
-              `本机 ${data?.action || "bridge"} 已返回（${data?.status || "ok"}），继续生成中…`
-            );
-            return;
-          }
           if (ev === "conversation_sync") {
             applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId });
             return;
@@ -3346,16 +3206,6 @@ function createAppController() {
           }
 
           turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
-          if (ev === "auto_approved") {
-            if (activeConvTaskMeta?.pendingConfirmation) {
-              activeConvTaskMeta = {
-                ...activeConvTaskMeta,
-                pendingConfirmation: false,
-              };
-            }
-            syncChatEmptyState();
-            syncViewVisibility(appStore.getState());
-          }
           if (ev === "action_confirmation" || ev === "interactive_cards") {
             const hasWaiting =
               Boolean(data?.waitingForUser?.active) ||
@@ -4423,9 +4273,6 @@ function createAppController() {
       if (me?.user) {
         syncDraftOwnerUser(me.user);
         appStore.setUser(me.user);
-        if (me.preferences?.autoApproval) {
-          appStore.setAutoApproval(me.preferences.autoApproval);
-        }
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }

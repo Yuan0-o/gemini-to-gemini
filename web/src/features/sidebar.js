@@ -7,14 +7,11 @@
  */
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
-import { isRunningInsideNativeClient, openClientDownloadModal } from "./client-download-modal.js";
-import { openAutoApprovalModal } from "./auto-approval-modal.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import {
   THEME_MODES,
   WORKSPACE_VIEWS,
   appStore as defaultAppStore,
-  formatAutoApprovalModeBadge,
 } from "../core/app-store.js";
 import {
   draftStore as defaultDraftStore,
@@ -135,15 +132,6 @@ export function isAdminRole(userOrRole) {
     return userOrRole.role === "admin";
   }
   return false;
-}
-
-export function isDesktopAppBridgeAvailable(win = globalThis.window) {
-  return Boolean(
-    win &&
-      typeof win === "object" &&
-      win.__GEMINI_DESKTOP_BRIDGE__ &&
-      typeof win.__GEMINI_DESKTOP_BRIDGE__ === "object",
-  );
 }
 
 export function resolveNavTargetView(navKeyOrView) {
@@ -1544,18 +1532,6 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const quickNavSpecs = [
-        {
-          key: "auto-approval",
-          label: "自动同意设置",
-          badge: formatAutoApprovalModeBadge(currentState.autoApproval),
-          icon: Icons.bolt,
-        },
-        ...(isDesktopAppBridgeAvailable(win)
-          ? [{ key: "bridge", label: "本地桥接与令牌", icon: Icons.monitor }]
-          : []),
-        ...(!isRunningInsideNativeClient(win)
-          ? [{ key: "get-app", label: "下载 GTG 客户端", icon: Icons.download }]
-          : []),
         ...(isAdminRole(currentState.user)
           ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
           : []),
@@ -1565,9 +1541,6 @@ export function createSidebar(options = {}) {
         navBtn.type = "button";
         navBtn.className = "gem-ws-popover-item";
         navBtn.setAttribute("role", "menuitem");
-        if (qItem.key === "auto-approval") {
-          navBtn.setAttribute("data-sidebar-action", "auto-approval-settings");
-        }
         const navIco = doc.createElement("span");
         navIco.className = "gem-ws-icon";
         setIconHtml(navIco, qItem.icon);
@@ -1575,23 +1548,9 @@ export function createSidebar(options = {}) {
         navTxt.textContent = qItem.label;
         navBtn.appendChild(navIco);
         navBtn.appendChild(navTxt);
-        if (qItem.badge) {
-          const badgeSpan = doc.createElement("span");
-          badgeSpan.className = "gem-ws-popover-badge";
-          badgeSpan.textContent = qItem.badge;
-          navBtn.appendChild(badgeSpan);
-        }
         navBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
           closeSettingsMenu();
-          if (qItem.key === "auto-approval") {
-            openAutoApprovalModal({ store, api, overlays, doc });
-            return;
-          }
-          if (qItem.key === "get-app") {
-            openClientDownloadModal({ overlays, doc });
-            return;
-          }
           void navigateToView(qItem.key);
         });
         menu.appendChild(navBtn);
@@ -1628,28 +1587,30 @@ export function createSidebar(options = {}) {
         menu.appendChild(btn);
       }
 
-      const sep = doc.createElement("div");
-      sep.className = "gem-ws-popover-sep";
-      menu.appendChild(sep);
+      if (isAdminRole(currentState.user)) {
+        const sep = doc.createElement("div");
+        sep.className = "gem-ws-popover-sep";
+        menu.appendChild(sep);
 
-      const logoutBtn = doc.createElement("button");
-      logoutBtn.type = "button";
-      logoutBtn.className = "gem-ws-popover-item gem-ws-popover-item--danger";
-      logoutBtn.setAttribute("role", "menuitem");
-      logoutBtn.setAttribute("data-sidebar-action", "logout");
-      const logoutIcon = doc.createElement("span");
-      logoutIcon.className = "gem-ws-icon";
-      setIconHtml(logoutIcon, Icons.logout);
-      const logoutLabel = doc.createElement("span");
-      logoutLabel.textContent = UI_COPY.nav.logout;
-      logoutBtn.appendChild(logoutIcon);
-      logoutBtn.appendChild(logoutLabel);
-      logoutBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        closeSettingsMenu();
-        void logout();
-      });
-      menu.appendChild(logoutBtn);
+        const logoutBtn = doc.createElement("button");
+        logoutBtn.type = "button";
+        logoutBtn.className = "gem-ws-popover-item gem-ws-popover-item--danger";
+        logoutBtn.setAttribute("role", "menuitem");
+        logoutBtn.setAttribute("data-sidebar-action", "logout");
+        const logoutIcon = doc.createElement("span");
+        logoutIcon.className = "gem-ws-icon";
+        setIconHtml(logoutIcon, Icons.logout);
+        const logoutLabel = doc.createElement("span");
+        logoutLabel.textContent = UI_COPY.nav.logout;
+        logoutBtn.appendChild(logoutIcon);
+        logoutBtn.appendChild(logoutLabel);
+        logoutBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation?.();
+          closeSettingsMenu();
+          void logout();
+        });
+        menu.appendChild(logoutBtn);
+      }
 
       wrap.appendChild(menu);
       const host = doc.body || containerEl;
@@ -2396,27 +2357,28 @@ export function createSidebar(options = {}) {
       openSettingsMenu(settingsBtn);
     });
 
-    const logoutBtn = doc.createElement("button");
-    logoutBtn.type = "button";
-    logoutBtn.className = "gem-ws-footer-btn gem-ws-footer-btn--logout gem-ws-desktop-sr";
-    logoutBtn.setAttribute("data-sidebar-action", "logout");
-    logoutBtn.setAttribute("title", UI_COPY.nav.logout);
-    const logoutIcon = doc.createElement("span");
-    logoutIcon.className = "gem-ws-icon";
-    setIconHtml(logoutIcon, Icons.logout);
-    const logoutText = doc.createElement("span");
-    logoutText.className = "gem-ws-nav-label";
-    logoutText.textContent = UI_COPY.nav.logout;
-    logoutBtn.appendChild(logoutIcon);
-    logoutBtn.appendChild(logoutText);
-    logoutBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      void logout();
-    });
-
     footerRow.appendChild(profileLeft);
     footerRow.appendChild(settingsBtn);
-    footerRow.appendChild(logoutBtn);
+    if (isAdminRole(state.user)) {
+      const logoutBtn = doc.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "gem-ws-footer-btn gem-ws-footer-btn--logout gem-ws-desktop-sr";
+      logoutBtn.setAttribute("data-sidebar-action", "logout");
+      logoutBtn.setAttribute("title", UI_COPY.nav.logout);
+      const logoutIcon = doc.createElement("span");
+      logoutIcon.className = "gem-ws-icon";
+      setIconHtml(logoutIcon, Icons.logout);
+      const logoutText = doc.createElement("span");
+      logoutText.className = "gem-ws-nav-label";
+      logoutText.textContent = UI_COPY.nav.logout;
+      logoutBtn.appendChild(logoutIcon);
+      logoutBtn.appendChild(logoutText);
+      logoutBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        void logout();
+      });
+      footerRow.appendChild(logoutBtn);
+    }
 
     footer.appendChild(themeSeg);
     footer.appendChild(footerRow);

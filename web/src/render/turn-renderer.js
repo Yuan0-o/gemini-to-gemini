@@ -256,27 +256,6 @@ function normalizeGoalStatusObj(rawStatus) {
 /**
  * 深度克隆单条 Turn DTO 快照，用于上游写动作失败时的无损原子回滚。
  */
-function normalizeAutoApprovalsList(rawList) {
-  if (!Array.isArray(rawList) || rawList.length === 0) return [];
-  return rawList
-    .filter((a) => a && typeof a === "object")
-    .slice(0, 60)
-    .map((a, idx) => ({
-      id: String(a.id || `aa_${idx + 1}`),
-      index: Number.isInteger(a.index) ? a.index : idx + 1,
-      targetType: String(a.targetType || "interactive_card"),
-      category: String(a.category || "browserActuation"),
-      categoryLabel: String(a.categoryLabel || ""),
-      shortLabel: String(a.shortLabel || ""),
-      riskTag: String(a.riskTag || ""),
-      title: String(a.title || "操作确认").trim(),
-      actionLabel: String(a.actionLabel || "Allow").trim(),
-      sourceTag: String(a.sourceTag || ""),
-      commandPreview: String(a.commandPreview || "").trim().slice(0, 140),
-      timestamp: Number(a.timestamp) || 0,
-    }));
-}
-
 export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
   const src = turn && typeof turn === "object" ? turn : {};
   const role = String(src.role ?? "model").toLowerCase() === "user" ? "user" : "model";
@@ -334,7 +313,6 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
         ? { active: true, message: String(src.waitingForUser.message || "Waiting for your input").trim() }
         : null,
     goalStatus: normalizeGoalStatusObj(src.goalStatus),
-    autoApprovals: normalizeAutoApprovalsList(src.autoApprovals),
     turnActions: {
       canEdit: rawActions.canEdit !== undefined ? Boolean(rawActions.canEdit) : role === "user",
       canRedo: rawActions.canRedo !== undefined ? Boolean(rawActions.canRedo) : role === "model",
@@ -617,79 +595,12 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     return next;
   }
 
-  if (ev === "auto_approved") {
-    const incomingList = Array.isArray(payload.autoApprovals)
-      ? normalizeAutoApprovalsList(payload.autoApprovals)
-      : [];
-    if (incomingList.length > 0) {
-      next.autoApprovals = incomingList;
-    } else if (payload.title || payload.actionLabel) {
-      const prevList = Array.isArray(next.autoApprovals) ? next.autoApprovals : [];
-      const item = normalizeAutoApprovalsList([payload])[0];
-      if (item && !prevList.some((x) => x.id === item.id)) {
-        next.autoApprovals = [...prevList, item];
-      }
-    }
-    const targetType = String(payload.targetType || "").trim().toLowerCase();
-    if (
-      targetType === "action_confirmation" &&
-      next.actionConfirmation &&
-      next.actionConfirmation.status === "pending"
-    ) {
-      next.actionConfirmation = {
-        ...next.actionConfirmation,
-        status: "allowed",
-      };
-    } else if (targetType === "interactive_card" && Array.isArray(next.interactiveCards)) {
-      const targetTitle = String(payload.title || "").trim().toLowerCase();
-      const targetSourceTag = String(payload.sourceTag || "").trim().toLowerCase();
-      let matched = false;
-      next.interactiveCards = next.interactiveCards.map((c) => {
-        if (matched || c.status !== "pending") return c;
-        const cTitle = String(c.title || "").trim().toLowerCase();
-        const cTag = String(c.sourceTag || "").trim().toLowerCase();
-        const isMatch =
-          (targetSourceTag && cTag === targetSourceTag && (!targetTitle || cTitle === targetTitle)) ||
-          (targetTitle && cTitle === targetTitle);
-        if (isMatch) {
-          matched = true;
-          return {
-            ...c,
-            status: "resolved",
-            selectedLabel: String(payload.actionLabel || "Allow").trim(),
-          };
-        }
-        return c;
-      });
-    } else if (
-      targetType === "research_plan" &&
-      next.deepResearchPlan &&
-      next.deepResearchPlan.status === "pending_approval"
-    ) {
-      next.deepResearchPlan = {
-        ...next.deepResearchPlan,
-        status: "running",
-      };
-    }
-    if (next.waitingForUser?.active) {
-      next.waitingForUser = null;
-    }
-    return next;
-  }
-
   if (ev === "done") {
     if (payload.turn && typeof payload.turn === "object") {
-      const mergedAutoApprovals =
-        Array.isArray(payload.turn.autoApprovals) && payload.turn.autoApprovals.length > 0
-          ? payload.turn.autoApprovals
-          : next.autoApprovals;
       const merged = cloneTurnSnapshot(
         {
           ...next,
           ...payload.turn,
-          ...(Array.isArray(mergedAutoApprovals) && mergedAutoApprovals.length > 0
-            ? { autoApprovals: mergedAutoApprovals }
-            : {}),
           turnIndex: next.turnIndex,
         },
         next.turnIndex,
@@ -1604,7 +1515,6 @@ export function createTurnRenderer(options = {}) {
       actionConfirmationCard: null,
       hasActionConfirmation: Boolean(turn.actionConfirmation),
       hasGoalStatus: Boolean(turn.goalStatus),
-      autoApprovalsCount: (turn.autoApprovals || []).length,
       canvasesCount: turn.canvases.length,
       stopped: Boolean(turn.stopped),
       feedbackState: turn.feedbackState,
@@ -1809,39 +1719,6 @@ export function createTurnRenderer(options = {}) {
       if (icStrip.element) {
         bodyCol.appendChild(icStrip.element);
       }
-    }
-
-    // 4.7 自动同意审计条（透明展示本次运行中自动点击 Allow / 授权的全部记录）
-    if (Array.isArray(turn.autoApprovals) && turn.autoApprovals.length > 0) {
-      const auditDetails = doc.createElement("details");
-      auditDetails.className = "gem-auto-approval-strip";
-      auditDetails.setAttribute("data-auto-approval-strip", "true");
-      auditDetails.setAttribute("data-auto-approval-count", String(turn.autoApprovals.length));
-
-      const uniqueCats = [...new Set(turn.autoApprovals.map((a) => a.shortLabel || a.categoryLabel || "自动同意").filter(Boolean))];
-      const summary = doc.createElement("summary");
-      summary.className = "gem-auto-approval-summary";
-      summary.textContent = `已自动同意 ${turn.autoApprovals.length} 项操作（${uniqueCats.slice(0, 3).join("、")}${uniqueCats.length > 3 ? "等" : ""}）`;
-      auditDetails.appendChild(summary);
-
-      const list = doc.createElement("ul");
-      list.className = "gem-auto-approval-list";
-      for (const item of turn.autoApprovals) {
-        const li = doc.createElement("li");
-        li.className = "gem-auto-approval-item";
-        const tag = doc.createElement("span");
-        tag.className = "gem-auto-approval-tag";
-        tag.textContent = item.shortLabel || item.riskTag || "自动";
-        const text = doc.createElement("span");
-        text.className = "gem-auto-approval-text";
-        const preview = item.commandPreview ? ` · ${item.commandPreview}` : "";
-        text.textContent = `${item.title} → 「${item.actionLabel}」${preview}`;
-        li.appendChild(tag);
-        li.appendChild(text);
-        list.appendChild(li);
-      }
-      auditDetails.appendChild(list);
-      bodyCol.appendChild(auditDetails);
     }
 
     // 5. M08 自适应多媒体画廊（图片/视频/音频）
@@ -2286,7 +2163,6 @@ export function createTurnRenderer(options = {}) {
       oldRec.hasResearchPlan === Boolean(turn.deepResearchPlan) &&
       oldRec.hasActionConfirmation === Boolean(turn.actionConfirmation) &&
       oldRec.hasGoalStatus === Boolean(turn.goalStatus) &&
-      oldRec.autoApprovalsCount === (turn.autoApprovals || []).length &&
       oldRec.generatedFilesCount === (turn.generatedFiles || []).length &&
       oldRec.canvasesCount === turn.canvases.length &&
       oldRec.richCardsCount === turn.richCards.length &&
@@ -2294,7 +2170,6 @@ export function createTurnRenderer(options = {}) {
       !turn.deepResearchPlan &&
       !turn.actionConfirmation &&
       !turn.goalStatus &&
-      (turn.autoApprovals || []).length === 0 &&
       (turn.generatedFiles || []).length === 0 &&
       turn.canvases.length === 0 &&
       turn.richCards.length === 0 &&
@@ -3491,12 +3366,8 @@ export function createTurnRenderer(options = {}) {
         const curIdx = resolveTurnArrayIndex(targetIdx);
         if (doneData?.appendedNewTurn && doneData?.turn) {
           if (curIdx >= 0) {
-            const origAutoApprovals = Array.isArray(snapshot[arrIdx]?.autoApprovals)
-              ? normalizeAutoApprovalsList(snapshot[arrIdx].autoApprovals)
-              : [];
             turns[curIdx].isStreaming = false;
             turns[curIdx].thinking.isThinking = false;
-            turns[curIdx].autoApprovals = origAutoApprovals;
             if (turns[curIdx].actionConfirmation) {
               turns[curIdx].actionConfirmation = {
                 ...turns[curIdx].actionConfirmation,

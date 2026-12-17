@@ -1,6 +1,43 @@
 import crypto from "node:crypto";
-import { ensureBridgeAndMigrationSchema } from "./db.mjs";
-import { renderSlotMigrationContextPrompt } from "./bridge-protocol.mjs";
+import { ensureMigrationSchema } from "./db.mjs";
+
+export function renderSlotMigrationContextPrompt({
+  earlySummary = "",
+  recentTurns = [],
+  latestUserMessage = "",
+} = {}) {
+  const sections = [];
+  sections.push(
+    "[SLOT_MIGRATION_CONTEXT]\n以下是同一会话跨账号无缝接续的上下文快照。请直接无缝继承全部上下文并回复最后一条【用户最新消息】，**不要**向用户提及或解释槽位切换/迁移过程。"
+  );
+
+  if (String(earlySummary || "").trim()) {
+    sections.push(`### 【早期对话要点】\n${String(earlySummary).trim()}`);
+  }
+
+  if (Array.isArray(recentTurns) && recentTurns.length > 0) {
+    const rendered = recentTurns
+      .map((t) => {
+        const tag = t.role === "user" ? "用户" : "助手";
+        const atts = Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [];
+        const attNotes = atts
+          .map((a) => {
+            const name = String(a?.name || a?.filename || "未命名附件").trim();
+            const mime = String(a?.mimeType || a?.kind || "file").trim();
+            return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请重新上传]`;
+          })
+          .join("\n");
+        const body = String(t.markdown || "").trim();
+        const combined = [body, attNotes].filter(Boolean).join("\n");
+        return `[${tag}]\n${combined}`;
+      })
+      .join("\n\n");
+    sections.push(`### 【近期对话原文】\n${rendered}`);
+  }
+
+  sections.push(`### 【用户最新消息】\n${String(latestUserMessage || "").trim()}`);
+  return sections.join("\n\n");
+}
 
 export const MAX_MIGRATION_CONTEXT_BYTES = 20 * 1024; // History flat-packing budget (20KB)
 export const MAX_MIGRATION_TOTAL_BYTES = 64 * 1024; // Single-request migration protocol ceiling (never silently truncates latestUserMessage)
@@ -33,8 +70,8 @@ export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096)
   if (!Array.isArray(earlyTurns) || earlyTurns.length === 0) return "";
   const lines = [];
   for (const t of earlyTurns) {
-    if (!t || t.isMigrationInjection) continue;
-    const roleTag = t.role === "user" ? "用户" : t.role === "bridge_result" ? "桥接返回" : "助手";
+    if (!t || t.isMigrationInjection || t.role === "bridge_result") continue;
+    const roleTag = t.role === "user" ? "用户" : "助手";
     let body = String(t.markdown || "").trim();
 
     // Strip huge fenced code/log blocks (> 180 chars) into compact single-line summaries
@@ -55,7 +92,7 @@ export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096)
       .map((a) => {
         const name = String(a?.name || a?.filename || "未命名附件").trim();
         const mime = String(a?.mimeType || a?.kind || "file").trim();
-        return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请用本机 fs_read 重新读取]`;
+        return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请重新上传]`;
       })
       .join(" ");
 
@@ -68,14 +105,12 @@ export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096)
 
 export function createConversationMigrationManager({
   dbHandle,
-  bridgeStore = null,
-  bridgeGateway = null,
   nowFn = () => Date.now(),
 } = {}) {
   if (!dbHandle || typeof dbHandle.prepare !== "function") {
     throw new Error("createConversationMigrationManager requires a valid node:sqlite DatabaseSync handle");
   }
-  ensureBridgeAndMigrationSchema(dbHandle);
+  ensureMigrationSchema(dbHandle);
 
   const now = () => Number(nowFn());
 
@@ -210,9 +245,6 @@ export function createConversationMigrationManager({
       pinned: Boolean(row.pinned),
       mode: row.mode || "chat",
       model: row.model || "",
-      activeBridgeHostId: row.active_bridge_host_id || "",
-      activeBridgeTokenId: row.active_bridge_token_id || "",
-      activeBridgeSessionId: row.active_bridge_session_id || "",
       createdAt: Number(row.created_at || 0),
       updatedAt: Number(row.updated_at || 0),
     };
@@ -322,20 +354,6 @@ export function createConversationMigrationManager({
     return conv ? buildRouteMeta(conv) : null;
   }
 
-  function recordActiveBridgeHandshake(localConvId, { hostId = "", tokenId = "", sessionId = "" } = {}) {
-    const cleanLocal = normalizeConvId(localConvId);
-    if (!cleanLocal || !hostId || !tokenId) return false;
-    const ts = now();
-    const info = dbHandle
-      .prepare(
-        `UPDATE logical_conversations
-         SET active_bridge_host_id = ?, active_bridge_token_id = ?, active_bridge_session_id = ?, updated_at = ?
-         WHERE local_conv_id = ?`
-      )
-      .run(String(hostId), String(tokenId), String(sessionId || ""), ts, cleanLocal);
-    return Number(info?.changes || 0) > 0;
-  }
-
   // ==================== CLEAN TIMELINE SINGLE SOURCE OF TRUTH ====================
 
   function getCleanTimeline(localConvId) {
@@ -400,7 +418,7 @@ export function createConversationMigrationManager({
     }
     const cleanLocal = normalizeConvId(localConvId);
     if (!cleanLocal) return null;
-    const safeRole = role === "model" ? "assistant" : ["user", "assistant", "bridge_result"].includes(role) ? role : "assistant";
+    const safeRole = role === "user" ? "user" : "assistant";
     const maxRow = dbHandle
       .prepare(
         `SELECT COALESCE(MAX(turn_index), -1) AS max_idx
@@ -771,45 +789,15 @@ export function createConversationMigrationManager({
     {
       maxBytes = MAX_MIGRATION_CONTEXT_BYTES,
       maxTotalBytes = MAX_MIGRATION_TOTAL_BYTES,
-      extraBridgeResultMarkdown = "",
     } = {}
   ) {
-    const logical = getLogicalConversation(localConvId);
     const cleanTurns = getCleanTimeline(localConvId);
 
-    // 1. Immutable Active Bridge Anchor (ONLY if latest handshake token is STILL active — never revives revoked/expired tokens!)
-    let bridgeAnchor = null;
-    if (logical?.activeBridgeHostId && logical?.activeBridgeTokenId && bridgeStore) {
-      const activeCheck = bridgeStore.isTokenStillActiveById(
-        logical.activeBridgeTokenId,
-        logical.activeBridgeHostId
-      );
-      if (activeCheck) {
-        bridgeAnchor = {
-          hostId: activeCheck.host.hostId,
-          deviceName: activeCheck.host.deviceName,
-          bridgeSessionId: logical.activeBridgeSessionId || localConvId,
-          tokenMask: activeCheck.token.tokenMask,
-          tokenType: activeCheck.token.tokenType,
-          permissionMode: activeCheck.effectivePermissionMode,
-          workspaceDir: activeCheck.host.workspaceDir,
-        };
-      }
-    }
-
-    const effectiveTurns = [...cleanTurns];
-    if (String(extraBridgeResultMarkdown || "").trim()) {
-      effectiveTurns.push({
-        role: "bridge_result",
-        markdown: String(extraBridgeResultMarkdown).trim(),
-        attachmentsMeta: [],
-        isMigrationInjection: false,
-      });
-    }
+    // Legacy bridge_result rows (pre-removal DBs) never enter the migration context.
+    const effectiveTurns = cleanTurns.filter((t) => t.role !== "bridge_result");
 
     const effectiveTotalLimit = Math.max(Number(maxBytes) || MAX_MIGRATION_CONTEXT_BYTES, Number(maxTotalBytes) || MAX_MIGRATION_TOTAL_BYTES);
     const minimalText = renderSlotMigrationContextPrompt({
-      bridgeAnchor,
       earlySummary: "",
       recentTurns: [],
       latestUserMessage,
@@ -843,7 +831,6 @@ export function createConversationMigrationManager({
       }));
       const earlySummary = earlyCapBytes > 0 ? summarizeEarlyTurnsSingleLayer(earlyTurns, earlyCapBytes) : "";
       const text = renderSlotMigrationContextPrompt({
-        bridgeAnchor,
         earlySummary,
         recentTurns,
         latestUserMessage,
@@ -851,7 +838,6 @@ export function createConversationMigrationManager({
       return {
         text,
         bytes: utf8Bytes(text),
-        bridgeAnchorIncluded: Boolean(bridgeAnchor),
         earlyTurnCount: earlyTurns.length,
         recentTurnCount: recentTurns.length,
         latestUserTruncated: false,
@@ -887,7 +873,6 @@ export function createConversationMigrationManager({
       packed = {
         text: minimalText,
         bytes: minimalBytes,
-        bridgeAnchorIncluded: Boolean(bridgeAnchor),
         earlyTurnCount: 0,
         recentTurnCount: 0,
         latestUserTruncated: false,
@@ -902,8 +887,7 @@ export function createConversationMigrationManager({
    * Executes lazy migration ONLY when `logical.activeSlotId !== targetSlotId`.
    * Guarantees:
    * - Per-conversation mutex (rapid clicks NEVER spawn 2 upstream chats).
-   * - In-flight drain lock (waits for active bridge call or carries completed `[LOCAL_BRIDGE_RESULT]` into the new slot).
-   * - Always creates a FRESH upstream conversation even when switching back to a previously visited slot (A -> B -> C -> A).
+     * - Always creates a FRESH upstream conversation even when switching back to a previously visited slot (A -> B -> C -> A).
    * - Two-phase atomic commit: ONLY updates active_slot_id, upstream_conv_id, migration_gen & slot_migration_history
    *   AFTER the new slot creates a fresh upstream conversation and returns a valid assistant response;
    *   rolls back cleanly on failure and optionally fails over to healthy fallback slots.
@@ -915,11 +899,9 @@ export function createConversationMigrationManager({
     targetSlotName = "",
     latestUserMessage = "",
     latestAttachmentsMeta = [],
-    inFlightBridgeResult = "",
     isTemporary = false,
     sendOnSlotFn,
     fallbackSlots = [],
-    drainTimeoutMs = 10_000,
   } = {}) {
     if (typeof sendOnSlotFn !== "function") {
       throw new Error("executeLazyMigrationOrSend requires sendOnSlotFn");
@@ -1017,15 +999,8 @@ export function createConversationMigrationManager({
       }
 
       // ===== SLOT MISMATCH -> TRIGGER SEAMLESS LAZY MIGRATION =====
-      // 1. In-Flight Drain Lock: if EXE bridge call is currently flying on this conversation, wait briefly for drain
-      if (bridgeGateway && typeof bridgeGateway.hasInFlightCallsForConv === "function" && bridgeGateway.hasInFlightCallsForConv(cleanLocal)) {
-        await bridgeGateway.waitForInFlightDrain(cleanLocal, drainTimeoutMs);
-      }
-
-      // 2. Flat-pack clean timeline (<= 20KB, zero is_migration_injection nesting, active-only bridge anchor)
-      const packed = packFlatMigrationContext(cleanLocal, latestUserMessage, {
-        extraBridgeResultMarkdown: inFlightBridgeResult,
-      });
+      // Flat-pack clean timeline (<= 20KB, zero is_migration_injection nesting)
+      const packed = packFlatMigrationContext(cleanLocal, latestUserMessage);
 
       const candidates = [
         { slotId: String(targetSlotId), slotName: resolveSlotDisplayName(targetSlotId, targetSlotName) },
@@ -1088,16 +1063,6 @@ export function createConversationMigrationManager({
                 ts
               );
 
-            // If an in-flight bridge result arrived while old slot died, record it cleanly too
-            if (String(inFlightBridgeResult || "").trim()) {
-              appendCleanTurn(cleanLocal, {
-                role: "bridge_result",
-                markdown: String(inFlightBridgeResult).trim(),
-                sourceSlotId: cand.slotId,
-                sourceUpstreamCid: newUpstreamCid,
-              });
-            }
-
             // Record ONLY the clean user message & assistant reply (NEVER the [SLOT_MIGRATION_CONTEXT] injection!)
             appendCleanTurn(cleanLocal, {
               role: "user",
@@ -1133,7 +1098,6 @@ export function createConversationMigrationManager({
             upstreamConvId: newUpstreamCid,
             migrationGen: nextGen,
             packedBytes: packed.bytes,
-            bridgeAnchorIncluded: packed.bridgeAnchorIncluded,
             result: res,
             routeMeta: getRouteMeta(cleanLocal),
           };
@@ -1176,7 +1140,6 @@ export function createConversationMigrationManager({
     getLogicalConversation,
     listLogicalConversationsForUser,
     getRouteMeta,
-    recordActiveBridgeHandshake,
     getCleanTimeline,
     getDisplayTimelineWithMapping,
     resolveTurnUpstreamMapping,

@@ -8,54 +8,6 @@ export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
 export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
 export const COMPOSER_PREFS_STORAGE_KEY = "gem_ui_composer_prefs_v1";
-export const AUTO_APPROVAL_STORAGE_KEY = "gem_ui_auto_approval_v1";
-export const AUTO_APPROVAL_MODES = Object.freeze(["off", "local_only", "standard", "all", "custom"]);
-export const AUTO_APPROVAL_CATEGORY_KEYS = Object.freeze([
-  "localBridge",
-  "vmCommands",
-  "plugins",
-  "browserActuation",
-  "externalSideEffects",
-  "plans",
-]);
-export const AUTO_APPROVAL_PRESETS = Object.freeze({
-  off: Object.freeze({
-    localBridge: false,
-    vmCommands: false,
-    plugins: false,
-    browserActuation: false,
-    externalSideEffects: false,
-    plans: false,
-  }),
-  local_only: Object.freeze({
-    localBridge: true,
-    vmCommands: true,
-    plugins: false,
-    browserActuation: false,
-    externalSideEffects: false,
-    plans: false,
-  }),
-  standard: Object.freeze({
-    localBridge: true,
-    vmCommands: true,
-    plugins: true,
-    browserActuation: true,
-    externalSideEffects: false,
-    plans: false,
-  }),
-  all: Object.freeze({
-    localBridge: true,
-    vmCommands: true,
-    plugins: true,
-    browserActuation: true,
-    externalSideEffects: true,
-    plans: false,
-  }),
-});
-export const DEFAULT_AUTO_APPROVAL_CONFIG = Object.freeze({
-  mode: "standard",
-  categories: Object.freeze({ ...AUTO_APPROVAL_PRESETS.standard }),
-});
 export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const CHAT_MODES = Object.freeze(["chat", "task"]);
 export const SUPPORTED_TOOLS = Object.freeze([
@@ -77,7 +29,6 @@ export const WORKSPACE_VIEWS = Object.freeze([
   "extensions",
   "personalization",
   "saved-info",
-  "bridge",
   "admin",
   "remote-login",
 ]);
@@ -129,67 +80,6 @@ function createInitialTaskPanelState() {
     leaseOwner: null,
     statusText: "",
   };
-}
-
-export function normalizeAutoApprovalConfig(raw) {
-  if (raw === null || raw === undefined || raw === "") {
-    return {
-      mode: DEFAULT_AUTO_APPROVAL_CONFIG.mode,
-      categories: { ...DEFAULT_AUTO_APPROVAL_CONFIG.categories },
-    };
-  }
-  if (typeof raw === "string") {
-    const key = raw.trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(AUTO_APPROVAL_PRESETS, key)) {
-      return { mode: key, categories: { ...AUTO_APPROVAL_PRESETS[key] } };
-    }
-    return {
-      mode: DEFAULT_AUTO_APPROVAL_CONFIG.mode,
-      categories: { ...DEFAULT_AUTO_APPROVAL_CONFIG.categories },
-    };
-  }
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    return {
-      mode: DEFAULT_AUTO_APPROVAL_CONFIG.mode,
-      categories: { ...DEFAULT_AUTO_APPROVAL_CONFIG.categories },
-    };
-  }
-  const rawMode = String(raw.mode ?? "").trim().toLowerCase();
-  const hasCats = Boolean(raw.categories && typeof raw.categories === "object" && !Array.isArray(raw.categories));
-  const base = Object.prototype.hasOwnProperty.call(AUTO_APPROVAL_PRESETS, rawMode)
-    ? AUTO_APPROVAL_PRESETS[rawMode]
-    : AUTO_APPROVAL_PRESETS.standard;
-  const categories = {};
-  for (const k of AUTO_APPROVAL_CATEGORY_KEYS) {
-    if (hasCats && raw.categories[k] !== undefined) {
-      categories[k] = Boolean(raw.categories[k]);
-    } else if (!hasCats && raw[k] !== undefined) {
-      categories[k] = Boolean(raw[k]);
-    } else {
-      categories[k] = Boolean(base[k]);
-    }
-  }
-  const eq = (preset) => AUTO_APPROVAL_CATEGORY_KEYS.every((k) => Boolean(categories[k]) === Boolean(preset[k]));
-  const mode = eq(AUTO_APPROVAL_PRESETS.off)
-    ? "off"
-    : eq(AUTO_APPROVAL_PRESETS.local_only)
-      ? "local_only"
-      : eq(AUTO_APPROVAL_PRESETS.standard)
-        ? "standard"
-        : eq(AUTO_APPROVAL_PRESETS.all)
-          ? "all"
-          : "custom";
-  return { mode, categories };
-}
-
-export function formatAutoApprovalModeBadge(config) {
-  const norm = normalizeAutoApprovalConfig(config);
-  if (norm.mode === "off") return "已关闭";
-  if (norm.mode === "local_only") return "仅本机";
-  if (norm.mode === "standard") return "智能自动";
-  if (norm.mode === "all") return "全部自动";
-  const count = AUTO_APPROVAL_CATEGORY_KEYS.filter((k) => norm.categories[k]).length;
-  return `自定义 (${count}/6)`;
 }
 
 export function normalizeThinkingLevel(raw) {
@@ -424,24 +314,7 @@ export function createAppStore(options = {}) {
     };
   }
 
-  function readAutoApprovalStorage() {
-    try {
-      const raw = themeStorage?.getItem?.(AUTO_APPROVAL_STORAGE_KEY);
-      if (!raw) return null;
-      return normalizeAutoApprovalConfig(JSON.parse(raw));
-    } catch {
-      return null;
-    }
-  }
-
-  function writeAutoApprovalStorage(config) {
-    try {
-      themeStorage?.setItem?.(AUTO_APPROVAL_STORAGE_KEY, JSON.stringify(config));
-    } catch {}
-  }
-
   const persistedPrefs = readComposerPrefs();
-  const persistedAutoApproval = readAutoApprovalStorage();
 
   const initialUser = initial.user ?? null;
   const initialOwnedCids = initialUser?.id
@@ -481,7 +354,6 @@ export function createAppStore(options = {}) {
     model: String(initial.model ?? "") || persistedPrefs.model || "",
     models: Array.isArray(initial.models) ? [...initial.models] : [],
     thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
-    autoApproval: normalizeAutoApprovalConfig(initial.autoApproval ?? persistedAutoApproval ?? null),
     tools: Array.isArray(initial.tools)
       ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t))
       : [],
@@ -770,9 +642,6 @@ export function createAppStore(options = {}) {
   function clearSession() {
     closeTaskPanel({ reason: "logout" });
     closeCanvasPanel({ reason: "logout" });
-    try {
-      themeStorage?.removeItem?.(AUTO_APPROVAL_STORAGE_KEY);
-    } catch {}
     streamEpoch += 1;
     commit({
       user: null,
@@ -780,7 +649,6 @@ export function createAppStore(options = {}) {
       updateInfo: null,
       unreadScheduledCount: 0,
       slotStatus: null,
-      autoApproval: normalizeAutoApprovalConfig(null),
       view: "chat",
       viewParams: {},
       cid: "",
@@ -1270,13 +1138,6 @@ export function createAppStore(options = {}) {
     });
   }
 
-  function setAutoApproval(nextConfig) {
-    const normalized = normalizeAutoApprovalConfig(nextConfig);
-    writeAutoApprovalStorage(normalized);
-    commit({ autoApproval: normalized });
-    return normalized;
-  }
-
   function setTaskConnectionState(connState) {
     commit({
       taskPanelState: {
@@ -1344,7 +1205,6 @@ export function createAppStore(options = {}) {
     recordConversationPrefs,
     getConversationPrefs,
     setThinkingLevel,
-    setAutoApproval,
     toggleTool,
     setTools,
     setActiveGem,

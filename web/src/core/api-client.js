@@ -1799,13 +1799,6 @@ export function createApiClient({
     requestJson("/api/auth/login", { method: "POST", body: { username, password }, context: "auth_login" });
   const logout = () => requestJson("/api/auth/logout", { method: "POST" });
   const getMe = () => requestJson("/api/auth/me");
-  const getUserPreferences = () => requestJson("/api/auth/preferences");
-  const updateUserPreferences = (patch = {}) =>
-    requestJson("/api/auth/preferences", {
-      method: "PUT",
-      body: patch && typeof patch === "object" ? patch : {},
-      context: "mutation",
-    });
   const getGeminiStatus = () => requestJson("/api/gemini/status");
   const getModels = () => requestJson("/api/gemini/models");
 
@@ -2416,56 +2409,7 @@ export function createApiClient({
       context: "mutation",
     });
 
-  // --- Local Bridge & Multi-Slot Migration APIs (Single Master Gateway) ---
-  const listBridgeHosts = ({ all = false } = {}) =>
-    requestJson(all ? "/api/bridge/hosts?all=1" : "/api/bridge/hosts");
-  const bindBridgeHost = (payload = {}) =>
-    requestJson("/api/bridge/hosts/bind", { method: "POST", body: payload, context: "mutation" });
-  const updateBridgeHost = (hostId, patch = {}) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}`, {
-      method: "PATCH",
-      body: patch,
-      context: "mutation",
-    });
-  const rotateBridgeHostSecret = (hostId) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/rotate-secret`, {
-      method: "POST",
-      body: {},
-      context: "mutation",
-    });
-  const deleteBridgeHost = (hostId) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}`, {
-      method: "DELETE",
-      context: "mutation",
-    });
-  const listBridgeTokens = (hostId) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/tokens`);
-  const createBridgeToken = (hostId, payload = {}) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/tokens`, {
-      method: "POST",
-      body: payload,
-      context: "mutation",
-    });
-  const revokeBridgeToken = (tokenId) =>
-    requestJson(`/api/bridge/tokens/${encodeURIComponent(String(tokenId ?? ""))}`, {
-      method: "DELETE",
-      context: "mutation",
-    });
-  const generateBridgeQuickPrompt = (hostId, payload = {}) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/quick-prompt`, {
-      method: "POST",
-      body: payload,
-      context: "mutation",
-    });
-  const listBridgeAuditLogs = (hostId, { limit = 50 } = {}) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/audit?limit=${Math.max(1, Math.min(200, Number(limit) || 50))}`);
-  const dispatchBridgeCall = (hostId, payload = {}) =>
-    requestJson(`/api/bridge/hosts/${encodeURIComponent(String(hostId ?? ""))}/dispatch`, {
-      method: "POST",
-      body: payload,
-      timeoutMs: 55000,
-      context: "mutation",
-    });
+  // --- Multi-Slot Migration API ---
   const getConversationRouteMeta = (cid) =>
     requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/route-meta`);
 
@@ -2480,8 +2424,6 @@ export function createApiClient({
     login,
     logout,
     getMe,
-    getUserPreferences,
-    updateUserPreferences,
     getGeminiStatus,
     getModels,
     listConversations,
@@ -2571,17 +2513,6 @@ export function createApiClient({
     getAdminRelayConfig,
     updateAdminRelayConfig,
     rotateAdminRelaySecret,
-    listBridgeHosts,
-    bindBridgeHost,
-    updateBridgeHost,
-    rotateBridgeHostSecret,
-    deleteBridgeHost,
-    listBridgeTokens,
-    createBridgeToken,
-    revokeBridgeToken,
-    generateBridgeQuickPrompt,
-    listBridgeAuditLogs,
-    dispatchBridgeCall,
     getConversationRouteMeta,
   };
 }

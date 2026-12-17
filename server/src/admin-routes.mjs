@@ -308,8 +308,6 @@ export function createAdminRouter({
   slotPool = null,
   loginManager = null,
   clusterManager = null,
-  bridgeStore = null,
-  bridgeGateway = null,
   nodeType = "master",
   requireAuth = null,
   requireAdmin = null,
@@ -738,19 +736,6 @@ export function createAdminRouter({
         }
       }
 
-      let bridgeSummary = { hostsCount: 0, onlineHostsCount: 0 };
-      if (resolvedNodeType === "master" && bridgeStore) {
-        try {
-          bridgeStore.sweepOfflineHosts();
-          const allHosts = bridgeStore.listHostsForUser(req.user.id, { isAdmin: true, all: true });
-          bridgeSummary = {
-            hostsCount: allHosts.length,
-            onlineHostsCount: allHosts.filter((h) => h.online).length,
-            gatewayStats: bridgeGateway?.getStats?.() || null,
-          };
-        } catch {}
-      }
-
       res.json({
         ok: true,
         service: SERVICE_NAME,
@@ -759,7 +744,6 @@ export function createAdminRouter({
         isMaster: resolvedNodeType === "master",
         storagePolicy: STORAGE_POLICY,
         relayMode: RELAY_MODE_LOCAL_10808,
-        bridge: bridgeSummary,
         proxy: {
           url: maskProxyUrl(defaultProxy),
           config: parseProxyFields(defaultProxy),
@@ -1079,15 +1063,6 @@ export function createAdminRouter({
       if (!enabled || hasPasswordPatch) {
         dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       }
-      if (!enabled && bridgeStore) {
-        try {
-          const rev = bridgeStore.revokeAllForUser(id, { deleteHosts: false });
-          for (const hid of rev.hostIds || []) {
-            bridgeGateway?.disconnectHost?.(hid, "owner_disabled");
-          }
-        } catch {}
-      }
-
       const remoteNodeMap = buildRemoteNodeMap();
       const updated = dbHandle
         .prepare(
@@ -1120,14 +1095,6 @@ export function createAdminRouter({
         throw createRouteError(404, "NOT_FOUND", "用户不存在");
       }
       dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
-      if (bridgeStore) {
-        try {
-          const rev = bridgeStore.revokeAllForUser(id, { deleteHosts: true });
-          for (const hid of rev.hostIds || []) {
-            bridgeGateway?.disconnectHost?.(hid, "owner_deleted");
-          }
-        } catch {}
-      }
       dbHandle.prepare("DELETE FROM users WHERE id = ?").run(id);
       res.json({ ok: true, id, deleted: true });
     } catch (err) {

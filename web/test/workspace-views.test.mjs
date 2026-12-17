@@ -2644,3 +2644,46 @@ test("M12-16: 定时任务立即执行（Run now）、未读新结果标记清�
   assert.equal(secondary.getState().scheduled.items[0].lastRunCid, "cid_run_now_2");
   secondary.destroy();
 });
+
+// ============================================================================
+// 17. 退出登录仅管理员可见（普通用户 DOM 中不存在 logout 按钮与悬空分隔线）
+// ============================================================================
+test("M12-17: logout is absent from DOM for ordinary users and present for admin", async () => {
+  for (const role of ["user", "admin"]) {
+    const h = createHarness({ role });
+    const sidebar = createSidebar({
+      container: h.container,
+      bannerContainer: h.bannerContainer,
+      store: h.store,
+      drafts: h.drafts,
+      overlays: h.overlays,
+      api: {
+        async listConversations() {
+          return { pinnedItems: [], items: [], nextCursor: null, hasMore: false };
+        },
+        async logout() {
+          return { ok: true };
+        },
+      },
+      doc: h.doc,
+      win: h.win,
+      autoLoad: false,
+    });
+    await sidebar.mount();
+
+    const footerLogouts = h.container.querySelectorAll('[data-sidebar-action="logout"]');
+    assert.equal(footerLogouts.length, role === "admin" ? 1 : 0, `${role} footer logout count`);
+
+    sidebar.openSettingsMenu();
+    const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+    assert.ok(menu, `${role} settings menu should open`);
+    const menuLogouts = menu.querySelectorAll('[data-sidebar-action="logout"]');
+    assert.equal(menuLogouts.length, role === "admin" ? 1 : 0, `${role} settings-menu logout count`);
+    const seps = menu.querySelectorAll(".gem-ws-popover-sep");
+    assert.equal(seps.length, role === "admin" ? 2 : 0, `${role} settings-menu separator count`);
+
+    sidebar.destroy();
+    h.overlays.destroy();
+    h.store.destroy();
+  }
+});
