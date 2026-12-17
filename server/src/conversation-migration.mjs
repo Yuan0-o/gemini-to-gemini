@@ -274,7 +274,6 @@ export function createConversationMigrationManager({
       mode: row.mode || "chat",
       model: row.model || "",
       updatedAt: Number(row.updated_at || 0),
-      routeMeta: buildRouteMeta(row),
     }));
   }
 

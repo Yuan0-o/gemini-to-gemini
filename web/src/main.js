@@ -21,7 +21,6 @@ import { createTurnRenderer } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels } from "./features/composer.js";
 import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
-import { createRouteBadgeController, formatRouteBadgeLabel } from "./features/route-badge.js";
 
 const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions"]);
 
@@ -64,7 +63,7 @@ function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
 // Login page and workspace shell copy
 const AUTH_COPY = Object.freeze({
   title: "Sign in to Gemini Workspace",
-  subtitle: "Media streams through untouched · Regular chat text is saved locally as needed for cross-slot migration · Temporary chats are never stored",
+  subtitle: "Media streams through untouched · Regular chat text is saved locally as needed · Temporary chats are never stored",
   username: "Username",
   password: "Password",
   submit: "Sign in",
@@ -212,7 +211,6 @@ function createAppController() {
   let personalizationViewsCtrl = null;
   let adminConsoleCtrl = null;
   let remoteLoginCtrl = null;
-  const routeBadgeCtrl = createRouteBadgeController({ overlays: overlayManager });
 
   // Workspace DOM refs
   let dom = null;
@@ -233,7 +231,6 @@ function createAppController() {
   let lastVisibilitySyncAt = 0;
   let activeGemName = "";
   let activeConvTaskMeta = null;
-  let activeConvRouteMeta = null;
   let lastRenderedMobileAvatarUrl = null;
   let autoImageToolActive = false;
   let convLoadEpoch = 0;
@@ -573,7 +570,6 @@ function createAppController() {
   }
 
   function destroyWorkspaceShell() {
-    routeBadgeCtrl.close();
     clearAllWorkspaceTimers();
     detachedPendingJobs.clear();
     abortActiveChatStreamOnly();
@@ -615,7 +611,6 @@ function createAppController() {
     dom = null;
     activeGemName = "";
     activeConvTaskMeta = null;
-    activeConvRouteMeta = null;
     lastRenderedMobileAvatarUrl = null;
     chatErrorState = null;
     lastFailedSubmitPayload = null;
@@ -1201,16 +1196,6 @@ function createAppController() {
     mobileStepPillEl.className = "hdr-status-pill mobile-step-pill";
     mobileStepPillEl.hidden = true;
 
-    const mobileRouteBadgeBtn = document.createElement("button");
-    mobileRouteBadgeBtn.type = "button";
-    mobileRouteBadgeBtn.className = "hdr-status-pill gem-route-badge-mobile";
-    mobileRouteBadgeBtn.setAttribute("data-route-badge-mobile", "true");
-    mobileRouteBadgeBtn.hidden = true;
-    mobileRouteBadgeBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      routeBadgeCtrl.toggle(activeConvRouteMeta, mobileRouteBadgeBtn);
-    });
-
     const mobileConvMenuBtn = document.createElement("button");
     mobileConvMenuBtn.type = "button";
     mobileConvMenuBtn.className = "mobile-hdr-icon-btn";
@@ -1242,7 +1227,6 @@ function createAppController() {
 
     mobileRight.appendChild(mobileTempBtn);
     mobileRight.appendChild(mobileNewChatBtn);
-    mobileRight.appendChild(mobileRouteBadgeBtn);
     mobileRight.appendChild(mobileStepPillEl);
     mobileRight.appendChild(mobileConvMenuBtn);
     mobileRight.appendChild(mobileAvatarBtn);
@@ -1253,17 +1237,6 @@ function createAppController() {
     // Desktop floating top-right utility bar
     const desktopTopRightEl = document.createElement("div");
     desktopTopRightEl.className = "desktop-top-right";
-
-    const desktopRouteBadgeBtn = document.createElement("button");
-    desktopRouteBadgeBtn.type = "button";
-    desktopRouteBadgeBtn.className = "top-pill-btn gem-route-badge";
-    desktopRouteBadgeBtn.setAttribute("data-route-badge", "true");
-    desktopRouteBadgeBtn.title = "Click to view the current slot and full cross-slot migration chain";
-    desktopRouteBadgeBtn.hidden = true;
-    desktopRouteBadgeBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      routeBadgeCtrl.toggle(activeConvRouteMeta, desktopRouteBadgeBtn);
-    });
 
     const desktopStepPillEl = document.createElement("span");
     desktopStepPillEl.className = "top-pill-btn status-pill-ro";
@@ -1312,7 +1285,6 @@ function createAppController() {
       }
     });
 
-    desktopTopRightEl.appendChild(desktopRouteBadgeBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
@@ -1478,13 +1450,11 @@ function createAppController() {
       mobileModelNameSpan,
       mobileTempBtn,
       mobileNewChatBtn,
-      mobileRouteBadgeBtn,
       mobileStepPillEl,
       mobileConvMenuBtn,
       mobileAvatarBtn,
       mobileAvatarInner,
       desktopTopRightEl,
-      desktopRouteBadgeBtn,
       desktopStepPillEl,
       desktopConvMenuBtn,
       desktopTempBtn,
@@ -1770,15 +1740,6 @@ function createAppController() {
     const stepText = hasActiveThread ? String(activeConvTaskMeta?.planStatusText || "").trim() : "";
     const showTempShortcut = isChat && (!hasActiveThread || Boolean(state.isTemporary));
 
-    // Desktop top-right controls (including Session ID Plan A Route Badge)
-    const routeBadgeLabel =
-      isChat && hasActiveThread && !state.isTemporary && activeConvRouteMeta
-        ? formatRouteBadgeLabel(activeConvRouteMeta)
-        : "";
-    if (dom.desktopRouteBadgeBtn) {
-      dom.desktopRouteBadgeBtn.textContent = routeBadgeLabel;
-      dom.desktopRouteBadgeBtn.hidden = !routeBadgeLabel;
-    }
     if (dom.desktopStepPillEl) {
       dom.desktopStepPillEl.textContent = stepText;
       dom.desktopStepPillEl.hidden = !isChat || !hasActiveThread || !stepText;
@@ -1790,20 +1751,11 @@ function createAppController() {
     dom.desktopTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
     dom.desktopAdminBtn.hidden = true;
     dom.desktopTopRightEl.hidden =
-      Boolean(dom.desktopRouteBadgeBtn?.hidden) &&
       Boolean(dom.desktopStepPillEl?.hidden) &&
       Boolean(dom.desktopConvMenuBtn?.hidden) &&
       dom.desktopTempBtn.hidden;
 
     const hideMobileRightOnCleanViews = isImages;
-    if (dom.mobileRouteBadgeBtn) {
-      const mobileShortLabel =
-        routeBadgeLabel && activeConvRouteMeta
-          ? `${activeConvRouteMeta.activeSlotName || "Slot"} #${activeConvRouteMeta.upstreamConvId || activeConvRouteMeta.localConvId || ""}`
-          : "";
-      dom.mobileRouteBadgeBtn.textContent = mobileShortLabel;
-      dom.mobileRouteBadgeBtn.hidden = hideMobileRightOnCleanViews || !mobileShortLabel;
-    }
     if (dom.mobileTempBtn) {
       dom.mobileTempBtn.hidden = hideMobileRightOnCleanViews || !showTempShortcut;
       dom.mobileTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
@@ -1885,8 +1837,6 @@ function createAppController() {
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
     activeConvTaskMeta = null;
-    activeConvRouteMeta = null;
-    routeBadgeCtrl.close();
     chatErrorState = null;
     lastFailedSubmitPayload = null;
     if (!keepGem) {
@@ -2034,8 +1984,6 @@ function createAppController() {
     abortActiveChatStreamOnly({ keepRunningInBackground: shouldKeepBg });
     abortConvLoad();
     activeConvTaskMeta = null;
-    activeConvRouteMeta = null;
-    routeBadgeCtrl.close();
     chatErrorState = null;
     lastFailedSubmitPayload = null;
 
@@ -2065,7 +2013,6 @@ function createAppController() {
     try {
       const data = await api.getConversation(cleanCid, { signal: ctrl.signal });
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted) return;
-      activeConvRouteMeta = data?.routeMeta && typeof data.routeMeta === "object" ? data.routeMeta : null;
       const turns = Array.isArray(data?.turns) ? data.turns : [];
       const rawTaskMeta =
         data?.taskMeta && typeof data.taskMeta === "object" ? { ...data.taskMeta } : {};
@@ -2411,14 +2358,6 @@ function createAppController() {
         if (activeWatchStream?.requestId !== reqId) return;
         const ev = String(frame?.event || "").toLowerCase();
         const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
-        if (ev === "route_meta") {
-          if (data?.routeMeta && typeof data.routeMeta === "object") {
-            activeConvRouteMeta = data.routeMeta;
-            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
-            syncViewVisibility(appStore.getState());
-          }
-          return;
-        }
         if (ev === "status") {
           if (data?.message) {
             appStore.updateStreamPhase("streaming", String(data.message));
@@ -2593,14 +2532,6 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
         }
-        if (ev === "route_meta") {
-          if (data?.routeMeta && typeof data.routeMeta === "object") {
-            activeConvRouteMeta = data.routeMeta;
-            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
-            syncViewVisibility(appStore.getState());
-          }
-          return;
-        }
         if (ev === "conversation_sync") {
           applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId: reqId });
           return;
@@ -2639,11 +2570,6 @@ function createAppController() {
           syncViewVisibility(appStore.getState());
         }
         if (ev === "done") {
-          if (data?.routeMeta && typeof data.routeMeta === "object") {
-            activeConvRouteMeta = data.routeMeta;
-            if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
-            syncViewVisibility(appStore.getState());
-          }
           if (activeConvTaskMeta) {
             const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
             const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
@@ -2909,14 +2835,6 @@ function createAppController() {
             }
           }
 
-          if (ev === "route_meta") {
-            if (data?.routeMeta && typeof data.routeMeta === "object") {
-              activeConvRouteMeta = data.routeMeta;
-              if (routeBadgeCtrl.isOpen()) routeBadgeCtrl.close();
-              syncViewVisibility(appStore.getState());
-            }
-            return;
-          }
           if (ev === "conversation_sync") {
             applyLiveConversationSync({ ...data, cid: currentStreamCid, requestId });
             return;
@@ -2969,9 +2887,6 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
           if (ev === "done") {
-            if (data?.routeMeta && typeof data.routeMeta === "object") {
-              activeConvRouteMeta = data.routeMeta;
-            }
             if (activeConvTaskMeta) {
               const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
               const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);
@@ -3040,7 +2955,7 @@ function createAppController() {
             /upstream/i.test(rawErrMsg) &&
             rawErrMsg.length <= 160;
           const displayErrMsg = isMigrationTooLarge
-            ? rawErrMsg || "This message exceeds the single cross-slot migration protocol limit and was not sent upstream. Your draft has been kept in full; please shorten or split it and send again."
+            ? rawErrMsg || "This message is too long and was not sent. Your draft has been kept in full; please shorten or split it and send again."
             : showDetailedTimeout
               ? rawErrMsg
               : translated.message;

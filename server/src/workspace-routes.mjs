@@ -1376,12 +1376,6 @@ export function createWorkspaceRouter({
                 ...it,
                 cid: lc.localConvId,
                 id: lc.localConvId,
-                localConvId: lc.localConvId,
-                upstreamConvId: lc.upstreamConvId,
-                activeSlotId: lc.activeSlotId,
-                activeSlotName: lc.activeSlotName,
-                migrationGen: lc.migrationGen,
-                routeMeta: lc.routeMeta,
                 title: isGenericConversationTitle(it.title) && lc.title ? lc.title : it.title,
               });
             } else {
@@ -1403,18 +1397,11 @@ export function createWorkspaceRouter({
           const item = {
             cid: lc.localConvId,
             id: lc.localConvId,
-            localConvId: lc.localConvId,
-            upstreamConvId: lc.upstreamConvId,
-            activeSlotId: lc.activeSlotId,
-            activeSlotName: lc.activeSlotName,
-            migrationGen: lc.migrationGen,
-            routeMeta: lc.routeMeta,
             title: lc.title || "New chat",
             pinned: Boolean(lc.pinned),
             updatedAt: lc.updatedAt || Date.now(),
             isTemp: false,
             isGenerating: false,
-            pendingLazyMigration: lc.activeSlotId !== slotId,
             mode: "chat",
             model: sanitizeRequestedModel(lc.model),
           };
@@ -1446,23 +1433,6 @@ export function createWorkspaceRouter({
     }
   });
 
-  geminiSubRouter.get("/conversations/:cid/route-meta", (req, res) => {
-    try {
-      const { cid, logicalConv } = resolveIsolatedSlotContext(req, {
-        cid: req.params.cid,
-        allowInternalSharedRead: true,
-      });
-      const routeMeta = migrationManager ? migrationManager.getRouteMeta(cid) : null;
-      res.json({
-        ok: true,
-        localConvId: logicalConv?.localConvId || cid,
-        routeMeta,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    }
-  });
-
   geminiSubRouter.get("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -1470,7 +1440,6 @@ export function createWorkspaceRouter({
         cid: req.params.cid,
         allowInternalSharedRead: true,
       });
-      const routeMeta = migrationManager ? migrationManager.getRouteMeta(cid) : null;
       const pendingLazyMigration = Boolean(
         logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId
       );
@@ -1495,7 +1464,6 @@ export function createWorkspaceRouter({
             ok: true,
             cid: logicalConv.localConvId,
             id: logicalConv.localConvId,
-            localConvId: logicalConv.localConvId,
             title: logicalConv.title || "New chat",
             pinned: Boolean(logicalConv.pinned),
             mode: "chat",
@@ -1504,8 +1472,6 @@ export function createWorkspaceRouter({
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
             ...(activeMigJob ? { activeRequestId: activeMigJob.requestId } : {}),
-            pendingLazyMigration,
-            ...(routeMeta ? { routeMeta } : {}),
             ...(isSharedRead ? { readOnlyShared: true } : {}),
           });
           return;
@@ -1627,14 +1593,12 @@ export function createWorkspaceRouter({
                 }
               } catch {}
             }
-            const resolvedMeta = migrationManager ? migrationManager.getRouteMeta(cid) : routeMeta;
             res.json({
               ok: true,
               ...cachedConv,
               mode: "chat",
               model: sanitizeRequestedModel(cachedConv.model),
               cid,
-              ...(resolvedMeta ? { routeMeta: resolvedMeta } : {}),
               ...(isSharedRead ? { readOnlyShared: true } : {}),
               ...(activeJob
                 ? {
@@ -1731,14 +1695,12 @@ export function createWorkspaceRouter({
           }
         }
       }
-      const finalRouteMeta = migrationManager ? migrationManager.getRouteMeta(cid) : routeMeta;
       res.json({
         ok: true,
         ...result,
         mode: "chat",
         model: sanitizeRequestedModel(result?.model),
         cid,
-        ...(finalRouteMeta ? { routeMeta: finalRouteMeta } : {}),
         ...(isSharedRead ? { readOnlyShared: true } : {}),
         ...(effectiveActiveJob
           ? {
@@ -2134,7 +2096,6 @@ export function createWorkspaceRouter({
       let result = null;
       let activeUpstreamCid = normalizeCid(logicalConv?.upstreamConvId || ctx.cid);
       let resolvedLocalCid = normalizeCid(logicalConv?.localConvId || ctx.cid);
-      let latestRouteMeta = null;
 
       if (needsLazyMigration) {
         // Only allow cross-slot failover for admins (prevents multi-tenant cross-slot leaks for normal users)
@@ -2203,7 +2164,6 @@ export function createWorkspaceRouter({
             ? ctx.runtime
             : slotPool.getSlotRuntime(activeSlotIdAfterSend, { createIfMissing: true });
         activeUpstreamCid = normalizeCid(migOutcome.upstreamConvId || result?.cid || "");
-        latestRouteMeta = migOutcome.routeMeta || migrationManager.getRouteMeta(resolvedLocalCid);
         // If failover landed on a different healthy slot, persist user binding so the next turn doesn't ping-pong migrate!
         if (activeSlotIdAfterSend && activeSlotIdAfterSend !== ctx.slotId && dbHandle) {
           try {
@@ -2267,7 +2227,6 @@ export function createWorkspaceRouter({
                   sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
                 });
               }
-              latestRouteMeta = migrationManager.getRouteMeta(resolvedLocalCid);
             } catch {}
           }
         };
@@ -2279,17 +2238,9 @@ export function createWorkspaceRouter({
         }
       }
 
-      if (latestRouteMeta) {
-        broadcastEvent("route_meta", {
-          cid: resolvedLocalCid || activeUpstreamCid,
-          routeMeta: latestRouteMeta,
-        });
-      }
-
       if (deferredDonePayload && !job.terminalEmitted) {
         broadcastEvent("done", {
           ...deferredDonePayload,
-          ...(latestRouteMeta ? { routeMeta: latestRouteMeta } : {}),
         });
       }
 

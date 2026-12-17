@@ -2316,8 +2316,6 @@ export function createApiClient({
     });
 
   // --- Multi-Slot Migration API ---
-  const getConversationRouteMeta = (cid) =>
-    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/route-meta`);
 
   return {
     requestJson,
@@ -2402,7 +2400,6 @@ export function createApiClient({
     getAdminRelayConfig,
     updateAdminRelayConfig,
     rotateAdminRelaySecret,
-    getConversationRouteMeta,
   };
 }
 
