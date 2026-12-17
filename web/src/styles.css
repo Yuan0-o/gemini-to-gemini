@@ -3826,21 +3826,6 @@ html.dark .gem-ws-nav-item.is-active {
   padding-right: 6px;
 }
 
-.gem-ws-section-filter-btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 9999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--on-surface-muted);
-}
-
-.gem-ws-section-filter-btn:hover {
-  background: var(--surface-hover);
-  color: var(--on-surface);
-}
-
 .gem-ws-conv-select {
   height: 34px;
   font-size: 13.5px;

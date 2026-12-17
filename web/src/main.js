@@ -1222,7 +1222,7 @@ function createAppController() {
     mobileAvatarBtn.appendChild(mobileAvatarInner);
     mobileAvatarBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      sidebarCtrl?.openSettingsMenu?.(mobileAvatarBtn);
+      sidebarCtrl?.openSettingsMenu?.(mobileAvatarBtn, { includeTheme: true });
     });
 
     mobileRight.appendChild(mobileTempBtn);
@@ -1285,10 +1285,27 @@ function createAppController() {
       }
     });
 
+    // Desktop chat-page avatar: sole theme-menu entry on wide screens
+    // (sidebar footer no longer carries theme adjustment).
+    const desktopAvatarBtn = document.createElement("button");
+    desktopAvatarBtn.type = "button";
+    desktopAvatarBtn.className = "mobile-avatar-ring-btn desktop-avatar-ring-btn";
+    desktopAvatarBtn.title = "Settings and account";
+    desktopAvatarBtn.setAttribute("aria-label", "Settings and account");
+    const desktopAvatarInner = document.createElement("span");
+    desktopAvatarInner.className = "mobile-avatar-inner";
+    desktopAvatarInner.textContent = "G";
+    desktopAvatarBtn.appendChild(desktopAvatarInner);
+    desktopAvatarBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      sidebarCtrl?.openSettingsMenu?.(desktopAvatarBtn, { includeTheme: true });
+    });
+
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
     desktopTopRightEl.appendChild(desktopAdminBtn);
+    desktopTopRightEl.appendChild(desktopAvatarBtn);
 
     // Slot status warning banner (non-intrusive)
     const slotBannerEl = document.createElement("div");
@@ -1454,6 +1471,8 @@ function createAppController() {
       mobileConvMenuBtn,
       mobileAvatarBtn,
       mobileAvatarInner,
+      desktopAvatarBtn,
+      desktopAvatarInner,
       desktopTopRightEl,
       desktopStepPillEl,
       desktopConvMenuBtn,
@@ -1635,7 +1654,8 @@ function createAppController() {
   }
 
   function syncMobileAvatar(state) {
-    if (!dom?.mobileAvatarInner) return;
+    const avatarInners = [dom?.mobileAvatarInner, dom?.desktopAvatarInner].filter(Boolean);
+    if (avatarInners.length === 0) return;
     const avatarUrl = String(
       state?.slotStatus?.googleAvatarStreamUrl ||
         state?.slotStatus?.health?.googleAvatarStreamUrl ||
@@ -1651,22 +1671,24 @@ function createAppController() {
 
     if (avatarUrl && avatarUrl !== lastRenderedMobileAvatarUrl) {
       lastRenderedMobileAvatarUrl = avatarUrl;
-      dom.mobileAvatarInner.innerHTML = "";
-      const img = document.createElement("img");
-      img.src = avatarUrl;
-      img.alt = "";
-      img.addEventListener("error", () => {
-        lastRenderedMobileAvatarUrl = "";
-        if (dom?.mobileAvatarInner) {
-          dom.mobileAvatarInner.innerHTML = "";
-          dom.mobileAvatarInner.textContent = initial;
-        }
-      });
-      dom.mobileAvatarInner.appendChild(img);
+      for (const inner of avatarInners) {
+        inner.innerHTML = "";
+        const img = document.createElement("img");
+        img.src = avatarUrl;
+        img.alt = "";
+        img.addEventListener("error", () => {
+          lastRenderedMobileAvatarUrl = "";
+          inner.innerHTML = "";
+          inner.textContent = initial;
+        });
+        inner.appendChild(img);
+      }
     } else if (!avatarUrl) {
       lastRenderedMobileAvatarUrl = "";
-      dom.mobileAvatarInner.innerHTML = "";
-      dom.mobileAvatarInner.textContent = initial;
+      for (const inner of avatarInners) {
+        inner.innerHTML = "";
+        inner.textContent = initial;
+      }
     }
   }
 
@@ -1750,10 +1772,7 @@ function createAppController() {
     dom.desktopTempBtn.hidden = !showTempShortcut;
     dom.desktopTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
     dom.desktopAdminBtn.hidden = true;
-    dom.desktopTopRightEl.hidden =
-      Boolean(dom.desktopStepPillEl?.hidden) &&
-      Boolean(dom.desktopConvMenuBtn?.hidden) &&
-      dom.desktopTempBtn.hidden;
+    dom.desktopTopRightEl.hidden = !isChat;
 
     const hideMobileRightOnCleanViews = isImages;
     if (dom.mobileTempBtn) {
@@ -1771,7 +1790,7 @@ function createAppController() {
       dom.mobileConvMenuBtn.hidden = hideMobileRightOnCleanViews || !isChat || !hasActiveThread;
     }
     if (dom.mobileAvatarBtn) {
-      dom.mobileAvatarBtn.hidden = hideMobileRightOnCleanViews || (isChat && hasActiveThread);
+      dom.mobileAvatarBtn.hidden = hideMobileRightOnCleanViews;
     }
 
     dom.ambientGlowEl.classList.toggle("view-flat", !isChat && view !== "daily-brief");

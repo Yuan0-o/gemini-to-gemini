@@ -754,11 +754,13 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   assert.equal(denied.allowed, false);
   assert.notEqual(h.store.getState().view, "admin");
 
-  // 侧边栏一级入口仅图像创作（+管理员的管理控制台）；已移除功能不得出现
-  assert.ok(
+  // 侧边栏不展示 Create images 入口（生图走聊天页 + 工具菜单，#/images 路由保留）；已移除功能不得出现
+  assert.equal(
     h.container.querySelector('[data-nav-key="images"]'),
-    "侧边栏应展示“图像创作”一级入口",
+    null,
+    "侧边栏不应展示 Create images 一级入口",
   );
+  assert.equal(h.container.querySelector(".gem-ws-section-filter-btn"), null);
   assert.equal(resolveNavTargetView("images"), "images");
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
   for (const removedKey of ["library", "scheduled", "notebooks", "daily-brief", "gems", "extensions", "personalization"]) {
@@ -1396,10 +1398,10 @@ test("M12-7: 全部 9 类空态完整覆盖 UI_COPY.emptyStates 与直接行动�
     }
   }
 
-  assert.equal(SIDEBAR_NAV_ITEMS.length, 2);
+  assert.equal(SIDEBAR_NAV_ITEMS.length, 1);
   assert.deepEqual(
     SIDEBAR_NAV_ITEMS.map((i) => i.key),
-    ["images", "admin"],
+    ["admin"],
   );
   assert.equal(resolveNavTargetView("personalization"), "saved-info");
 });
@@ -2129,7 +2131,7 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
   const media959Block = wsCss.slice(media959Idx, wsCss.indexOf("@media (max-width: 768px)", media959Idx));
   assert.ok(media959Block.includes(".gem-ws-sidebar.is-collapsed .gem-ws-nav-label"));
   assert.ok(media959Block.includes(".gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll"));
-  assert.ok(media959Block.includes(".gem-ws-sidebar.is-collapsed .gem-ws-theme-segment"));
+  assert.equal(media959Block.includes(".gem-ws-theme-segment"), false);
 
   // 隔离临时目录执行 Vite 打包验证（严禁写入线上 web/dist），确认零报错且零 lightbox 双导入告警
   const viteCliJs = path.join(WEB_ROOT, "node_modules", "vite", "bin", "vite.js");
@@ -2220,6 +2222,29 @@ test("M12-17: logout is absent from DOM for ordinary users and present for admin
     assert.equal(menuLogouts.length, role === "admin" ? 1 : 0, `${role} settings-menu logout count`);
     const seps = menu.querySelectorAll(".gem-ws-popover-sep");
     assert.equal(seps.length, role === "admin" ? 2 : 0, `${role} settings-menu separator count`);
+    sidebar.closeSettingsMenu();
+
+    // Sidebar-footer popover carries no theme options; ordinary users get no
+    // menu at all, admin gets Admin console + Log out with one separator.
+    assert.equal(
+      h.container.querySelector('[data-sidebar-action="settings-menu"]') === null,
+      role !== "admin",
+      `${role} sidebar gear presence`,
+    );
+    sidebar.openSettingsMenu(null, { includeTheme: false });
+    const sidebarMenu = h.doc.body.querySelector(".gem-ws-settings-menu");
+    if (role === "admin") {
+      assert.ok(sidebarMenu, "admin sidebar settings menu should open");
+      assert.equal(sidebarMenu.querySelectorAll("[data-theme-mode]").length, 0);
+      assert.equal(sidebarMenu.querySelectorAll('[data-sidebar-action="logout"]').length, 1);
+      assert.equal(sidebarMenu.querySelectorAll(".gem-ws-popover-sep").length, 1);
+      sidebar.closeSettingsMenu();
+    } else {
+      assert.equal(sidebarMenu, null, "ordinary user sidebar popover must not open");
+      assert.equal(h.overlays.has(SIDEBAR_SETTINGS_MENU_OVERLAY_ID), false);
+    }
+    assert.equal(h.container.querySelector(".gem-ws-theme-segment"), null);
+    assert.equal(h.container.querySelectorAll("[data-theme-mode]").length, 0);
 
     sidebar.destroy();
     h.overlays.destroy();

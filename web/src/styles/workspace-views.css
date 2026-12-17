@@ -77,7 +77,6 @@
 .gem-ws-sidebar.is-collapsed .gem-ws-temp-label,
 .gem-ws-sidebar.is-collapsed .gem-ws-search,
 .gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll,
-.gem-ws-sidebar.is-collapsed .gem-ws-theme-segment,
 .gem-ws-sidebar.is-collapsed .gem-ws-collapse-btn {
   display: none;
 }
@@ -519,32 +518,6 @@ html.dark .gem-ws-version-badge-dot {
   margin-top: auto;
   align-items: center;
   padding-bottom: 2px;
-}
-
-.gem-ws-theme-segment {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 3px;
-  padding: 3px;
-  border-radius: 9999px;
-  background: var(--seg-track-bg);
-}
-
-.gem-ws-theme-btn {
-  min-height: 28px;
-  padding: 0 6px;
-  border-radius: 9999px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-  white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
-}
-
-.gem-ws-theme-btn.is-active {
-  background: var(--seg-active-bg);
-  color: var(--on-surface);
-  box-shadow: var(--seg-active-shadow);
 }
 
 .gem-ws-footer-actions {
@@ -1727,10 +1700,6 @@ html.dark .gem-ws-switch.is-on {
   .gem-ws-sidebar.is-collapsed .gem-ws-search,
   .gem-ws-sidebar.is-collapsed .gem-ws-conv-scroll {
     display: flex;
-  }
-
-  .gem-ws-sidebar.is-collapsed .gem-ws-theme-segment {
-    display: grid;
   }
 
   .gem-ws-sidebar.is-collapsed .gem-ws-sidebar-top {

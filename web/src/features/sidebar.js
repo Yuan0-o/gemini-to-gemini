@@ -35,13 +35,6 @@ export const SIDEBAR_SEARCH_DEBOUNCE_MS = 220;
 
 export const SIDEBAR_NAV_ITEMS = Object.freeze([
   Object.freeze({
-    key: "images",
-    targetView: "images",
-    label: UI_COPY.nav.images,
-    icon: "images",
-    adminOnly: false,
-  }),
-  Object.freeze({
     key: "admin",
     targetView: "admin",
     label: UI_COPY.nav.adminConsole,
@@ -1465,8 +1458,15 @@ export function createSidebar(options = {}) {
     return resolved;
   }
 
-  function openSettingsMenu(anchorEl = null) {
+  function openSettingsMenu(anchorEl = null, { includeTheme = true } = {}) {
     if (settingsMenuOpen && overlays?.has?.(SIDEBAR_SETTINGS_MENU_OVERLAY_ID)) {
+      closeSettingsMenu();
+      return;
+    }
+    // Sidebar-footer popover (includeTheme: false) has no items for ordinary
+    // users (theme lives only in the chat-page avatar popover): never open
+    // an empty menu for them.
+    if (!includeTheme && !isAdminRole(store.getState().user)) {
       closeSettingsMenu();
       return;
     }
@@ -1483,6 +1483,7 @@ export function createSidebar(options = {}) {
       const menu = doc.createElement("div");
       menu.className = "gem-ws-popover gem-ws-settings-menu";
       menu.setAttribute("role", "menu");
+      menu.setAttribute("data-settings-source", includeTheme ? "header" : "sidebar");
 
       if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
         const rect = anchorEl.getBoundingClientRect();
@@ -1503,6 +1504,8 @@ export function createSidebar(options = {}) {
       const currentState = store.getState();
       const currentTheme = currentState.themeMode;
 
+      const sections = [];
+      const navSection = [];
       const quickNavSpecs = [
         ...(isAdminRole(currentState.user)
           ? [{ key: "admin", label: UI_COPY.nav.adminConsole, icon: Icons.shield }]
@@ -1525,15 +1528,12 @@ export function createSidebar(options = {}) {
           closeSettingsMenu();
           void navigateToView(qItem.key);
         });
-        menu.appendChild(navBtn);
+        navSection.push(navBtn);
       }
-      if (quickNavSpecs.length > 0) {
-        const topSep = doc.createElement("div");
-        topSep.className = "gem-ws-popover-sep";
-        menu.appendChild(topSep);
-      }
+      if (navSection.length > 0) sections.push(navSection);
 
-      for (const opt of SIDEBAR_THEME_OPTIONS) {
+      const themeSection = [];
+      for (const opt of includeTheme ? SIDEBAR_THEME_OPTIONS : []) {
         const isActive = currentTheme === opt.mode;
         const btn = doc.createElement("button");
         btn.type = "button";
@@ -1563,14 +1563,11 @@ export function createSidebar(options = {}) {
           setThemeMode(opt.mode);
           closeSettingsMenu();
         });
-        menu.appendChild(btn);
+        themeSection.push(btn);
       }
+      if (themeSection.length > 0) sections.push(themeSection);
 
       if (isAdminRole(currentState.user)) {
-        const sep = doc.createElement("div");
-        sep.className = "gem-ws-popover-sep";
-        menu.appendChild(sep);
-
         const logoutBtn = doc.createElement("button");
         logoutBtn.type = "button";
         logoutBtn.className = "gem-ws-popover-item gem-ws-popover-item--danger";
@@ -1588,8 +1585,17 @@ export function createSidebar(options = {}) {
           closeSettingsMenu();
           void logout();
         });
-        menu.appendChild(logoutBtn);
+        sections.push([logoutBtn]);
       }
+
+      sections.forEach((section, idx) => {
+        if (idx > 0) {
+          const sep = doc.createElement("div");
+          sep.className = "gem-ws-popover-sep";
+          menu.appendChild(sep);
+        }
+        for (const item of section) menu.appendChild(item);
+      });
 
       wrap.appendChild(menu);
       const host = doc.body || containerEl;
@@ -2059,16 +2065,6 @@ export function createSidebar(options = {}) {
     navList.className = "gem-ws-nav-list";
     navList.setAttribute("aria-label", "Workspace features");
 
-    const PRIMARY_NAV_KEYS = new Set(["images"]);
-    const primaryNavItems = [];
-    let adminNavItem = null;
-    for (const item of visibleNav) {
-      if (PRIMARY_NAV_KEYS.has(item.key)) primaryNavItems.push(item);
-      else if (item.key === "admin") adminNavItem = item;
-    }
-    const primaryOrder = ["images"];
-    primaryNavItems.sort((a, b) => primaryOrder.indexOf(a.key) - primaryOrder.indexOf(b.key));
-
     const buildNavButton = (item, customLabel = "", customIcon = "") => {
       const btn = doc.createElement("button");
       btn.type = "button";
@@ -2094,12 +2090,8 @@ export function createSidebar(options = {}) {
       return btn;
     };
 
-    for (const item of primaryNavItems) {
+    for (const item of visibleNav) {
       navList.appendChild(buildNavButton(item));
-    }
-
-    if (adminNavItem) {
-      navList.appendChild(buildNavButton(adminNavItem));
     }
 
 
@@ -2136,20 +2128,7 @@ export function createSidebar(options = {}) {
     setIconHtml(recentChev, Icons.chevronDown);
     recentHeading.appendChild(recentLbl);
     recentHeading.appendChild(recentChev);
-    const filterBtn = doc.createElement("button");
-    filterBtn.type = "button";
-    filterBtn.className = "gem-ws-section-filter-btn";
-    filterBtn.setAttribute("aria-label", UI_COPY.nav.searchChats);
-    filterBtn.setAttribute("title", UI_COPY.nav.searchChats);
-    setIconHtml(filterBtn, Icons.filter);
-    filterBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      searchExpanded = !searchExpanded;
-      render();
-      if (searchExpanded && searchInputEl) searchInputEl.focus?.();
-    });
     recentHeadRow.appendChild(recentHeading);
-    recentHeadRow.appendChild(filterBtn);
     recentSec.appendChild(recentHeadRow);
 
     if (partitioned.recent.length > 0) {
@@ -2208,31 +2187,10 @@ export function createSidebar(options = {}) {
       scrollArea.appendChild(moreBtn);
     }
 
-    // Bottom: user avatar + account/Ultra tier + settings gear (1:1 with the official bottom bar; three-state theme and direct buttons live in the settings menu, compat DOM kept)
+    // Bottom: user avatar + account/tier (+ admin settings gear). Theme
+    // adjustment lives only in the chat-page avatar popover.
     const footer = doc.createElement("div");
     footer.className = "gem-ws-sidebar-footer";
-
-    const themeSeg = doc.createElement("div");
-    themeSeg.className = "gem-ws-theme-segment gem-ws-desktop-sr";
-    themeSeg.setAttribute("role", "group");
-    themeSeg.setAttribute("aria-label", "Theme mode");
-
-    for (const opt of SIDEBAR_THEME_OPTIONS) {
-      const tBtn = doc.createElement("button");
-      tBtn.type = "button";
-      tBtn.className =
-        state.themeMode === opt.mode
-          ? "gem-ws-theme-btn is-active"
-          : "gem-ws-theme-btn";
-      tBtn.setAttribute("data-theme-mode", opt.mode);
-      tBtn.setAttribute("aria-pressed", state.themeMode === opt.mode ? "true" : "false");
-      tBtn.textContent = opt.label;
-      tBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-        setThemeMode(opt.mode);
-      });
-      themeSeg.appendChild(tBtn);
-    }
 
     const footerRow = doc.createElement("div");
     footerRow.className = "gem-ws-footer-actions";
@@ -2284,28 +2242,27 @@ export function createSidebar(options = {}) {
     metaCol.appendChild(tierLine);
     profileLeft.appendChild(avatarEl);
     profileLeft.appendChild(metaCol);
-    profileLeft.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      openSettingsMenu(settingsBtn);
-    });
-
-    const settingsBtn = doc.createElement("button");
-    settingsBtn.type = "button";
-    settingsBtn.className = "gem-ws-icon-btn gem-ws-footer-gear-btn";
-    settingsBtn.setAttribute("data-sidebar-action", "settings-menu");
-    settingsBtn.setAttribute("aria-label", "Settings and account");
-    settingsBtn.setAttribute("title", "Settings and account");
-    const gearIcon = doc.createElement("span");
-    gearIcon.className = "gem-ws-icon";
-    setIconHtml(gearIcon, Icons.gear);
-    settingsBtn.appendChild(gearIcon);
-    settingsBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation?.();
-      openSettingsMenu(settingsBtn);
-    });
 
     footerRow.appendChild(profileLeft);
-    footerRow.appendChild(settingsBtn);
+    if (isAdminRole(state.user)) {
+      const settingsBtn = doc.createElement("button");
+      settingsBtn.type = "button";
+      settingsBtn.className = "gem-ws-icon-btn gem-ws-footer-gear-btn";
+      settingsBtn.setAttribute("data-sidebar-action", "settings-menu");
+      settingsBtn.setAttribute("aria-label", "Settings and account");
+      settingsBtn.setAttribute("title", "Settings and account");
+      const gearIcon = doc.createElement("span");
+      gearIcon.className = "gem-ws-icon";
+      setIconHtml(gearIcon, Icons.gear);
+      settingsBtn.appendChild(gearIcon);
+      const openSidebarSettings = (ev) => {
+        ev.stopPropagation?.();
+        openSettingsMenu(settingsBtn, { includeTheme: false });
+      };
+      settingsBtn.addEventListener("click", openSidebarSettings);
+      profileLeft.addEventListener("click", openSidebarSettings);
+      footerRow.appendChild(settingsBtn);
+    }
     if (isAdminRole(state.user)) {
       const logoutBtn = doc.createElement("button");
       logoutBtn.type = "button";
@@ -2327,14 +2284,13 @@ export function createSidebar(options = {}) {
       footerRow.appendChild(logoutBtn);
     }
 
-    footer.appendChild(themeSeg);
     footer.appendChild(footerRow);
 
     rootEl.appendChild(topBar);
     rootEl.appendChild(primaryActions);
     rootEl.appendChild(inlineBannerHostEl);
     rootEl.appendChild(searchWrap);
-    rootEl.appendChild(navList);
+    if (visibleNav.length > 0) rootEl.appendChild(navList);
     rootEl.appendChild(scrollArea);
     rootEl.appendChild(footer);
     scrollAreaEl = scrollArea;
