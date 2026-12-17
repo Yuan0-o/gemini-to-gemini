@@ -76,6 +76,14 @@ import {
   listExtensions,
   toggleExtension,
 } from "./slot-workspace-features.mjs";
+import {
+  accountTierLabel,
+  coerceModelForTier,
+  filterModelsForTier,
+  modelsForTier,
+  normalizeAccountTier,
+  resolveAccountTier,
+} from "./model-tier.mjs";
 /**
  * M06B Modular Slot Pool Orchestration Foundation:
  * - Decoupled from admin/login modules via dependency injection and the locked SlotPool operational
@@ -104,11 +112,10 @@ export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
 
 const KNOWN_ERROR_CODES = new Set(SLOT_ERROR_CODES);
 
-export const DEFAULT_ULTRA_MODELS = Object.freeze([
-  { id: "auto", triggerLabel: "Auto", title: "Auto", subtitle: "Adapts to your needs", taskAllowed: false },
-  { id: "hydrogen", triggerLabel: "Hydrogen", title: "Everyday help", subtitle: "4 Hydrogen", taskAllowed: true },
-  { id: "neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", taskAllowed: true },
-]);
+// Fallback menu before the upstream scrape lands. Unknown tier never
+// grants Carbon, so this is Auto/Hydrogen/Neon; getModels() narrows or
+// widens it once the account tier is detected.
+export const DEFAULT_ULTRA_MODELS = Object.freeze(modelsForTier(""));
 
 export const DEFAULT_THINKING_LEVELS = Object.freeze([
   { id: "fast", label: "Fast", labelEn: "Fast", subtitle: "Fast and efficient" },
@@ -802,6 +809,19 @@ export class GeminiSlotRuntime {
       lastCheckedAt: null,
       error: null,
     };
+  }
+
+  // Detected Google AI plan for this slot ("free"|"plus"|"pro"|"ultra"|"").
+  // Label scrape wins; the upstream model menu is the fallback signal.
+  getAccountTier() {
+    return resolveAccountTier(
+      this.cachedGoogleProfile?.tier || this.lastHealth?.googleTier || "",
+      this.lastModels?.models,
+    );
+  }
+
+  coerceModel(model) {
+    return coerceModelForTier(model, this.getAccountTier());
   }
 
   // ================= 17-ITEM SlotRuntimeContext CONTRACT =================
@@ -2883,11 +2903,11 @@ export class GeminiSlotRuntime {
       googleSignedIn: signedIn,
       googleAccount: signedIn ? domInfo.googleAccount || authClass.googleAccount || "Google Account Active" : "",
       googleDisplayName: signedIn ? this.cachedGoogleProfile.displayName || "" : "",
-      googleTier: signedIn ? this.cachedGoogleProfile.tier || "Ultra" : "",
+      googleTier: signedIn ? accountTierLabel(this.getAccountTier()) : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
-      availableModels: this.lastModels?.models || DEFAULT_ULTRA_MODELS,
+      availableModels: filterModelsForTier(this.lastModels?.models, this.getAccountTier()),
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
       loginLocked: this.isLoginLocked(),
       queueDepth: this.queueDepth,
@@ -2913,9 +2933,10 @@ export class GeminiSlotRuntime {
         this.lastModels || {
           syncedFromUpstream: false,
           triggerText: "Neon",
-          models: DEFAULT_ULTRA_MODELS,
+          models: modelsForTier(this.getAccountTier()),
+          accountTier: this.getAccountTier(),
           thinkingLevels: DEFAULT_THINKING_LEVELS,
-          activeModel: "neon",
+          activeModel: coerceModelForTier("neon", this.getAccountTier()),
           activeThinkingLevel: "balanced",
         }
       );
@@ -2931,7 +2952,8 @@ export class GeminiSlotRuntime {
           return {
             syncedFromUpstream: false,
             triggerText: "Auto",
-            models: DEFAULT_ULTRA_MODELS,
+            models: modelsForTier(this.getAccountTier()),
+            accountTier: this.getAccountTier(),
             thinkingLevels: DEFAULT_THINKING_LEVELS,
             activeModel: "auto",
             activeThinkingLevel: "balanced",
@@ -2975,8 +2997,6 @@ export class GeminiSlotRuntime {
                 radio?.getAttribute("aria-checked") === "true" ||
                 el.classList.contains("selected");
               const lowSub = `${subtitle} ${title}`.toLowerCase();
-              // Carbon is Ultra-only; never surface it on this Pro slot.
-              if (lowSub.includes("carbon")) continue;
               let id = title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
               let triggerLabel = title;
               let taskAllowed = true;
@@ -2990,6 +3010,9 @@ export class GeminiSlotRuntime {
               } else if (lowSub.includes("neon")) {
                 id = "neon";
                 triggerLabel = "Neon";
+              } else if (lowSub.includes("carbon")) {
+                id = "carbon";
+                triggerLabel = "Carbon";
               }
               if (checked) activeModel = id;
               models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed });
@@ -3000,24 +3023,35 @@ export class GeminiSlotRuntime {
 
         await this.page.keyboard?.press?.("Escape").catch(() => {});
 
+        const scrapedModels = Array.isArray(scraped?.models) ? scraped.models : [];
+        // Tier: label scrape wins, upstream menu entitlement is fallback
+        // (Carbon in menu => Ultra, Neon => Pro, Hydrogen => Plus).
+        const accountTier = resolveAccountTier(this.cachedGoogleProfile?.tier, scrapedModels);
+        if (accountTier && !normalizeAccountTier(this.cachedGoogleProfile?.tier)) {
+          this.cachedGoogleProfile.tier = accountTierLabel(accountTier);
+        }
+        const tierModels = filterModelsForTier(scrapedModels, accountTier);
         const result =
-          scraped && Array.isArray(scraped.models) && scraped.models.length >= 2
+          scraped && scrapedModels.length >= 1
             ? {
                 syncedFromUpstream: true,
+                accountTier,
                 triggerText:
-                  scraped.triggerText && !/carbon/i.test(scraped.triggerText) ? scraped.triggerText : "Auto",
-                models: scraped.models,
+                  scraped.triggerText &&
+                  coerceModelForTier(scraped.triggerText, accountTier) ===
+                    String(scraped.triggerText).trim().toLowerCase()
+                    ? scraped.triggerText
+                    : "Auto",
+                models: tierModels,
                 thinkingLevels: DEFAULT_THINKING_LEVELS,
-                activeModel:
-                  scraped.activeModel && scraped.activeModel !== "carbon"
-                    ? scraped.activeModel
-                    : scraped.models[scraped.models.length - 1].id,
+                activeModel: coerceModelForTier(scraped.activeModel || "auto", accountTier),
                 activeThinkingLevel: "balanced",
               }
             : {
                 syncedFromUpstream: false,
+                accountTier,
                 triggerText: "Auto",
-                models: DEFAULT_ULTRA_MODELS,
+                models: modelsForTier(accountTier),
                 thinkingLevels: DEFAULT_THINKING_LEVELS,
                 activeModel: "auto",
                 activeThinkingLevel: "balanced",
@@ -4410,6 +4444,17 @@ export class SlotPoolManager extends EventEmitter {
   async getSlotModels(slotId, { force = false, signal = null } = {}) {
     const rt = this.getSlotRuntime(slotId, { allowDuringLogin: true, createIfMissing: true });
     return await rt.getModels({ force, signal });
+  }
+
+  // Synchronous tier lookup for request-time model coercion. Unknown
+  // tier ("") never grants Carbon.
+  getSlotTier(slotId) {
+    const rt = this.runtimes.get(slotId);
+    return rt && typeof rt.getAccountTier === "function" ? rt.getAccountTier() : "";
+  }
+
+  coerceSlotModel(slotId, model) {
+    return coerceModelForTier(model, this.getSlotTier(slotId));
   }
 
   getSlotSummary(row) {

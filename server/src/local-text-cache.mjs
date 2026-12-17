@@ -43,7 +43,7 @@ function normalizeModelId(raw) {
   if (s === "auto" || s.includes("auto")) return "auto";
   if (s === "hydrogen" || s.includes("hydrogen")) return "hydrogen";
   if (s === "neon" || s.includes("neon")) return "neon";
-  if (s === "carbon" || s.includes("carbon")) return "auto";
+  if (s === "carbon" || s.includes("carbon")) return "carbon";
   return s.slice(0, 40);
 }
 

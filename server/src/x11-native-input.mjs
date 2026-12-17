@@ -1146,8 +1146,9 @@ export async function x11SubmitPromptOnPage(
 
     const warnings = [];
     // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes)
-    const rawModel = String(model || "").trim();
-    const cleanModel = rawModel.toLowerCase() === "carbon" ? "Auto" : rawModel;
+    // Model already tier-coerced by the slot layer; Carbon reaches here
+    // only on Ultra slots, where the upstream menu offers it.
+    const cleanModel = String(model || "").trim();
     if (cleanModel) {
       const selRes = await x11SelectModelOnPage(page, { display, model: cleanModel, cursor, signal });
       if (selRes?.cursor) cursor = selRes.cursor;

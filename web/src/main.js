@@ -22,7 +22,8 @@ import {
   extractStreamErrorMessage,
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
-import { createComposer, resolveAvailableModels } from "./features/composer.js";
+import { createComposer, resolveAvailableModels, tierFromComposerState } from "./features/composer.js";
+import { coerceModelForTier, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
 import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
 
@@ -1749,7 +1750,7 @@ function createAppController() {
       dom.mobileBrandSpan.textContent = VIEW_TITLE_MAP[view] || "Gemini";
     }
     if (dom.mobileModelSubWrap && dom.mobileModelNameSpan) {
-      const availableModels = resolveAvailableModels(state.models, state.mode);
+      const availableModels = resolveAvailableModels(state.models, state.mode, tierFromComposerState(state));
       const activeModel =
         availableModels.find((m) => m.id === state.model) ||
         availableModels.find((m) => m.id === "neon") ||
@@ -1952,7 +1953,7 @@ function createAppController() {
             appStore.startNewConversation({ temporary: false });
             const rawTargetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
             const targetMode = rawTargetMode === "task" ? "chat" : rawTargetMode;
-            const targetModel = sanitizeModelId(statusRes.model || detachedMeta?.model || "");
+            const targetModel = sanitizeModelId(statusRes.model || detachedMeta?.model || "", tierFromComposerState(appStore.getState()));
             if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
             if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
             updateHashSilently("#/chat", { push: !fromHistory });
@@ -2067,6 +2068,7 @@ function createAppController() {
         data?.mode || data?.taskMeta?.mode || savedPrefs?.mode || hasTaskSignals ? "chat" : "";
       const detectedModel = sanitizeModelId(
         data?.model || data?.taskMeta?.model || savedPrefs?.model || "",
+        tierFromComposerState(appStore.getState()),
       );
       if (detectedMode && appStore.getState().mode !== detectedMode) {
         appStore.setMode(detectedMode);
@@ -2681,7 +2683,7 @@ function createAppController() {
     payload = {
       ...payload,
       mode: "chat",
-      ...(payload.model ? { model: sanitizeModelId(payload.model) } : {}),
+      ...(payload.model ? { model: sanitizeModelId(payload.model, tierFromComposerState(appStore.getState())) } : {}),
     };
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
@@ -3588,11 +3590,14 @@ function createAppController() {
           if (st) appStore.setSlotStatus(st);
         }),
         api.getModels().then((res) => {
-          const fetchedModels = (Array.isArray(res?.models) ? res.models : []).filter(
-            (m) => String(m?.id || "").trim().toLowerCase() !== "carbon",
-          );
+          const accountTier = normalizeAccountTier(res?.accountTier || "");
+          const fetchedModels = Array.isArray(res?.models) ? res.models : [];
           if (fetchedModels.length > 0) {
-            appStore.setModels(fetchedModels);
+            appStore.setModels(fetchedModels, accountTier);
+          }
+          if (accountTier) {
+            const st = appStore.getState();
+            appStore.setSlotStatus({ ...(st.slotStatus || {}), accountTier });
           }
           const stNow = appStore.getState();
           const currentModel = String(stNow.model || "").trim();
@@ -3606,7 +3611,7 @@ function createAppController() {
             !fetchedModels.length ||
             fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "neon");
           const rawUpstreamActive = String(res?.activeModel || "").trim().toLowerCase();
-          const upstreamActive = rawUpstreamActive === "carbon" ? "auto" : rawUpstreamActive;
+          const upstreamActive = coerceModelForTier(rawUpstreamActive, accountTier);
           const upstreamValid =
             upstreamActive &&
             (!fetchedModels.length || fetchedModels.some((m) => String(m?.id || "").toLowerCase() === upstreamActive));

@@ -4,7 +4,7 @@
  * 1. 单文件取消上传断流（DELETE /api/gemini/upload/:uploadId）并完整保留正文与其他已完成附件；
  * 2. 单文件失败脱敏错误、重新上传（全新 uploadId）与移除附件独立状态机；
  * 3. 代码文件夹逐文件流式推送（峰值并发 === 1）与粘贴/拖拽事件；
- * 4. 对话模式（旧 task 强制回落 chat、Carbon 过滤）、三行图像模式、+ 工具与模型三档菜单、停止生成、排队取消与草稿同步/临时对话隔离；
+ * 4. 对话模式（旧 task 强制回落 chat、未知等级 Carbon 过滤）、三行图像模式、+ 工具与模型三档菜单、停止生成、排队取消与草稿同步/临时对话隔离；
  * 8. M11 全量文件静态安全、词库与解耦边界合规扫描；
  * 9. 上传进度保活输入框与畸形草稿过滤回归。
  */
@@ -783,7 +783,7 @@ test("3. 代码文件夹过滤忽略目录并严格逐文件顺序流式推送�
 // ============================================================================
 // 测试组 4：双模式光效、图像三行、+ 菜单与模型三档、停止生成/取消排队与草稿/临时对话隔离
 // ============================================================================
-test("4. 对话模式（旧 task 回落 chat、Carbon 过滤）、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
+test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
   const { doc, win } = createFakeDom();
   const storage = createMemoryStorage();
   const store = createAppStore({
@@ -851,7 +851,7 @@ test("4. 对话模式（旧 task 回落 chat、Carbon 过滤）、三行图像�
     },
   });
 
-  // 1) 旧 task 模式强制回落 chat；Carbon 从模型列表过滤、setModel 回落 auto
+  // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 3);
   assert.equal(COMPOSER_TOOL_ITEMS.length, 6);
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);

@@ -246,7 +246,7 @@ function createMinimalDom() {
   return { doc, win };
 }
 
-test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/carbon 值消毒为 chat/auto", () => {
+test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 回落 chat、未知等级 Carbon 消毒为 auto", () => {
   const { doc, win } = createMinimalDom();
   const storage = createMemoryStorage();
 
@@ -273,7 +273,7 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/
   assert.equal(store2.getState().model, "neon");
   assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "chat", model: "neon" });
 
-  // 验证模型列表含 Carbon（须过滤）且无 auto、当前值为 "auto" 时，Composer 默认命中 Neon 而非 Hydrogen
+  // 未知等级：模型列表含 Carbon 须过滤，目录补齐 Auto/Hydrogen/Neon
   const drafts = createDraftStore({ storage: createMemoryStorage() });
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
   const container = doc.createElement("div");
@@ -295,7 +295,7 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/
     doc,
     win,
   });
-  assert.equal(composer.getState().modelMeta.id, "neon", "无 auto 项时不得误回退为 Hydrogen");
+  assert.equal(composer.getState().modelMeta.id, "auto", "当前 auto 命中目录补齐的 Auto");
 
   // Carbon 必须被过滤/消毒：setModel("carbon") 回落 auto，模型列表不含 carbon
   assert.ok(!store2.getState().models.some((m) => m.id === "carbon"), "setModels 必须过滤 Carbon");
@@ -303,7 +303,7 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task/
   assert.equal(store2.getState().model, "auto");
   composer.setModel("carbon");
   assert.equal(store2.getState().model, "auto", "composer setModel(carbon) 必须消毒为 auto");
-  assert.equal(composer.getState().model, "neon", "无 auto 项时有效模型回落 Neon，绝不为 Carbon");
+  assert.equal(composer.getState().model, "auto", "未知等级有效模型绝不为 Carbon");
 
   // 旧 task 模式强制回落 chat，Chat 工具保留
   store2.toggleTool("deep_research");

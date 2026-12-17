@@ -27,6 +27,11 @@ import {
 } from "../core/api-client.js";
 import { Icons } from "../icons.js";
 import { resolveRecognitionLanguage } from "../core/speech.js";
+import {
+  allowedModelIdsForTier,
+  coerceModelForTier,
+  normalizeAccountTier,
+} from "../core/model-tier.js";
 
 export const COMPOSER_PLUS_OVERLAY_ID = "gem-composer-plus-popover";
 export const COMPOSER_MODEL_OVERLAY_ID = "gem-composer-model-popover";
@@ -93,9 +98,23 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
     triggerLabel: "Neon",
     title: "Deeper analysis",
     subtitle: "4 Neon",
-    badge: "New",
+  }),
+  Object.freeze({
+    id: "carbon",
+    triggerLabel: "Carbon",
+    title: "Code & complex work",
+    subtitle: "4 Carbon",
   }),
 ]);
+
+export function tierFromComposerState(state) {
+  return normalizeAccountTier(
+    state?.slotStatus?.accountTier ||
+      state?.slotStatus?.googleTier ||
+      state?.slotStatus?.health?.googleTier ||
+      "",
+  );
+}
 
 export const IMAGE_ASPECT_RATIOS = Object.freeze(["1:1", "9:16", "3:4", "4:3", "16:9"]);
 
@@ -431,17 +450,23 @@ function normalizeModelEntry(raw) {
   };
 }
 
-export function resolveAvailableModels(models = [], mode = "chat") {
+// Model menu by account tier: Free=[Auto], Plus=[Auto,Hydrogen],
+// Pro=[Auto,Hydrogen,Neon], Ultra=[+Carbon]. Unknown tier never Carbon.
+export function resolveAvailableModels(models = [], mode = "chat", tier = "") {
+  const allowed = new Set(allowedModelIdsForTier(tier));
   const source = Array.isArray(models) && models.length > 0 ? models : DEFAULT_COMPOSER_MODELS;
-  const normalized = [];
-  const seen = new Set();
+  const byId = new Map();
   for (const item of source) {
     const clean = normalizeModelEntry(item);
-    if (!clean || clean.id.toLowerCase() === "carbon" || seen.has(clean.id)) continue;
-    seen.add(clean.id);
-    normalized.push(clean);
+    if (!clean) continue;
+    const id = clean.id.toLowerCase();
+    if (!allowed.has(id) || byId.has(id)) continue;
+    byId.set(id, { ...clean, id });
   }
-  return normalized.length > 0 ? normalized : [...DEFAULT_COMPOSER_MODELS];
+  const ordered = [...allowed].map(
+    (id) => byId.get(id) || normalizeModelEntry(DEFAULT_COMPOSER_MODELS.find((m) => m.id === id)),
+  );
+  return ordered.filter(Boolean);
 }
 
 function resolveObjectUrlApi(win) {
@@ -600,7 +625,7 @@ export function createComposer(options = {}) {
   }
 
   function getEffectiveModel(state = store.getState()) {
-    const available = resolveAvailableModels(state.models, state.mode);
+    const available = resolveAvailableModels(state.models, state.mode, tierFromComposerState(state));
     const currentId = String(state.model ?? "").trim();
     const matched = available.find((m) => m.id === currentId);
     if (matched) return matched;
@@ -1419,11 +1444,11 @@ export function createComposer(options = {}) {
     mountPopoverContainer(COMPOSER_MODEL_OVERLAY_ID, resolvedAnchor, (pop) => {
       pop.classList.add("gem-model-popover-official");
       const st = store.getState();
-      const models = resolveAvailableModels(st.models, st.mode);
+      const models = resolveAvailableModels(st.models, st.mode, tierFromComposerState(st));
       const activeModel = getEffectiveModel(st);
       const activeThinking = normalizeThinkingLevel(st.thinkingLevel);
 
-      // 1:1 replica of the official model dropdown (no 'Select model' heading, no blue selected background, left checkmarks aligned, Deeper analysis with a New pill)
+      // 1:1 replica of the official model dropdown (no 'Select model' heading, no blue selected background, left checkmarks aligned)
       for (const m of models) {
         const isSelected = activeModel?.id === m.id;
         const btn = doc.createElement("button");
@@ -1442,13 +1467,6 @@ export function createComposer(options = {}) {
           copyWrap.appendChild(createTextSpan(doc, "gem-popover-sub", m.subtitle));
         }
         btn.appendChild(copyWrap);
-
-        if (m.id === "neon" || m.badge) {
-          const badge = doc.createElement("span");
-          badge.className = "gem-model-new-pill";
-          badge.textContent = m.badge || "New";
-          btn.appendChild(badge);
-        }
 
         btn.addEventListener("click", () => {
           setModel(m.id);
@@ -1645,7 +1663,7 @@ export function createComposer(options = {}) {
   function setModel(modelId) {
     const rawId = String(modelId ?? "").trim();
     if (!rawId) return;
-    const cleanId = rawId.toLowerCase() === "carbon" ? "auto" : rawId;
+    const cleanId = coerceModelForTier(rawId, tierFromComposerState(store.getState()));
     store.setModel(cleanId);
     closeModelMenu();
     render();
@@ -2013,8 +2031,8 @@ export function createComposer(options = {}) {
   function autoResizeTextarea() {
     if (!textareaEl || !textareaEl.style) return;
     textareaEl.style.height = "auto";
-    const sh = Number(textareaEl.scrollHeight) || 36;
-    const clamped = Math.min(168, Math.max(36, sh));
+    const sh = Number(textareaEl.scrollHeight) || 38;
+    const clamped = Math.min(168, Math.max(38, sh));
     textareaEl.style.height = `${clamped}px`;
     if (pillEl && pillEl.classList) {
       pillEl.classList.toggle("is-multiline", clamped > 48 || text.includes("\n"));

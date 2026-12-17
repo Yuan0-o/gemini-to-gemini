@@ -29,6 +29,7 @@ import {
 } from "./stream-rpc-parser.mjs";
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
+import { coerceModelForTier } from "./model-tier.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -2463,6 +2464,7 @@ export async function configurePageComposer(
     imageAspectRatio = "",
     imageFormat = "",
     skipModelSwitch = false,
+    accountTier = "",
     // Tools handled elsewhere (e.g. X11) that stale-removal must preserve.
     preserveTools = [],
     // When false, stale-tool removal is left to the X11 submit path.
@@ -2470,7 +2472,9 @@ export async function configurePageComposer(
   } = {}
 ) {
   if (!page || isPageClosed(page)) return { tools: {} };
-  const model = String(rawModel || "").trim().toLowerCase() === "carbon" ? "auto" : rawModel;
+  // Tier gate at the slot layer too: over-tier models coerce to Auto
+  // (unknown tier never grants Carbon).
+  const model = coerceModelForTier(rawModel, accountTier);
 
   // 1. Temporary chat toggle (when starting new temp chat)
   if (temporary) {
@@ -3681,10 +3685,14 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(400, "UNSUPPORTED_FILE", "Inline inlineFiles transfer has been removed. Please use the streaming upload channel.");
   }
 
-  // Agent/task mode was removed: every send is a chat send, and the
-  // Ultra-only Carbon model coerces to Auto.
+  // Agent/task mode was removed: every send is a chat send. Model is
+  // coerced to the slot account's tier (Carbon is Ultra-only).
   const mode = "chat";
-  const model = String(rawModel || "").trim().toLowerCase() === "carbon" ? "auto" : rawModel;
+  const accountTier =
+    typeof runtime?.getAccountTier === "function"
+      ? runtime.getAccountTier()
+      : runtime?.lastHealth?.googleTier || "";
+  const model = coerceModelForTier(rawModel, accountTier);
 
   const rawThinkingStr = String(rawThinkingLevel ?? "").trim();
   const thinkingLevel = rawThinkingStr ? normalizeThinkingLevel(rawThinkingStr) : "";
@@ -3994,6 +4002,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             configurePageComposer(page, {
               cid: initialCid,
               model: effectivePageModel,
+              accountTier,
               thinkingLevel: needsComposerDomConfig ? thinkingLevel : "",
               tools: nativeX11Display ? [] : normalizedTools,
               preserveTools: nativeX11Display ? normalizedTools : [],
@@ -4031,6 +4040,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 await configurePageComposer(page, {
                   cid: initialCid,
                   model: effectivePageModel,
+              accountTier,
                   thinkingLevel: "",
                   tools: normalizedTools,
                   temporary: false,
@@ -4106,6 +4116,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 promptText,
                 mode: "chat",
                 model: effectivePageModel,
+              accountTier,
                 tools: normalizedTools,
                 imageAspectRatio: hasImageGenTool ? imageAspectRatio : "",
                 imageFormat: hasImageGenTool ? imageFormat : "",
@@ -4126,6 +4137,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 await configurePageComposer(page, {
                   cid: initialCid,
                   model: effectivePageModel,
+              accountTier,
                   thinkingLevel: "",
                   tools: normalizedTools,
                   temporary: false,

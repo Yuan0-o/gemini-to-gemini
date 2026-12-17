@@ -33,6 +33,14 @@ import {
   normalizeMediaItem,
 } from "./media-gallery.js";
 import { resolveRecognitionLanguage } from "../core/speech.js";
+import { coerceModelForTier, modelsForTier, normalizeAccountTier } from "../core/model-tier.js";
+
+function tierFromStore(store) {
+  const st = store?.getState?.() || {};
+  return normalizeAccountTier(
+    st.slotStatus?.accountTier || st.slotStatus?.googleTier || st.slotStatus?.health?.googleTier || "",
+  );
+}
 
 export const SECONDARY_VIEWS = Object.freeze([
   "images",
@@ -893,8 +901,7 @@ export function createSecondaryViews(options = {}) {
     if (studioState.generating) {
       return { ok: false, busy: true, requestId: studioState.activeRequestId, images: [] };
     }
-    const rawActiveModel = normalizeText(store.getState().model);
-    const activeModel = rawActiveModel.toLowerCase() === "carbon" ? "auto" : rawActiveModel;
+    const activeModel = coerceModelForTier(store.getState().model, tierFromStore(store));
     const basePayload = buildStudioGeneratePayload({
       ...studioState,
       ...(activeModel ? { model: activeModel } : {}),
@@ -1576,19 +1583,16 @@ export function createSecondaryViews(options = {}) {
 
     if (targetKind === "model") {
       const rawModels = Array.isArray(store.getState().models) ? store.getState().models : [];
-      const fallbackModels = [
-        { id: "auto", label: "Auto" },
-        { id: "hydrogen", label: "Hydrogen" },
-        { id: "neon", label: "Neon" },
-      ];
+      const tier = tierFromStore(store);
+      const fallbackModels = modelsForTier(tier).map((m) => ({ id: m.id, label: m.triggerLabel }));
+      const allowedIds = new Set(fallbackModels.map((m) => m.id));
       const modelOptions = rawModels.length > 0
         ? rawModels.map((m) => ({
-            id: normalizeText(m?.id || m?.value || m),
+            id: normalizeText(m?.id || m?.value || m).toLowerCase(),
             label: normalizeText(m?.triggerLabel || m?.label || m?.name || m?.id || m),
-          })).filter((m) => m.id && m.id.toLowerCase() !== "carbon")
+          })).filter((m) => allowedIds.has(m.id))
         : fallbackModels;
-      const rawCurrentModel = normalizeText(store.getState().model || "auto").toLowerCase();
-      const currentModel = rawCurrentModel === "carbon" ? "auto" : rawCurrentModel;
+      const currentModel = coerceModelForTier(store.getState().model || "auto", tier);
       for (const mObj of modelOptions) {
         const btn = doc.createElement("button");
         btn.type = "button";
@@ -1980,8 +1984,7 @@ export function createSecondaryViews(options = {}) {
 
     const midRight = doc.createElement("div");
     midRight.className = "gem-img-mid-right";
-    const rawActiveModelId = store.getState().model || "auto";
-    const activeModelId = String(rawActiveModelId).toLowerCase() === "carbon" ? "auto" : rawActiveModelId;
+    const activeModelId = coerceModelForTier(store.getState().model || "auto", tierFromStore(store));
     const modelLbl = activeModelId.charAt(0).toUpperCase() + activeModelId.slice(1);
     const deskModelBtn = doc.createElement("button");
     deskModelBtn.type = "button";

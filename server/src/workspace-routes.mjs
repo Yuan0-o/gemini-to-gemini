@@ -63,6 +63,7 @@ import {
   toggleExtension,
 } from "./slot-workspace-features.mjs";
 import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
+import { coerceModelForTier } from "./model-tier.mjs";
 
 /**
  * M06B Workspace Router (/api/gemini/* & deprecated /api/relay/*):
@@ -79,11 +80,11 @@ import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 
-// Carbon is an Ultra-only model; this mirror runs a Pro slot, so any
-// client/cached request for it coerces to Auto.
-export function sanitizeRequestedModel(raw) {
-  const s = String(raw ?? "").trim();
-  return s.toLowerCase() === "carbon" ? "auto" : s;
+// Model gating by detected account tier: Free=Auto, Plus=+Hydrogen,
+// Pro=+Neon, Ultra=+Carbon. Unknown tier never grants Carbon, so a
+// client forcing an over-tier model via API/localStorage coerces to Auto.
+export function sanitizeRequestedModel(raw, tier = "") {
+  return coerceModelForTier(raw, tier);
 }
 
 // Long-running generation tools (video/music/image/Deep Research) routinely
@@ -2141,8 +2142,8 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/chat/stream", async (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
     // Agent/task mode was removed: mode is always "chat" regardless of
-    // client input, and Carbon coerces to Auto.
-    const requestedModel = sanitizeRequestedModel(body.model);
+    // client input. Model is tier-coerced once the slot is resolved.
+    let requestedModel = sanitizeRequestedModel(body.model);
 
     // Explicit pre-flight rejection of abolished inlineFiles base64 transport (HTTP 400 UNSUPPORTED_FILE)
     if (hasInlineFilesPayload(body.inlineFiles)) {
@@ -2172,6 +2173,7 @@ export function createWorkspaceRouter({
       sendWorkspaceError(req, res, err);
       return;
     }
+    requestedModel = sanitizeRequestedModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
 
     // Non-destructive staged-attachment validation + RPC degradation guard,
     // before any job/SSE state exists and before consuming anything: one
@@ -3677,7 +3679,7 @@ export function createWorkspaceRouter({
 
   geminiSubRouter.post("/images/generate", async (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    const requestedModel = sanitizeRequestedModel(body.model);
+    let requestedModel = sanitizeRequestedModel(body.model);
     if (hasInlineFilesPayload(body.inlineFiles)) {
       sendWorkspaceError(
         req,
@@ -3694,6 +3696,7 @@ export function createWorkspaceRouter({
       sendWorkspaceError(req, res, err);
       return;
     }
+    requestedModel = sanitizeRequestedModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
 
     // Reference preflight (non-destructive): staged references must still be
     // present, and expired media-token references are re-signed via
@@ -3912,7 +3915,7 @@ export function createWorkspaceRouter({
         ctx.runtime,
         {
           ...body,
-          // Sanitized model (Carbon -> Auto) must override the raw body model,
+          // Tier-sanitized model must override the raw body model,
           // and references carry any re-signed tokens from preflight.
           model: requestedModel,
           referenceImages: effectiveReferenceImages,

@@ -4,6 +4,13 @@
  * queue state, model/thinking-depth/tool toggles, canvas expansion, and the conversation list.
  */
 
+import {
+  coerceModelForTier,
+  filterModelsForTier,
+  normalizeAccountTier,
+  normalizeModelId,
+} from "./model-tier.js";
+
 export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
 export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
@@ -91,9 +98,23 @@ function normalizeId(value) {
   return String(value ?? "").trim();
 }
 
-export function sanitizeModelId(id) {
-  const clean = String(id ?? "").trim();
-  return clean.toLowerCase() === "carbon" ? "auto" : clean;
+// Tier-aware model sanitize: Free=Auto, Plus=+Hydrogen, Pro=+Neon,
+ // Ultra=+Carbon; unknown tier never grants Carbon.
+export function sanitizeModelId(id, tier = "") {
+  return coerceModelForTier(id, tier);
+}
+
+// Persisted prefs keep the raw catalog id; tier coercion happens when
+// the slot status/models land, so an Ultra user's Carbon pref survives.
+function normalizePersistedModelId(id) {
+  const clean = normalizeModelId(id);
+  return ["auto", "hydrogen", "neon", "carbon"].includes(clean) ? clean : "";
+}
+
+export function tierFromSlotStatus(slotStatus) {
+  return normalizeAccountTier(
+    slotStatus?.accountTier || slotStatus?.googleTier || slotStatus?.health?.googleTier || "",
+  );
 }
 
 function sanitizeChatMode(mode) {
@@ -260,13 +281,13 @@ export function createAppStore(options = {}) {
       for (const [cidKey, entry] of Object.entries(rawByCid)) {
         byCid[cidKey] =
           entry && typeof entry === "object"
-            ? { ...entry, mode: sanitizeChatMode(entry.mode), model: sanitizeModelId(entry.model) }
+            ? { ...entry, mode: sanitizeChatMode(entry.mode), model: normalizePersistedModelId(entry.model) }
             : entry;
       }
       const cleanMode = sanitizeChatMode(parsed?.mode);
       return {
         mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
-        model: sanitizeModelId(parsed?.model),
+        model: normalizePersistedModelId(parsed?.model),
         byCid,
       };
     } catch {
@@ -284,14 +305,14 @@ export function createAppStore(options = {}) {
     const cleanCid = normalizeId(cid);
     const coercedMode = sanitizeChatMode(mode);
     const cleanMode = CHAT_MODES.includes(coercedMode) ? coercedMode : "";
-    const cleanModel = sanitizeModelId(model);
+    const cleanModel = normalizePersistedModelId(model);
     if (!cleanCid || (!cleanMode && !cleanModel)) return;
     const prefs = readComposerPrefs();
     const byCid = { ...(prefs.byCid || {}) };
     const prev = byCid[cleanCid] && typeof byCid[cleanCid] === "object" ? byCid[cleanCid] : {};
     byCid[cleanCid] = {
       mode: cleanMode || sanitizeChatMode(prev.mode) || "",
-      model: cleanModel || sanitizeModelId(prev.model) || "",
+      model: cleanModel || normalizePersistedModelId(prev.model) || "",
       at: Date.now(),
     };
     const keys = Object.keys(byCid);
@@ -313,7 +334,7 @@ export function createAppStore(options = {}) {
     const cleanMode = sanitizeChatMode(entry.mode);
     return {
       mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
-      model: sanitizeModelId(entry.model),
+      model: normalizePersistedModelId(entry.model),
     };
   }
 
@@ -353,8 +374,13 @@ export function createAppStore(options = {}) {
     activeStream: createIdleStream(0),
     queueState: null,
     mode: CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode || "chat",
-    model: sanitizeModelId(initial.model) || persistedPrefs.model || "",
-    models: Array.isArray(initial.models) ? initial.models.filter((m) => String(m?.id ?? m ?? "").trim().toLowerCase() !== "carbon") : [],
+    model:
+      sanitizeModelId(initial.model, tierFromSlotStatus(initial.slotStatus)) ||
+      persistedPrefs.model ||
+      "",
+    models: Array.isArray(initial.models)
+      ? filterModelsForTier(initial.models, tierFromSlotStatus(initial.slotStatus))
+      : [],
     thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
     tools: Array.isArray(initial.tools)
       ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t)).slice(-1)
@@ -563,7 +589,17 @@ export function createAppStore(options = {}) {
   }
 
   function setSlotStatus(slotStatus) {
-    commit({ slotStatus: slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus });
+    const next = slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus;
+    const tier = tierFromSlotStatus(next);
+    commit({
+      slotStatus: next,
+      ...(tier
+        ? {
+            models: filterModelsForTier(state.models, tier),
+            model: state.model ? sanitizeModelId(state.model, tier) : state.model,
+          }
+        : {}),
+    });
   }
 
   function setUpdateInfo(info) {
@@ -944,7 +980,7 @@ export function createAppStore(options = {}) {
   }
 
   function setModel(modelId) {
-    const cleanModel = sanitizeModelId(modelId);
+    const cleanModel = sanitizeModelId(modelId, tierFromSlotStatus(state.slotStatus));
     if (cleanModel) {
       const prefs = readComposerPrefs();
       writeComposerPrefs({ ...prefs, model: cleanModel });
@@ -955,11 +991,10 @@ export function createAppStore(options = {}) {
     commit({ model: cleanModel });
   }
 
-  function setModels(models) {
+  function setModels(models, tier = tierFromSlotStatus(state.slotStatus)) {
     commit({
-      models: Array.isArray(models)
-        ? models.filter((m) => String(m?.id ?? m ?? "").trim().toLowerCase() !== "carbon")
-        : [],
+      models: Array.isArray(models) ? filterModelsForTier(models, tier) : [],
+      ...(state.model ? { model: sanitizeModelId(state.model, tier) } : {}),
     });
   }
 

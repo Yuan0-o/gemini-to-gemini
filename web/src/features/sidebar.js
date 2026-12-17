@@ -2200,10 +2200,11 @@ export function createSidebar(options = {}) {
       normalizeText(state.slotStatus?.health?.googleDisplayName) ||
       normalizeText(state.user?.username) ||
       "Gemini User";
+    // Detected account tier only; never default to Ultra.
     const tierText =
       normalizeText(state.slotStatus?.googleTier) ||
       normalizeText(state.slotStatus?.health?.googleTier) ||
-      "Ultra";
+      "";
     const avatarInitial = (displayName[0] || "G").toUpperCase();
     const avatarStreamUrl =
       normalizeText(state.slotStatus?.googleAvatarStreamUrl) ||
@@ -2239,7 +2240,7 @@ export function createSidebar(options = {}) {
     tierLine.className = "gem-ws-profile-tier";
     tierLine.textContent = tierText;
     metaCol.appendChild(nameLine);
-    metaCol.appendChild(tierLine);
+    if (tierText) metaCol.appendChild(tierLine);
     profileLeft.appendChild(avatarEl);
     profileLeft.appendChild(metaCol);
 
