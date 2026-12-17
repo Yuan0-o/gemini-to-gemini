@@ -101,6 +101,52 @@ const EXT_TO_MIME = Object.freeze({
   zip: "application/zip",
 });
 
+// Concise, throttled media-extraction diagnostics: counts/kinds/hostnames only,
+// never URLs (signed), prompts, or content. Normalization runs on every
+// streaming poll tick, so identical outcomes are logged at most once per
+// throttle window per signature.
+const MEDIA_LOG_THROTTLE_MS = 30_000;
+const mediaLogLastAtBySignature = new Map();
+export function logMediaExtractionOutcome(scope, stats) {
+  if (!stats || typeof stats !== "object") return;
+  const dropped =
+    (stats.droppedUnresolvedBlob || 0) +
+    (stats.droppedDisallowedHost || 0) +
+    (stats.droppedEmpty || 0);
+  if (dropped <= 0) return;
+  const signature = [
+    scope,
+    stats.raw || 0,
+    stats.kept || 0,
+    stats.droppedUnresolvedBlob || 0,
+    stats.droppedDisallowedHost || 0,
+    stats.droppedEmpty || 0,
+    (stats.disallowedHosts || []).join(","),
+    JSON.stringify(stats.droppedByKind || {}),
+  ].join("|");
+  const now = Date.now();
+  const lastAt = mediaLogLastAtBySignature.get(signature) || 0;
+  if (now - lastAt < MEDIA_LOG_THROTTLE_MS) return;
+  mediaLogLastAtBySignature.set(signature, now);
+  if (mediaLogLastAtBySignature.size > 128) {
+    mediaLogLastAtBySignature.delete(mediaLogLastAtBySignature.keys().next().value);
+  }
+  console.warn(
+    `[media] ${scope} raw=${stats.raw || 0} kept=${stats.kept || 0} ` +
+      `droppedBlob=${stats.droppedUnresolvedBlob || 0} droppedHost=${stats.droppedDisallowedHost || 0} ` +
+      `droppedEmpty=${stats.droppedEmpty || 0} kinds=${JSON.stringify(stats.droppedByKind || {})}` +
+      ((stats.disallowedHosts || []).length ? ` hosts=${stats.disallowedHosts.join(",")}` : "")
+  );
+}
+
+function hostnameOf(rawUrl) {
+  try {
+    return new URL(String(rawUrl || "")).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 function gcd(a, b) {
   let x = Math.abs(Math.trunc(a));
   let y = Math.abs(Math.trunc(b));
@@ -1911,6 +1957,8 @@ function __createBrowserTurnExtractor() {
         citations: [],
         richCards: [],
         media: [],
+        pendingMedia: { image: 0, video: 0, audio: 0, total: 0 },
+        unresolvedBlobMedia: { image: 0, video: 0, audio: 0, total: 0 },
         canvases: [],
         drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
         feedbackState: "none",
@@ -1924,6 +1972,19 @@ function __createBrowserTurnExtractor() {
     const seenRichCardKeys = new Set();
     const media = [];
     const seenMediaUrls = new Set();
+    // Generated-media placeholders that have no playable/viewable URL yet
+    // (video/music/image card mounted while upstream is still rendering), and
+    // blob: media whose upstream URL still has to be bound Node-side. Callers
+    // (streaming settle logic) must not treat either as "finished, no media".
+    const pendingMedia = { image: 0, video: 0, audio: 0 };
+    const unresolvedBlobMedia = { image: 0, video: 0, audio: 0 };
+    const noteMediaUrlState = (kind, upstreamUrl) => {
+      if (!upstreamUrl) {
+        pendingMedia[kind] += 1;
+      } else if (upstreamUrl.startsWith("blob:")) {
+        unresolvedBlobMedia[kind] += 1;
+      }
+    };
     const generatedFiles = [];
     const visitedGeneratedFiles = new WeakSet();
     const seenGeneratedFileKeys = new Set();
@@ -2403,6 +2464,13 @@ function __createBrowserTurnExtractor() {
 
     const extractMediaElement = (node) => {
       if (!node || visitedMediaNodes.has(node)) return;
+      // Nested card markup (e.g. .video-card inside <generated-video>) is
+      // visited by both markdown traversal and the extra-media scan; count
+      // and extract it only once via its outermost media host.
+      const mediaHost =
+        node.closest &&
+        node.closest("generated-video, generated-audio, music-card, generated-image, single-image");
+      if (mediaHost && mediaHost !== node && visitedMediaNodes.has(mediaHost)) return;
       visitedMediaNodes.add(node);
       const tag = safeLowerTag(node);
       const cls = safeClassName(node).toLowerCase();
@@ -2413,8 +2481,12 @@ function __createBrowserTurnExtractor() {
         visitedMediaNodes.add(videoEl);
         const dlAnchor = node.querySelector("a[download], a[href]");
         const upstreamUrl = pickUpstreamUrl(videoEl, dlAnchor ? [dlAnchor] : []);
-        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) return;
+        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) {
+          if (!upstreamUrl) noteMediaUrlState("video", upstreamUrl);
+          return;
+        }
         seenMediaUrls.add(upstreamUrl);
+        noteMediaUrlState("video", upstreamUrl);
 
         const posterThumb = node.querySelector("img");
         const posterUrl = String(
@@ -2479,14 +2551,19 @@ function __createBrowserTurnExtractor() {
         tag === "generated-audio" ||
         tag === "music-card" ||
         cls.includes("generated-audio") ||
+        cls.includes("music-card") ||
         cls.includes("audio-player")
       ) {
         const audioEl = tag === "audio" ? node : node.querySelector("audio") || node;
         visitedMediaNodes.add(audioEl);
         const dlAnchor = node.querySelector("a[download], a[href]");
         const upstreamUrl = pickUpstreamUrl(audioEl, dlAnchor ? [dlAnchor] : []);
-        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) return;
+        if (!upstreamUrl || seenMediaUrls.has(upstreamUrl)) {
+          if (!upstreamUrl) noteMediaUrlState("audio", upstreamUrl);
+          return;
+        }
         seenMediaUrls.add(upstreamUrl);
+        noteMediaUrlState("audio", upstreamUrl);
 
         const coverImg = node.querySelector("img");
         const posterUrl = coverImg ? pickUpstreamUrl(coverImg, []) : "";
@@ -2524,8 +2601,14 @@ function __createBrowserTurnExtractor() {
       }
 
       // Generated image or standalone content image
+      const isGeneratedImageHost =
+        tag === "generated-image" || tag === "single-image" || cls.includes("generated-image");
       const imgEl = tag === "img" ? node : node.querySelector("img.image, button.image-button img, img");
-      if (!imgEl || isUiFileIconImg(imgEl)) return;
+      if (!imgEl || isUiFileIconImg(imgEl)) {
+        // A generated-image host with no <img> yet is a rendering placeholder.
+        if (!imgEl && isGeneratedImageHost) noteMediaUrlState("image", "");
+        return;
+      }
       if (
         imgEl.closest &&
         imgEl.closest(".new-file-preview-container, .new-file-preview-file, [data-test-id='uploaded-file'], action-card, remy-confirmation-card-v2")
@@ -2535,8 +2618,12 @@ function __createBrowserTurnExtractor() {
       visitedMediaNodes.add(imgEl);
       const dlAnchor = node.querySelector ? node.querySelector("a[download], a[href*='googleusercontent']") : null;
       const upstreamUrl = pickUpstreamUrl(imgEl, dlAnchor ? [dlAnchor] : []);
-      if (!upstreamUrl || isLikelyAvatarUrl(upstreamUrl) || seenMediaUrls.has(upstreamUrl)) return;
+      if (!upstreamUrl || isLikelyAvatarUrl(upstreamUrl) || seenMediaUrls.has(upstreamUrl)) {
+        if (!upstreamUrl && isGeneratedImageHost) noteMediaUrlState("image", upstreamUrl);
+        return;
+      }
       seenMediaUrls.add(upstreamUrl);
+      if (upstreamUrl.startsWith("blob:")) noteMediaUrlState("image", upstreamUrl);
 
       const width = pickPositiveDim(
         imgEl.naturalWidth,
@@ -2838,10 +2925,12 @@ function __createBrowserTurnExtractor() {
           tag === "generated-video" ||
           tag === "video" ||
           clsLower.includes("generated-video") ||
+          clsLower.includes("video-card") ||
           tag === "generated-audio" ||
           tag === "music-card" ||
           tag === "audio" ||
           clsLower.includes("generated-audio") ||
+          clsLower.includes("music-card") ||
           clsLower.includes("audio-player"))
       ) {
         extractMediaElement(node);
@@ -3255,7 +3344,7 @@ function __createBrowserTurnExtractor() {
       extractGeneratedFile(extraGenFile);
     }
     for (const extraMedia of rootEl.querySelectorAll(
-      "generated-image, single-image, generated-video, video, generated-audio, music-card, audio"
+      "generated-image, single-image, generated-video, video, generated-audio, music-card, audio, .generated-video, .video-card, .generated-audio, .music-card, .audio-player"
     )) {
       if (
         extraMedia.closest(
@@ -3631,16 +3720,20 @@ function __createBrowserTurnExtractor() {
         confirmEl.querySelector(".secondary-button button, button[data-action='deny']") ||
         allConfirmBtns.find((b) => NEG_CONFIRM_RE.test(cleanTextNoIcons(b)));
 
+      // Prefer a one-time/standard Allow over "Always allow" / "Allow all":
+      // a single Allow click in the mirror must not silently grant standing
+      // upstream permission. The always variant is only surfaced when it is
+      // the sole allow option on the card.
       const pickPreferredAllowBtn = (candidates) => {
         const usable = candidates.filter((b) => {
           const txt = cleanTextNoIcons(b);
           return txt && !NEG_CONFIRM_RE.test(txt);
         });
         return (
-          usable.find((b) => isBtnEnabled(b) && HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
           usable.find((b) => isBtnEnabled(b) && STD_ALLOW_RE.test(cleanTextNoIcons(b))) ||
-          usable.find((b) => HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          usable.find((b) => isBtnEnabled(b) && HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
           usable.find((b) => STD_ALLOW_RE.test(cleanTextNoIcons(b))) ||
+          usable.find((b) => HIGH_ALLOW_RE.test(cleanTextNoIcons(b))) ||
           null
         );
       };
@@ -3652,6 +3745,12 @@ function __createBrowserTurnExtractor() {
           : null);
 
       const isPending = isBtnEnabled(allowBtn) || isBtnEnabled(denyBtn);
+      const allowBtnText = allowBtn ? cleanTextNoIcons(allowBtn) : "";
+      const allowScope = HIGH_ALLOW_RE.test(allowBtnText)
+        ? "always"
+        : /allow\s*once|allow\s*this\s*time|本次允许|允许一次/i.test(allowBtnText)
+          ? "once"
+          : "standard";
 
       return {
         status: isPending ? "pending" : "resolved",
@@ -3663,7 +3762,8 @@ function __createBrowserTurnExtractor() {
         risksUrl: risksUrl || "https://support.google.com/gemini?p=lm_agent_risks&hl=en",
         risksLabel: risksLabel || "Review risks",
         denyLabel: (denyBtn ? cleanTextNoIcons(denyBtn) : "") || "Don't allow",
-        allowLabel: (allowBtn ? cleanTextNoIcons(allowBtn) : "") || "Allow",
+        allowLabel: allowBtnText || "Allow",
+        allowScope,
       };
     };
     if (confirmCandidates.length > 0) {
@@ -3705,6 +3805,14 @@ function __createBrowserTurnExtractor() {
       citations,
       richCards,
       media,
+      pendingMedia: {
+        ...pendingMedia,
+        total: pendingMedia.image + pendingMedia.video + pendingMedia.audio,
+      },
+      unresolvedBlobMedia: {
+        ...unresolvedBlobMedia,
+        total: unresolvedBlobMedia.image + unresolvedBlobMedia.video + unresolvedBlobMedia.audio,
+      },
       generatedFiles,
       canvases,
       drafts: {
@@ -4226,85 +4334,163 @@ function normalizeRichCards(rawCards, options, turnSeed) {
   return out;
 }
 
+const MIME_TO_EXT = Object.freeze({
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
+  "audio/mpeg": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/ogg": "ogg",
+  "audio/mp4": "m4a",
+  "audio/flac": "flac",
+  "audio/aac": "aac",
+});
+
+function inferMediaExtFromUrl(upstreamUrl) {
+  const m = String(upstreamUrl || "").match(
+    /\.(png|jpe?g|webp|gif|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)(?:[?#]|$)/i
+  );
+  return m ? m[1].toLowerCase().replace("jpeg", "jpg") : "";
+}
+
+function resolveBlobUpstream(rawUrl, options) {
+  const src = String(rawUrl || "").trim();
+  if (!src.startsWith("blob:")) return { url: src, mimeType: "", wasBlob: false, resolved: false };
+  const blobMeta =
+    typeof options?.runtime?.resolveBlobMediaMeta === "function"
+      ? options.runtime.resolveBlobMediaMeta(src)
+      : null;
+  const resolvedUrl =
+    blobMeta?.url ||
+    (typeof options?.runtime?.resolveBlobMediaUrl === "function"
+      ? String(options.runtime.resolveBlobMediaUrl(src) || "").trim()
+      : "");
+  return {
+    url: resolvedUrl || src,
+    mimeType: String(blobMeta?.mimeType || "").trim().toLowerCase(),
+    wasBlob: true,
+    resolved: Boolean(resolvedUrl),
+  };
+}
+
+// Returns { media, stats }. Stats surface every drop (unresolved blob,
+// non-allowlisted host, empty) instead of silently discarding media, so
+// settle logic and logs can tell "no media generated" from "media lost".
 function normalizeMediaList(rawMediaList, options, turnSeed) {
-  if (!Array.isArray(rawMediaList)) return [];
+  const stats = {
+    raw: Array.isArray(rawMediaList) ? rawMediaList.length : 0,
+    kept: 0,
+    blobResolved: 0,
+    droppedUnresolvedBlob: 0,
+    droppedDisallowedHost: 0,
+    droppedDuplicate: 0,
+    droppedEmpty: 0,
+    keptByKind: { image: 0, video: 0, audio: 0 },
+    droppedByKind: { image: 0, video: 0, audio: 0 },
+    disallowedHosts: [],
+  };
+  if (!Array.isArray(rawMediaList)) return { media: [], stats };
   const out = [];
   const seen = new Set();
+  const noteDrop = (kind, reason, upstreamUrl = "") => {
+    if (reason === "blob") stats.droppedUnresolvedBlob += 1;
+    else if (reason === "host") {
+      stats.droppedDisallowedHost += 1;
+      const host = hostnameOf(upstreamUrl);
+      if (host && !stats.disallowedHosts.includes(host) && stats.disallowedHosts.length < 8) {
+        stats.disallowedHosts.push(host);
+      }
+    } else if (reason === "duplicate") stats.droppedDuplicate += 1;
+    else stats.droppedEmpty += 1;
+    if (kind in stats.droppedByKind && reason !== "duplicate") stats.droppedByKind[kind] += 1;
+  };
 
   for (let i = 0; i < rawMediaList.length; i++) {
     const raw = rawMediaList[i];
-    if (!raw || typeof raw !== "object") continue;
+    if (!raw || typeof raw !== "object") {
+      stats.droppedEmpty += 1;
+      continue;
+    }
 
     const rawKind = String(raw.kind || "image").trim().toLowerCase();
-    if (rawKind !== "image" && rawKind !== "video" && rawKind !== "audio") continue;
-
-    let upstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
-    let blobResolvedMime = "";
-    const wasBlobSource = upstreamUrl.startsWith("blob:");
-    if (wasBlobSource) {
-      const blobMeta =
-        typeof options?.runtime?.resolveBlobMediaMeta === "function"
-          ? options.runtime.resolveBlobMediaMeta(upstreamUrl)
-          : null;
-      const resolvedBlobUrl =
-        blobMeta?.url ||
-        (typeof options?.runtime?.resolveBlobMediaUrl === "function"
-          ? String(options.runtime.resolveBlobMediaUrl(upstreamUrl) || "").trim()
-          : "");
-      if (resolvedBlobUrl) {
-        upstreamUrl = resolvedBlobUrl;
-        blobResolvedMime = String(blobMeta?.mimeType || "").trim().toLowerCase();
-      }
+    if (rawKind !== "image" && rawKind !== "video" && rawKind !== "audio") {
+      stats.droppedEmpty += 1;
+      continue;
     }
+
+    const rawUpstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
+    const blobResolution = resolveBlobUpstream(rawUpstreamUrl, options);
+    let upstreamUrl = blobResolution.url;
+    const blobResolvedMime = blobResolution.resolved ? blobResolution.mimeType : "";
+    const wasBlobSource = blobResolution.wasBlob;
+    if (wasBlobSource && blobResolution.resolved) stats.blobResolved += 1;
     const existingStreamUrl =
       typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
 
     let streamUrl = "";
-    const inferredBlobExt =
-      blobResolvedMime === "image/webp"
-        ? "webp"
-        : blobResolvedMime === "image/gif"
-          ? "gif"
-          : blobResolvedMime === "image/jpeg"
-            ? "jpg"
-            : blobResolvedMime === "image/png"
-              ? "png"
-              : /\/rd-gg\/|\.webp(?:[?#]|$)/i.test(upstreamUrl)
-                ? "webp"
-                : "";
-    const defaultExt = rawKind === "video" ? "mp4" : rawKind === "audio" ? "mp3" : inferredBlobExt || "png";
+    const urlExt = inferMediaExtFromUrl(upstreamUrl);
+    const inferredExt =
+      MIME_TO_EXT[blobResolvedMime] ||
+      urlExt ||
+      (rawKind === "image" && /\/rd-gg\//i.test(upstreamUrl) ? "webp" : "");
+    const defaultExt =
+      inferredExt || (rawKind === "video" ? "mp4" : rawKind === "audio" ? "mp3" : "png");
     const defaultMime =
-      rawKind === "video"
+      blobResolvedMime ||
+      EXT_TO_MIME[urlExt] ||
+      (rawKind === "video"
         ? "video/mp4"
         : rawKind === "audio"
           ? "audio/mpeg"
-          : blobResolvedMime || (inferredBlobExt === "webp" ? "image/webp" : "image/png");
+          : inferredExt === "webp"
+            ? "image/webp"
+            : "image/png");
     const rawMimeCandidate = wasBlobSource && blobResolvedMime ? blobResolvedMime : raw.mimeType || raw.ct;
     const mimeType = sanitizeMimeType(rawMimeCandidate, defaultMime);
     const rawFilename =
-      wasBlobSource && inferredBlobExt && (!raw.filename || /^image-\d+\.png$/i.test(String(raw.filename || "")))
-        ? `${rawKind}-${i + 1}.${inferredBlobExt}`
+      inferredExt &&
+      (!raw.filename || new RegExp(`^${rawKind}-\\d+\\.(?:png|mp4|mp3)$`, "i").test(String(raw.filename || "")))
+        ? `${rawKind}-${i + 1}.${inferredExt}`
         : raw.filename || raw.name || `${rawKind}-${i + 1}.${defaultExt}`;
     const filename = sanitizeMediaFilename(rawFilename, `${rawKind}-${i + 1}.${defaultExt}`);
 
     if (upstreamUrl) {
       if (!isAllowedGoogleUrl(upstreamUrl)) {
-        // Strictly drop non-allowlisted / SSRF / data: / blob: / javascript: URLs
+        // Strictly drop non-allowlisted / SSRF / data: / blob: / javascript: URLs,
+        // but count and surface the drop instead of losing media silently.
+        noteDrop(rawKind, wasBlobSource && !blobResolution.resolved ? "blob" : "host", upstreamUrl);
         continue;
       }
-      if (seen.has(upstreamUrl)) continue;
+      if (seen.has(upstreamUrl)) {
+        noteDrop(rawKind, "duplicate", upstreamUrl);
+        continue;
+      }
       seen.add(upstreamUrl);
       streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind: rawKind, filename, mimeType }, options);
     } else if (existingStreamUrl) {
-      if (seen.has(existingStreamUrl)) continue;
+      if (seen.has(existingStreamUrl)) {
+        noteDrop(rawKind, "duplicate", existingStreamUrl);
+        continue;
+      }
       seen.add(existingStreamUrl);
       streamUrl = existingStreamUrl;
     } else {
+      noteDrop(rawKind, "empty");
       continue;
     }
 
-    // Poster URL (for video/audio cover)
-    const posterUpstreamUrl = String(raw.posterUpstreamUrl || raw.posterUrl || raw.poster || "").trim();
+    // Poster URL (for video/audio cover); poster may itself be a blob: URL.
+    const posterResolution = resolveBlobUpstream(
+      String(raw.posterUpstreamUrl || raw.posterUrl || raw.poster || "").trim(),
+      options
+    );
+    const posterUpstreamUrl = posterResolution.url;
     let posterUrl = "";
     if (posterUpstreamUrl && isAllowedGoogleUrl(posterUpstreamUrl)) {
       posterUrl = invokeMediaTokenSigner(
@@ -4353,8 +4539,16 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       mimeType,
       prompt: String(raw.prompt || "").trim(),
     });
+    stats.kept += 1;
+    stats.keptByKind[rawKind] += 1;
   }
-  return out;
+  if (typeof options?.onMediaStats === "function") {
+    try {
+      options.onMediaStats({ ...stats });
+    } catch {}
+  }
+  logMediaExtractionOutcome("normalizeMediaList", stats);
+  return { media: out, stats };
 }
 
 function normalizeUserAttachments(rawAttachments, options, turnSeed) {
@@ -4372,13 +4566,11 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     const kind = inferKindFromMimeOrName(raw.kind, mimeType, name);
     const size = parseHumanByteSize(raw.size);
 
-    let upstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
-    if (upstreamUrl.startsWith("blob:") && typeof options?.runtime?.resolveBlobMediaUrl === "function") {
-      const resolvedBlobUrl = String(options.runtime.resolveBlobMediaUrl(upstreamUrl) || "").trim();
-      if (resolvedBlobUrl) {
-        upstreamUrl = resolvedBlobUrl;
-      }
-    }
+    const attachmentBlob = resolveBlobUpstream(
+      String(raw.upstreamUrl || raw.url || raw.src || "").trim(),
+      options
+    );
+    let upstreamUrl = attachmentBlob.url;
     const existingStreamUrl =
       typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
 
@@ -4420,7 +4612,7 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
   return out;
 }
 
-function normalizeCanvases(rawCanvases, turnSeed, maxContentBytes = MAX_CANVAS_CONTENT_BYTES) {
+function normalizeCanvases(rawCanvases, turnSeed, maxContentBytes = MAX_CANVAS_CONTENT_BYTES, turnIndex = 0) {
   if (!Array.isArray(rawCanvases)) return [];
   const out = [];
   const seen = new Set();
@@ -4449,6 +4641,10 @@ function normalizeCanvases(rawCanvases, turnSeed, maxContentBytes = MAX_CANVAS_C
 
     out.push({
       canvasId,
+      // Positional coordinates so open/sync can locate this exact canvas
+      // upstream instead of guessing by title/first chip.
+      turnIndex: Number.isInteger(raw.turnIndex) && raw.turnIndex >= 0 ? raw.turnIndex : turnIndex,
+      blockIndex: Number.isInteger(raw.blockIndex) && raw.blockIndex >= 0 ? raw.blockIndex : out.length,
       title,
       subtitle: String(raw.subtitle || "").trim(),
       language: classified.language,
@@ -4725,7 +4921,7 @@ function normalizeWaitingForUser(rawWaiting, interactiveCards = [], actionConfir
   return null;
 }
 
-function normalizeDeepResearchPlan(rawPlan) {
+function normalizeDeepResearchPlan(rawPlan, turnIndex = 0) {
   if (!rawPlan || typeof rawPlan !== "object") return null;
   const rawStatus = String(rawPlan.status || "").trim().toLowerCase();
   const status = ALLOWED_RESEARCH_PLAN_STATUSES.includes(rawStatus) ? rawStatus : "pending_approval";
@@ -4740,6 +4936,9 @@ function normalizeDeepResearchPlan(rawPlan) {
     title,
     steps,
     sourcesCount,
+    // Turn that owns the plan card, so approve can track the plan turn
+    // explicitly instead of re-deriving it from the latest turn.
+    turnIndex: Number.isInteger(rawPlan.turnIndex) && rawPlan.turnIndex >= 0 ? rawPlan.turnIndex : turnIndex,
   };
 }
 
@@ -4760,6 +4959,14 @@ function normalizeActionConfirmation(rawConfirm) {
   const risksLabel = String(rawConfirm.risksLabel || "").trim() || "Review risks";
   const denyLabel = String(rawConfirm.denyLabel || "").trim() || "Don't allow";
   const allowLabel = String(rawConfirm.allowLabel || "").trim() || "Allow";
+  const rawAllowScope = String(rawConfirm.allowScope || "").trim().toLowerCase();
+  const allowScope = ["once", "standard", "always"].includes(rawAllowScope)
+    ? rawAllowScope
+    : /^(?:always\s*allow|allow\s*always|allow\s*all|confirm\s*all|approve\s*all|始终允许|总是允许|全部允许|确认全部)$/i.test(allowLabel)
+      ? "always"
+      : /allow\s*once|allow\s*this\s*time|本次允许|允许一次/i.test(allowLabel)
+        ? "once"
+        : "standard";
 
   return {
     status,
@@ -4772,6 +4979,7 @@ function normalizeActionConfirmation(rawConfirm) {
     risksLabel,
     denyLabel,
     allowLabel,
+    allowScope,
   };
 }
 
@@ -4824,7 +5032,38 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
         }))
       : []),
   ];
-  const media = role === "model" ? normalizeMediaList(combinedRawMedia, options, turnSeed) : [];
+  const { media, stats: mediaStats } =
+    role === "model"
+      ? normalizeMediaList(combinedRawMedia, options, turnSeed)
+      : {
+          media: [],
+          stats: {
+            raw: 0,
+            kept: 0,
+            blobResolved: 0,
+            droppedUnresolvedBlob: 0,
+            droppedDisallowedHost: 0,
+            droppedDuplicate: 0,
+            droppedEmpty: 0,
+            keptByKind: { image: 0, video: 0, audio: 0 },
+            droppedByKind: { image: 0, video: 0, audio: 0 },
+            disallowedHosts: [],
+          },
+        };
+  const sanitizePendingCounts = (rawCounts) => {
+    const counts = { image: 0, video: 0, audio: 0 };
+    if (rawCounts && typeof rawCounts === "object") {
+      for (const kind of Object.keys(counts)) {
+        const n = Number(rawCounts[kind]);
+        if (Number.isFinite(n) && n > 0) counts[kind] = Math.min(64, Math.trunc(n));
+      }
+    }
+    return { ...counts, total: counts.image + counts.video + counts.audio };
+  };
+  const pendingMedia =
+    role === "model" ? sanitizePendingCounts(src.pendingMedia) : sanitizePendingCounts(null);
+  const unresolvedBlobMedia =
+    role === "model" ? sanitizePendingCounts(src.unresolvedBlobMedia) : sanitizePendingCounts(null);
   const generatedFiles =
     role === "model" ? normalizeGeneratedFiles(src.generatedFiles, { ...options, turnIndex }, turnSeed) : [];
 
@@ -4834,7 +5073,12 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   ];
   const canvases =
     role === "model"
-      ? normalizeCanvases(combinedRawCanvases, turnSeed, options.maxContentBytes || MAX_CANVAS_CONTENT_BYTES)
+      ? normalizeCanvases(
+          combinedRawCanvases,
+          turnSeed,
+          options.maxContentBytes || MAX_CANVAS_CONTENT_BYTES,
+          turnIndex
+        )
       : [];
 
   const rawUserAtts = Array.isArray(src.userAttachments)
@@ -4863,7 +5107,8 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     role === "model" && ALLOWED_FEEDBACK_STATES.includes(rawFeedback) ? rawFeedback : "none";
 
   // Deep Research Plan, Action Confirmation, Interactive Cards & Goal Status
-  const deepResearchPlan = role === "model" ? normalizeDeepResearchPlan(src.deepResearchPlan) : null;
+  const deepResearchPlan =
+    role === "model" ? normalizeDeepResearchPlan(src.deepResearchPlan, turnIndex) : null;
   const actionConfirmation = role === "model" ? normalizeActionConfirmation(src.actionConfirmation) : null;
   const interactiveCards = role === "model" ? normalizeInteractiveCards(src.interactiveCards, turnSeed) : [];
   const rawGoalStatus = role === "model" ? normalizeGoalStatus(src.goalStatus) : null;
@@ -4905,6 +5150,9 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     citations,
     richCards,
     media,
+    mediaStats,
+    pendingMedia,
+    unresolvedBlobMedia,
     generatedFiles,
     canvases,
     userAttachments,

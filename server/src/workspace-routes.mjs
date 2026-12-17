@@ -81,9 +81,132 @@ export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 
 // Carbon is an Ultra-only model; this mirror runs a Pro slot, so any
 // client/cached request for it coerces to Auto.
-function sanitizeRequestedModel(raw) {
+export function sanitizeRequestedModel(raw) {
   const s = String(raw ?? "").trim();
   return s.toLowerCase() === "carbon" ? "auto" : s;
+}
+
+// Long-running generation tools (video/music/image/Deep Research) routinely
+// take minutes upstream. The slot layer only enables activity-based deadline
+// extension at >= 600s, so these requests must be given a bounded 600s base
+// timeout instead of the 180s chat default, or they are cut off mid-generation
+// (and stall-retry can double-spend generation quota).
+export const LONG_GENERATION_TIMEOUT_MS = 600_000;
+export const DEFAULT_ROUTE_CHAT_TIMEOUT_MS = 180_000;
+
+const LONG_GENERATION_TOOLS = new Set(["video_gen", "music_gen", "image_gen", "deep_research"]);
+
+const ROUTE_TOOL_ALIASES = Object.freeze({
+  deep_research: "deep_research",
+  deepresearch: "deep_research",
+  "deep-research": "deep_research",
+  "deep research": "deep_research",
+  canvas: "canvas",
+  image_gen: "image_gen",
+  imagegen: "image_gen",
+  "image-gen": "image_gen",
+  "create image": "image_gen",
+  video_gen: "video_gen",
+  videogen: "video_gen",
+  "video-gen": "video_gen",
+  "create video": "video_gen",
+  music_gen: "music_gen",
+  musicgen: "music_gen",
+  "music-gen": "music_gen",
+  "create music": "music_gen",
+  guided_learning: "guided_learning",
+  "guided learning": "guided_learning",
+});
+
+export function normalizeRouteTools(tools) {
+  const list = Array.isArray(tools) ? tools : typeof tools === "string" && tools.trim() ? [tools] : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const mapped = ROUTE_TOOL_ALIASES[String(item ?? "").trim().toLowerCase()];
+    if (mapped && !seen.has(mapped)) {
+      seen.add(mapped);
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+
+export function resolveChatTimeoutMs(tools) {
+  const normalized = normalizeRouteTools(tools);
+  return normalized.some((t) => LONG_GENERATION_TOOLS.has(t))
+    ? LONG_GENERATION_TIMEOUT_MS
+    : DEFAULT_ROUTE_CHAT_TIMEOUT_MS;
+}
+
+// Concise media-route outcome log: tool/duration/media count/outcome only.
+// Never log prompt text, tokens, URLs, user ids, or filenames.
+export function logMediaRouteOutcome({ route, tool = "", durationMs = 0, mediaCount = 0, outcome = "ok", code = "" } = {}) {
+  const safe = (v) => String(v ?? "").replace(/[^\w./:-]/g, "").slice(0, 64);
+  console.info(
+    `[media-route] route=${safe(route)} tool=${safe(tool) || "-"} outcome=${safe(outcome)}` +
+      `${code ? ` code=${safe(code)}` : ""} media=${Math.max(0, Math.trunc(Number(mediaCount) || 0))}` +
+      ` durationMs=${Math.max(0, Math.trunc(Number(durationMs) || 0))}`
+  );
+}
+
+function countTurnMedia(result) {
+  const media = result?.turn?.media;
+  return Array.isArray(media) ? media.length : 0;
+}
+
+/**
+ * Studio gallery ownership filter.
+ * - Item with a cid owned by the user: keep.
+ * - Item with a cid known to belong to someone else (owned set non-empty and
+ *   cid not in it): drop — that is the cross-talk guard on a shared slot.
+ * - Item without a cid (the common /images scrape shape), or when the
+ *   ownership registry has no entries for this user yet: keep iff its media
+ *   token is otherwise valid for this user+slot (verifyItem). Previously these
+ *   were all discarded on shared slots, leaving the gallery/reference picker
+ *   empty for the shared user.
+ */
+export function filterStudioGalleryItems(items, { ownedCids = null, verifyItem = null } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!ownedCids) return [...list];
+  const ownedSet = ownedCids instanceof Set ? ownedCids : new Set(ownedCids);
+  return list.filter((item) => {
+    const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
+    if (itemCid && ownedSet.has(itemCid)) return true;
+    if (itemCid && ownedSet.size > 0) return false;
+    return typeof verifyItem === "function" ? Boolean(verifyItem(item)) : false;
+  });
+}
+
+/**
+ * Parse a media-refresh request into stable-identity descriptors. Accepts the
+ * legacy { mediaIds: ["id"] } shape and the richer
+ * { mediaIds: [{ mediaId, kind, turnIndex, itemIndex, filename }] } /
+ * { media: [...] } shapes so renewal can match by identity+kind+coordinates
+ * instead of array position.
+ */
+export function parseMediaRefreshDescriptors(body = {}) {
+  const rawList = [
+    ...(Array.isArray(body?.media) ? body.media : []),
+    ...(Array.isArray(body?.mediaIds) ? body.mediaIds : []),
+  ];
+  const seen = new Set();
+  const descriptors = [];
+  for (const raw of rawList) {
+    const entry = raw && typeof raw === "object" ? raw : { mediaId: raw };
+    const mediaId = String(entry.mediaId || entry.id || "").trim();
+    if (!mediaId || seen.has(mediaId)) continue;
+    seen.add(mediaId);
+    const kind = String(entry.kind || "").trim().toLowerCase();
+    descriptors.push({
+      mediaId,
+      kind: ["image", "video", "audio"].includes(kind) ? kind : "",
+      turnIndex: Number.isInteger(Number(entry.turnIndex)) && Number(entry.turnIndex) >= 0 ? Number(entry.turnIndex) : -1,
+      itemIndex: Number.isInteger(Number(entry.itemIndex)) && Number(entry.itemIndex) >= 0 ? Number(entry.itemIndex) : -1,
+      filename: String(entry.filename || entry.name || "").trim().slice(0, 240),
+    });
+  }
+  return descriptors;
 }
 
 function resolveDbHandle(dbInput) {
@@ -737,6 +860,96 @@ export function createWorkspaceRouter({
           getSlotContext: getSlotContextFn,
           store: slotPool.configStore,
         });
+
+  /**
+   * Staged-attachment planning (non-destructive).
+   * Classifies each upload entry and peeks the staged cache WITHOUT consuming:
+   * - stagedOnly entries (uploadPath "staged://…", or no real uploadPath) can
+   *   only be sent from the staged buffer; a missing one is a per-item error
+   *   and nothing is consumed, so the surviving attachments stay resendable.
+   * - entries with a real Google uploadPath can go over RPC when not all
+   *   attachments are staged; that path cannot carry tools/temporary/non-default
+   *   thinking, which the caller must reject explicitly (no silent degradation).
+   * Returns { entries, missingStagedOnly, allStaged, willUseRpc, stagedIds }.
+   */
+  const planStagedAttachments = (userId, uploads) => {
+    const list = Array.isArray(uploads) ? uploads.filter((u) => u && typeof u === "object") : [];
+    const entries = list.map((u) => {
+      const uploadId = String(u.uploadId || "").trim();
+      const uploadPath = String(u.uploadPath || u.remoteFileId || "").trim();
+      return {
+        raw: u,
+        uploadId,
+        uploadPath,
+        name: String(u.name || u.filename || "attachment").trim() || "attachment",
+        stagedOnly: !uploadPath || uploadPath.startsWith("staged://"),
+        stagedPresent: false,
+      };
+    });
+    const canPeek = typeof resolvedUploadRelay?.peekStagedFile === "function";
+    for (const entry of entries) {
+      entry.stagedPresent = Boolean(
+        entry.uploadId && canPeek && resolvedUploadRelay.peekStagedFile(userId, entry.uploadId)
+      );
+    }
+    const missingStagedOnly =
+      canPeek || !resolvedUploadRelay ? entries.filter((e) => e.stagedOnly && !e.stagedPresent) : [];
+    const allStaged = entries.length > 0 && entries.every((e) => e.stagedPresent);
+    return {
+      entries,
+      missingStagedOnly,
+      allStaged,
+      // Mirrors the slot layer: page-native attach iff every upload is staged.
+      willUseRpc: entries.length > 0 && !allStaged && missingStagedOnly.length === 0,
+      stagedIds: Array.from(
+        new Set(
+          entries
+            .filter((e) => e.uploadId && (e.stagedPresent || !canPeek))
+            .map((e) => e.uploadId)
+        )
+      ),
+      canPeek,
+    };
+  };
+
+  const stagedMissingError = (missing) => {
+    const names = missing.slice(0, 3).map((e) => String(e.name || "attachment").slice(0, 40));
+    const suffix = missing.length > 3 ? ` and ${missing.length - 3} more` : "";
+    return createSlotError(
+      410,
+      "UNSUPPORTED_FILE",
+      `Expired attachment${missing.length === 1 ? "" : "s"}: ${names.join(", ")}${suffix}. Re-attach and resend; other attachments are still ready.`
+    );
+  };
+
+  // Atomically consume the planned staged set (all-or-nothing). Falls back to
+  // per-file consume for injected relays without the atomic API.
+  const consumePlannedStaged = (userId, plan) => {
+    if (!plan || plan.stagedIds.length === 0) return { ok: true, files: [], missing: [] };
+    if (typeof resolvedUploadRelay?.consumeStagedFiles === "function") {
+      return resolvedUploadRelay.consumeStagedFiles(userId, plan.stagedIds);
+    }
+    if (typeof resolvedUploadRelay?.consumeStagedFile !== "function") {
+      return { ok: true, files: [], missing: [] };
+    }
+    const files = [];
+    for (const id of plan.stagedIds) {
+      const staged = resolvedUploadRelay.consumeStagedFile(userId, id);
+      if (staged) files.push(staged);
+    }
+    return { ok: true, files, missing: [] };
+  };
+
+  // Put consumed staged files back after a failed send so the identical
+  // request can be resent without re-uploading.
+  const restoreStagedFiles = (userId, files) => {
+    if (typeof resolvedUploadRelay?.restoreStagedFile !== "function") return;
+    for (const file of Array.isArray(files) ? files : []) {
+      try {
+        resolvedUploadRelay.restoreStagedFile(userId, file);
+      } catch {}
+    }
+  };
 
   /**
    * Authoritative user-to-slot binding & cross-slot / cross-user isolation check.
@@ -1839,6 +2052,7 @@ export function createWorkspaceRouter({
 
   geminiSubRouter.post("/media/refresh", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
+    const startedAt = Date.now();
     try {
       const rawCid = String(req.body?.cid ?? "").trim();
       const ctx = resolveIsolatedSlotContext(req, {
@@ -1847,24 +2061,73 @@ export function createWorkspaceRouter({
       });
       const { userId, runtime, isSharedRead } = ctx;
       const upstreamCid = resolveUpstreamCid(ctx);
-      const mediaIds = Array.isArray(req.body?.mediaIds) ? req.body.mediaIds : [];
+      // Stable-identity descriptors (mediaId + kind + coordinates) so renewal
+      // matches the same media, never a positional substitute of another kind.
+      const descriptors = parseMediaRefreshDescriptors(req.body || {});
+      const mediaIds = descriptors.map((d) => d.mediaId);
       const result = await convApi.refreshMediaTokens(runtime, {
         userId,
         cid: upstreamCid,
         mediaIds,
+        mediaDescriptors: descriptors,
         actorUserId: userId,
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
       });
-      if (slotPool?.localTextCache?.enabled && result?.items?.length > 0) {
+
+      // Post-validate by identity: an item returned for a requested mediaId
+      // whose kind does not match the requested kind is a positional
+      // mis-match — surface it as missing instead of handing back wrong media.
+      // Also drop poster URLs whose token is no longer valid for this user
+      // (expired poster must not render as a broken image; the media itself
+      // was just re-signed).
+      let items = Array.isArray(result?.items) ? result.items : [];
+      const refreshed =
+        result?.refreshed && typeof result.refreshed === "object" ? { ...result.refreshed } : {};
+      const missingIds = Array.isArray(result?.missingIds) ? [...result.missingIds] : [];
+      const kindById = new Map(descriptors.filter((d) => d.kind).map((d) => [d.mediaId, d.kind]));
+      const isPosterTokenValid = (posterUrl) => {
+        const match = String(posterUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
+        if (!match) return false;
+        try {
+          const payload = verifyMediaToken(decodeURIComponent(match[1]), { store: slotPool.configStore });
+          return String(payload?.u || "") === userId;
+        } catch {
+          return false;
+        }
+      };
+      items = items.filter((item) => {
+        const itemId = String(item?.mediaId || "").trim();
+        const expectedKind = kindById.get(itemId);
+        if (expectedKind && String(item?.kind || "").toLowerCase() !== expectedKind) {
+          delete refreshed[itemId];
+          if (!missingIds.includes(itemId)) missingIds.push(itemId);
+          return false;
+        }
+        if (item && typeof item === "object" && item.posterUrl && !isPosterTokenValid(item.posterUrl)) {
+          item.posterUrl = "";
+          if (refreshed[itemId]) refreshed[itemId] = { ...refreshed[itemId], posterUrl: "" };
+        }
+        return true;
+      });
+      const finalResult =
+        result && typeof result === "object" ? { ...result, items, refreshed, missingIds } : result;
+
+      if (slotPool?.localTextCache?.enabled && items.length > 0) {
         const freshUrls = getConversationMediaUrls(runtime, upstreamCid);
         if (freshUrls && freshUrls.size > 0) {
           slotPool.localTextCache.updateCachedMediaUrls?.(runtime.slotId || req.user?.slotId, upstreamCid, freshUrls);
         }
       }
+      logMediaRouteOutcome({
+        route: "media/refresh",
+        durationMs: Date.now() - startedAt,
+        mediaCount: items.length,
+        outcome: missingIds.length > 0 ? "partial" : "ok",
+      });
       res.json({
         ok: true,
-        ...result,
+        ...finalResult,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1908,6 +2171,56 @@ export function createWorkspaceRouter({
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
+    }
+
+    // Non-destructive staged-attachment validation + RPC degradation guard,
+    // before any job/SSE state exists and before consuming anything: one
+    // expired attachment reports per-item and leaves the rest resendable.
+    const routeTools = normalizeRouteTools(body.tools);
+    const chatTimeoutMs = resolveChatTimeoutMs(routeTools);
+    const uploadPlan = planStagedAttachments(ctx.userId, body.uploads);
+    if (uploadPlan.missingStagedOnly.length > 0) {
+      sendWorkspaceError(req, res, stagedMissingError(uploadPlan.missingStagedOnly));
+      return;
+    }
+    const thinkingKey = String(body.thinkingLevel ?? "").trim().toLowerCase();
+    const hasNonDefaultThinking = ["fast", "low", "deep", "high"].includes(thinkingKey);
+    if (
+      uploadPlan.canPeek &&
+      uploadPlan.willUseRpc &&
+      (routeTools.length > 0 || Boolean(body.temporary) || hasNonDefaultThinking)
+    ) {
+      // Not all attachments are staged (e.g. >50MiB direct upload), so this
+      // would fall to the Google-wire RPC path, which cannot carry tools,
+      // temporary mode, or non-default thinking. Fail clearly instead of
+      // silently sending a plain chat (or recording a temporary chat).
+      const features = [
+        ...(routeTools.length > 0 ? [`tools (${routeTools.join(", ")})`] : []),
+        ...(body.temporary ? ["temporary chat"] : []),
+        ...(hasNonDefaultThinking ? [`thinking level "${thinkingKey}"`] : []),
+      ];
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(
+          400,
+          "UNSUPPORTED_FILE",
+          `Direct-upload attachments cannot carry ${features.join(
+            ", "
+          )}. Remove that setting or use attachments under 50 MB.`
+        )
+      );
+      return;
+    }
+    const dedupedUploads = [];
+    {
+      const seenUploadKeys = new Set();
+      for (const entry of uploadPlan.entries) {
+        const key = entry.uploadId || entry.uploadPath;
+        if (key && seenUploadKeys.has(key)) continue;
+        if (key) seenUploadKeys.add(key);
+        dedupedUploads.push(entry.raw);
+      }
     }
 
     const requestId = String(body.requestId || "").trim() || generateRequestId("chat");
@@ -2038,20 +2351,21 @@ export function createWorkspaceRouter({
 
     let activeSlotIdAfterSend = ctx.slotId;
     let activeRuntimeAfterSend = ctx.runtime;
+    let stagedFiles = [];
 
     try {
-      const stagedFiles = [];
-      if (
-        Array.isArray(body.uploads) &&
-        body.uploads.length > 0 &&
-        typeof resolvedUploadRelay?.consumeStagedFile === "function"
-      ) {
-        for (const u of body.uploads) {
-          const uid = String(u?.uploadId || "").trim();
-          if (!uid) continue;
-          const staged = resolvedUploadRelay.consumeStagedFile(ctx.userId, uid);
-          if (staged) stagedFiles.push(staged);
+      // Consume staged buffers only when the page-native attach path will use
+      // them (every attachment staged), atomically: all-or-nothing, so a
+      // last-moment expiry cannot half-consume the set. On the RPC path the
+      // staged copies stay put, keeping the request resendable.
+      if (uploadPlan.entries.length > 0 && (uploadPlan.allStaged || !uploadPlan.canPeek)) {
+        const consumed = consumePlannedStaged(ctx.userId, uploadPlan);
+        if (!consumed.ok) {
+          throw stagedMissingError(
+            uploadPlan.entries.filter((e) => consumed.missing.includes(e.uploadId))
+          );
         }
+        stagedFiles = consumed.files;
       }
 
       let deferredDonePayload = null;
@@ -2137,8 +2451,9 @@ export function createWorkspaceRouter({
                 model: requestedModel,
                 thinkingLevel: body.thinkingLevel,
                 tools: body.tools,
-                uploads: body.uploads,
+                uploads: dedupedUploads,
                 stagedFiles,
+                timeoutMs: chatTimeoutMs,
                 gemId: body.gemId,
                 temporary: false,
                 imageAspectRatio: body.imageAspectRatio,
@@ -2184,8 +2499,9 @@ export function createWorkspaceRouter({
               model: requestedModel,
               thinkingLevel: body.thinkingLevel,
               tools: body.tools,
-              uploads: body.uploads,
+              uploads: dedupedUploads,
               stagedFiles,
+              timeoutMs: chatTimeoutMs,
               gemId: body.gemId,
               temporary: isTemporary,
               imageAspectRatio: body.imageAspectRatio,
@@ -2283,7 +2599,29 @@ export function createWorkspaceRouter({
           slotPool.localTextCache.markConversationStopped?.(activeSlotIdAfterSend, ownerRegisterCid);
         }
       }
+      if (routeTools.length > 0) {
+        logMediaRouteOutcome({
+          route: "chat/stream",
+          tool: routeTools.join("/"),
+          durationMs: Date.now() - job.startedAt,
+          mediaCount: countTurnMedia(result),
+          outcome: result?.stopped ? "stopped" : "ok",
+        });
+      }
     } catch (err) {
+      // Resend-safe: a failed send restores its staged attachments instead of
+      // leaving the client with dead uploadIds.
+      restoreStagedFiles(ctx.userId, stagedFiles);
+      if (routeTools.length > 0) {
+        logMediaRouteOutcome({
+          route: "chat/stream",
+          tool: routeTools.join("/"),
+          durationMs: Date.now() - job.startedAt,
+          mediaCount: 0,
+          outcome: "error",
+          code: String(err?.code || ""),
+        });
+      }
       if (!isTemporary && job.cid && slotPool?.localTextCache?.enabled) {
         slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
       }
@@ -2883,6 +3221,7 @@ export function createWorkspaceRouter({
           requestId,
           action,
           editedPlan: body.editedPlan,
+          timeoutMs: LONG_GENERATION_TIMEOUT_MS,
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -3294,16 +3633,28 @@ export function createWorkspaceRouter({
       const ownedSet = enforceCidFilter
         ? new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean))
         : null;
-      const isSharedSlot =
-        typeof slotPool.isSharedSlot === "function" && Boolean(slotPool.isSharedSlot(ctx.slotId));
-      const filterItemByOwner = (item) => {
-        if (!ownedSet) return true;
-        if (ownedSet.size === 0) return false;
-        const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
-        if (!itemCid) return !isSharedSlot;
-        return ownedSet.has(itemCid);
+      // An item is "otherwise valid for this user" when its streamUrl carries
+      // a media token bound to this user+slot. Such items are kept even when
+      // the /images scrape produced no cid (previously discarded wholesale on
+      // shared slots, emptying the gallery and reference picker); items whose
+      // cid is known to belong to another user are still dropped.
+      const verifyGalleryItem = (item) => {
+        const match = String(item?.streamUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
+        if (!match) return false;
+        try {
+          const payload = verifyMediaToken(decodeURIComponent(match[1]), { store: slotPool.configStore });
+          return (
+            String(payload?.u || "") === ctx.userId &&
+            (!ctx.slotId || String(payload?.s || "") === String(ctx.slotId)) &&
+            String(payload?.k || "image") === "image"
+          );
+        } catch {
+          return false;
+        }
       };
-      const filteredStudioItems = Array.isArray(result?.items) ? result.items.filter(filterItemByOwner) : undefined;
+      const filteredStudioItems = Array.isArray(result?.items)
+        ? filterStudioGalleryItems(result.items, { ownedCids: ownedSet, verifyItem: verifyGalleryItem })
+        : undefined;
       const filteredResult =
         result && typeof result === "object"
           ? {
@@ -3342,6 +3693,104 @@ export function createWorkspaceRouter({
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
+    }
+
+    // Reference preflight (non-destructive): staged references must still be
+    // present, and expired media-token references are re-signed via
+    // media/refresh when their source cid+mediaId are known. Anything that
+    // cannot be honoured is a clear per-item error — never a silent drop
+    // that generates an unrelated image. Nothing is consumed here.
+    const studioUploadEntries = [
+      ...(Array.isArray(body.uploads) ? body.uploads : []),
+      ...(Array.isArray(body.referenceImages) ? body.referenceImages : []),
+    ].filter(
+      (u) =>
+        u &&
+        typeof u === "object" &&
+        (String(u.uploadId || "").trim() || String(u.uploadPath || u.remoteFileId || "").trim()) &&
+        !String(u.mediaToken || "").trim()
+    );
+    const studioPlan = planStagedAttachments(ctx.userId, studioUploadEntries);
+    if (studioPlan.canPeek || !resolvedUploadRelay) {
+      // The studio browser path attaches references from staged memory only;
+      // a reference that is not staged (expired, evicted, or >50MiB direct
+      // upload) would otherwise be silently ignored downstream.
+      const unavailableRefs = studioPlan.entries.filter((e) => !e.stagedPresent);
+      if (unavailableRefs.length > 0) {
+        sendWorkspaceError(req, res, stagedMissingError(unavailableRefs));
+        return;
+      }
+    }
+    let effectiveReferenceImages = Array.isArray(body.referenceImages) ? body.referenceImages : [];
+    {
+      const refreshedRefs = [];
+      for (const ref of effectiveReferenceImages) {
+        if (!ref || typeof ref !== "object") {
+          refreshedRefs.push(ref);
+          continue;
+        }
+        const tokenMatch = String(ref.streamUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
+        const token = String(ref.mediaToken || "").trim() || (tokenMatch ? decodeURIComponent(tokenMatch[1]) : "");
+        if (!token) {
+          refreshedRefs.push(ref);
+          continue;
+        }
+        let expired = false;
+        try {
+          verifyMediaToken(token, { store: slotPool.configStore });
+        } catch (err) {
+          expired = err?.code === "MEDIA_TOKEN_EXPIRED" || err?.status === 410;
+          // Non-expiry verification failures are left for the studio layer,
+          // which owns the authoritative bound-token check.
+        }
+        if (!expired) {
+          refreshedRefs.push(ref);
+          continue;
+        }
+        const sourceCid = normalizeCid(ref.sourceCid || ref.cid || "");
+        const mediaId = String(ref.mediaId || "").trim();
+        const refName = String(ref.name || ref.filename || "reference image").trim().slice(0, 60);
+        let renewed = null;
+        if (sourceCid) {
+          try {
+            const refreshResult = await convApi.refreshMediaTokens(ctx.runtime, {
+              userId: ctx.userId,
+              cid: sourceCid,
+              mediaIds: mediaId ? [mediaId] : [],
+              mediaDescriptors: mediaId ? [{ mediaId, kind: "image", turnIndex: -1, itemIndex: -1, filename: "" }] : [],
+              actorUserId: ctx.userId,
+            });
+            const items = Array.isArray(refreshResult?.items) ? refreshResult.items : [];
+            renewed =
+              items.find((i) => mediaId && String(i?.mediaId || "") === mediaId && i?.streamUrl) ||
+              (!mediaId && items.filter((i) => i?.kind === "image" && i?.streamUrl).length === 1
+                ? items.find((i) => i?.kind === "image" && i?.streamUrl)
+                : null);
+          } catch {
+            renewed = null;
+          }
+        }
+        if (!renewed?.streamUrl) {
+          sendWorkspaceError(
+            req,
+            res,
+            createSlotError(
+              410,
+              "MEDIA_TOKEN_EXPIRED",
+              `The reference image "${refName}" has expired and could not be renewed. Re-select it and try again.`
+            )
+          );
+          return;
+        }
+        const renewedTokenMatch = String(renewed.streamUrl).match(/\/api\/gemini\/media\/([^/?#]+)/);
+        refreshedRefs.push({
+          ...ref,
+          streamUrl: renewed.streamUrl,
+          mediaToken: renewedTokenMatch ? decodeURIComponent(renewedTokenMatch[1]) : "",
+          mediaId: mediaId || String(renewed.mediaId || ""),
+        });
+      }
+      effectiveReferenceImages = refreshedRefs;
     }
 
     const requestId = String(body.requestId || "").trim() || generateRequestId("img");
@@ -3450,28 +3899,25 @@ export function createWorkspaceRouter({
     // Attach initial HTTP POST response as subscriber #1 (closing browser detaches without killing generation!)
     attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
+    let stagedFiles = [];
     try {
-      const stagedFiles = [];
-      const rawRefUploads = [
-        ...(Array.isArray(body.uploads) ? body.uploads : []),
-        ...(Array.isArray(body.referenceImages) ? body.referenceImages : []),
-      ];
-      if (rawRefUploads.length > 0 && typeof resolvedUploadRelay?.consumeStagedFile === "function") {
-        const seenUploadIds = new Set();
-        for (const u of rawRefUploads) {
-          const uploadId = String(u?.uploadId || "").trim();
-          if (!uploadId || seenUploadIds.has(uploadId)) continue;
-          seenUploadIds.add(uploadId);
-          const staged = resolvedUploadRelay.consumeStagedFile(ctx.userId, uploadId);
-          if (staged) stagedFiles.push(staged);
-        }
+      // Atomic all-or-nothing consumption of the pre-validated reference set.
+      const consumed = consumePlannedStaged(ctx.userId, studioPlan);
+      if (!consumed.ok) {
+        throw stagedMissingError(studioPlan.entries.filter((e) => consumed.missing.includes(e.uploadId)));
       }
+      stagedFiles = consumed.files;
 
       const result = await featureApi.generateStudioImage(
         ctx.runtime,
         {
           ...body,
+          // Sanitized model (Carbon -> Auto) must override the raw body model,
+          // and references carry any re-signed tokens from preflight.
+          model: requestedModel,
+          referenceImages: effectiveReferenceImages,
           stagedFiles,
+          timeoutMs: LONG_GENERATION_TIMEOUT_MS,
           userId: ctx.userId,
           cid: ctx.cid,
           requestId,
@@ -3481,6 +3927,7 @@ export function createWorkspaceRouter({
         {
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
           store: slotPool.configStore,
+          timeoutMs: LONG_GENERATION_TIMEOUT_MS,
         }
       );
 
@@ -3518,7 +3965,23 @@ export function createWorkspaceRouter({
           slotPool.localTextCache.markConversationStopped?.(ctx.slotId, finalCid);
         }
       }
+      logMediaRouteOutcome({
+        route: "images/generate",
+        tool: "image_gen",
+        durationMs: Date.now() - job.startedAt,
+        mediaCount: countTurnMedia(result),
+        outcome: result?.stopped ? "stopped" : "ok",
+      });
     } catch (err) {
+      restoreStagedFiles(ctx.userId, stagedFiles);
+      logMediaRouteOutcome({
+        route: "images/generate",
+        tool: "image_gen",
+        durationMs: Date.now() - job.startedAt,
+        mediaCount: 0,
+        outcome: "error",
+        code: String(err?.code || ""),
+      });
       if (job.cid && slotPool?.localTextCache?.enabled) {
         slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
       }

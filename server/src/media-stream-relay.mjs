@@ -1,4 +1,5 @@
 import { pipeline } from "node:stream/promises";
+import { Transform } from "node:stream";
 import { getConfig } from "./db.mjs";
 import { normalizeProxyUrl, proxyStreamRequest } from "./proxy-net.mjs";
 import {
@@ -66,6 +67,11 @@ function setSecurityHeaders(res) {
 function sendJsonError(req, res, status, code, message) {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
   setSecurityHeaders(res);
+  if (code === "MEDIA_TOKEN_EXPIRED") {
+    try {
+      res.setHeader("X-Media-Token-Expired", "1");
+    } catch {}
+  }
   res.statusCode = status;
   if (String(req.method || "GET").toUpperCase() === "HEAD") {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -164,6 +170,8 @@ function isDownloadRequested(req) {
   return false;
 }
 
+export const DEFAULT_MEDIA_BODY_IDLE_TIMEOUT_MS = 60_000;
+
 export function createMediaStreamRelay({
   getSlotContext,
   getSecretHex = null,
@@ -171,7 +179,9 @@ export function createMediaStreamRelay({
   resolveLegacyImage = null,
   streamRequest = proxyStreamRequest,
   upstreamTimeoutMs = 30000,
+  bodyIdleTimeoutMs = DEFAULT_MEDIA_BODY_IDLE_TIMEOUT_MS,
   maxRedirects = 5,
+  logOutcome = null,
   store = defaultConfigStore,
 } = {}) {
   if (typeof getSlotContext !== "function") {
@@ -185,7 +195,40 @@ export function createMediaStreamRelay({
     return { store };
   }
 
+  // Concise outcome log: kind/status/duration only — never the token, URL,
+  // user, or filename. Range partials (video seeks) are skipped unless they
+  // error, so playback does not flood the log.
+  function logMediaOutcome(req, payload, status, startedAt) {
+    const isRange = Boolean(getHeaderSingle(req?.headers, "range"));
+    if (isRange && status < 400) return;
+    const entry = {
+      event: "media_relay",
+      kind: String(payload?.k || "unknown"),
+      status,
+      download: isDownloadRequested(req),
+      durationMs: Math.max(0, Date.now() - startedAt),
+    };
+    if (typeof logOutcome === "function") {
+      try {
+        logOutcome(entry);
+      } catch {}
+      return;
+    }
+    console.info(
+      `[media] kind=${entry.kind} status=${entry.status} download=${entry.download ? 1 : 0} durationMs=${entry.durationMs}`
+    );
+  }
+
   async function streamMediaToResponse(req, res, payload) {
+    const startedAt = Date.now();
+    try {
+      await streamMediaToResponseInner(req, res, payload);
+    } finally {
+      logMediaOutcome(req, payload, Number(res.statusCode || 0), startedAt);
+    }
+  }
+
+  async function streamMediaToResponseInner(req, res, payload) {
     setSecurityHeaders(res);
 
     const method = String(req.method || "GET").toUpperCase();
@@ -383,7 +426,38 @@ export function createMediaStreamRelay({
         res.flushHeaders();
       }
 
-      await pipeline(upstream.stream, res);
+      // Body idle watchdog: upstreamTimeoutMs only covers response headers, so
+      // a stalled body would otherwise hang the client (and the socket) until
+      // the client gives up. Abort if no bytes arrive for bodyIdleTimeoutMs.
+      const idleMs = Number(bodyIdleTimeoutMs);
+      if (Number.isFinite(idleMs) && idleMs > 0) {
+        let idleTimer = null;
+        const armIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            const err = createRelayError(504, "UPSTREAM_TIMEOUT", "The media stream stalled. Tap to retry in place.");
+            try {
+              upstream.abort();
+            } catch {}
+            idleGuard.destroy(err);
+          }, idleMs);
+          idleTimer.unref?.();
+        };
+        const idleGuard = new Transform({
+          transform(chunk, _encoding, callback) {
+            armIdleTimer();
+            callback(null, chunk);
+          },
+        });
+        armIdleTimer();
+        try {
+          await pipeline(upstream.stream, idleGuard, res);
+        } finally {
+          if (idleTimer) clearTimeout(idleTimer);
+        }
+      } else {
+        await pipeline(upstream.stream, res);
+      }
     } catch (err) {
       if (upstream) {
         try {
@@ -429,6 +503,15 @@ export function createMediaStreamRelay({
       payload = verifyMediaToken(token, resolveVerificationOptions());
     } catch (err) {
       const mapped = classifyMediaUpstreamError(err);
+      if (mapped.code === "MEDIA_TOKEN_EXPIRED") {
+        // The token payload (cid/mediaId) is not recoverable here, so renewal
+        // must go through POST /api/gemini/media/refresh; signal that plainly
+        // instead of leaving the client with a bare broken media element.
+        try {
+          res.setHeader("X-Media-Token-Expired", "1");
+        } catch {}
+      }
+      logMediaOutcome(req, null, mapped.status, Date.now());
       sendJsonError(req, res, mapped.status, mapped.code, mapped.message);
       return;
     }

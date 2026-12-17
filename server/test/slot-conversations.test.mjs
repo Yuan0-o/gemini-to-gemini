@@ -1151,3 +1151,38 @@ describe("M03 slot-conversations engine", () => {
     );
   });
 });
+
+test("summarizeConvCacheMedia mirrors re-signable media summaries with turn mediaIds", () => {
+  const runtime = {
+    slotId: "slot-cache-1",
+    resolveBlobMediaUrl: (u) =>
+      u === "blob:https://gemini.google.com/bound"
+        ? "https://lh3.googleusercontent.com/gg/bound-cat"
+        : "",
+  };
+  const summary = conv.summarizeConvCacheMedia(runtime, "conv_cache_1", [
+    { role: "user", markdown: "draw", media: [{ kind: "image", upstreamUrl: "https://lh3.googleusercontent.com/gg/user" }] },
+    {
+      role: "model",
+      markdown: "here",
+      media: [
+        { kind: "image", upstreamUrl: "https://lh3.googleusercontent.com/gg/cat", alt: "Cat", width: 512, height: 512 },
+        { kind: "image", upstreamUrl: "blob:https://gemini.google.com/bound", alt: "Bound" },
+        { kind: "image", upstreamUrl: "blob:https://gemini.google.com/unbound", alt: "Unbound" },
+        { kind: "image", upstreamUrl: "https://evil.example.com/x.png", alt: "SSRF" },
+        { kind: "video", upstreamUrl: "https://lh3.googleusercontent.com/gg/clip.mp4", mimeType: "video/mp4" },
+      ],
+    },
+  ]);
+  assert.equal(summary.turns.length, 1);
+  assert.equal(summary.turns[0].turnIndex, 1);
+  assert.equal(summary.media.length, 4, "user media and SSRF excluded; blob kept for later binding");
+  assert.equal(summary.media[0].cid, "conv_cache_1");
+  assert.match(summary.media[0].mediaId, /^med_[0-9a-f]{16}$/);
+  assert.equal(summary.media[1].upstreamUrl, "https://lh3.googleusercontent.com/gg/bound-cat");
+  assert.match(summary.media[1].mediaId, /^med_[0-9a-f]{16}$/);
+  assert.equal(summary.media[2].upstreamUrl, "blob:https://gemini.google.com/unbound");
+  assert.equal(summary.media[2].mediaId, "");
+  assert.equal(summary.media[3].kind, "video");
+  assert.equal("markdown" in summary.turns[0], false);
+});

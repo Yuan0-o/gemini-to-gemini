@@ -530,6 +530,70 @@ function getConvCacheEntry(runtime, state, cid) {
   return entry;
 }
 
+// Media-only summary mirrored onto runtime.convCache so the Images Studio
+// gallery / reference picker can see conversation images without a browser
+// navigation. Carries re-signable upstream URLs (blob: kept as-is for later
+// Node-side binding), never signed streamUrls, markdown, or prompts beyond
+// the media's own alt/prompt label. mediaId uses the exact turn-extractor
+// seed so gallery items match the chat turn's mediaId for refresh/remix.
+export function summarizeConvCacheMedia(runtime, cid, rawTurns) {
+  const normCid = normalizeCid(cid);
+  const slotId = String(runtime?.slotId || "");
+  const turns = [];
+  const media = [];
+  if (!Array.isArray(rawTurns)) return { turns, media };
+  for (let turnIndex = 0; turnIndex < rawTurns.length; turnIndex += 1) {
+    const turn = rawTurns[turnIndex];
+    if (!turn || typeof turn !== "object" || turn.role === "user") continue;
+    const turnMedia = [];
+    const rawMedia = Array.isArray(turn.media) ? turn.media : [];
+    for (const m of rawMedia) {
+      if (!m || typeof m !== "object") continue;
+      const kind = String(m.kind || "image").trim().toLowerCase();
+      if (kind !== "image" && kind !== "video" && kind !== "audio") continue;
+      let upstreamUrl = String(m.upstreamUrl || m.url || m.src || "").trim();
+      if (upstreamUrl.startsWith("blob:") && typeof runtime?.resolveBlobMediaUrl === "function") {
+        const resolved = String(runtime.resolveBlobMediaUrl(upstreamUrl) || "").trim();
+        if (resolved) upstreamUrl = resolved;
+      }
+      if (!upstreamUrl) continue;
+      if (!upstreamUrl.startsWith("blob:") && !isAllowedGoogleUrl(upstreamUrl)) continue;
+      let posterUpstreamUrl = String(m.posterUpstreamUrl || m.posterUrl || m.poster || "").trim();
+      if (posterUpstreamUrl.startsWith("blob:") && typeof runtime?.resolveBlobMediaUrl === "function") {
+        const resolvedPoster = String(runtime.resolveBlobMediaUrl(posterUpstreamUrl) || "").trim();
+        if (resolvedPoster) posterUpstreamUrl = resolvedPoster;
+      }
+      if (posterUpstreamUrl && !isAllowedGoogleUrl(posterUpstreamUrl)) posterUpstreamUrl = "";
+      const turnSeed = `${slotId}|${normCid}|${turnIndex}|model`;
+      const summary = {
+        kind,
+        mediaId:
+          String(m.mediaId || "").trim() ||
+          (isAllowedGoogleUrl(upstreamUrl)
+            ? createStableId("med", `${turnSeed}|${kind}|${upstreamUrl}`)
+            : ""),
+        upstreamUrl,
+        posterUpstreamUrl,
+        alt: String(m.alt || "").trim().slice(0, 200),
+        prompt: String(m.prompt || "").trim().slice(0, 600),
+        width: Number.isFinite(Number(m.width)) && Number(m.width) > 0 ? Math.round(Number(m.width)) : 0,
+        height: Number.isFinite(Number(m.height)) && Number(m.height) > 0 ? Math.round(Number(m.height)) : 0,
+        aspectRatio: String(m.aspectRatio || "").trim(),
+        mimeType: String(m.mimeType || "").trim(),
+        durationSec: m.durationSec ?? null,
+        turnIndex,
+        cid: normCid,
+      };
+      turnMedia.push(summary);
+      if (media.length < 96) media.push(summary);
+    }
+    if (turnMedia.length > 0) {
+      turns.push({ turnIndex, role: "model", media: turnMedia });
+    }
+  }
+  return { turns, media };
+}
+
 function setConvCacheEntry(runtime, state, cid, { title, pinned, taskMeta = null, model = "", mode = "", rawTurns }) {
   const normCid = normalizeCid(cid);
   if (!normCid) return;
@@ -582,12 +646,18 @@ function setConvCacheEntry(runtime, state, cid, { title, pinned, taskMeta = null
   state.convCacheBytes += entry.approxBytes;
 
   if (runtime?.convCache instanceof Map) {
+    const mediaSummary = summarizeConvCacheMedia(runtime, normCid, sanitizedTurns);
     runtime.convCache.set(normCid, {
       cid: normCid,
       title: entry.title,
       pinned: entry.pinned,
       at: entry.at,
+      updatedAt: entry.at,
       turnCount: sanitizedTurns.length,
+      // Gallery/reference-picker merge source (see getImagesStudio): turns
+      // carry media summaries only, flat `media` is the same items in order.
+      turns: mediaSummary.turns,
+      media: mediaSummary.media,
     });
   }
 }
@@ -2886,7 +2956,7 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
   return { streamUrl, expiresAt, filename, mimeType };
 }
 
-function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid }) {
+function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = null }) {
   const byId = new Map();
   const list = [];
   const disallowedBySlot = new Map();
@@ -2899,7 +2969,9 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid }) {
       if (Array.isArray(rt.media)) {
         rt.media.forEach((m, mIdx) => {
           const rawUrl = String(m?.upstreamUrl || m?.url || m?.src || "").trim();
-          if (rawUrl && !isAllowedGoogleUrl(rawUrl)) {
+          // Unresolved blob: is missing media awaiting Node-side binding,
+          // not an SSRF attempt; only flag real non-allowlisted URLs.
+          if (rawUrl && !rawUrl.startsWith("blob:") && !isAllowedGoogleUrl(rawUrl)) {
             disallowedBySlot.set(`${tIdx}|media|${mIdx}`, rawUrl);
           }
         });
@@ -2907,7 +2979,7 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid }) {
       if (Array.isArray(rt.userAttachments)) {
         rt.userAttachments.forEach((att, aIdx) => {
           const rawUrl = String(att?.upstreamUrl || att?.url || att?.src || "").trim();
-          if (rawUrl && !isAllowedGoogleUrl(rawUrl)) {
+          if (rawUrl && !rawUrl.startsWith("blob:") && !isAllowedGoogleUrl(rawUrl)) {
             disallowedBySlot.set(`${tIdx}|userAttachment|${aIdx}`, rawUrl);
           }
         });
@@ -2929,7 +3001,7 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid }) {
     userId: "",
     slotId,
     cid,
-    runtime: null,
+    runtime,
     signMediaToken: () => "",
     onMediaRegistered: (rec) => {
       if (rec && rec.mediaId && rec.upstreamUrl) {
@@ -3065,7 +3137,7 @@ export async function refreshMediaTokens(
 
   const { byId: freshById, list: freshList, disallowedBySlot } = collectFreshCandidatesFromRawTurns(
     rawResult.rawTurns,
-    { slotId: String(runtime.slotId || ""), cid: normCid }
+    { slotId: String(runtime.slotId || ""), cid: normCid, runtime }
   );
 
   const targetIds =
@@ -3104,10 +3176,18 @@ export async function refreshMediaTokens(
     }
 
     // Post-restart / local-cache recovery: when RAM mediaRegistry was cleared on restart and Google rotated
-    // ephemeral /rd-gg/ signed URLs (changing the URL-hashed mediaId), match cleanly by position in freshList.
-    if (!candidate && !prevEntry && freshList.length > 0 && disallowedBySlot.size === 0) {
+    // ephemeral /rd-gg/ signed URLs (changing the URL-hashed mediaId), match by position in freshList ONLY
+    // when the counts line up exactly (requested order == conversation order). A single requested id against
+    // many fresh candidates is ambiguous and must miss (404) rather than return the wrong media/kind.
+    if (
+      !candidate &&
+      !prevEntry &&
+      freshList.length > 0 &&
+      freshList.length === targetIds.length &&
+      disallowedBySlot.size === 0
+    ) {
       const positional = freshList[reqIdx] && !usedFreshCandidates.has(freshList[reqIdx]) ? freshList[reqIdx] : null;
-      candidate = positional || freshList.find((c) => !usedFreshCandidates.has(c)) || null;
+      candidate = positional || null;
     }
 
     if (!candidate) {
@@ -3175,6 +3255,12 @@ export async function refreshMediaTokens(
     refreshed[reqId] = refreshedItem;
   }
 
+  if (missingIds.length > 0 || items.length === 0) {
+    console.warn(
+      `[media] refresh requested=${targetIds.length} refreshed=${items.length} missing=${missingIds.length} ` +
+        `fresh=${freshList.length} disallowed=${disallowedBySlot.size}`
+    );
+  }
   if (items.length === 0) {
     if (disallowedBySlot.size > 0) {
       throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");

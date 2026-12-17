@@ -698,6 +698,7 @@ EOF</code></pre>
       title: "量子纠错编码调研计划",
       steps: ["检索近三年表面码阈值论文", "对比超导与离子阱纠错开销"],
       sourcesCount: 42,
+      turnIndex: 1,
     });
     assert.deepEqual(modelTurn.turnActions, {
       canEdit: false,
@@ -1231,6 +1232,7 @@ EOF</code></pre>
       title: "多步骤执行计划",
       steps: ["检索资料", "生成报告"],
       sourcesCount: 0,
+      turnIndex: 1,
     });
   });
 
@@ -1412,6 +1414,108 @@ EOF</code></pre>
       fu.actions.map((a) => a.label),
       ["推荐可自托管或开源的表格方案", "按我的具体场景挑一款最合适的"]
     );
+  });
+
+  it("prefers one-time Allow over Always allow and reports pending video/music placeholders", async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="conversation-container">
+        <user-query><div class="query-text">make media</div></user-query>
+        <model-response>
+          <p>Working on it</p>
+          <generated-video><div class="video-card"><mat-spinner></mat-spinner></div></generated-video>
+          <div class="music-card"><span>Creating your song</span></div>
+          <generated-image></generated-image>
+          <remy-confirmation-card-v2>
+            <h3>Run command?</h3>
+            <div class="button-group">
+              <button>Always allow</button>
+              <button>Allow once</button>
+              <button>Don't allow</button>
+            </div>
+          </remy-confirmation-card-v2>
+        </model-response>
+      </div>
+    </body></html>`;
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+    const model = rawTurns.find((t) => t.role === "model");
+    assert.ok(model);
+    assert.equal(model.pendingMedia.video, 1);
+    assert.equal(model.pendingMedia.audio, 1);
+    assert.equal(model.pendingMedia.image, 1);
+    assert.equal(model.pendingMedia.total, 3);
+    assert.equal(model.actionConfirmation.allowLabel, "Allow once");
+    assert.equal(model.actionConfirmation.allowScope, "once");
+    assert.equal(model.actionConfirmation.status, "pending");
+
+    const normalized = normalizeExtractedTurn(model, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-pending-1",
+      secretHex: TEST_SECRET_HEX,
+      turnIndex: 1,
+    });
+    assert.equal(normalized.pendingMedia.total, 3);
+    assert.equal(normalized.actionConfirmation.allowLabel, "Allow once");
+    assert.equal(normalized.actionConfirmation.allowScope, "once");
+  });
+
+  it("surfaces unresolved blob / disallowed-host media drops in mediaStats and resolves blob video/audio", () => {
+    const blobMap = new Map([
+      ["blob:https://gemini.google.com/vid-1", { url: "https://lh3.googleusercontent.com/gg/clip.webm", mimeType: "video/webm" }],
+      ["blob:https://gemini.google.com/aud-1", { url: "https://lh3.googleusercontent.com/gg/song.wav", mimeType: "audio/wav" }],
+    ]);
+    const runtime = {
+      slotId: TEST_SLOT_ID,
+      resolveBlobMediaMeta: (u) => blobMap.get(u) || null,
+      resolveBlobMediaUrl: (u) => blobMap.get(u)?.url || "",
+    };
+    let statsSeen = null;
+    const turn = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "done",
+        media: [
+          { kind: "video", upstreamUrl: "blob:https://gemini.google.com/vid-1", posterUpstreamUrl: "blob:https://gemini.google.com/poster-1" },
+          { kind: "audio", upstreamUrl: "blob:https://gemini.google.com/aud-1" },
+          { kind: "video", upstreamUrl: "blob:https://gemini.google.com/unbound" },
+          { kind: "image", upstreamUrl: "https://media.evil.example.net/videoplayback?id=1" },
+          { kind: "image", upstreamUrl: "" },
+        ],
+        canvases: [{ canvasId: "c1", title: "Doc", kindHint: "document", content: "# Hi", language: "markdown" }],
+        deepResearchPlan: { status: "pending_approval", title: "Plan", steps: ["a"], sourcesCount: 3 },
+      },
+      {
+        userId: TEST_USER_ID,
+        slotId: TEST_SLOT_ID,
+        cid: "conv-media-stats",
+        secretHex: TEST_SECRET_HEX,
+        turnIndex: 4,
+        runtime,
+        onMediaStats: (stats) => {
+          statsSeen = stats;
+        },
+      }
+    );
+    assert.equal(turn.media.length, 2);
+    assert.equal(turn.media[0].kind, "video");
+    assert.equal(turn.media[0].mimeType, "video/webm");
+    assert.equal(turn.media[1].kind, "audio");
+    assert.equal(turn.media[1].mimeType, "audio/wav");
+    assert.equal(turn.mediaStats.raw, 5);
+    assert.equal(turn.mediaStats.kept, 2);
+    assert.equal(turn.mediaStats.blobResolved, 2);
+    assert.equal(turn.mediaStats.droppedUnresolvedBlob, 1);
+    assert.equal(turn.mediaStats.droppedDisallowedHost, 1);
+    assert.deepEqual(turn.mediaStats.disallowedHosts, ["media.evil.example.net"]);
+    assert.equal(turn.mediaStats.droppedEmpty, 1);
+    assert.deepEqual(statsSeen, turn.mediaStats);
+    assert.equal(turn.canvases[0].turnIndex, 4);
+    assert.equal(turn.canvases[0].blockIndex, 0);
+    assert.equal(turn.deepResearchPlan.turnIndex, 4);
   });
 });
 

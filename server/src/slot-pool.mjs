@@ -591,6 +591,125 @@ function cookieMatchesUrl(cookie, targetUrlObj, nowSec) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Node-side blob: -> Google HTTPS media binding (image/video/audio).
+// Native X11 Chrome is kept pristine (no JS prototype tampering), so when the
+// upstream player renders generated media from a blob: URL we bind it back to
+// the Google HTTPS response observed on the same page by content-type,
+// content-length / content-range total, recency, and page identity.
+// ---------------------------------------------------------------------------
+
+const BLOB_MEDIA_LOG_THROTTLE_MS = 30_000;
+const blobMediaLogLastAtBySignature = new Map();
+export function logBlobMediaOutcome(scope, detail) {
+  const signature = `${scope}|${detail}`;
+  const now = Date.now();
+  if (now - (blobMediaLogLastAtBySignature.get(signature) || 0) < BLOB_MEDIA_LOG_THROTTLE_MS) return;
+  blobMediaLogLastAtBySignature.set(signature, now);
+  if (blobMediaLogLastAtBySignature.size > 128) {
+    blobMediaLogLastAtBySignature.delete(blobMediaLogLastAtBySignature.keys().next().value);
+  }
+  console.warn(`[media] ${scope} ${detail}`);
+}
+
+export function mediaKindFromContentType(ct) {
+  const clean = String(ct || "").split(";")[0].trim().toLowerCase();
+  if (clean.startsWith("image/")) return "image";
+  if (clean.startsWith("video/")) return "video";
+  if (clean.startsWith("audio/")) return "audio";
+  return "";
+}
+
+export function mediaKindFromUrlExtension(rawUrl) {
+  const m = String(rawUrl || "").match(
+    /\.(png|jpe?g|webp|gif|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)(?:[?#]|$)/i
+  );
+  if (!m) return "";
+  const ext = m[1].toLowerCase();
+  if (["mp4", "webm", "mov", "m4v"].includes(ext)) return "video";
+  if (["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) return "audio";
+  return "image";
+}
+
+// Classify an upstream HTTPS response as recordable generated media.
+// Returns { kind, isGenPath } or null. Avatars/icons/UI chrome are excluded;
+// generated-path and video/audio responses are always recordable, plain
+// images are recorded regardless of size (exact ct+cl matching guards binds).
+export function classifyGoogleMediaResponse({ url = "", ct = "", cl = 0 } = {}) {
+  const cleanCt = String(ct || "").split(";")[0].trim().toLowerCase();
+  const isGenPath = /\/(?:rd-gg|rd-gg-dl|gg|gg-dl)\//i.test(String(url || ""));
+  let kind = mediaKindFromContentType(cleanCt);
+  if (!kind && (cleanCt === "application/octet-stream" || cleanCt === "binary/octet-stream")) {
+    // Generated video/audio is sometimes served as octet-stream; only trust
+    // it on a generated-media path or with a media file extension.
+    kind = mediaKindFromUrlExtension(url);
+    if (!kind) return null;
+  }
+  if (!kind) return null;
+  if (kind === "image") {
+    const isAvatarOrIcon =
+      /\/(?:a|ogw)\//i.test(url) ||
+      /favicon|sprite|avatar|profile/i.test(url) ||
+      /=s(?:16|24|32|36|40|48|64|72|96)(?:-|$)/i.test(url);
+    if (isAvatarOrIcon) return null;
+  }
+  return { kind, isGenPath, cl: Number(cl) || 0 };
+}
+
+export function parseContentRangeTotal(rawContentRange) {
+  const m = String(rawContentRange || "").match(/^bytes\s+\d+-\d+\/(\d+)$/i);
+  if (!m) return 0;
+  const total = Number(m[1]);
+  return Number.isSafeInteger(total) && total > 0 ? total : 0;
+}
+
+// Pick the recent upstream media entry a blob: response most likely came from.
+// Preference order: unused + same page + exact ct/length, unused + exact,
+// exact (already used, e.g. re-render), then most recent unused same-kind
+// generated media on the same page (covers chunked/range responses whose
+// content-length is a chunk size, not the file size).
+export function matchRecentGoogleMediaForBlob(
+  recent,
+  { ct = "", cl = 0, total = 0, page = null, now = Date.now() } = {}
+) {
+  if (!Array.isArray(recent) || recent.length === 0) return null;
+  const cleanCt = String(ct || "").split(";")[0].trim().toLowerCase();
+  const kind = mediaKindFromContentType(cleanCt);
+  const fresh = recent.filter((item) => item && now - (item.recordedAt || 0) <= 120_000);
+  const kindMatches = (item) => !kind || !item.kind || item.kind === kind;
+  const lengthMatches = (item) => {
+    const itemLen = Number(item.total || item.cl) || 0;
+    if (total > 0 && itemLen > 0) return itemLen === total;
+    if (cl > 0 && itemLen > 0) return itemLen === cl;
+    return false;
+  };
+  const ctMatches = (item) => !cleanCt || !item.ct || item.ct === cleanCt;
+  const exact = (item) => kindMatches(item) && ctMatches(item) && lengthMatches(item);
+
+  if (cl > 0 || total > 0) {
+    const matched =
+      fresh.find((item) => item.usedCount === 0 && page && item.page === page && exact(item)) ||
+      fresh.find((item) => item.usedCount === 0 && exact(item)) ||
+      fresh.find((item) => exact(item)) ||
+      null;
+    if (matched) return matched;
+  }
+  // Fallback: most recent unused generated media of the same kind, same page
+  // when page identity is known. Images keep the tighter generated-path-only
+  // rule; video/audio cards are rare enough that any recent same-kind entry
+  // on the page is a safe bind.
+  for (let idx = fresh.length - 1; idx >= 0; idx -= 1) {
+    const item = fresh[idx];
+    if (now - item.recordedAt > 60_000) continue;
+    if (item.usedCount > 0) continue;
+    if (!kindMatches(item)) continue;
+    if (kind === "image" && !item.isGenPath) continue;
+    if (page && item.page && item.page !== page) continue;
+    return item;
+  }
+  return null;
+}
+
 export class GeminiSlotRuntime {
   constructor(slotRow, pool) {
     this.slotId = String(slotRow.id).trim();
@@ -641,8 +760,8 @@ export class GeminiSlotRuntime {
     this._cidSerialChains = new Map();
     this._tabPoolWaiters = [];
 
-    // Zero-tampering Node-side blob: -> Google HTTPS media mapper (for Nano Banana generated images)
-    this._recentGoogleImages = [];
+    // Zero-tampering Node-side blob: -> Google HTTPS media mapper (generated image/video/audio)
+    this._recentGoogleMedia = [];
     this._blobMediaMap = new Map();
 
     // Health & models lightweight metadata caches (zero binary blobs)
@@ -1146,7 +1265,18 @@ export class GeminiSlotRuntime {
   recordBlobMediaUrl(blobUrl, upstreamUrl, mimeType = "") {
     const bUrl = String(blobUrl ?? "").trim();
     const uUrl = String(upstreamUrl ?? "").trim();
-    if (!bUrl.startsWith("blob:") || !uUrl || !isAllowedGoogleUrl(uUrl)) return;
+    if (!bUrl.startsWith("blob:") || !uUrl) return;
+    if (!isAllowedGoogleUrl(uUrl)) {
+      let host = "";
+      try {
+        host = new URL(uUrl).hostname.toLowerCase();
+      } catch {}
+      logBlobMediaOutcome(
+        "blob-bind-host-not-allowlisted",
+        `kind=${mediaKindFromContentType(mimeType) || "-"} host=${host || "-"}`
+      );
+      return;
+    }
     if (!this._blobMediaMap) {
       this._blobMediaMap = new Map();
     }
@@ -2230,74 +2360,89 @@ export class GeminiSlotRuntime {
               respPage = typeof resp.frame === "function" ? resp.frame()?.page?.() || null : null;
             } catch {}
 
-            // Bind browser-rendered blob:https://gemini.google.com/... generated images back to their Google HTTPS origin URL
+            const contentRangeTotal = parseContentRangeTotal(
+              headers["content-range"] || headers["Content-Range"] || ""
+            );
+
+            // Bind browser-rendered blob:https://gemini.google.com/... generated
+            // image/video/audio back to its Google HTTPS origin URL. Video/audio
+            // players issue range requests against the blob, so 206 counts too.
             if (finalUrl.startsWith("blob:https://gemini.google.com/")) {
-              if (
-                st === 200 &&
-                ct.startsWith("image/") &&
-                Array.isArray(this._recentGoogleImages) &&
-                this._recentGoogleImages.length > 0
-              ) {
+              const blobKind = mediaKindFromContentType(ct);
+              if ((st === 200 || st === 206) && (blobKind || !ct)) {
                 const now = this.pool?.nowFn?.() ?? Date.now();
-                const fresh = this._recentGoogleImages.filter((item) => now - item.recordedAt <= 120_000);
-                this._recentGoogleImages = fresh;
-                let matched = null;
-                if (cl > 0) {
-                  matched =
-                    fresh.find(
-                      (item) =>
-                        item.usedCount === 0 &&
-                        item.page &&
-                        respPage &&
-                        item.page === respPage &&
-                        item.ct === ct &&
-                        item.cl === cl
-                    ) ||
-                    fresh.find((item) => item.usedCount === 0 && item.ct === ct && item.cl === cl) ||
-                    fresh.find((item) => item.ct === ct && item.cl === cl) ||
-                    null;
-                }
-                if (!matched) {
-                  for (let idx = fresh.length - 1; idx >= 0; idx -= 1) {
-                    const item = fresh[idx];
-                    if (now - item.recordedAt > 15_000) continue;
-                    if (item.usedCount > 0 || !item.isGenPath) continue;
-                    if (respPage && item.page && item.page !== respPage) continue;
-                    matched = item;
-                    break;
-                  }
-                }
+                if (!Array.isArray(this._recentGoogleMedia)) this._recentGoogleMedia = [];
+                this._recentGoogleMedia = this._recentGoogleMedia.filter(
+                  (item) => now - item.recordedAt <= 120_000
+                );
+                const matched = matchRecentGoogleMediaForBlob(this._recentGoogleMedia, {
+                  ct,
+                  cl,
+                  total: contentRangeTotal,
+                  page: respPage,
+                  now,
+                });
                 if (matched && matched.url) {
                   matched.usedCount += 1;
                   this.recordBlobMediaUrl(finalUrl, matched.url, ct || matched.ct);
+                } else if (blobKind) {
+                  // Surface, don't silently drop: extraction will report the
+                  // unresolved blob and settle logic can keep waiting.
+                  logBlobMediaOutcome(
+                    "blob-bind-miss",
+                    `kind=${blobKind} ct=${ct || "-"} cl=${cl} total=${contentRangeTotal} recent=${this._recentGoogleMedia.length}`
+                  );
                 }
               }
               return;
             }
 
-            if (!isAllowedGoogleUrl(finalUrl)) return;
+            if (!isAllowedGoogleUrl(finalUrl)) {
+              // Media on a non-allowlisted host (e.g. a future googlevideo.com
+              // delivery host) can never be signed; log the hostname only so
+              // the allowlist gap is visible instead of media vanishing.
+              const kind = mediaKindFromContentType(ct);
+              if (kind && (st === 200 || st === 206)) {
+                let host = "";
+                try {
+                  host = new URL(finalUrl).hostname.toLowerCase();
+                } catch {}
+                if (host) logBlobMediaOutcome("media-host-not-allowlisted", `kind=${kind} host=${host}`);
+              }
+              return;
+            }
 
-            if (st === 200 && ct.startsWith("image/")) {
-              const isAvatarOrIcon =
-                /\/(?:a|ogw)\//i.test(finalUrl) ||
-                /favicon|sprite|avatar|profile/i.test(finalUrl) ||
-                /=s(?:16|24|32|36|40|48|64|72|96)(?:-|$)/i.test(finalUrl);
-              const isGenPath = /\/(?:rd-gg|rd-gg-dl|gg|gg-dl)\//i.test(finalUrl);
-              if (!isAvatarOrIcon && (isGenPath || cl >= 8192)) {
-                if (!Array.isArray(this._recentGoogleImages)) {
-                  this._recentGoogleImages = [];
+            if (st === 200 || st === 206) {
+              const classified = classifyGoogleMediaResponse({ url: finalUrl, ct, cl });
+              if (classified) {
+                if (!Array.isArray(this._recentGoogleMedia)) {
+                  this._recentGoogleMedia = [];
                 }
-                this._recentGoogleImages.push({
-                  url: finalUrl,
-                  ct,
-                  cl,
-                  isGenPath,
-                  page: respPage,
-                  usedCount: 0,
-                  recordedAt: this.pool?.nowFn?.() ?? Date.now(),
-                });
-                if (this._recentGoogleImages.length > 128) {
-                  this._recentGoogleImages.splice(0, this._recentGoogleImages.length - 128);
+                const now = this.pool?.nowFn?.() ?? Date.now();
+                const total = contentRangeTotal || (st === 200 ? cl : 0);
+                const existing = this._recentGoogleMedia.find((item) => item.url === finalUrl);
+                if (existing) {
+                  // Range/chunk repeats of the same upstream media: refresh
+                  // recency and fill in the total length when it appears.
+                  existing.recordedAt = now;
+                  if (total > 0) existing.total = total;
+                  if (cl > 0 && !existing.cl) existing.cl = cl;
+                  if (respPage && !existing.page) existing.page = respPage;
+                } else {
+                  this._recentGoogleMedia.push({
+                    url: finalUrl,
+                    kind: classified.kind,
+                    ct,
+                    cl,
+                    total,
+                    isGenPath: classified.isGenPath,
+                    page: respPage,
+                    usedCount: 0,
+                    recordedAt: now,
+                  });
+                  if (this._recentGoogleMedia.length > 256) {
+                    this._recentGoogleMedia.splice(0, this._recentGoogleMedia.length - 256);
+                  }
                 }
               }
             }
@@ -2389,7 +2534,7 @@ export class GeminiSlotRuntime {
     this._primaryPageInUse = false;
     this._checkedOutPages.clear();
     this._cidPageMap.clear();
-    this._recentGoogleImages = [];
+    this._recentGoogleMedia = [];
     this._blobMediaMap?.clear?.();
     const idleExtras = this._extraIdlePages.splice(0, this._extraIdlePages.length);
     for (const extraPage of idleExtras) {

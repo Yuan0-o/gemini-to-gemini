@@ -13,6 +13,10 @@ import { normalizeExtractedTurn } from "../src/turn-extractor.mjs";
 import {
   GEMINI_FEATURE_URLS,
   STUDIO_ASPECT_RATIOS,
+  STUDIO_ATTEMPT_TIMEOUT_MS,
+  STUDIO_BLOB_GRACE_MS,
+  STUDIO_QUEUE_TIMEOUT_MS,
+  STUDIO_STALL_TIMEOUT_MS,
   STUDIO_IMAGE_STYLES,
   assertWorkspaceNavigationAllowed,
   buildStudioImagePrompt,
@@ -1353,4 +1357,113 @@ test("getImagesStudio signs official gstatic template thumbnails through /api/ge
   assert.equal(res.templates[0].label, "Wood");
   assert.match(res.templates[0].streamUrl, /^\/api\/gemini\/media\//);
   assert.equal(res.templates[0].streamUrl.includes("gstatic.com"), false);
+});
+
+test("getImagesStudio merges convCache media summaries for gallery/reference picker", async () => {
+  const page = createScriptedPage(() => ({ items: [], templates: [] }));
+  const runtime = createMockRuntime({ slotId: "slot-gallery-1", page });
+  runtime.convCache = new Map([
+    [
+      "conv_gallery_1",
+      {
+        cid: "conv_gallery_1",
+        title: "Cats",
+        at: 123,
+        updatedAt: 123,
+        turnCount: 2,
+        turns: [
+          {
+            turnIndex: 1,
+            role: "model",
+            media: [
+              {
+                kind: "image",
+                mediaId: "med_cached_1",
+                upstreamUrl: "https://lh3.googleusercontent.com/gg/cached-cat",
+                alt: "Cached cat",
+                prompt: "a cat",
+                width: 1024,
+                height: 1024,
+                mimeType: "image/png",
+                turnIndex: 1,
+                cid: "conv_gallery_1",
+              },
+              {
+                kind: "image",
+                mediaId: "",
+                upstreamUrl: "blob:https://gemini.google.com/unbound-cat",
+                alt: "Unbound cat",
+                turnIndex: 1,
+                cid: "conv_gallery_1",
+              },
+            ],
+          },
+        ],
+        media: [
+          {
+            kind: "image",
+            mediaId: "med_cached_1",
+            upstreamUrl: "https://lh3.googleusercontent.com/gg/cached-cat",
+            alt: "Cached cat",
+            prompt: "a cat",
+            width: 1024,
+            height: 1024,
+            mimeType: "image/png",
+            turnIndex: 1,
+            cid: "conv_gallery_1",
+          },
+          {
+            kind: "image",
+            mediaId: "",
+            upstreamUrl: "blob:https://gemini.google.com/unbound-cat",
+            alt: "Unbound cat",
+            turnIndex: 1,
+            cid: "conv_gallery_1",
+          },
+          {
+            kind: "video",
+            mediaId: "med_vid_1",
+            upstreamUrl: "https://lh3.googleusercontent.com/gg/clip.mp4",
+            turnIndex: 1,
+            cid: "conv_gallery_1",
+          },
+        ],
+      },
+    ],
+  ]);
+  const portfolio = await getImagesStudio(runtime, { userId: "user-a" });
+  assert.equal(portfolio.items.length, 1, "cached image visible; unbound blob and video excluded");
+  assert.equal(portfolio.items[0].mediaId, "med_cached_1");
+  assert.equal(portfolio.items[0].cid, "conv_gallery_1");
+  assert.equal(portfolio.items[0].turnIndex, 1);
+  assert.match(portfolio.items[0].streamUrl, /^\/api\/gemini\/media\//);
+});
+
+test("Studio queue timeout covers stall + retry attempt and blob grace is generous", () => {
+  assert.ok(STUDIO_BLOB_GRACE_MS >= 10_000);
+  assert.ok(
+    STUDIO_QUEUE_TIMEOUT_MS >= STUDIO_STALL_TIMEOUT_MS + STUDIO_ATTEMPT_TIMEOUT_MS + 60_000,
+    "outer queue timeout must not guillotine the second attempt"
+  );
+});
+
+test("generateStudioImage errors instead of silently dropping an expired reference upload", async () => {
+  const page = createScriptedPage(() => ({}));
+  page.locator = () => ({ first: () => ({ click: async () => {} }) });
+  const runtime = createMockRuntime({ slotId: "slot-studio-ref", page });
+  const events = [];
+  await assert.rejects(
+    () =>
+      generateStudioImage(
+        runtime,
+        {
+          userId: "user-a",
+          prompt: "edit this",
+          uploads: [{ uploadId: "upl-1", uploadPath: "staged://upl-1", name: "ref.png" }],
+        },
+        (event, data) => events.push({ event, data })
+      ),
+    (err) => err.code === "UNSUPPORTED_FILE" && /re-upload/i.test(err.message)
+  );
+  assert.ok(events.some((e) => e.event === "error"));
 });

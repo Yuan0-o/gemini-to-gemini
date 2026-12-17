@@ -97,14 +97,226 @@ const THINKING_LEVEL_MATCHERS = Object.freeze({
   deep: ["deep", "high", "深度思考", "深度", "高"],
 });
 
+// Upstream tool vocabulary, English + Chinese: the account-level language can
+// override the browser locale, so menu/chip matching must cover both. Menu
+// matching scores exact phrases above bare substrings and excludes
+// upload/template-style entries (see configurePageComposer).
 const TOOL_LABEL_MATCHERS = Object.freeze({
-  deep_research: ["deep_research", "deep research", "深度研究"],
+  deep_research: ["deep_research", "deep research", "深度研究", "深入研究"],
   canvas: ["canvas", "画布协作", "画布"],
-  image_gen: ["image_gen", "create image", "images", "生成图像"],
-  video_gen: ["video_gen", "create video", "video", "生成视频"],
-  music_gen: ["music_gen", "create music", "music", "生成音乐"],
-  guided_learning: ["guided_learning", "guided learning", "引导式学习"],
+  image_gen: [
+    "image_gen",
+    "create image",
+    "create images",
+    "generate image",
+    "generate images",
+    "images",
+    "image",
+    "生成图像",
+    "生成图片",
+    "创建图片",
+    "创建图像",
+    "图片生成",
+    "图像生成",
+    "画图",
+  ],
+  video_gen: ["video_gen", "create video", "generate video", "video", "生成视频", "创建视频", "视频生成"],
+  music_gen: ["music_gen", "create music", "generate music", "music", "生成音乐", "创建音乐", "音乐生成"],
+  guided_learning: ["guided_learning", "guided learning", "引导式学习", "指导式学习"],
 });
+
+// Specific active-chip identity per tool: a Deselect/Remove （取消选择/移除）
+// button naming the tool, or a companion chip labelled with the tool. A bare
+// `input-companion-chip` from some other tool must never count.
+const TOOL_CHIP_SPECS = Object.freeze({
+  deep_research: Object.freeze({
+    chipWords: Object.freeze(["deep research", "research", "深度研究", "深入研究"]),
+    chipPhrases: Object.freeze(["deep research", "深度研究", "深入研究"]),
+  }),
+  canvas: Object.freeze({
+    chipWords: Object.freeze(["canvas", "画布"]),
+    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
+  }),
+  image_gen: Object.freeze({
+    chipWords: Object.freeze(["image", "images", "图片", "图像"]),
+    chipPhrases: Object.freeze(["images", "image", "图片", "图像", "生成图像", "生成图片"]),
+  }),
+  video_gen: Object.freeze({
+    chipWords: Object.freeze(["video", "videos", "视频"]),
+    chipPhrases: Object.freeze(["video", "videos", "视频", "生成视频"]),
+  }),
+  music_gen: Object.freeze({
+    chipWords: Object.freeze(["music", "音乐"]),
+    chipPhrases: Object.freeze(["music", "音乐", "生成音乐"]),
+  }),
+  guided_learning: Object.freeze({
+    chipWords: Object.freeze(["guided learning", "learning", "引导式学习", "指导式学习"]),
+    chipPhrases: Object.freeze(["guided learning", "引导式学习", "指导式学习"]),
+  }),
+});
+
+const TOOL_MENU_EXCLUDE_WORDS = Object.freeze([
+  "upload",
+  "drive",
+  "photos",
+  "template",
+  "notebook",
+  "上传",
+  "模板",
+]);
+
+export const MEDIA_GEN_TOOLS = Object.freeze(["image_gen", "video_gen", "music_gen"]);
+const LONG_RUNNING_CHAT_TOOLS = Object.freeze(["video_gen", "music_gen", "deep_research", "canvas"]);
+
+/** Media kinds a tool request is expected to produce (music may arrive as MP4). */
+export function expectedMediaKindsForTools(tools = []) {
+  const list = Array.isArray(tools) ? tools : [];
+  const kinds = [];
+  if (list.includes("image_gen")) kinds.push("image");
+  if (list.includes("video_gen")) kinds.push("video");
+  if (list.includes("music_gen")) kinds.push("audio", "video");
+  return [...new Set(kinds)];
+}
+
+export function turnHasExpectedMedia(turn, expectKinds = []) {
+  if (!Array.isArray(expectKinds) || expectKinds.length === 0) return false;
+  const media = Array.isArray(turn?.media) ? turn.media : [];
+  return media.some((m) => expectKinds.includes(String(m?.kind || "").toLowerCase()));
+}
+
+/**
+ * Timing contract for a chat send. Route callers may pass `timeoutMs`
+ * (undefined = default); for long-running tools it is treated as a floor and
+ * raised to the tool minimum, so a route-side 180s can never truncate a
+ * minutes-long video/music/research generation. Pass a larger value to
+ * extend further. Stall windows are generous for media/research, and stall
+ * auto-resend is disabled for long-running tools (a resend would duplicate
+ * the generation and burn quota).
+ */
+export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model = "" } = {}) {
+  const list = (Array.isArray(tools) ? tools : []).filter((t) => VALID_CHAT_TOOLS.includes(t));
+  const longRunning = list.some((t) => LONG_RUNNING_CHAT_TOOLS.includes(t));
+  const minimumTimeoutMs = longRunning
+    ? DEFAULT_TASK_TIMEOUT_MS
+    : list.includes("image_gen")
+      ? 300_000
+      : DEFAULT_CHAT_TIMEOUT_MS;
+  const requested = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const effectiveTimeoutMs = Math.max(requested || DEFAULT_CHAT_TIMEOUT_MS, minimumTimeoutMs);
+  const isSlowReasoningModel = /^(?:neon|pro|thinking|deep)/i.test(String(model || "").trim());
+  const stallTimeoutMs = longRunning
+    ? 120_000
+    : list.includes("image_gen")
+      ? 65_000
+      : isSlowReasoningModel
+        ? 45_000
+        : 28_000;
+  return {
+    timeoutMs: effectiveTimeoutMs,
+    minimumTimeoutMs,
+    stallTimeoutMs,
+    allowStallRetry: !longRunning,
+    longRunning,
+    mediaKinds: expectedMediaKindsForTools(list),
+    mediaGraceMs: list.includes("video_gen") || list.includes("music_gen") ? 90_000 : list.includes("image_gen") ? 20_000 : 0,
+  };
+}
+
+const PLACEHOLDER_MEDIA_TEXT_RE =
+  /(generating|creating|drawing|composing|rendering|please wait|正在生成|生成中|创作中|绘制中|请稍候|稍等)/i;
+
+/**
+ * Decides whether a media-tool turn may settle. Pure logic for unit tests.
+ * - Expected media present: settle.
+ * - Pending placeholder with an active generation signal: hold (bounded by
+ *   the loop deadline).
+ * - Pending/extraction-dropped media with no active signal: hold for a
+ *   bounded grace, then fail loudly instead of done with media=[].
+ * - Settled text answer (e.g. upstream refusal) after grace: settle with the
+ *   text so the user sees the explanation.
+ */
+export function assessExpectedMediaWait({
+  expectKinds = [],
+  media = [],
+  rawMediaCount = 0,
+  hasPendingGenMedia = false,
+  hasActiveGenerationSignal = false,
+  markdown = "",
+  graceElapsedMs = 0,
+  graceMs = 0,
+  awaitingConfirmation = false,
+} = {}) {
+  if (!Array.isArray(expectKinds) || expectKinds.length === 0 || awaitingConfirmation) {
+    return { hold: false, fail: false, reason: "not_expected" };
+  }
+  if (turnHasExpectedMedia({ media }, expectKinds)) {
+    return { hold: false, fail: false, reason: "media_present" };
+  }
+  const rawDropped = Number(rawMediaCount) > 0;
+  // A clear upstream refusal will never produce media: settle with the text
+  // immediately instead of holding the full grace.
+  const earlyText = String(markdown || "").trim();
+  if (
+    !hasPendingGenMedia &&
+    !rawDropped &&
+    earlyText.length >= 40 &&
+    /(i can'?t|i cannot|unable to|not able to|policy|抱歉|无法|不能生成|无法生成)/i.test(earlyText)
+  ) {
+    return { hold: false, fail: false, reason: "text_answer_without_media" };
+  }
+  if (hasPendingGenMedia && hasActiveGenerationSignal) {
+    return { hold: true, fail: false, reason: "pending_media" };
+  }
+  const graceLimit = hasPendingGenMedia
+    ? rawDropped
+      ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
+      : Math.max(Number(graceMs) || 0, 180_000)
+    : rawDropped
+      ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
+      : Math.max(Number(graceMs) || 0, 0);
+  if (Number(graceElapsedMs) < graceLimit) {
+    return { hold: true, fail: false, reason: hasPendingGenMedia ? "pending_media_grace" : "media_grace" };
+  }
+  if (rawDropped) {
+    return { hold: false, fail: true, reason: "media_extraction_failed" };
+  }
+  const text = String(markdown || "").trim();
+  if (hasPendingGenMedia || !text || (text.length <= 240 && PLACEHOLDER_MEDIA_TEXT_RE.test(text))) {
+    return { hold: false, fail: true, reason: "media_missing" };
+  }
+  return { hold: false, fail: false, reason: "text_answer_without_media" };
+}
+
+// Confirmation-card button classification. One-time Allow is always preferred;
+// "Always allow" is only chosen when it is the sole allow option, so a single
+// user approval never silently grants a standing permission upstream.
+const CONFIRM_NEG_RE = /don'?t allow|do not allow|deny|decline|cancel|拒绝|不允许|取消/i;
+const CONFIRM_ALLOW_ONCE_RE =
+  /^(?:allow|allow\s*once|allow\s*this\s*time|confirm|approve|允许|本次允许|允许一次|确认|同意)$/i;
+const CONFIRM_ALLOW_ALWAYS_RE =
+  /^(?:always\s*allow|allow\s*always|allow\s*for\s*this\s*(?:chat|conversation|session)|allow\s*all|始终允许|总是允许|在此对话中允许|全部允许)$/i;
+
+export function chooseConfirmationButtonIndex(labels = [], decision = "allow") {
+  const clean = (Array.isArray(labels) ? labels : []).map((l) => String(l || "").replace(/\s+/g, " ").trim());
+  if (decision !== "allow") {
+    return clean.findIndex((l) => CONFIRM_NEG_RE.test(l));
+  }
+  const onceIdx = clean.findIndex((l) => !CONFIRM_NEG_RE.test(l) && CONFIRM_ALLOW_ONCE_RE.test(l));
+  if (onceIdx >= 0) return onceIdx;
+  // Generic primary action (e.g. "Continue") before any standing grant.
+  const genericIdx = clean.findIndex(
+    (l) => l && !CONFIRM_NEG_RE.test(l) && !CONFIRM_ALLOW_ALWAYS_RE.test(l) && /^(?:continue|proceed|ok|yes|继续|好的|是)$/i.test(l)
+  );
+  if (genericIdx >= 0) return genericIdx;
+  return clean.findIndex((l) => !CONFIRM_NEG_RE.test(l) && CONFIRM_ALLOW_ALWAYS_RE.test(l));
+}
+
+function logMediaToolOutcome(event, fields = {}) {
+  // Tool names/counts only — never prompt or attachment content.
+  try {
+    console.info(`[slot-chat] ${event}`, fields);
+  } catch {}
+}
 
 const MODIFY_STYLE_MATCHERS = Object.freeze({
   shorter: ["shorter", "更简短", "简短"],
@@ -1315,6 +1527,12 @@ export async function runPageStreamingLoop({
   expectChange = false,
   stableTicksRequired = 2,
   onSnapshot = null,
+  // Media-tool completion contract: when expectMediaKinds is non-empty the
+  // loop holds settlement (bounded by mediaGraceMs / the loop deadline)
+  // until matching media is extracted, instead of done with media=[].
+  expectMediaKinds = [],
+  mediaGraceMs = 0,
+  requestedTools = [],
 }) {
   const loopStartedAt = Date.now();
   const baseTimeoutMs = Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
@@ -1342,6 +1560,8 @@ export async function runPageStreamingLoop({
   let lastThinkingTitle = "";
   let lastNormalizedFp = null;
   let lastNormalizedWasGenerating = null;
+  let mediaWaitSince = null;
+  const emittedPendingStages = new Set();
 
   while (!controller.signal.aborted) {
     const nowMs = Date.now();
@@ -1404,17 +1624,22 @@ export async function runPageStreamingLoop({
           snap.rawTurn.actionConfirmation ||
           (Array.isArray(snap.rawTurn.interactiveCards) && snap.rawTurn.interactiveCards.length > 0) ||
           snap.rawTurn.waitingForUser?.active ||
-          snap.hasPendingGenImage
+          snap.hasPendingGenImage ||
+          snap.hasPendingGenMedia
       );
       if (hasContent) {
         hasObservedOutput = true;
       }
-      if (snap.hasPendingGenImage && lastTaskUiSig !== "__gen_img__") {
-        lastTaskUiSig = "__gen_img__";
-        tripletEmitter.emitEvent("status", {
-          stage: "generating_image",
-          message: "Drawing the image, please wait…",
-        });
+      const pendingStage = snap.hasPendingGenVideo
+        ? ["generating_video", "Creating the video, please wait…"]
+        : snap.hasPendingGenAudio
+          ? ["generating_music", "Creating the music, please wait…"]
+          : snap.hasPendingGenImage
+            ? ["generating_image", "Drawing the image, please wait…"]
+            : null;
+      if (pendingStage && !emittedPendingStages.has(pendingStage[0])) {
+        emittedPendingStages.add(pendingStage[0]);
+        tripletEmitter.emitEvent("status", { stage: pendingStage[0], message: pendingStage[1] });
       }
 
       if (snap.isGenerating || (expectChange ? changedFromPrev : hasContent)) {
@@ -1534,8 +1759,56 @@ export async function runPageStreamingLoop({
           }
         }
 
+        // Media-tool turns must not settle with placeholder/no media: hold
+        // for a bounded grace while media is pending or extraction lagging,
+        // then fail loudly rather than done with media=[].
+        let mediaHold = false;
+        if (Array.isArray(expectMediaKinds) && expectMediaKinds.length > 0 && !snap.awaitingConfirmation) {
+          const mediaNow = normalized?.media || activeRecord.latestTurn?.media || [];
+          const assessment = assessExpectedMediaWait({
+            expectKinds: expectMediaKinds,
+            media: mediaNow,
+            rawMediaCount: Array.isArray(snap.rawTurn.media) ? snap.rawTurn.media.length : 0,
+            hasPendingGenMedia: Boolean(snap.hasPendingGenMedia || snap.hasPendingGenImage),
+            hasActiveGenerationSignal: Boolean(snap.hasActiveGenerationSignal),
+            markdown: normalized?.markdown || snap.rawTurn.markdown || "",
+            graceElapsedMs: mediaWaitSince ? Date.now() - mediaWaitSince : 0,
+            graceMs: mediaGraceMs,
+            awaitingConfirmation: Boolean(snap.awaitingConfirmation),
+          });
+          if (assessment.reason === "media_present") {
+            mediaWaitSince = null;
+          } else if (assessment.hold) {
+            // Grace clock starts when the active generation signal drops,
+            // not while media is legitimately still generating.
+            if (assessment.reason === "pending_media") mediaWaitSince = null;
+            else if (!mediaWaitSince) mediaWaitSince = Date.now();
+            mediaHold = true;
+            hasObservedOutput = true;
+          } else if (assessment.fail) {
+            logMediaToolOutcome("media_completion_failed", {
+              tools: requestedTools,
+              reason: assessment.reason,
+              mediaCount: Array.isArray(mediaNow) ? mediaNow.length : 0,
+            });
+            throw createRelayError(
+              504,
+              "UPSTREAM_TIMEOUT",
+              assessment.reason === "media_extraction_failed"
+                ? "The media was generated upstream but could not be extracted. Please open the chat again or retry."
+                : "The requested media did not finish generating upstream. Please retry."
+            );
+          } else if (assessment.reason === "text_answer_without_media") {
+            if (mediaWaitSince) {
+              logMediaToolOutcome("media_completion_text_only", { tools: requestedTools });
+            }
+            mediaWaitSince = null;
+          }
+        }
+
         const isSettledTick =
-          !snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !tickHasChanges && hasObservedOutput);
+          !mediaHold &&
+          (!snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !tickHasChanges && hasObservedOutput));
         if (isSettledTick) {
           stableTicks += 1;
           const needed = snap.awaitingConfirmation
@@ -1944,14 +2217,57 @@ async function readModelTurnSnapshotFromPage(
             }
             const cur = img.currentSrc || img.src || "";
             if (cur.startsWith("blob:")) {
+              // No in-page blob map in native X11 mode: an unmapped blob is
+              // still pending extraction (the loop bounds this wait), never
+              // assumed ready.
               const mapped = window.__gemBlobUrlMap && typeof window.__gemBlobUrlMap.has === "function"
                 ? window.__gemBlobUrlMap.has(cur)
-                : true;
+                : false;
               return !(mapped && img.complete && (img.naturalWidth || 0) > 0);
             }
             return !(img.complete && (img.naturalWidth || 0) > 0);
           })
       );
+
+      // Pending video/music generation: a generated-media card (or bare
+      // video/audio element) with no playable source yet. Without this the
+      // loop settles on placeholder text + no media.
+      const mediaElHasPlayableSrc = (el) => {
+        const candidates = [
+          el.getAttribute?.("data-original-src"),
+          el.getAttribute?.("data-src"),
+          el.getAttribute?.("src"),
+          el.currentSrc,
+          el.src,
+          el.querySelector?.("video, audio")?.getAttribute?.("src"),
+          el.querySelector?.("video, audio")?.currentSrc,
+          el.querySelector?.("source")?.getAttribute?.("src"),
+          el.querySelector?.("a[href]")?.getAttribute?.("href"),
+        ];
+        return candidates.some((u) => /^(?:https?:|blob:)/i.test(String(u || "")));
+      };
+      const isPendingGenCard = (el) => {
+        const rect = el.getBoundingClientRect();
+        if (!rect || rect.width < 40 || rect.height < 24) return false;
+        const cls = (el.className || "").toString().toLowerCase();
+        if (cls.includes("error") || cls.includes("failed") || el.querySelector(".error-state, [data-error]")) {
+          return false;
+        }
+        return !mediaElHasPlayableSrc(el);
+      };
+      const hasPendingGenVideo = Boolean(
+        targetEl &&
+          Array.from(
+            targetEl.querySelectorAll("generated-video, .generated-video, .video-card, video")
+          ).some(isPendingGenCard)
+      );
+      const hasPendingGenAudio = Boolean(
+        targetEl &&
+          Array.from(
+            targetEl.querySelectorAll("generated-audio, music-card, .generated-audio, .audio-player, audio")
+          ).some(isPendingGenCard)
+      );
+      const hasPendingGenMedia = Boolean(hasPendingGenImage || hasPendingGenVideo || hasPendingGenAudio);
 
       const rawTurn = targetEl ? extractor.extractModelTurnElement(targetEl) : null;
       const isLatestModelNode = Boolean(
@@ -2098,7 +2414,7 @@ async function readModelTurnSnapshotFromPage(
             stopBtn ||
               activeSpinners.length > 0 ||
               targetBusy ||
-              hasPendingGenImage ||
+              hasPendingGenMedia ||
               taskBadgeInProgress ||
               thinkingStillActive ||
               taskModeAwaitingFinish ||
@@ -2113,6 +2429,10 @@ async function readModelTurnSnapshotFromPage(
         modelCount: modelNodes.length,
         isGenerating,
         hasPendingGenImage,
+        hasPendingGenVideo,
+        hasPendingGenAudio,
+        hasPendingGenMedia,
+        hasActiveGenerationSignal: Boolean(stopBtn || activeSpinners.length > 0 || targetBusy),
         awaitingConfirmation,
         hasActionBar: opts.isTaskMode && isRealGemini ? taskActionBarReady : hasActionBar,
         hasSubstantiveBody,
@@ -2132,7 +2452,7 @@ async function readModelTurnSnapshotFromPage(
 // Page Composer Configuration Helpers (Mode / Model / Thinking / Tools / Temp)
 // ============================================================================
 
-async function configurePageComposer(
+export async function configurePageComposer(
   page,
   {
     cid = "",
@@ -2143,9 +2463,13 @@ async function configurePageComposer(
     imageAspectRatio = "",
     imageFormat = "",
     skipModelSwitch = false,
+    // Tools handled elsewhere (e.g. X11) that stale-removal must preserve.
+    preserveTools = [],
+    // When false, stale-tool removal is left to the X11 submit path.
+    reconcileTools = true,
   } = {}
 ) {
-  if (!page || isPageClosed(page)) return;
+  if (!page || isPageClosed(page)) return { tools: {} };
   const model = String(rawModel || "").trim().toLowerCase() === "carbon" ? "auto" : rawModel;
 
   // 1. Temporary chat toggle (when starting new temp chat)
@@ -2377,117 +2701,531 @@ async function configurePageComposer(
     }
   }
 
-  // 4. Tools idempotent toggle
-  const normTools = Array.isArray(tools) ? tools : [];
-  if (normTools.length > 0) {
-    for (const toolId of normTools) {
-      const matchers = TOOL_LABEL_MATCHERS[toolId] || [toolId];
-      await page
-        .evaluate(
-          async ({ id, words }) => {
-            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-            const isChecked = (el) =>
-              el.getAttribute("aria-checked") === "true" ||
-              el.getAttribute("aria-pressed") === "true" ||
-              el.getAttribute("data-active") === "true" ||
-              el.querySelector('[aria-checked="true"]') !== null;
+  // 4. Tools: deactivate stale tools, enable each requested tool and VERIFY
+  // its specific chip (or checked menu entry). Any requested tool that cannot
+  // be verified throws instead of silently sending as plain chat.
+  const normTools = (Array.isArray(tools) ? tools : []).filter((t) => VALID_CHAT_TOOLS.includes(t));
+  const preservedTools = (Array.isArray(preserveTools) ? preserveTools : []).filter((t) =>
+    VALID_CHAT_TOOLS.includes(t)
+  );
+  const toolSpecs = VALID_CHAT_TOOLS.map((id) => ({
+    id,
+    words: [...(TOOL_LABEL_MATCHERS[id] || [id])],
+    chipWords: [...(TOOL_CHIP_SPECS[id]?.chipWords || [])],
+    chipPhrases: [...(TOOL_CHIP_SPECS[id]?.chipPhrases || [])],
+  }));
+  const toolResults = {};
 
-            // Direct tool toggle button on composer
-            const direct = document.querySelector(`button[data-tool="${id}"], [data-test-id="tool-${id}"]`);
-            if (direct) {
-              if (!isChecked(direct)) direct.click();
-              return true;
+  // Shared in-page helpers, serialized into each evaluate below.
+  // In-page tool helpers are inlined into each evaluate below (no eval()).
+
+  if (reconcileTools) {
+    // 4a. Remove stale tools that were not requested (previous turn/user).
+    const staleRes = await page
+      .evaluate(
+        async ({ specs, keep }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVis = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 2 && r.height >= 2;
+    };
+    const inTurnOrNav = (el) => Boolean(el.closest?.(
+      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
+    ));
+    const composerRoot = () =>
+      document.querySelector("input-area-v2, .input-area-container, form") ||
+      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+      document.body;
+    const isChecked = (el) => Boolean(el) && (
+      el.getAttribute("aria-checked") === "true" ||
+      el.getAttribute("aria-pressed") === "true" ||
+      el.getAttribute("data-active") === "true" ||
+      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
+    );
+    const directToggle = (id) => {
+      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
+      return el && !inTurnOrNav(el) ? el : null;
+    };
+    const deselectButton = (spec) => {
+      const root = composerRoot();
+      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
+        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
+        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
+      }) || null;
+    };
+    const chipActive = (spec) => {
+      if (isChecked(directToggle(spec.id))) return true;
+      if (deselectButton(spec)) return true;
+      const root = composerRoot();
+      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
+        .filter((c) => isVis(c) && !inTurnOrNav(c))
+        .some((c) => {
+          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
+        });
+      if (chipLabel) return true;
+      // The aspect-ratio companion only exists while the image tool is on.
+      if (spec.id === "image_gen") {
+        return Array.from(root.querySelectorAll("button")).some((b) =>
+          isVis(b) && !inTurnOrNav(b) &&
+          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
+        );
+      }
+      return false;
+    };
+    const plusButton = () => document.querySelector(
+      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
+      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
+      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
+      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
+    );
+    const closeOverlay = async (wait) => {
+      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+      if (backdrop) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await wait(80);
+        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+        if (still) { still.click(); await wait(80); }
+      }
+    };
+    const findMenuItem = (spec, excludeWords) => {
+      const items = Array.from(document.querySelectorAll(
+        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
+      )).filter((el) => isVis(el) && !inTurnOrNav(el));
+      let best = null;
+      let bestScore = 0;
+      for (const el of items) {
+        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (attr === spec.id) return el;
+        const hay = txt || aria;
+        if (!hay) continue;
+        if (excludeWords.some((w) => hay.includes(w))) continue;
+        let score = 0;
+        for (const w of spec.words) {
+          const word = w.toLowerCase();
+          if (hay === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word)) score = Math.max(score, 2);
+          else if (hay.includes(word)) score = Math.max(score, 1);
+        }
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+          const removed = [];
+          const stillActive = [];
+          for (const spec of specs) {
+            if (keep.includes(spec.id)) continue;
+            if (!chipActive(spec)) continue;
+            const btn = deselectButton(spec) || (isChecked(directToggle(spec.id)) ? directToggle(spec.id) : null);
+            if (btn) {
+              btn.click();
+              await wait(220);
             }
-
-            // Already active companion chip check
-            if (id === "image_gen") {
-              if (
-                document.querySelector(
-                  'button[aria-label="Deselect Images"], button[aria-label*="Deselect" i][aria-label*="Image" i], input-companion-chip'
-                )
-              ) {
-                return true;
-              }
-            } else if (id === "canvas") {
-              if (document.querySelector('button[aria-label*="Deselect" i][aria-label*="Canvas" i]')) {
-                return true;
-              }
-            }
-
-            const plus = document.querySelector(
-              'button[aria-label="Upload & tools"], button[aria-label*="Open upload"], button[aria-label*="Add files"], button[aria-label*="添加"], button[data-test-id="tools-menu-button"]'
-            );
-            if (!plus) return false;
-            plus.click();
-            await wait(120);
-
-            const findItem = () =>
-              Array.from(
-                document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]')
-              ).find((el) => {
-                const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
-                const txt = String(el.textContent || "").toLowerCase();
-                return attr === id || words.some((w) => txt.includes(w));
-              });
-
-            let item = findItem();
-            if (!item) {
-              const moreTools = Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item, button')).find(
-                (el) => /more tools|更多工具/i.test(el.textContent || "")
-              );
-              if (moreTools) {
-                moreTools.click();
-                await wait(100);
-                item = findItem();
-              }
-            }
-            if (item && !isChecked(item)) {
-              item.click();
-              return true;
-            }
-            return Boolean(item);
-          },
-          { id: toolId, words: matchers }
-        )
-        .catch(() => {});
+            if (chipActive(spec)) stillActive.push(spec.id);
+            else removed.push(spec.id);
+          }
+          return { removed, stillActive };
+        },
+        { specs: toolSpecs, keep: [...normTools, ...preservedTools] }
+      )
+      .catch(() => ({ removed: [], stillActive: [] }));
+    for (const id of staleRes?.removed || []) {
+      logMediaToolOutcome("tool_deactivation", { tool: id, ok: true, via: "dom" });
     }
-
-    // Companion image options (aspect ratio / format) when image_gen is enabled
-    if (normTools.includes("image_gen") && (imageAspectRatio || imageFormat)) {
-      await page
-        .evaluate(
-          async ({ aspectRatio, imgFormat }) => {
-            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-            const pick = async (reSrc, val) => {
-              if (!val) return;
-              const re = new RegExp(reSrc, "i");
-              const chip = Array.from(
-                document.querySelectorAll("input-companion-chip button, .input-companion-wrapper button")
-              ).find((b) => re.test(b.getAttribute("aria-label") || "") || re.test(b.textContent || ""));
-              if (!chip) return;
-              chip.click();
-              await wait(100);
-              const vLow = val.trim().toLowerCase();
-              const opt = Array.from(
-                document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], .mat-mdc-menu-item')
-              ).find((o) => {
-                const t = String(o.textContent || "").trim().toLowerCase();
-                return t === vLow || t.includes(vLow);
-              });
-              if (opt) opt.click();
-            };
-            if (aspectRatio && aspectRatio !== "Aspect ratio") {
-              await pick("aspect ratio|画幅比例|1:1|9:16|3:4|4:3|16:9", aspectRatio);
-            }
-            if (imgFormat && imgFormat !== "Format") {
-              await pick("^format$|^image$|^gif$", imgFormat);
-            }
-          },
-          { aspectRatio: String(imageAspectRatio || ""), imgFormat: String(imageFormat || "") }
-        )
-        .catch(() => {});
+    if ((staleRes?.stillActive || []).length > 0) {
+      const staleId = staleRes.stillActive[0];
+      logMediaToolOutcome("tool_deactivation", { tool: staleId, ok: false, via: "dom" });
+      throw createRelayError(
+        502,
+        "UPSTREAM_BUSY",
+        `A stale ${staleId} tool is still active upstream and could not be removed; the message was not sent. Please retry.`
+      );
     }
   }
+
+  const activateToolDom = async (toolId) => {
+    const spec = toolSpecs.find((s) => s.id === toolId);
+    return page
+      .evaluate(
+        async ({ spec, excludeWords }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVis = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 2 && r.height >= 2;
+    };
+    const inTurnOrNav = (el) => Boolean(el.closest?.(
+      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
+    ));
+    const composerRoot = () =>
+      document.querySelector("input-area-v2, .input-area-container, form") ||
+      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+      document.body;
+    const isChecked = (el) => Boolean(el) && (
+      el.getAttribute("aria-checked") === "true" ||
+      el.getAttribute("aria-pressed") === "true" ||
+      el.getAttribute("data-active") === "true" ||
+      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
+    );
+    const directToggle = (id) => {
+      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
+      return el && !inTurnOrNav(el) ? el : null;
+    };
+    const deselectButton = (spec) => {
+      const root = composerRoot();
+      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
+        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
+        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
+      }) || null;
+    };
+    const chipActive = (spec) => {
+      if (isChecked(directToggle(spec.id))) return true;
+      if (deselectButton(spec)) return true;
+      const root = composerRoot();
+      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
+        .filter((c) => isVis(c) && !inTurnOrNav(c))
+        .some((c) => {
+          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
+        });
+      if (chipLabel) return true;
+      // The aspect-ratio companion only exists while the image tool is on.
+      if (spec.id === "image_gen") {
+        return Array.from(root.querySelectorAll("button")).some((b) =>
+          isVis(b) && !inTurnOrNav(b) &&
+          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
+        );
+      }
+      return false;
+    };
+    const plusButton = () => document.querySelector(
+      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
+      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
+      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
+      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
+    );
+    const closeOverlay = async (wait) => {
+      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+      if (backdrop) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await wait(80);
+        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+        if (still) { still.click(); await wait(80); }
+      }
+    };
+    const findMenuItem = (spec, excludeWords) => {
+      const items = Array.from(document.querySelectorAll(
+        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
+      )).filter((el) => isVis(el) && !inTurnOrNav(el));
+      let best = null;
+      let bestScore = 0;
+      for (const el of items) {
+        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (attr === spec.id) return el;
+        const hay = txt || aria;
+        if (!hay) continue;
+        if (excludeWords.some((w) => hay.includes(w))) continue;
+        let score = 0;
+        for (const w of spec.words) {
+          const word = w.toLowerCase();
+          if (hay === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word)) score = Math.max(score, 2);
+          else if (hay.includes(word)) score = Math.max(score, 1);
+        }
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+          if (chipActive(spec)) return { ok: true, via: "already_active" };
+          const direct = directToggle(spec.id);
+          if (direct) {
+            direct.click();
+            for (let i = 0; i < 8; i += 1) {
+              await wait(150);
+              if (chipActive(spec)) return { ok: true, via: "direct_toggle" };
+            }
+            return { ok: false, reason: "tool_not_verified" };
+          }
+          const plus = plusButton();
+          if (!plus) return { ok: false, reason: "tools_button_not_found" };
+          plus.click();
+          let item = null;
+          for (let i = 0; i < 7; i += 1) {
+            await wait(120);
+            item = findMenuItem(spec, excludeWords);
+            if (item) break;
+          }
+          if (!item) {
+            const moreTools = Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item, button')).find(
+              (el) => /more tools|更多工具/i.test(el.textContent || "")
+            );
+            if (moreTools) {
+              moreTools.click();
+              for (let i = 0; i < 6; i += 1) {
+                await wait(120);
+                item = findMenuItem(spec, excludeWords);
+                if (item) break;
+              }
+            }
+          }
+          if (!item) {
+            await closeOverlay(wait);
+            return { ok: false, reason: "tool_item_not_found" };
+          }
+          if (!isChecked(item)) item.click();
+          for (let i = 0; i < 10; i += 1) {
+            await wait(150);
+            if (chipActive(spec)) {
+              await closeOverlay(wait);
+              return { ok: true, via: "menu_chip" };
+            }
+          }
+          // Some tools show no chip; a checked menu entry is proof enough.
+          const recheck = findMenuItem(spec, excludeWords);
+          if (recheck && isChecked(recheck)) {
+            await closeOverlay(wait);
+            return { ok: true, via: "menu_checked" };
+          }
+          await closeOverlay(wait);
+          return { ok: false, reason: "tool_not_verified" };
+        },
+        { spec, excludeWords: [...TOOL_MENU_EXCLUDE_WORDS] }
+      )
+      .catch((err) => ({ ok: false, reason: `evaluate_failed:${String(err?.message || err).slice(0, 80)}` }));
+  };
+
+  const verifyToolsDom = async (toolIds) => {
+    if (toolIds.length === 0) return [];
+    const specs = toolSpecs.filter((s) => toolIds.includes(s.id));
+    const missing = await page
+      .evaluate(
+        async ({ specs, excludeWords }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const isVis = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 2 && r.height >= 2;
+    };
+    const inTurnOrNav = (el) => Boolean(el.closest?.(
+      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
+    ));
+    const composerRoot = () =>
+      document.querySelector("input-area-v2, .input-area-container, form") ||
+      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+      document.body;
+    const isChecked = (el) => Boolean(el) && (
+      el.getAttribute("aria-checked") === "true" ||
+      el.getAttribute("aria-pressed") === "true" ||
+      el.getAttribute("data-active") === "true" ||
+      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
+    );
+    const directToggle = (id) => {
+      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
+      return el && !inTurnOrNav(el) ? el : null;
+    };
+    const deselectButton = (spec) => {
+      const root = composerRoot();
+      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
+        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
+        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
+      }) || null;
+    };
+    const chipActive = (spec) => {
+      if (isChecked(directToggle(spec.id))) return true;
+      if (deselectButton(spec)) return true;
+      const root = composerRoot();
+      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
+        .filter((c) => isVis(c) && !inTurnOrNav(c))
+        .some((c) => {
+          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
+        });
+      if (chipLabel) return true;
+      // The aspect-ratio companion only exists while the image tool is on.
+      if (spec.id === "image_gen") {
+        return Array.from(root.querySelectorAll("button")).some((b) =>
+          isVis(b) && !inTurnOrNav(b) &&
+          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
+        );
+      }
+      return false;
+    };
+    const plusButton = () => document.querySelector(
+      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
+      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
+      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
+      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
+    );
+    const closeOverlay = async (wait) => {
+      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+      if (backdrop) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await wait(80);
+        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+        if (still) { still.click(); await wait(80); }
+      }
+    };
+    const findMenuItem = (spec, excludeWords) => {
+      const items = Array.from(document.querySelectorAll(
+        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
+      )).filter((el) => isVis(el) && !inTurnOrNav(el));
+      let best = null;
+      let bestScore = 0;
+      for (const el of items) {
+        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
+        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
+        if (attr === spec.id) return el;
+        const hay = txt || aria;
+        if (!hay) continue;
+        if (excludeWords.some((w) => hay.includes(w))) continue;
+        let score = 0;
+        for (const w of spec.words) {
+          const word = w.toLowerCase();
+          if (hay === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word)) score = Math.max(score, 2);
+          else if (hay.includes(word)) score = Math.max(score, 1);
+        }
+        if (score > bestScore) { bestScore = score; best = el; }
+      }
+      return best;
+    };
+          const missingIds = specs.filter((s) => !chipActive(s)).map((s) => s.id);
+          if (missingIds.length === 0) return [];
+          // Fall back to checked menu entries for chip-less tools.
+          const plus = plusButton();
+          if (!plus) return missingIds;
+          plus.click();
+          await wait(300);
+          const stillMissing = [];
+          for (const spec of specs.filter((s) => missingIds.includes(s.id))) {
+            const item = findMenuItem(spec, excludeWords);
+            if (!item || !isChecked(item)) stillMissing.push(spec.id);
+          }
+          await closeOverlay(wait);
+          return stillMissing;
+        },
+        { specs, excludeWords: [...TOOL_MENU_EXCLUDE_WORDS] }
+      )
+      .catch(() => [...toolIds]);
+    return Array.isArray(missing) ? missing : [...toolIds];
+  };
+
+  for (const toolId of normTools) {
+    let res = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      res = await activateToolDom(toolId);
+      logMediaToolOutcome("tool_activation", {
+        tool: toolId,
+        ok: Boolean(res?.ok),
+        via: res?.via || undefined,
+        reason: res?.reason || undefined,
+        attempt,
+      });
+      if (res?.ok) break;
+    }
+    toolResults[toolId] = res;
+    if (!res?.ok) {
+      throw createRelayError(
+        502,
+        "UPSTREAM_BUSY",
+        `Could not enable the requested ${toolId} tool upstream (${res?.reason || "unknown"}); the message was not sent as plain chat. Please retry.`
+      );
+    }
+  }
+
+  // Mutual exclusion: enabling a later tool may drop an earlier one upstream.
+  if (normTools.length > 1) {
+    let missing = await verifyToolsDom(normTools);
+    if (missing.length > 0) {
+      for (const toolId of missing) {
+        toolResults[toolId] = await activateToolDom(toolId);
+      }
+      missing = await verifyToolsDom(normTools);
+      if (missing.length > 0) {
+        logMediaToolOutcome("tool_activation", { tools: normTools, ok: false, reason: `mutual_exclusion:${missing.join(",")}` });
+        throw createRelayError(
+          502,
+          "UPSTREAM_BUSY",
+          `The requested tools (${normTools.join(", ")}) cannot all be active upstream at once (${missing.join(", ")} was dropped); the message was not sent. Please select one tool and retry.`
+        );
+      }
+    }
+  }
+
+  // Companion image options (aspect ratio / format) when image_gen is enabled.
+  // Preference only: failure is logged, never silently claimed as applied.
+  if (normTools.includes("image_gen") && (imageAspectRatio || imageFormat)) {
+    const optRes = await page
+      .evaluate(
+        async ({ aspectRatio, imgFormat }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const pick = async (reSrc, val, aliases) => {
+            if (!val) return true;
+            const re = new RegExp(reSrc, "i");
+            const chip = Array.from(
+              document.querySelectorAll("input-companion-chip button, .input-companion-wrapper button")
+            ).find((b) => re.test(b.getAttribute("aria-label") || "") || re.test(b.textContent || ""));
+            if (!chip) return false;
+            if (aliases.some((a) => String(chip.textContent || "").trim().toLowerCase() === a.toLowerCase())) {
+              return true;
+            }
+            chip.click();
+            await wait(120);
+            const opt = Array.from(
+              document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], .mat-mdc-menu-item')
+            ).find((o) => {
+              const t = String(o.textContent || "").trim().toLowerCase();
+              return aliases.some((a) => t === a.toLowerCase() || t.includes(a.toLowerCase()));
+            });
+            if (!opt) return false;
+            opt.click();
+            await wait(80);
+            return true;
+          };
+          const aspectOk =
+            !aspectRatio || aspectRatio === "Aspect ratio"
+              ? true
+              : await pick("aspect ratio|画幅比例|画幅|1:1|9:16|3:4|4:3|16:9", aspectRatio, [aspectRatio]);
+          const formatAliases =
+            String(imgFormat || "").toLowerCase() === "image"
+              ? ["Image", "图片", "静态图片"]
+              : String(imgFormat || "").toLowerCase() === "gif"
+                ? ["GIF", "动图"]
+                : [imgFormat];
+          const formatOk =
+            !imgFormat || imgFormat === "Format"
+              ? true
+              : await pick("^format$|^image$|^gif$|输出格式|^格式$|静态图片|^图片$|^动图$", imgFormat, formatAliases);
+          return { aspectOk, formatOk };
+        },
+        { aspectRatio: String(imageAspectRatio || ""), imgFormat: String(imageFormat || "") }
+      )
+      .catch(() => ({ aspectOk: false, formatOk: false }));
+    if (!optRes?.aspectOk || !optRes?.formatOk) {
+      console.warn("[slot-chat] image option selection failed; continuing with upstream default", {
+        aspectOk: Boolean(optRes?.aspectOk),
+        formatOk: Boolean(optRes?.formatOk),
+      });
+    }
+    toolResults.image_options = optRes;
+  }
+
+  return { tools: toolResults };
 }
 
 async function submitPromptOnPage(page, promptText) {
@@ -2714,7 +3452,7 @@ async function submitPromptOnPage(page, promptText) {
   }
 }
 
-async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
+export async function attachFilesOnPage(page, stagedFiles = [], signal = null, { settleTimeoutMs = 20_000 } = {}) {
   if (!page || isPageClosed(page) || !Array.isArray(stagedFiles) || stagedFiles.length === 0) {
     return;
   }
@@ -2725,7 +3463,13 @@ async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
       mimeType: String(f.mimeType || "application/octet-stream"),
       buffer: f.buffer,
     }));
-  if (filePayloads.length === 0) return;
+  if (filePayloads.length === 0) {
+    throw createRelayError(
+      400,
+      "UNSUPPORTED_FILE",
+      "Attachment data is missing; the message was not sent without its attachments. Please add the attachment again."
+    );
+  }
 
   const hasImagePayload = filePayloads.some((f) => /^image\//i.test(f.mimeType));
   const readComposerPreviewState = () =>
@@ -2861,10 +3605,13 @@ async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
     throw createRelayError(502, "UPSTREAM_BUSY", "Could not trigger the upstream file upload picker. Please try again later.");
   }
 
-  // 3. Wait for NEW Gemini composer attachment chip/thumbnail to render and finish uploading
-  const uploadDeadline = Date.now() + 20_000;
+  // 3. Wait for NEW Gemini composer attachment chip/thumbnail to render and
+  // finish uploading. On timeout, fail loudly — never submit the prompt
+  // without its attachment.
+  const uploadDeadline = Date.now() + Math.max(50, Number(settleTimeoutMs) || 20_000);
   let seenPreview = false;
   let stableReadyTicks = 0;
+  let settled = false;
   while (Date.now() < uploadDeadline) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
@@ -2877,12 +3624,22 @@ async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
       stableReadyTicks += 1;
       if (stableReadyTicks >= 2) {
         await page.waitForTimeout?.(500).catch(() => {});
+        settled = true;
         break;
       }
     } else {
       stableReadyTicks = 0;
     }
     await page.waitForTimeout?.(250).catch(() => {});
+  }
+  if (!settled) {
+    throw createRelayError(
+      502,
+      "UPSTREAM_BUSY",
+      seenPreview
+        ? "The attachment did not finish uploading upstream; the message was not sent without it. Please retry."
+        : "The attachment never appeared in the upstream composer; the message was not sent without it. Please retry."
+    );
   }
 }
 
@@ -2964,6 +3721,20 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     (runtime?.page ? typeof runtime.page.locator === "function" : typeof runtime?.ensureReady === "function");
   const useRpcUploadPath = normalizedUploads.length > 0 && !canUsePageNativeAttach;
 
+  // The Google-wire RPC path cannot encode tools/temporary: never silently
+  // degrade a tool request (or leak a temporary chat into history) there.
+  // (The compat wire used with tlsOptions in tests does encode them.)
+  if (useRpcUploadPath && !tlsOptions && (normalizedTools.length > 0 || isTemporary)) {
+    logMediaToolOutcome("rpc_tool_request_rejected", { tools: normalizedTools, temporary: isTemporary });
+    throw createRelayError(
+      400,
+      "UNSUPPORTED_FILE",
+      normalizedTools.length > 0
+        ? `The requested tool (${normalizedTools.join(", ")}) cannot be applied to this attachment upload, so the message was not sent as plain chat. Please re-upload the attachment (smaller files attach in-page) and retry.`
+        : "Temporary chat cannot be applied to this attachment upload, so the message was not sent. Please re-upload the attachment and retry."
+    );
+  }
+
   assertRuntimeAvailable(runtime, {
     cid: initialCid,
     userId,
@@ -3008,8 +3779,17 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     signal: controller.signal,
   });
 
-  const effectiveTimeoutMs =
-    Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_CHAT_TIMEOUT_MS;
+  // timeoutMs from the route is a floor for long-running tools (see
+  // resolveChatToolTiming); undefined keeps the per-tool defaults.
+  const toolTiming = resolveChatToolTiming({ tools: normalizedTools, timeoutMs, model });
+  const effectiveTimeoutMs = toolTiming.timeoutMs;
+  if (normalizedTools.length > 0) {
+    logMediaToolOutcome("tool_request", {
+      tools: normalizedTools,
+      timeoutMs: effectiveTimeoutMs,
+      stallTimeoutMs: toolTiming.stallTimeoutMs,
+    });
+  }
 
   let observerHandle = null;
   let wakeup = null;
@@ -3199,25 +3979,31 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           }
 
           const hasImageGenTool = normalizedTools.includes("image_gen");
-          const nonImageTools = normalizedTools.filter((t) => t !== "image_gen");
           const needsComposerDomConfig =
             !nativeX11Display ||
             isTemporary ||
-            nonImageTools.length > 0 ||
             (Boolean(thinkingLevel) && normalizeThinkingLevel(thinkingLevel) !== "balanced");
 
-          if (needsComposerDomConfig) {
-            await configurePageComposer(page, {
+          // Always reconcile the composer: in X11 mode tools are enabled and
+          // verified with real clicks inside x11SubmitPromptOnPage (after
+          // attachments), while DOM config handles mode/temporary/thinking;
+          // otherwise DOM config activates + verifies tools and removes
+          // stale ones. Skipping this entirely let stale chips hijack plain
+          // messages and tool failures degrade silently.
+          const configureComposerForSend = () =>
+            configurePageComposer(page, {
               cid: initialCid,
               model: effectivePageModel,
-              thinkingLevel,
-              tools: nativeX11Display ? nonImageTools : normalizedTools,
+              thinkingLevel: needsComposerDomConfig ? thinkingLevel : "",
+              tools: nativeX11Display ? [] : normalizedTools,
+              preserveTools: nativeX11Display ? normalizedTools : [],
+              reconcileTools: !nativeX11Display,
               temporary: isTemporary,
               imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
               imageFormat: nativeX11Display ? "" : imageFormat,
               skipModelSwitch: Boolean(nativeX11Display),
             });
-          }
+          await configureComposerForSend();
 
           if (canUsePageNativeAttach && validStagedFiles.length > 0) {
             tripletEmitter.emitEvent("status", {
@@ -3225,13 +4011,34 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               message: "Uploading attachments to Gemini…",
             });
             if (nativeX11Display) {
-              await x11AttachFilesOnPage(page, validStagedFiles, {
+              const attachRes = await x11AttachFilesOnPage(page, validStagedFiles, {
                 display: nativeX11Display,
                 withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
                 signal: controller.signal,
               });
+              if (!attachRes?.ok) {
+                throw createRelayError(
+                  502,
+                  "UPSTREAM_BUSY",
+                  "The attachment could not be added upstream; the message was not sent without it. Please retry."
+                );
+              }
             } else {
               await attachFilesOnPage(page, validStagedFiles, controller.signal);
+              // Attachment flow shares the "+" menu: re-verify tools are
+              // still active before submitting (throws if one was lost).
+              if (normalizedTools.length > 0) {
+                await configurePageComposer(page, {
+                  cid: initialCid,
+                  model: effectivePageModel,
+                  thinkingLevel: "",
+                  tools: normalizedTools,
+                  temporary: false,
+                  imageAspectRatio,
+                  imageFormat,
+                  skipModelSwitch: true,
+                });
+              }
             }
           }
 
@@ -3263,10 +4070,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             );
           }
 
-          const isRealGeminiChat =
-            !canUsePageNativeAttach &&
-            /gemini\.google\.com/i.test(String(page.url?.() || ""));
-          const maxSubmitAttempts = isRealGeminiChat ? 2 : 1;
+          const isGeminiPage = /gemini\.google\.com/i.test(String(page.url?.() || ""));
+          const isRealGeminiChat = !canUsePageNativeAttach && isGeminiPage;
+          // Stall auto-resend only for plain/image chat; resending a
+          // video/music/research/canvas generation would duplicate it.
+          const maxSubmitAttempts = isRealGeminiChat && toolTiming.allowStallRetry ? 2 : 1;
           let loopRes = null;
 
           for (let attempt = 1; attempt <= maxSubmitAttempts; attempt += 1) {
@@ -3293,24 +4101,44 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
             const streamStartedAt = Date.now();
             if (nativeX11Display) {
-              await x11SubmitPromptOnPage(page, {
+              const x11SubmitArgs = {
                 display: nativeX11Display,
                 promptText,
                 mode: "chat",
                 model: effectivePageModel,
-                enableImageTool: hasImageGenTool,
+                tools: normalizedTools,
                 imageAspectRatio: hasImageGenTool ? imageAspectRatio : "",
                 imageFormat: hasImageGenTool ? imageFormat : "",
                 withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
                 signal: controller.signal,
-              });
+              };
+              try {
+                await x11SubmitPromptOnPage(page, x11SubmitArgs);
+              } catch (submitErr) {
+                if (submitErr?.code !== "TOOL_ACTIVATION_FAILED" || controller.signal.aborted) throw submitErr;
+                // X11 could not verify a tool (thrown before typing): fall
+                // back once to verified DOM activation, then submit without
+                // X11 tool reconciliation. DOM failure throws a clear error.
+                logMediaToolOutcome("tool_activation_x11_fallback_dom", {
+                  tool: submitErr.toolId || undefined,
+                  reason: submitErr.reason || undefined,
+                });
+                await configurePageComposer(page, {
+                  cid: initialCid,
+                  model: effectivePageModel,
+                  thinkingLevel: "",
+                  tools: normalizedTools,
+                  temporary: false,
+                  imageAspectRatio,
+                  imageFormat,
+                  skipModelSwitch: true,
+                });
+                await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
+              }
             } else {
               await submitPromptOnPage(page, promptText);
             }
 
-            const isSlowReasoningModel = /^(?:neon|pro|thinking|deep)/i.test(
-              String(effectivePageModel || model || "").trim()
-            );
             try {
               loopRes = await runPageStreamingLoop({
                 runtime: activeRt,
@@ -3322,9 +4150,17 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 wakeup,
                 pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
                 timeoutMs: effectiveTimeoutMs,
-                stallTimeoutMs: isRealGeminiChat ? (hasImageGenTool ? 65_000 : isSlowReasoningModel ? 45_000 : 28_000) : 0,
+                // Stall detection also applies with attachments for
+                // media/long-running tools (error, never auto-resend).
+                stallTimeoutMs:
+                  isGeminiPage && (isRealGeminiChat || toolTiming.longRunning || toolTiming.mediaKinds.length > 0)
+                    ? toolTiming.stallTimeoutMs
+                    : 0,
                 expectChange: false,
                 stableTicksRequired: 2,
+                expectMediaKinds: toolTiming.mediaKinds,
+                mediaGraceMs: toolTiming.mediaGraceMs,
+                requestedTools: normalizedTools,
                 readSnapshot: () =>
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
@@ -3357,19 +4193,19 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                       controller.signal
                     );
                   }
-                  if (needsComposerDomConfig) {
-                    await configurePageComposer(page, {
-                      cid: initialCid,
-                      model: effectivePageModel,
-                      thinkingLevel,
-                      tools: nativeX11Display ? nonImageTools : normalizedTools,
-                      temporary: isTemporary,
-                      imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
-                      imageFormat: nativeX11Display ? "" : imageFormat,
-                      skipModelSwitch: Boolean(nativeX11Display),
-                    });
-                  }
+                  await configureComposerForSend();
                   continue;
+                }
+                if (toolTiming.longRunning || toolTiming.mediaKinds.length > 0) {
+                  logMediaToolOutcome("tool_generation_stall", {
+                    tools: normalizedTools,
+                    stallTimeoutMs: toolTiming.stallTimeoutMs,
+                  });
+                  throw createRelayError(
+                    504,
+                    "UPSTREAM_TIMEOUT",
+                    `The requested ${normalizedTools.join(", ")} generation did not start upstream within ${Math.round(toolTiming.stallTimeoutMs / 1000)}s. It was not resent automatically, to avoid a duplicate generation. Please retry.`
+                  );
                 }
                 const modelTag = String(effectivePageModel || model || "current").trim();
                 throw createRelayError(
@@ -3382,6 +4218,15 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             }
           }
 
+          if (normalizedTools.length > 0) {
+            const doneMedia = Array.isArray(loopRes.turn?.media) ? loopRes.turn.media : [];
+            logMediaToolOutcome("tool_completion", {
+              tools: normalizedTools,
+              stopped: Boolean(loopRes.stopped),
+              mediaCount: doneMedia.length,
+              mediaKinds: [...new Set(doneMedia.map((m) => String(m?.kind || "")))],
+            });
+          }
           const resolvedCid = loopRes.cid || extractCidFromUrl(page.url?.()) || tripletEmitter.getCid();
           if (resolvedCid) tripletEmitter.setCid(resolvedCid);
 
@@ -6152,6 +6997,11 @@ export async function approveDeepResearch(
             });
           }
 
+          // Research reports can land in a NEW model turn/panel; prefer the
+          // latest turn once it appears, falling back to the plan turn.
+          const researchBeforeModelCount = await page
+            .evaluate(() => document.querySelectorAll("model-response, [data-role='model']").length)
+            .catch(() => 0);
           const loopRes = await runPageStreamingLoop({
             runtime,
             page,
@@ -6161,14 +7011,22 @@ export async function approveDeepResearch(
             activeRecord,
             wakeup,
             pollIntervalMs,
-            timeoutMs,
+            // Deep Research runs for minutes: caller timeout is a floor.
+            timeoutMs: Math.max(Number(timeoutMs) || 0, DEFAULT_TASK_TIMEOUT_MS),
             previousFingerprint,
             expectChange: true,
-            readSnapshot: () =>
-              readModelTurnSnapshotFromPage(page, {
+            requestedTools: ["deep_research"],
+            readSnapshot: async () => {
+              const latestSnap = await readModelTurnSnapshotFromPage(page, {
+                targetMode: "latest",
+                beforeModelCount: Math.max(0, researchBeforeModelCount - 1),
+              });
+              if (latestSnap?.found && latestSnap.turnIndex >= targetTurnIndex) return latestSnap;
+              return readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
                 turnIndex: targetTurnIndex,
-              }),
+              });
+            },
           });
 
           safeInvalidateConvCache(runtime, cleanCid);
@@ -6355,24 +7213,28 @@ export async function confirmTurnAction(
                 if (!cardEl) return null;
                 const cleanBtn = (b) => String(b?.textContent || "").replace(/\s+/g, " ").trim();
                 const isBtnLive = (b) => Boolean(b && !b.disabled && b.getAttribute("aria-disabled") !== "true");
-                const NEG_RE = /don'?t allow|do not allow|deny|decline|cancel|拒绝|不允许|取消/i;
-                const HIGH_ALLOW_RE =
-                  /^(?:always\s*allow|allow\s*always|allow\s*for\s*this\s*(?:chat|conversation|session)|allow\s*all|始终允许|总是允许|在此对话中允许|全部允许)$/i;
-                const STD_ALLOW_RE =
-                  /^(?:allow|allow\s*once|allow\s*this\s*time|confirm|approve|允许|本次允许|允许一次|确认|同意)$/i;
+                // Regex sources are shared with chooseConfirmationButtonIndex.
+                const NEG_RE = new RegExp(opts.negReSrc, "i");
+                const HIGH_ALLOW_RE = new RegExp(opts.alwaysReSrc, "i");
+                const STD_ALLOW_RE = new RegExp(opts.onceReSrc, "i");
                 const allBtns = Array.from(cardEl.querySelectorAll(".button-group button, .button-row button, button")).filter(
                   isBtnLive
                 );
                 let btn = null;
                 if (opts.decision === "allow") {
                   const nonNeg = allBtns.filter((b) => !NEG_RE.test(cleanBtn(b)));
+                  // One-time Allow first; "Always allow" only when it is the
+                  // sole allow option, so one approval never grants standing
+                  // permission upstream.
                   btn =
-                    nonNeg.find((b) => HIGH_ALLOW_RE.test(cleanBtn(b))) ||
                     nonNeg.find((b) => STD_ALLOW_RE.test(cleanBtn(b))) ||
                     (() => {
                       const p = cardEl.querySelector(".primary-button button, button[data-action='allow']");
-                      return p && isBtnLive(p) && !NEG_RE.test(cleanBtn(p)) ? p : null;
-                    })();
+                      return p && isBtnLive(p) && !NEG_RE.test(cleanBtn(p)) && !HIGH_ALLOW_RE.test(cleanBtn(p))
+                        ? p
+                        : null;
+                    })() ||
+                    nonNeg.find((b) => HIGH_ALLOW_RE.test(cleanBtn(b)));
                 } else {
                   const s = cardEl.querySelector(".secondary-button button, button[data-action='deny']");
                   btn = (s && isBtnLive(s) ? s : null) || allBtns.find((b) => NEG_RE.test(cleanBtn(b))) || null;
@@ -6426,7 +7288,13 @@ export async function confirmTurnAction(
                 beforeRawTurn,
               };
             },
-            { turnIndex: requestedTurnIndex, decision: validDecision }
+            {
+              turnIndex: requestedTurnIndex,
+              decision: validDecision,
+              negReSrc: CONFIRM_NEG_RE.source,
+              onceReSrc: CONFIRM_ALLOW_ONCE_RE.source,
+              alwaysReSrc: CONFIRM_ALLOW_ALWAYS_RE.source,
+            }
           );
 
           if (!clickRes?.ok) {

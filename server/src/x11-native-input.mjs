@@ -186,6 +186,144 @@ async function writeX11ClipboardBinary(display, buffer, mimeType = "image/png") 
 
 const PASTEABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
 
+// Upstream tool vocabulary (English + Chinese). The account-level language can
+// override the browser locale, so both must always be matched. `itemRe` finds
+// the menu entry, `chipWords`/`chipPhrases` identify the specific active
+// companion chip for that tool (never "any chip").
+export const X11_TOOL_SPECS = Object.freeze({
+  image_gen: Object.freeze({
+    label: "Create image",
+    itemRe:
+      "(?:create\\s+images?|generate\\s+images?|^images?$|^image$|生成图像|生成图片|创建图片|创建图像|图片生成|图像生成|画图)",
+    excludeRe: "(?:upload|drive|photos|notebook|canvas|video|music|deep\\s+research|上传|画布|视频|音乐|深度研究)",
+    chipWords: Object.freeze(["image", "images", "图片", "图像"]),
+    chipPhrases: Object.freeze(["images", "image", "图片", "图像", "生成图像", "生成图片"]),
+  }),
+  video_gen: Object.freeze({
+    label: "Create video",
+    itemRe: "(?:create\\s+videos?|generate\\s+videos?|^videos?$|^video$|生成视频|创建视频|视频生成)",
+    excludeRe: "(?:upload|template|drive|photos|image|music|canvas|上传|模板|图片|图像|音乐|画布)",
+    chipWords: Object.freeze(["video", "videos", "视频"]),
+    chipPhrases: Object.freeze(["video", "videos", "视频", "生成视频"]),
+  }),
+  music_gen: Object.freeze({
+    label: "Create music",
+    itemRe: "(?:create\\s+music|generate\\s+music|^music$|生成音乐|创建音乐|音乐生成)",
+    excludeRe: "(?:upload|template|drive|photos|image|video|canvas|上传|模板|图片|图像|视频|画布)",
+    chipWords: Object.freeze(["music", "音乐"]),
+    chipPhrases: Object.freeze(["music", "音乐", "生成音乐"]),
+  }),
+  canvas: Object.freeze({
+    label: "Canvas",
+    itemRe: "(?:^canvas$|canvas\\b|画布协作|画布)",
+    excludeRe: "(?:upload|drive|photos|上传)",
+    chipWords: Object.freeze(["canvas", "画布"]),
+    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
+  }),
+  deep_research: Object.freeze({
+    label: "Deep Research",
+    itemRe: "(?:deep\\s+research|深度研究|深入研究)",
+    excludeRe: "(?:upload|drive|photos|上传)",
+    chipWords: Object.freeze(["deep research", "research", "深度研究", "深入研究"]),
+    chipPhrases: Object.freeze(["deep research", "深度研究", "深入研究"]),
+  }),
+  guided_learning: Object.freeze({
+    label: "Guided Learning",
+    itemRe: "(?:guided\\s+learning|引导式学习|指导式学习)",
+    excludeRe: "(?:upload|drive|photos|上传)",
+    chipWords: Object.freeze(["guided learning", "learning", "引导式学习", "指导式学习"]),
+    chipPhrases: Object.freeze(["guided learning", "引导式学习", "指导式学习"]),
+  }),
+});
+
+export const X11_PLUS_BUTTON_SELECTOR =
+  'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], button[aria-label*="上传"], button[data-test-id="tools-menu-button"]';
+
+function logX11ToolOutcome(event, fields = {}) {
+  // Tool names/outcomes only — never prompt or attachment content.
+  try {
+    console.info(`[x11-tools] ${event}`, fields);
+  } catch {}
+}
+
+function toolActivationError(toolId, reason) {
+  const spec = X11_TOOL_SPECS[toolId];
+  const err = new Error(
+    `Could not enable the requested ${spec?.label || toolId} tool upstream (${reason}); the message was not sent as plain chat`
+  );
+  err.code = "TOOL_ACTIVATION_FAILED";
+  err.toolId = toolId;
+  err.reason = reason;
+  return err;
+}
+
+/**
+ * Reads which known tools are verifiably active in the composer, by their
+ * specific Deselect/Remove chip (English or Chinese), companion-chip label,
+ * or checked direct toggle. A bare `input-companion-chip` proves nothing.
+ */
+export async function x11ReadActiveToolsOnPage(page) {
+  if (!page || typeof page.evaluate !== "function") return [];
+  const specs = Object.entries(X11_TOOL_SPECS).map(([id, s]) => ({
+    id,
+    chipWords: [...s.chipWords],
+    chipPhrases: [...s.chipPhrases],
+  }));
+  return page
+    .evaluate((toolSpecs) => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+        const r = el.getBoundingClientRect();
+        return r && r.width >= 2 && r.height >= 2;
+      };
+      const inTurnOrNav = (el) =>
+        Boolean(
+          el.closest?.(
+            "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
+          )
+        );
+      const root =
+        document.querySelector("input-area-v2, .input-area-container, form") ||
+        document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+        document.body;
+      const buttons = Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b));
+      const chips = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip")).filter(
+        (c) => isVis(c) && !inTurnOrNav(c)
+      );
+      const active = [];
+      for (const spec of toolSpecs) {
+        const direct = document.querySelector(`button[data-tool="${spec.id}"], [data-test-id="tool-${spec.id}"]`);
+        const directChecked = Boolean(
+          direct &&
+            !inTurnOrNav(direct) &&
+            (direct.getAttribute("aria-checked") === "true" ||
+              direct.getAttribute("aria-pressed") === "true" ||
+              direct.getAttribute("data-active") === "true")
+        );
+        const deselectBtn = buttons.find((b) => {
+          const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+          if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
+          return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
+        });
+        const chipLabel = chips.some((c) => {
+          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(`${p.toLowerCase()} `));
+        });
+        // The aspect-ratio companion only exists while the image tool is on.
+        const imageRatioBtn =
+          spec.id === "image_gen" &&
+          buttons.some((b) =>
+            /aspect ratio|画幅比例|画幅/i.test(`${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`)
+          );
+        if (directChecked || deselectBtn || chipLabel || imageRatioBtn) active.push(spec.id);
+      }
+      return active;
+    }, specs)
+    .catch(() => []);
+}
+
 /**
  * Attaches files to Gemini's composer using 100% genuine OS X11 input (zero JS .click() / CDP click):
  * - Images (PNG/JPEG/WebP/GIF): genuine OS clipboard image paste (xclip -t image/* + xdotool ctrl+v)
@@ -208,7 +346,9 @@ export async function x11AttachFilesOnPage(
       buffer: f.buffer,
     }));
   if (filePayloads.length === 0) {
-    return { ok: true, count: 0 };
+    // Attachments were requested but none carried bytes: never submit the
+    // prompt silently without them.
+    throw new Error("Attachment data is missing; the message was not sent without its attachments");
   }
 
   const readUploadState = () =>
@@ -265,14 +405,17 @@ export async function x11AttachFilesOnPage(
         stableTicks += 1;
         if (stableTicks >= 3) {
           await sleep(400, signal);
-          return true;
+          return { settled: true, seenPreview: true };
         }
       } else {
         stableTicks = 0;
       }
       await sleep(250, signal);
     }
-    return seenPreview;
+    // Distinguish "never appeared" (safe to try another attach route) from
+    // "appeared but never settled" (submitting now would send without a
+    // finished attachment; re-attaching would duplicate it).
+    return { settled: false, seenPreview };
   };
 
   const imageFiles = filePayloads.filter((f) => PASTEABLE_IMAGE_MIMES.has(f.mimeType));
@@ -307,8 +450,13 @@ export async function x11AttachFilesOnPage(
       await sleep(150, signal);
     });
 
-    const ok = await waitForAttachmentSettle(before.previewCount, true);
-    if (!ok) {
+    const settle = await waitForAttachmentSettle(before.previewCount, true);
+    if (!settle.settled) {
+      if (settle.seenPreview) {
+        throw new Error(
+          "The pasted image attachment did not finish uploading upstream; the message was not sent without it. Please retry."
+        );
+      }
       otherFiles.push(img);
     }
   }
@@ -325,10 +473,7 @@ export async function x11AttachFilesOnPage(
 
       let cursor = { x: 240, y: 260 };
       let attachedOther = false;
-      const plusPt = await queryScreenPoint(
-        page,
-        'button[aria-label="Upload & tools"], button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], button[aria-label*="添加"], button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
-      );
+      const plusPt = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
       if (plusPt && typeof page.waitForEvent === "function") {
         await smoothMouseMove(display, cursor.x, cursor.y, plusPt.x, plusPt.y, { steps: 5, signal });
         cursor = { x: plusPt.x, y: plusPt.y };
@@ -378,10 +523,17 @@ export async function x11AttachFilesOnPage(
       }
     });
 
-    await waitForAttachmentSettle(
+    const settle = await waitForAttachmentSettle(
       before.previewCount,
       otherFiles.some((f) => /^image\//i.test(f.mimeType))
     );
+    if (!settle.settled) {
+      throw new Error(
+        settle.seenPreview
+          ? "The attachment did not finish uploading upstream; the message was not sent without it. Please retry."
+          : "The attachment never appeared in the upstream composer; the message was not sent without it. Please retry."
+      );
+    }
   }
 
   return { ok: true, count: filePayloads.length };
@@ -508,90 +660,144 @@ async function dismissOverlayIfOpen(page, display, signal = null) {
 }
 
 /**
- * Enables the Gemini "Images / Create images" tool in Chat Mode via genuine OS X11 clicks.
- * Caller must already hold the X11 focus lock and have called page.bringToFront().
+ * Enables one Gemini composer tool (image/video/music/canvas/research/
+ * guided learning) via genuine OS X11 clicks, then VERIFIES that tool's
+ * specific chip is active. Returns {ok:false, reason} instead of silently
+ * succeeding when the menu entry is missing or activation cannot be
+ * verified. Caller must already hold the X11 focus lock.
  */
-export async function x11EnableImageToolOnPage(page, { display, cursor = { x: 240, y: 260 }, signal = null } = {}) {
-  if (!display) return { ok: false, changed: false, cursor };
-
-  const alreadyActive = await page
-    .evaluate(() => {
-      const isVis = (el) => {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-        const r = el.getBoundingClientRect();
-        return r && r.width >= 2 && r.height >= 2;
-      };
-      const chip = document.querySelector(
-        'button[aria-label="Deselect Images"], button[aria-label*="Deselect" i][aria-label*="Image" i], input-companion-chip button'
-      );
-      if (chip && isVis(chip)) return true;
-      const ratioBtn = Array.from(document.querySelectorAll("button")).find(
-        (b) => isVis(b) && /aspect ratio|画幅比例/i.test(`${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`)
-      );
-      return Boolean(ratioBtn);
-    })
-    .catch(() => false);
-
-  if (alreadyActive) {
-    return { ok: true, changed: false, cursor };
+export async function x11EnableToolOnPage(
+  page,
+  { display, toolId = "", cursor = { x: 240, y: 260 }, signal = null, attempts = 2 } = {}
+) {
+  const spec = X11_TOOL_SPECS[toolId];
+  if (!display || !spec) {
+    return { ok: false, changed: false, cursor, toolId, reason: !spec ? "unknown_tool" : "no_display" };
   }
+  const maxAttempts = Math.max(1, Math.min(3, Number(attempts) || 1));
+  let lastReason = "tool_not_verified";
 
-  const plusPt = await queryScreenPoint(
-    page,
-    'button[aria-label="Upload & tools"], button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="添加"], button[data-test-id="tools-menu-button"]'
-  );
-  if (!plusPt) {
-    return { ok: false, changed: false, cursor };
-  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if ((await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: true, alreadyActive: true, attempt });
+      return { ok: true, changed: false, cursor, toolId, verified: true };
+    }
 
-  await smoothMouseMove(display, cursor.x, cursor.y, plusPt.x, plusPt.y, { steps: 5, signal });
-  cursor = { x: plusPt.x, y: plusPt.y };
-  await sleep(100, signal);
-  await xdo(display, ["click", "1"], signal);
-  await sleep(450, signal);
-
-  const overlaySel =
-    '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button';
-  const imgItemRe = "(?:create\\s+images?|generate\\s+images?|^images?$|图像生成|生成图片|画图)";
-  const excludeRe = "(?:upload|drive|photos|notebook|canvas|video|deep\\s+research|上传)";
-
-  let itemPt = null;
-  for (let i = 0; i < 5; i += 1) {
-    itemPt = await queryScreenPointByRegex(page, overlaySel, imgItemRe, { excludeRegexSource: excludeRe });
-    if (itemPt) break;
+    const plusPt = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
+    if (!plusPt) {
+      lastReason = "tools_button_not_found";
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: false, reason: lastReason, attempt });
+      continue;
+    }
+    await smoothMouseMove(display, cursor.x, cursor.y, plusPt.x, plusPt.y, { steps: 5, signal });
+    cursor = { x: plusPt.x, y: plusPt.y };
     await sleep(100, signal);
-  }
+    await xdo(display, ["click", "1"], signal);
+    await sleep(450, signal);
 
-  if (!itemPt) {
-    const morePt = await queryScreenPointByRegex(page, overlaySel, "(?:more\\s+tools|更多工具)");
-    if (morePt) {
-      await smoothMouseMove(display, cursor.x, cursor.y, morePt.x, morePt.y, { steps: 4, signal });
-      cursor = { x: morePt.x, y: morePt.y };
-      await sleep(90, signal);
-      await xdo(display, ["click", "1"], signal);
-      await sleep(360, signal);
-      for (let i = 0; i < 4; i += 1) {
-        itemPt = await queryScreenPointByRegex(page, overlaySel, imgItemRe, { excludeRegexSource: excludeRe });
-        if (itemPt) break;
-        await sleep(100, signal);
+    const overlaySel =
+      '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button';
+    let itemPt = null;
+    for (let i = 0; i < 6; i += 1) {
+      itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+        excludeRegexSource: spec.excludeRe,
+      });
+      if (itemPt) break;
+      await sleep(120, signal);
+    }
+    if (!itemPt) {
+      const morePt = await queryScreenPointByRegex(page, overlaySel, "(?:more\\s+tools|更多工具)");
+      if (morePt) {
+        await smoothMouseMove(display, cursor.x, cursor.y, morePt.x, morePt.y, { steps: 4, signal });
+        cursor = { x: morePt.x, y: morePt.y };
+        await sleep(90, signal);
+        await xdo(display, ["click", "1"], signal);
+        await sleep(360, signal);
+        for (let i = 0; i < 5; i += 1) {
+          itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+            excludeRegexSource: spec.excludeRe,
+          });
+          if (itemPt) break;
+          await sleep(120, signal);
+        }
       }
     }
-  }
+    if (!itemPt) {
+      lastReason = "tool_item_not_found";
+      await dismissOverlayIfOpen(page, display, signal);
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: false, reason: lastReason, attempt });
+      continue;
+    }
 
-  let changed = false;
-  if (itemPt) {
     await smoothMouseMove(display, cursor.x, cursor.y, itemPt.x, itemPt.y, { steps: 5, signal });
     cursor = { x: itemPt.x, y: itemPt.y };
     await sleep(100, signal);
     await xdo(display, ["click", "1"], signal);
-    changed = true;
-    await sleep(480, signal);
-  }
 
-  await dismissOverlayIfOpen(page, display, signal);
-  return { ok: true, changed, cursor };
+    // Verify the specific chip actually appeared before claiming success.
+    let verified = false;
+    for (let i = 0; i < 9; i += 1) {
+      await sleep(220, signal);
+      if ((await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
+        verified = true;
+        break;
+      }
+    }
+    await dismissOverlayIfOpen(page, display, signal);
+    if (verified) {
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: true, changed: true, attempt });
+      return { ok: true, changed: true, cursor, toolId, verified: true };
+    }
+    lastReason = "tool_not_verified";
+    logX11ToolOutcome("tool_activation", { tool: toolId, ok: false, reason: lastReason, attempt });
+  }
+  return { ok: false, changed: false, cursor, toolId, reason: lastReason };
+}
+
+/**
+ * Deactivates one stale composer tool via its specific Deselect/Remove chip
+ * (genuine X11 click) and verifies it is gone.
+ */
+export async function x11DisableToolOnPage(
+  page,
+  { display, toolId = "", cursor = { x: 240, y: 260 }, signal = null } = {}
+) {
+  const spec = X11_TOOL_SPECS[toolId];
+  if (!display || !spec) return { ok: false, changed: false, cursor, toolId, reason: "unknown_tool" };
+  if (!(await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
+    return { ok: true, changed: false, cursor, toolId };
+  }
+  const wordRe = spec.chipWords
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"))
+    .join("|");
+  const chipPt = await queryScreenPointByRegex(
+    page,
+    "input-companion-chip button, .input-companion-wrapper button, button",
+    `(?:deselect|remove|取消选择|移除).*?(?:${wordRe})`
+  );
+  if (!chipPt) {
+    logX11ToolOutcome("tool_deactivation", { tool: toolId, ok: false, reason: "deselect_chip_not_found" });
+    return { ok: false, changed: false, cursor, toolId, reason: "deselect_chip_not_found" };
+  }
+  await smoothMouseMove(display, cursor.x, cursor.y, chipPt.x, chipPt.y, { steps: 5, signal });
+  cursor = { x: chipPt.x, y: chipPt.y };
+  await sleep(100, signal);
+  await xdo(display, ["click", "1"], signal);
+  let gone = false;
+  for (let i = 0; i < 7; i += 1) {
+    await sleep(200, signal);
+    if (!(await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
+      gone = true;
+      break;
+    }
+  }
+  logX11ToolOutcome("tool_deactivation", { tool: toolId, ok: gone, reason: gone ? undefined : "still_active" });
+  return { ok: gone, changed: gone, cursor, toolId, reason: gone ? undefined : "still_active" };
+}
+
+/** Back-compat wrapper: enable the Images tool with verification. */
+export async function x11EnableImageToolOnPage(page, { display, cursor = { x: 240, y: 260 }, signal = null } = {}) {
+  return x11EnableToolOnPage(page, { display, toolId: "image_gen", cursor, signal });
 }
 
 /**
@@ -621,12 +827,19 @@ export async function x11SelectImageOptionOnPage(
     await sleep(120, signal);
   }
   if (!btnPt) {
-    return { ok: false, changed: false, cursor };
+    return { ok: false, changed: false, cursor, reason: "option_button_not_found" };
   }
 
+  // Option labels differ by upstream language (Image/图片/静态图片, GIF/动图).
+  const optionAliases =
+    lowOpt === "image"
+      ? ["Image", "图片", "静态图片"]
+      : lowOpt === "gif"
+        ? ["GIF", "动图"]
+        : [cleanOpt];
   // Already selected (e.g. chip shows "16:9" or "GIF")
   const normBtnText = btnPt.text.toLowerCase();
-  if (normBtnText === lowOpt || normBtnText.includes(lowOpt)) {
+  if (optionAliases.some((a) => normBtnText === a.toLowerCase() || normBtnText.includes(a.toLowerCase()))) {
     return { ok: true, changed: false, cursor };
   }
 
@@ -639,10 +852,12 @@ export async function x11SelectImageOptionOnPage(
   const overlayMenuSel =
     '.cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container gem-menu-item, .cdk-overlay-container [role="option"], .cdk-overlay-container button';
   let optPt = null;
-  for (let i = 0; i < 6; i += 1) {
-    optPt = await queryScreenPoint(page, overlayMenuSel, { textFilter: cleanOpt });
-    if (optPt) break;
-    await sleep(100, signal);
+  for (let i = 0; i < 6 && !optPt; i += 1) {
+    for (const alias of optionAliases) {
+      optPt = await queryScreenPoint(page, overlayMenuSel, { textFilter: alias });
+      if (optPt) break;
+    }
+    if (!optPt) await sleep(100, signal);
   }
 
   let changed = false;
@@ -656,7 +871,9 @@ export async function x11SelectImageOptionOnPage(
   }
 
   await dismissOverlayIfOpen(page, display, signal);
-  return { ok: true, changed, cursor };
+  return optPt
+    ? { ok: true, changed, cursor }
+    : { ok: false, changed: false, cursor, reason: "option_item_not_found" };
 }
 
 /**
@@ -668,7 +885,7 @@ export async function x11SelectModelOnPage(page, { display, model = "", cursor =
   if (!display || !cleanModel) return { ok: true, changed: false, cursor };
 
   const menuPt = await queryScreenPoint(page, '[data-test-id="bard-mode-menu-button"]');
-  if (!menuPt) return { ok: false, changed: false, cursor };
+  if (!menuPt) return { ok: false, changed: false, cursor, reason: "model_menu_not_found" };
 
   const lowWanted = cleanModel.toLowerCase();
   if (menuPt.text.toLowerCase().includes(lowWanted)) {
@@ -711,7 +928,9 @@ export async function x11SelectModelOnPage(page, { display, model = "", cursor =
     await sleep(120, signal);
   }
 
-  return { ok: true, changed, cursor };
+  return itemPt
+    ? { ok: true, changed, cursor }
+    : { ok: false, changed: false, cursor, reason: "model_item_not_found" };
 }
 
 /**
@@ -884,6 +1103,14 @@ export async function x11ClickElementOnPage(
 /**
  * Submits a Gemini prompt on a live desktop Chrome tab using genuine OS X11 pointer/clipboard/Return events,
  * bypassing Google BotGuard CDP synthetic-input checks on 4 Neon while keeping full multi-tab concurrency.
+ *
+ * `tools` interface: pass an array (possibly empty) in chat mode to reconcile
+ * composer tools before typing — stale tools are deactivated, each requested
+ * tool is enabled and verified, and a tool that cannot be verified throws an
+ * error with `code === "TOOL_ACTIVATION_FAILED"` BEFORE the prompt is typed
+ * (callers may then fall back to DOM activation and resubmit with
+ * `tools: undefined` to skip reconciliation). `enableImageTool: true` is the
+ * legacy shorthand for `tools: ["image_gen"]`.
  */
 export async function x11SubmitPromptOnPage(
   page,
@@ -893,6 +1120,7 @@ export async function x11SubmitPromptOnPage(
     mode = "chat",
     model = "",
     enableImageTool = false,
+    tools = undefined,
     imageAspectRatio = "",
     imageFormat = "",
     withLock = null,
@@ -916,40 +1144,93 @@ export async function x11SubmitPromptOnPage(
     // Dismiss any stray CDK overlay before interacting
     await dismissOverlayIfOpen(page, display, signal);
 
+    const warnings = [];
     // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes)
     const rawModel = String(model || "").trim();
     const cleanModel = rawModel.toLowerCase() === "carbon" ? "Auto" : rawModel;
     if (cleanModel) {
       const selRes = await x11SelectModelOnPage(page, { display, model: cleanModel, cursor, signal });
       if (selRes?.cursor) cursor = selRes.cursor;
+      if (!selRes?.ok) {
+        warnings.push(`model_select_failed:${selRes?.reason || "unknown"}`);
+        console.warn("[x11-tools] model selection failed; continuing with upstream model", {
+          reason: selRes?.reason || "unknown",
+        });
+      }
     }
 
-    // 1.5 Enable Images companion tool via genuine X11 clicks (when requested in Chat mode)
-    if (enableImageTool) {
-      const imgToolRes = await x11EnableImageToolOnPage(page, { display, cursor, signal });
-      if (imgToolRes?.cursor) cursor = imgToolRes.cursor;
+    // 1.5 Reconcile composer tools: deactivate stale tools, enable + verify
+    // each requested tool. A requested tool that cannot be verified aborts
+    // BEFORE typing so the prompt is never sent as plain chat.
+    const requestedTools = Array.isArray(tools)
+      ? [...new Set(tools.filter((t) => X11_TOOL_SPECS[t]))]
+      : enableImageTool
+        ? ["image_gen"]
+        : null;
+    if (mode === "chat" && requestedTools) {
+      const activeBefore = await x11ReadActiveToolsOnPage(page);
+      for (const staleId of activeBefore.filter((t) => !requestedTools.includes(t))) {
+        const disRes = await x11DisableToolOnPage(page, { display, toolId: staleId, cursor, signal });
+        if (disRes?.cursor) cursor = disRes.cursor;
+        if (!disRes?.ok) throw toolActivationError(staleId, `stale_tool_not_removed:${disRes?.reason || "unknown"}`);
+      }
+      for (const toolId of requestedTools) {
+        const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 2 });
+        if (toolRes?.cursor) cursor = toolRes.cursor;
+        if (!toolRes?.ok) throw toolActivationError(toolId, toolRes?.reason || "tool_not_verified");
+      }
+      // Mutual exclusion: upstream may drop an earlier tool when a later one
+      // is enabled. Re-verify the full set; retry the dropped ones once.
+      let activeAfter = await x11ReadActiveToolsOnPage(page);
+      let missing = requestedTools.filter((t) => !activeAfter.includes(t));
+      if (missing.length > 0) {
+        for (const toolId of missing) {
+          const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 1 });
+          if (toolRes?.cursor) cursor = toolRes.cursor;
+        }
+        activeAfter = await x11ReadActiveToolsOnPage(page);
+        missing = requestedTools.filter((t) => !activeAfter.includes(t));
+        if (missing.length > 0) {
+          throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
+        }
+      }
+      if (requestedTools.length > 0) {
+        logX11ToolOutcome("tools_ready", { tools: requestedTools, active: activeAfter });
+      }
     }
 
     // 1.6 Apply Aspect ratio & Format dropdown options via genuine X11 clicks (Images studio or Chat + Images)
     if (imageAspectRatio) {
       const ratioRes = await x11SelectImageOptionOnPage(page, {
         display,
-        buttonRegex: "aspect\\s+ratio|画幅比例|^(?:1:1|9:16|3:4|4:3|16:9)$",
+        buttonRegex: "aspect\\s+ratio|画幅比例|画幅|^(?:1:1|9:16|3:4|4:3|16:9)$",
         optionText: imageAspectRatio,
         cursor,
         signal,
       });
       if (ratioRes?.cursor) cursor = ratioRes.cursor;
+      if (!ratioRes?.ok) {
+        warnings.push(`aspect_ratio_failed:${ratioRes?.reason || "unknown"}`);
+        console.warn("[x11-tools] aspect ratio selection failed; continuing with upstream default", {
+          reason: ratioRes?.reason || "unknown",
+        });
+      }
     }
     if (imageFormat) {
       const fmtRes = await x11SelectImageOptionOnPage(page, {
         display,
-        buttonRegex: "^format$|^image$|^gif$|输出格式",
+        buttonRegex: "^format$|^image$|^gif$|输出格式|^格式$|静态图片|^图片$|^动图$",
         optionText: imageFormat,
         cursor,
         signal,
       });
       if (fmtRes?.cursor) cursor = fmtRes.cursor;
+      if (!fmtRes?.ok) {
+        warnings.push(`image_format_failed:${fmtRes?.reason || "unknown"}`);
+        console.warn("[x11-tools] image format selection failed; continuing with upstream default", {
+          reason: fmtRes?.reason || "unknown",
+        });
+      }
     }
 
     // 2. Locate and click composer editor via genuine X11 pointer click
@@ -1096,7 +1377,7 @@ export async function x11SubmitPromptOnPage(
       }
     }
 
-    return { ok: true, submitted, elapsedMs: Date.now() - submitAt };
+    return { ok: true, submitted, elapsedMs: Date.now() - submitAt, warnings };
   };
 
   return typeof withLock === "function" ? await withLock(run, { signal }) : await run();

@@ -44,6 +44,9 @@ const {
   classifySlotError,
   formatSafeErrorResponse,
   redactSensitiveErrorText,
+  classifyGoogleMediaResponse,
+  matchRecentGoogleMediaForBlob,
+  parseContentRangeTotal,
 } = slotPoolMod;
 const { createWorkspaceRouter } = workspaceRoutesMod;
 
@@ -3030,4 +3033,51 @@ test("Regression (HIGH-03 & M2): media-stream-relay and upload-stream-relay invo
     await srv.close();
     await pool.shutdownAll();
   }
+});
+
+test("blob media binding classifies and matches video/audio as well as image", () => {
+  assert.deepEqual(
+    classifyGoogleMediaResponse({ url: "https://lh3.googleusercontent.com/gg/clip.mp4", ct: "video/mp4", cl: 100 }),
+    { kind: "video", isGenPath: true, cl: 100 }
+  );
+  assert.equal(
+    classifyGoogleMediaResponse({ url: "https://lh3.googleusercontent.com/gg/song", ct: "audio/mpeg", cl: 50 })?.kind,
+    "audio"
+  );
+  assert.equal(
+    classifyGoogleMediaResponse({ url: "https://lh3.googleusercontent.com/gg/small.png", ct: "image/png", cl: 900 })?.kind,
+    "image",
+    "small generated images are recorded (no 8KB floor)"
+  );
+  assert.equal(
+    classifyGoogleMediaResponse({ url: "https://lh3.googleusercontent.com/a/avatar=s64", ct: "image/png", cl: 900 }),
+    null
+  );
+  assert.equal(parseContentRangeTotal("bytes 0-1023/4096"), 4096);
+  assert.equal(parseContentRangeTotal("bytes 0-1023/*"), 0);
+
+  const pageA = {};
+  const pageB = {};
+  const now = 1_000_000;
+  const recent = [
+    { url: "https://lh3.googleusercontent.com/gg/a.mp4", kind: "video", ct: "video/mp4", cl: 0, total: 4096, isGenPath: true, page: pageB, usedCount: 0, recordedAt: now - 1000 },
+    { url: "https://lh3.googleusercontent.com/gg/b.mp4", kind: "video", ct: "video/mp4", cl: 0, total: 4096, isGenPath: true, page: pageA, usedCount: 0, recordedAt: now - 500 },
+    { url: "https://lh3.googleusercontent.com/gg/c.mp3", kind: "audio", ct: "audio/mpeg", cl: 2048, total: 2048, isGenPath: true, page: pageA, usedCount: 0, recordedAt: now - 100 },
+  ];
+  // Range blob response: chunk cl differs, content-range total matches;
+  // same page wins over an identical-length entry on another page.
+  assert.equal(
+    matchRecentGoogleMediaForBlob(recent, { ct: "video/mp4", cl: 1024, total: 4096, page: pageA, now })?.url,
+    "https://lh3.googleusercontent.com/gg/b.mp4"
+  );
+  // Chunked audio with no length: most recent unused same-kind on the page.
+  assert.equal(
+    matchRecentGoogleMediaForBlob(recent, { ct: "audio/mpeg", cl: 0, total: 0, page: pageA, now })?.url,
+    "https://lh3.googleusercontent.com/gg/c.mp3"
+  );
+  // No same-kind candidate -> no bind (surfaced as a miss, not a wrong bind).
+  assert.equal(
+    matchRecentGoogleMediaForBlob(recent, { ct: "image/png", cl: 0, total: 0, page: pageA, now }),
+    null
+  );
 });

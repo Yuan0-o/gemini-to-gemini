@@ -1,0 +1,367 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  assessExpectedMediaWait,
+  attachFilesOnPage,
+  chooseConfirmationButtonIndex,
+  configurePageComposer,
+  expectedMediaKindsForTools,
+  resolveChatToolTiming,
+  runPageStreamingLoop,
+} from "../src/slot-chat-actions.mjs";
+import { TurnDeltaTracker } from "../src/stream-rpc-parser.mjs";
+import { X11_TOOL_SPECS, x11ReadActiveToolsOnPage } from "../src/x11-native-input.mjs";
+
+// ---------------------------------------------------------------------------
+// Pure logic: timing, media-wait assessment, confirmation choice, X11 vocab
+// ---------------------------------------------------------------------------
+
+test("resolveChatToolTiming raises route timeout floor for media/research", () => {
+  const video = resolveChatToolTiming({ tools: ["video_gen"], timeoutMs: 180_000 });
+  assert.equal(video.timeoutMs, 600_000);
+  assert.equal(video.stallTimeoutMs, 120_000);
+  assert.equal(video.allowStallRetry, false);
+  assert.deepEqual(video.mediaKinds, ["video"]);
+
+  const music = resolveChatToolTiming({ tools: ["music_gen"] });
+  assert.equal(music.timeoutMs, 600_000);
+  assert.deepEqual(music.mediaKinds, ["audio", "video"]);
+
+  const research = resolveChatToolTiming({ tools: ["deep_research"], timeoutMs: 180_000 });
+  assert.equal(research.timeoutMs, 600_000);
+  assert.equal(research.allowStallRetry, false);
+
+  const image = resolveChatToolTiming({ tools: ["image_gen"] });
+  assert.equal(image.timeoutMs, 300_000);
+  assert.equal(image.stallTimeoutMs, 65_000);
+  assert.equal(image.allowStallRetry, true);
+
+  const plain = resolveChatToolTiming({ tools: [], timeoutMs: 180_000, model: "neon" });
+  assert.equal(plain.timeoutMs, 180_000);
+  assert.equal(plain.stallTimeoutMs, 45_000);
+  assert.equal(plain.allowStallRetry, true);
+
+  // A larger explicit timeout is honored.
+  assert.equal(resolveChatToolTiming({ tools: ["video_gen"], timeoutMs: 900_000 }).timeoutMs, 900_000);
+  assert.deepEqual(expectedMediaKindsForTools(["canvas"]), []);
+});
+
+test("assessExpectedMediaWait holds, fails, or settles correctly", () => {
+  const base = { expectKinds: ["video"], graceMs: 90_000 };
+  assert.equal(assessExpectedMediaWait({ ...base, media: [{ kind: "video" }] }).reason, "media_present");
+  // Pending with active generation: hold indefinitely (loop deadline bounds).
+  assert.equal(
+    assessExpectedMediaWait({ ...base, hasPendingGenMedia: true, hasActiveGenerationSignal: true, graceElapsedMs: 999_999 }).hold,
+    true
+  );
+  // Settled placeholder text, grace not yet elapsed: hold.
+  assert.equal(
+    assessExpectedMediaWait({ ...base, markdown: "Creating your video…", graceElapsedMs: 1000 }).hold,
+    true
+  );
+  // Grace elapsed, still placeholder: fail, not done with media=[].
+  assert.equal(
+    assessExpectedMediaWait({ ...base, markdown: "Creating your video…", graceElapsedMs: 91_000 }).fail,
+    true
+  );
+  // Raw media dropped during extraction: bounded 20s grace, then fail.
+  assert.equal(
+    assessExpectedMediaWait({ ...base, rawMediaCount: 1, graceElapsedMs: 5_000 }).hold,
+    true
+  );
+  assert.equal(
+    assessExpectedMediaWait({ ...base, rawMediaCount: 1, graceElapsedMs: 21_000 }).reason,
+    "media_extraction_failed"
+  );
+  // Substantive text answer (upstream refusal) after grace: settle with text.
+  const refusal = assessExpectedMediaWait({
+    ...base,
+    markdown: "I can't create that video because it violates policy. ".repeat(6),
+    graceElapsedMs: 91_000,
+  });
+  assert.deepEqual([refusal.hold, refusal.fail], [false, false]);
+  // Refusal settles immediately, without waiting out the grace.
+  assert.equal(
+    assessExpectedMediaWait({ ...base, markdown: "Sorry, I cannot generate that video for you.", graceElapsedMs: 0 }).hold,
+    false
+  );
+  // No media expected: never hold.
+  assert.equal(assessExpectedMediaWait({ expectKinds: [], graceElapsedMs: 999_999 }).hold, false);
+});
+
+test("chooseConfirmationButtonIndex prefers one-time Allow over Always allow", () => {
+  assert.equal(chooseConfirmationButtonIndex(["Always allow", "Allow once", "Deny"]), 1);
+  assert.equal(chooseConfirmationButtonIndex(["始终允许", "本次允许", "拒绝"]), 1);
+  assert.equal(chooseConfirmationButtonIndex(["Allow", "Always allow"]), 0);
+  // Always only when it is the sole allow option.
+  assert.equal(chooseConfirmationButtonIndex(["Always allow", "Deny"]), 0);
+  assert.equal(chooseConfirmationButtonIndex(["Allow", "Deny"], "deny"), 1);
+});
+
+test("X11 tool vocabulary covers Chinese upstream labels", () => {
+  const matches = (toolId, label) => new RegExp(X11_TOOL_SPECS[toolId].itemRe, "i").test(label);
+  assert.ok(matches("image_gen", "生成图像"));
+  assert.ok(matches("image_gen", "创建图片"));
+  assert.ok(matches("image_gen", "Create images"));
+  assert.ok(matches("video_gen", "生成视频"));
+  assert.ok(matches("music_gen", "创建音乐"));
+  assert.ok(matches("canvas", "画布协作"));
+  assert.ok(matches("deep_research", "深度研究"));
+  assert.ok(!matches("image_gen", "生成视频"));
+});
+
+// ---------------------------------------------------------------------------
+// Streaming loop: pending video placeholder must not settle without media
+// ---------------------------------------------------------------------------
+
+test("runPageStreamingLoop holds for pending video, then completes with media", async () => {
+  const emitted = [];
+  let cid = "cid-video";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-v", cid, requestId: "req-v" }),
+    emitEvent: (event, data) => emitted.push({ event, data }),
+  };
+  const startedAt = Date.now();
+  const res = await runPageStreamingLoop({
+    runtime: {
+      slotId: "slot-v",
+      bindCidPage: () => {},
+      signMediaToken: () => "/api/gemini/media/fake-token",
+    },
+    page: { isClosed: () => false },
+    tripletEmitter: emitter,
+    controller: new AbortController(),
+    tracker: new TurnDeltaTracker(),
+    activeRecord: { turnIndex: 1, latestTurn: null },
+    wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+    pollIntervalMs: 15,
+    timeoutMs: 5000,
+    stallTimeoutMs: 0,
+    stableTicksRequired: 2,
+    expectMediaKinds: ["video"],
+    mediaGraceMs: 90_000,
+    requestedTools: ["video_gen"],
+    readSnapshot: async () => {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 150) {
+        // Placeholder text + pending card, no Stop button: old code settled here.
+        return {
+          found: true,
+          turnIndex: 1,
+          cid,
+          isGenerating: true,
+          hasPendingGenVideo: true,
+          hasPendingGenMedia: true,
+          hasActiveGenerationSignal: false,
+          hasActionBar: true,
+          rawTurn: { role: "model", markdown: "Creating your video…", media: [] },
+        };
+      }
+      return {
+        found: true,
+        turnIndex: 1,
+        cid,
+        isGenerating: false,
+        hasPendingGenMedia: false,
+        hasActionBar: true,
+        rawTurn: {
+          role: "model",
+          markdown: "Here is your video.",
+          media: [
+            {
+              kind: "video",
+              upstreamUrl: "https://lh3.googleusercontent.com/rd-gg/video-1",
+              url: "https://lh3.googleusercontent.com/rd-gg/video-1",
+              mimeType: "video/mp4",
+              filename: "video-1.mp4",
+            },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(res.stopped, false);
+  assert.ok(Date.now() - startedAt >= 150, "loop must not settle on the placeholder");
+  assert.ok(
+    (res.turn.media || []).some((m) => m.kind === "video"),
+    `expected video media, got ${JSON.stringify(res.turn.media)}`
+  );
+  assert.ok(emitted.some((e) => e.event === "status" && e.data.stage === "generating_video"));
+});
+
+test("runPageStreamingLoop fails instead of done with media=[] after grace", async () => {
+  let cid = "cid-video-2";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-v", cid, requestId: "req-v2" }),
+    emitEvent: () => {},
+  };
+  await assert.rejects(
+    () =>
+      runPageStreamingLoop({
+        runtime: { slotId: "slot-v", bindCidPage: () => {} },
+        page: { isClosed: () => false },
+        tripletEmitter: emitter,
+        controller: new AbortController(),
+        tracker: new TurnDeltaTracker(),
+        activeRecord: { turnIndex: 1, latestTurn: null },
+        wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+        pollIntervalMs: 15,
+        timeoutMs: 5000,
+        stableTicksRequired: 2,
+        expectMediaKinds: ["video"],
+        mediaGraceMs: 120,
+        requestedTools: ["video_gen"],
+        readSnapshot: async () => ({
+          found: true,
+          turnIndex: 1,
+          cid,
+          isGenerating: false,
+          hasPendingGenMedia: false,
+          hasActionBar: true,
+          rawTurn: { role: "model", markdown: "Creating your video, please wait…", media: [] },
+        }),
+      }),
+    (err) => err?.code === "UPSTREAM_TIMEOUT" && /did not finish generating/.test(err.message)
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Attachment settle timeout must throw (fake page, no browser needed)
+// ---------------------------------------------------------------------------
+
+test("attachFilesOnPage throws on settle timeout instead of submitting bare", async () => {
+  const fakePage = {
+    isClosed: () => false,
+    evaluate: async () => ({ previewCount: 0, spinnerCount: 0, imgReady: false }),
+    locator: () => ({
+      first: () => ({
+        count: async () => 1,
+        setInputFiles: async () => {},
+      }),
+    }),
+    waitForTimeout: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 20))),
+  };
+  await assert.rejects(
+    () =>
+      attachFilesOnPage(
+        fakePage,
+        [{ name: "a.pdf", mimeType: "application/pdf", buffer: Buffer.from("x") }],
+        null,
+        { settleTimeoutMs: 250 }
+      ),
+    (err) => /not sent without it/.test(err.message)
+  );
+  // Missing bytes: immediate clear error.
+  await assert.rejects(
+    () => attachFilesOnPage(fakePage, [{ name: "a.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(0) }]),
+    (err) => /not sent without its attachments/.test(err.message)
+  );
+});
+
+// ---------------------------------------------------------------------------
+// DOM tool activation against a synthetic composer (real Chromium if present)
+// ---------------------------------------------------------------------------
+
+async function launchChromium(t) {
+  let chromium;
+  try {
+    ({ chromium } = await import("playwright"));
+  } catch {
+    t.skip("playwright not installed");
+    return null;
+  }
+  const args = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"];
+  try {
+    return await chromium.launch({ headless: true, args });
+  } catch {
+    // Fall back to any already-downloaded Chromium build (no downloads).
+    const cache = path.join(os.homedir(), ".cache", "ms-playwright");
+    try {
+      for (const dir of fs.readdirSync(cache).sort().reverse()) {
+        for (const rel of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
+          const exe = path.join(cache, dir, rel);
+          if (fs.existsSync(exe)) {
+            return await chromium.launch({ headless: true, args, executablePath: exe });
+          }
+        }
+      }
+    } catch {}
+    t.skip("no usable Chromium build available");
+    return null;
+  }
+}
+
+const COMPOSER_HTML = `<!DOCTYPE html><html><body>
+<main>
+  <div class="input-area-container">
+    <div id="chips"></div>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button aria-label="上传和工具" id="plus">+</button>
+    <button data-test-id="bard-mode-menu-button">Auto</button>
+  </div>
+  <div id="menu" style="display:none">
+    <button role="menuitem" id="item-upload-video">上传视频</button>
+    <button role="menuitem" id="item-video">生成视频</button>
+    <button role="menuitem" id="item-image">生成图像</button>
+  </div>
+</main>
+<script>
+  const menu = document.getElementById('menu');
+  const chips = document.getElementById('chips');
+  document.getElementById('plus').addEventListener('click', () => {
+    menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
+  });
+  const addChip = (label) => {
+    const b = document.createElement('button');
+    b.setAttribute('aria-label', label);
+    b.textContent = 'x';
+    b.addEventListener('click', () => b.remove());
+    chips.appendChild(b);
+  };
+  window.__addChip = addChip;
+  document.getElementById('item-video').addEventListener('click', () => { addChip('取消选择视频'); menu.style.display='none'; });
+  document.getElementById('item-image').addEventListener('click', () => { addChip('取消选择图像'); menu.style.display='none'; });
+  document.getElementById('item-upload-video').addEventListener('click', () => { window.__uploadClicked = true; });
+</script>
+</body></html>`;
+
+test("configurePageComposer activates Chinese-labelled tool, removes stale, fails loudly", async (t) => {
+  const browser = await launchChromium(t);
+  if (!browser) return;
+  try {
+    const page = await browser.newPage();
+    await page.setContent(COMPOSER_HTML);
+    // Stale canvas chip from a previous turn must be removed; video enabled
+    // via the Chinese menu entry (not the 上传视频 decoy) and verified.
+    await page.evaluate(() => window.__addChip("取消选择画布"));
+    const res = await configurePageComposer(page, { tools: ["video_gen"], model: "auto" });
+    assert.equal(res.tools.video_gen.ok, true);
+    const state = await page.evaluate(() => ({
+      uploadClicked: Boolean(window.__uploadClicked),
+      chips: Array.from(document.querySelectorAll("#chips button")).map((b) => b.getAttribute("aria-label")),
+    }));
+    assert.equal(state.uploadClicked, false);
+    assert.deepEqual(state.chips, ["取消选择视频"]);
+    assert.deepEqual(await x11ReadActiveToolsOnPage(page), ["video_gen"]);
+
+    // Plain message next: stale video chip removed, nothing requested.
+    await configurePageComposer(page, { tools: [], model: "auto" });
+    assert.deepEqual(await x11ReadActiveToolsOnPage(page), []);
+
+    // Requested tool with no menu entry: clear error, never plain-chat send.
+    await assert.rejects(
+      () => configurePageComposer(page, { tools: ["music_gen"], model: "auto" }),
+      (err) => /music_gen/.test(err.message) && /not sent as plain chat/.test(err.message)
+    );
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});

@@ -35,6 +35,7 @@ export const ALLOWED_GOOGLE_ROOT_DOMAINS = Object.freeze([
   "gvt1.com",
   "youtube.com",
   "ytimg.com",
+  "googlevideo.com",
   "googleapis.com",
 ]);
 

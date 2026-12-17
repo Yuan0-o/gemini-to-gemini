@@ -547,9 +547,9 @@ export function createUploadStreamRelay({
     }
   }
 
-  function storeStagedFile({ uploadId, userId, name, mimeType, buffer }) {
+  function storeStagedFile({ uploadId, userId, name, mimeType, buffer, createdAt = null }) {
     if (!uploadId || !userId || !Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_STAGED_FILE_BYTES) {
-      return;
+      return false;
     }
     pruneStagedFiles();
     if (stagedFiles.has(uploadId)) {
@@ -557,6 +557,7 @@ export function createUploadStreamRelay({
       stagedFiles.delete(uploadId);
       stagedTotalBytes = Math.max(0, stagedTotalBytes - (prev?.size || 0));
     }
+    const created = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Number(createdAt) : Date.now();
     stagedFiles.set(uploadId, {
       uploadId,
       userId: String(userId),
@@ -564,10 +565,93 @@ export function createUploadStreamRelay({
       mimeType: String(mimeType || "application/octet-stream"),
       size: buffer.length,
       buffer,
-      createdAt: Date.now(),
+      createdAt: created,
     });
     stagedTotalBytes += buffer.length;
     pruneStagedFiles();
+    return stagedFiles.has(uploadId);
+  }
+
+  // Non-destructive staged lookup: metadata only (never the buffer), so callers
+  // can validate a whole attachment set before consuming any of it. One expired
+  // item must not destroy the rest of the set.
+  function peekStagedFile(userId, uploadId) {
+    pruneStagedFiles();
+    const id = String(uploadId ?? "").trim();
+    if (!id || !stagedFiles.has(id)) return null;
+    const item = stagedFiles.get(id);
+    if (String(userId ?? "").trim() && item.userId !== String(userId).trim()) {
+      return null;
+    }
+    return {
+      uploadId: item.uploadId,
+      name: item.name,
+      mimeType: item.mimeType,
+      size: item.size,
+      createdAt: item.createdAt,
+      expiresAt: item.createdAt + STAGED_FILE_TTL_MS,
+    };
+  }
+
+  function hasStagedFile(userId, uploadId) {
+    return peekStagedFile(userId, uploadId) !== null;
+  }
+
+  // Validate a set of staged uploadIds without consuming anything.
+  // Returns { ok, present: [meta...], missing: [uploadId...] } (deduped, order kept).
+  function validateStagedFiles(userId, uploadIds) {
+    const ids = Array.isArray(uploadIds) ? uploadIds : [];
+    const seen = new Set();
+    const present = [];
+    const missing = [];
+    for (const raw of ids) {
+      const id = String(raw ?? "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const meta = peekStagedFile(userId, id);
+      if (meta) present.push(meta);
+      else missing.push(id);
+    }
+    return { ok: missing.length === 0, present, missing };
+  }
+
+  // Atomic consume: either every requested staged file is consumed, or none is.
+  // On any missing/expired item the survivors stay staged so the client can
+  // re-attach only the missing file and resend the same request.
+  function consumeStagedFiles(userId, uploadIds) {
+    const validation = validateStagedFiles(userId, uploadIds);
+    if (!validation.ok) {
+      return { ok: false, files: [], present: validation.present, missing: validation.missing };
+    }
+    const files = [];
+    for (const meta of validation.present) {
+      const staged = consumeStagedFile(userId, meta.uploadId);
+      if (staged) files.push(staged);
+    }
+    if (files.length !== validation.present.length) {
+      // Lost a race with TTL/eviction between validate and consume: put back
+      // whatever was taken so the set is never half-consumed.
+      for (const file of files) restoreStagedFile(userId, file);
+      return { ok: false, files: [], present: validation.present, missing: validation.missing };
+    }
+    return { ok: true, files, present: validation.present, missing: [] };
+  }
+
+  // Put a previously consumed staged file back (e.g. the send failed before
+  // completion) so the same request can be resent without re-uploading.
+  // Preserves the original createdAt when known, so restore never extends TTL.
+  function restoreStagedFile(userId, staged) {
+    if (!staged || typeof staged !== "object") return false;
+    const id = String(staged.uploadId ?? "").trim();
+    if (!id || stagedFiles.has(id)) return false;
+    return storeStagedFile({
+      uploadId: id,
+      userId,
+      name: staged.name,
+      mimeType: staged.mimeType,
+      buffer: staged.buffer,
+      createdAt: staged.createdAt,
+    });
   }
 
   function consumeStagedFile(userId, uploadId) {
@@ -586,6 +670,8 @@ export function createUploadStreamRelay({
       mimeType: item.mimeType,
       size: item.size,
       buffer: item.buffer,
+      createdAt: item.createdAt,
+      expiresAt: item.createdAt + STAGED_FILE_TTL_MS,
     };
   }
 
@@ -950,6 +1036,12 @@ export function createUploadStreamRelay({
     getActiveUploadCount,
     hasActiveUpload,
     consumeStagedFile,
+    consumeStagedFiles,
+    peekStagedFile,
+    hasStagedFile,
+    validateStagedFiles,
+    restoreStagedFile,
+    storeStagedFile,
     deleteStagedFile,
     registerUploadRoutes,
   };

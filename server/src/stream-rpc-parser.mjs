@@ -130,6 +130,41 @@ export function normalizeRpcTools(tools) {
   return out;
 }
 
+/**
+ * The authentic Google JSPB wire format has no verified encoding for tools,
+ * non-default thinking level, or temporary (incognito) mode: the positional
+ * payload only carries prompt/files/language/conversation/gemId, and the model
+ * rides in the X-Goog-Ext header as a hex mode id. Sending such a request over
+ * this path would silently degrade it (a video/image/research request becomes
+ * plain chat; a temporary chat lands in upstream history), so callers must
+ * route it through the page composer instead or fail loudly.
+ * "balanced" thinking and the "auto" model are upstream defaults, so omitting
+ * them on the wire is a no-op and not treated as unsupported.
+ * Returns a list of unsupported feature names ([] when the wire is faithful).
+ */
+export function googleWireUnsupportedFeatures({
+  model = "",
+  modelHeaderId = "",
+  thinkingLevel = "",
+  tools = [],
+  temporary = false,
+} = {}) {
+  const unsupported = [];
+  const normTools = normalizeRpcTools(tools);
+  if (normTools.length > 0) unsupported.push(`tools (${normTools.join(", ")})`);
+  const normThinking = normalizeThinkingLevel(thinkingLevel);
+  if (normThinking && normThinking !== "balanced") {
+    unsupported.push(`thinking level "${normThinking}"`);
+  }
+  if (Boolean(temporary)) unsupported.push("temporary chat");
+  const normModel = String(model || "").trim().toLowerCase();
+  const hexId = String(modelHeaderId || "").trim();
+  if (normModel && normModel !== "auto" && !/^[0-9a-f]{12,32}$/i.test(hexId)) {
+    unsupported.push(`model "${normModel}"`);
+  }
+  return unsupported;
+}
+
 function normalizeUploadEntries(uploads) {
   if (!Array.isArray(uploads)) return [];
   const out = [];
@@ -181,6 +216,25 @@ export function buildStreamGenerateRequest({
 
   const promptText = String(prompt || "") || (normUploads.length > 0 ? "Please analyze the uploaded file." : "");
   const convTuple = normCid ? [normCid, normRid || "", normRcid || ""] : null;
+
+  if (useGoogleWire) {
+    const unsupported = googleWireUnsupportedFeatures({
+      model: normModel,
+      modelHeaderId,
+      thinkingLevel: normThinking,
+      tools: normTools,
+      temporary: isTemporary,
+    });
+    if (unsupported.length > 0) {
+      throw createRelayError(
+        400,
+        "UNSUPPORTED_FILE",
+        `Direct-upload attachments cannot carry ${unsupported.join(
+          ", "
+        )}. Remove that setting or use an attachment under 50 MB.`
+      );
+    }
+  }
 
   let innerPayload;
   if (useGoogleWire) {

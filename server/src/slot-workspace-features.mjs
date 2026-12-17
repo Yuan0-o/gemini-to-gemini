@@ -96,6 +96,14 @@ const MAX_STUDIO_PROMPT_CHARS = 8000;
 const MAX_STUDIO_REFERENCES = 8;
 const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 const DEFAULT_NAV_TIMEOUT_MS = 30_000;
+// Studio generation budget: one attempt polls up to 110s, a stalled first
+// attempt (35s) may retry once, plus navigation/reference-attach/submit
+// overhead. The queue (execution) timeout must cover the whole sequence or
+// it guillotines the second attempt.
+export const STUDIO_ATTEMPT_TIMEOUT_MS = 110_000;
+export const STUDIO_STALL_TIMEOUT_MS = 35_000;
+export const STUDIO_BLOB_GRACE_MS = 15_000;
+export const STUDIO_QUEUE_TIMEOUT_MS = 300_000;
 const MEDIA_STREAM_URL_RE = /^\/api\/gemini\/media\/([A-Za-z0-9_-]{40,8192})(?:\?[^#]*)?$/;
 const ANY_MEDIA_STREAM_PATH_RE = /^\/api\/gemini\/media\/([^/?#]+)(?:\?[^#]*)?$/;
 const LEGACY_INLINE_UPLOAD_FIELD = "inline" + "Files";
@@ -1208,42 +1216,60 @@ export async function getImagesStudio(
         const rawItems = Array.isArray(scraped) ? scraped : Array.isArray(scraped?.items) ? scraped.items : [];
         const rawTemplates = Array.isArray(scraped?.templates) ? scraped.templates : [];
 
-        // Also include recently cached conversation images (zero extra browser nav!)
+        // Also include recently cached conversation images (zero extra browser
+        // nav!). runtime.convCache entries carry a media-only summary
+        // (turns[].media + flat media, see summarizeConvCacheMedia); legacy
+        // entries with full turns are read the same way.
         const convCachedRaw = [];
         if (activeRt.convCache && typeof activeRt.convCache.entries === "function") {
           for (const [cachedCid, cachedConv] of activeRt.convCache.entries()) {
             const normCid = normalizeCid(cachedCid || cachedConv?.cid || "");
-            if (normCid && typeof activeRt.isTempSession === "function" && activeRt.isTempSession(normCid)) {
+            if (!normCid) continue;
+            if (typeof activeRt.isTempSession === "function" && activeRt.isTempSession(normCid)) {
               continue;
             }
-            const turns = Array.isArray(cachedConv?.turns) ? cachedConv.turns : [];
-            for (const turn of turns) {
-              const mediaList = Array.isArray(turn?.media) ? turn.media : [];
-              for (const m of mediaList) {
-                if (!m || m.kind !== "image") continue;
-                convCachedRaw.push({
-                  kind: "image",
-                  mediaId: m.mediaId || "",
-                  title: m.prompt || m.alt || cachedConv?.title || "Generated image",
-                  prompt: m.prompt || m.alt || "",
-                  streamUrl: m.streamUrl || "",
-                  upstreamUrl: m.upstreamUrl || "",
-                  width: m.width || 0,
-                  height: m.height || 0,
-                  aspectRatio: m.aspectRatio || "",
-                  mimeType: m.mimeType || "image/png",
-                  cid: normCid,
-                  createdAt: cachedConv?.updatedAt || null,
-                  source: "conversation",
-                });
-              }
+            const pushCached = (m, turnIndex) => {
+              if (!m || (m.kind && m.kind !== "image")) return;
+              convCachedRaw.push({
+                kind: "image",
+                mediaId: m.mediaId || "",
+                title: m.prompt || m.alt || cachedConv?.title || "Generated image",
+                prompt: m.prompt || m.alt || "",
+                streamUrl: m.streamUrl || "",
+                upstreamUrl: m.upstreamUrl || m.url || m.src || "",
+                posterUrl: m.posterUpstreamUrl || m.posterUrl || "",
+                width: m.width || 0,
+                height: m.height || 0,
+                aspectRatio: m.aspectRatio || "",
+                mimeType: m.mimeType || "image/png",
+                cid: normCid,
+                turnIndex:
+                  Number.isInteger(m.turnIndex) && m.turnIndex >= 0 ? m.turnIndex : turnIndex,
+                createdAt: cachedConv?.updatedAt || cachedConv?.at || null,
+                source: "conversation",
+              });
+            };
+            const flatMedia = Array.isArray(cachedConv?.media) ? cachedConv.media : [];
+            if (flatMedia.length > 0) {
+              for (const m of flatMedia) pushCached(m, -1);
+            } else {
+              const turns = Array.isArray(cachedConv?.turns) ? cachedConv.turns : [];
+              turns.forEach((turn, idx) => {
+                const mediaList = Array.isArray(turn?.media) ? turn.media : [];
+                const turnIndex =
+                  Number.isInteger(turn?.turnIndex) && turn.turnIndex >= 0 ? turn.turnIndex : idx;
+                for (const m of mediaList) pushCached(m, turnIndex);
+              });
             }
           }
         }
 
         const templates = [];
         for (const tpl of rawTemplates) {
-          const rawUrl = String(tpl?.upstreamUrl || "").trim();
+          let rawUrl = String(tpl?.upstreamUrl || "").trim();
+          if (rawUrl.startsWith("blob:") && typeof activeRt.resolveBlobMediaUrl === "function") {
+            rawUrl = String(activeRt.resolveBlobMediaUrl(rawUrl) || "").trim();
+          }
           if (!rawUrl || !isAllowedGoogleUrl(rawUrl)) continue;
           const mime = /\.webp(?:[?#]|$)/i.test(rawUrl)
             ? "image/webp"
@@ -1271,23 +1297,47 @@ export async function getImagesStudio(
 
         const items = [];
         const seen = new Set();
+        let droppedBlob = 0;
+        let droppedOther = 0;
         for (const raw of [...rawItems, ...convCachedRaw]) {
           const cidCandidate = normalizeCid(raw?.cid || "");
           if (cidCandidate && typeof activeRt.isTempSession === "function" && activeRt.isTempSession(cidCandidate)) {
             continue;
           }
-          let candidateUpstream = String(raw?.upstreamUrl || "").trim();
+          const rawUpstream = String(raw?.upstreamUrl || "").trim();
+          let candidateUpstream = rawUpstream;
           if (candidateUpstream.startsWith("blob:") && typeof activeRt.resolveBlobMediaUrl === "function") {
             candidateUpstream = String(activeRt.resolveBlobMediaUrl(candidateUpstream) || "").trim();
           }
+          const blobUnresolved =
+            rawUpstream.startsWith("blob:") && !isAllowedGoogleUrl(candidateUpstream);
+          if (blobUnresolved) candidateUpstream = "";
           const resolvedUpstreamUrl = candidateUpstream
             ? await resolveGgCapabilityUrl(activeRt, page, candidateUpstream)
-            : candidateUpstream;
+            : "";
+          // Always override upstreamUrl (even to "") so an unresolved blob
+          // does not poison normalizeLibraryItem when a streamUrl exists.
           const itemInput = {
             ...raw,
-            ...(resolvedUpstreamUrl ? { upstreamUrl: resolvedUpstreamUrl } : {}),
+            upstreamUrl: resolvedUpstreamUrl || "",
             kind: "image",
           };
+          // Recompute the chat-turn mediaId when the cached summary could not
+          // (blob was unresolved at cache time but binds now), so refresh and
+          // Remix reference the same id as the conversation turn.
+          if (
+            !itemInput.mediaId &&
+            resolvedUpstreamUrl &&
+            isAllowedGoogleUrl(resolvedUpstreamUrl) &&
+            cidCandidate &&
+            Number.isInteger(raw?.turnIndex) &&
+            raw.turnIndex >= 0
+          ) {
+            itemInput.mediaId = createStableId(
+              "med",
+              `${String(activeRt.slotId || "")}|${cidCandidate}|${raw.turnIndex}|model|image|${resolvedUpstreamUrl}`
+            );
+          }
           const normalized = normalizeLibraryItem(itemInput, {
             runtime: activeRt,
             userId: uid,
@@ -1296,8 +1346,12 @@ export async function getImagesStudio(
             store,
             nowMs,
           });
-          if (!normalized || !normalized.streamUrl) continue;
-          const key = `${itemInput?.upstreamUrl || normalized.mediaId}|${normalized.cid}`;
+          if (!normalized || !normalized.streamUrl) {
+            if (blobUnresolved) droppedBlob += 1;
+            else droppedOther += 1;
+            continue;
+          }
+          const key = `${itemInput.upstreamUrl || normalized.mediaId}|${normalized.cid}`;
           if (seen.has(key)) continue;
           seen.add(key);
           items.push({
@@ -1313,9 +1367,16 @@ export async function getImagesStudio(
             aspectRatio: normalized.aspectRatio,
             mimeType: normalized.mimeType,
             cid: normalized.cid,
+            ...(Number.isInteger(raw?.turnIndex) && raw.turnIndex >= 0
+              ? { turnIndex: raw.turnIndex }
+              : {}),
             createdAt: normalized.createdAt,
           });
         }
+        console.info(
+          `[media] studio-gallery scraped=${rawItems.length} cached=${convCachedRaw.length} ` +
+            `kept=${items.length} droppedBlob=${droppedBlob} droppedOther=${droppedOther} templates=${templates.length}`
+        );
 
         return {
           ok: true,
@@ -1857,12 +1918,35 @@ async function readStudioTurnSnapshot(page, { beforeModelCount = 0 } = {}) {
       const hasErrorNotice = Boolean(
         targetEl && targetEl.querySelector('[data-test-id="error-message"], .error-message, .response-error')
       );
-      const isGenerating = Boolean(stopBtn || activeSpinners.length > 0 || hasPendingGenImage);
+      // Upstream consent/confirmation card: generation is paused waiting for
+      // the user, not still rendering. Surface it instead of blind-waiting
+      // the full attempt timeout.
+      const pageConfirmCard = Array.from(
+        document.querySelectorAll(
+          "remy-confirmation-card-v2, remy-confirmation-card, [data-test-id='action-confirmation-card']"
+        )
+      ).some(
+        (el) =>
+          isVis(el) &&
+          Array.from(el.querySelectorAll("button")).some((b) => !b.disabled && isVis(b))
+      );
+      const awaitingConfirmation = Boolean(
+        pageConfirmCard ||
+          (rawTurn &&
+            (rawTurn.actionConfirmation?.status === "pending" ||
+              (Array.isArray(rawTurn.interactiveCards) &&
+                rawTurn.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking)) ||
+              rawTurn.waitingForUser?.active))
+      );
+      const isGenerating = Boolean(
+        !awaitingConfirmation && (stopBtn || activeSpinners.length > 0 || hasPendingGenImage)
+      );
       return {
         found: Boolean(targetEl),
         cid,
         signInGate,
         isGenerating,
+        awaitingConfirmation,
         hasPendingGenImage,
         hasActionBar,
         hasErrorNotice,
@@ -2017,6 +2101,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
 
   const tracker = new TurnDeltaTracker({ meta: { cid: resolvedCid } });
   let stopped = false;
+  let lastActionConfirmation = null;
 
   const incomingStagedFiles = Array.isArray(params?.stagedFiles)
     ? params.stagedFiles.filter((f) => f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0)
@@ -2301,6 +2386,20 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
               }
             }
 
+            const expectedReferenceCount =
+              normalized.tokenReferences.length + normalized.uploadedReferences.length;
+            if (memoryRefFiles.length < expectedReferenceCount) {
+              console.warn(
+                `[media] studio-references expected=${expectedReferenceCount} attached=${memoryRefFiles.length} ` +
+                  `tokenRefs=${normalized.tokenReferences.length} uploaded=${normalized.uploadedReferences.length}`
+              );
+              throw createWorkspaceError(
+                400,
+                "UNSUPPORTED_FILE",
+                "A reference image upload has expired or could not be attached. Please re-upload the reference image and try again."
+              );
+            }
+
             const studioPrompt = buildNativeStudioPrompt(normalized, memoryRefFiles.length > 0);
             const officialRatio = OFFICIAL_STUDIO_ASPECT_RATIOS.has(normalized.aspectRatio)
               ? normalized.aspectRatio
@@ -2389,6 +2488,40 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                 if (!subRes?.ok) {
                   throw createWorkspaceError(503, "UPSTREAM_BUSY", "Could not submit the prompt to the image studio engine. Please try again.");
                 }
+                // Model/aspect/format selection failures must not silently
+                // no-op: the prompt is already submitted, so surface a
+                // warning status + log naming what could not be applied.
+                // (x11SubmitPromptOnPage may report per-selection results as
+                // subRes.selection.{model,aspectRatio,format,imageTool}.)
+                const selection = subRes.selection || subRes.selections || null;
+                const failedSelections = [];
+                if (selection && typeof selection === "object") {
+                  for (const [name, result] of Object.entries(selection)) {
+                    if (result && typeof result === "object" && result.ok === false) {
+                      failedSelections.push(name);
+                    }
+                  }
+                }
+                // x11SubmitPromptOnPage also reports string warnings such as
+                // "model_select_failed:<reason>".
+                if (Array.isArray(subRes.warnings)) {
+                  for (const warning of subRes.warnings) {
+                    const name = String(warning || "").split(":")[0].trim();
+                    if (name && !failedSelections.includes(name)) failedSelections.push(name);
+                  }
+                }
+                if (subRes.submitted === false) failedSelections.push("submit-confirmation");
+                if (failedSelections.length > 0) {
+                  console.warn(
+                    `[media] studio-selection-failed attempt=${attempt} failed=${failedSelections.join(",")}`
+                  );
+                  safeEmit("status", {
+                    ...triplet(),
+                    phase: "selection_warning",
+                    message: `Could not apply the requested ${failedSelections.join(", ")} selection upstream; generation continued with upstream defaults.`,
+                    failedSelections,
+                  });
+                }
               } else {
                 // Non-X11 Playwright fallback
                 const editorLoc = page
@@ -2396,6 +2529,25 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                     'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea'
                   )
                   .first();
+                // Non-X11 fallback cannot drive the model/aspect/format
+                // pickers; say so instead of silently ignoring the request.
+                const unappliedSelections = [];
+                if (normalized.model && normalized.model.toLowerCase() !== "auto") {
+                  unappliedSelections.push("model");
+                }
+                if (officialRatio && officialRatio !== "1:1") unappliedSelections.push("aspectRatio");
+                if (normalized.outputFormat === "gif") unappliedSelections.push("format");
+                if (unappliedSelections.length > 0) {
+                  console.warn(
+                    `[media] studio-selection-unapplied attempt=${attempt} failed=${unappliedSelections.join(",")} reason=non-x11-fallback`
+                  );
+                  safeEmit("status", {
+                    ...triplet(),
+                    phase: "selection_warning",
+                    message: `Could not apply the requested ${unappliedSelections.join(", ")} selection upstream; generation continued with upstream defaults.`,
+                    failedSelections: unappliedSelections,
+                  });
+                }
                 await editorLoc.click({ timeout: 5000 });
                 await page.keyboard.insertText(studioPrompt);
                 await studioSleep(150, controller.signal);
@@ -2404,12 +2556,14 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
 
               // Real streaming polling loop (up to 110s, 250ms tick, zero page.exposeFunction!)
               const attemptStartedAt = Date.now();
-              const attemptDeadline = attemptStartedAt + 110_000;
+              const attemptDeadline = attemptStartedAt + STUDIO_ATTEMPT_TIMEOUT_MS;
               let hasObservedOutput = false;
               let seenPendingImage = false;
               let sawRawBlobImageAt = 0;
               let stableTicks = 0;
               let stalled = false;
+              let lastConfirmSig = "";
+              let unresolvedMediaExpired = false;
 
               while (Date.now() < attemptDeadline) {
                 if (controller.signal.aborted) {
@@ -2445,6 +2599,26 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   });
                 }
 
+                if (snap?.awaitingConfirmation && !(snap?.found && snap?.rawTurn)) {
+                  // Confirmation card mounted outside any model turn yet.
+                  hasObservedOutput = true;
+                  if (lastConfirmSig !== "__page_level__") {
+                    lastConfirmSig = "__page_level__";
+                    safeEmit("status", {
+                      ...triplet(),
+                      phase: "awaiting_confirmation",
+                      message: "Gemini is waiting for your confirmation to continue.",
+                    });
+                  }
+                  stableTicks += 1;
+                  if (stableTicks >= 2) {
+                    completedAttempt = true;
+                    break;
+                  }
+                  await studioSleep(250, controller.signal);
+                  continue;
+                }
+
                 if (snap?.found && snap?.rawTurn) {
                   const rawMediaLen = Array.isArray(snap.rawTurn.media) ? snap.rawTurn.media.length : 0;
                   const normTurn = normalizeExtractedTurn(snap.rawTurn, {
@@ -2457,9 +2631,42 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   const hasNormalizedImages = normTurn.media.some((m) => m.kind === "image" && m.streamUrl);
                   const hasText = String(normTurn.markdown || "").trim().length > 0;
                   const hasThinking = String(normTurn.thinking?.text || "").trim().length > 0;
+                  const pendingImageCount = Number(normTurn.pendingMedia?.image) || 0;
 
-                  if (hasNormalizedImages || hasText || hasThinking) {
+                  if (hasNormalizedImages || hasText || hasThinking || pendingImageCount > 0) {
                     hasObservedOutput = true;
+                  }
+                  if (pendingImageCount > 0) seenPendingImage = true;
+
+                  // Upstream confirmation card: surface it to the client and
+                  // settle this job instead of blind-waiting 110s or letting
+                  // the stall guard resubmit. The user confirms via the
+                  // confirm-action route; generation continues upstream.
+                  if (snap.awaitingConfirmation || normTurn.actionConfirmation?.status === "pending") {
+                    hasObservedOutput = true;
+                    if (normTurn.actionConfirmation) {
+                      lastActionConfirmation = normTurn.actionConfirmation;
+                      const confirmSig = JSON.stringify(normTurn.actionConfirmation);
+                      if (confirmSig !== lastConfirmSig) {
+                        lastConfirmSig = confirmSig;
+                        safeEmit("action_confirmation", {
+                          ...triplet(),
+                          actionConfirmation: normTurn.actionConfirmation,
+                        });
+                        safeEmit("status", {
+                          ...triplet(),
+                          phase: "awaiting_confirmation",
+                          message: "Gemini is waiting for your confirmation to continue.",
+                        });
+                      }
+                    } else if (lastConfirmSig !== "__interactive__") {
+                      lastConfirmSig = "__interactive__";
+                      safeEmit("status", {
+                        ...triplet(),
+                        phase: "awaiting_confirmation",
+                        message: "Gemini is waiting for your confirmation to continue.",
+                      });
+                    }
                   }
                   if (rawMediaLen > 0 && !hasNormalizedImages && !sawRawBlobImageAt) {
                     sawRawBlobImageAt = Date.now();
@@ -2482,11 +2689,50 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                     stableTicks = 0;
                   }
 
-                  // Grace wait up to 4s if raw blob: <img> just mounted while Node response binding finishes
+                  // Grace wait while a raw blob: <img> mounts and Node-side
+                  // response binding catches up (was 4s; binding can lag
+                  // behind a slow upstream image response).
                   const waitingBlobBind =
-                    rawMediaLen > 0 && !hasNormalizedImages && sawRawBlobImageAt > 0 && Date.now() - sawRawBlobImageAt < 4000;
+                    rawMediaLen > 0 &&
+                    !hasNormalizedImages &&
+                    sawRawBlobImageAt > 0 &&
+                    Date.now() - sawRawBlobImageAt < STUDIO_BLOB_GRACE_MS;
+                  const blobGraceExpired =
+                    rawMediaLen > 0 &&
+                    !hasNormalizedImages &&
+                    sawRawBlobImageAt > 0 &&
+                    Date.now() - sawRawBlobImageAt >= STUDIO_BLOB_GRACE_MS &&
+                    !snap.isGenerating &&
+                    !snap.hasPendingGenImage &&
+                    pendingImageCount === 0;
 
-                  if (!snap.isGenerating && !waitingBlobBind) {
+                  if (blobGraceExpired && !snap.awaitingConfirmation) {
+                    // Image rendered upstream but its media could not be
+                    // extracted/bound. Never report a text-only done: retry
+                    // once when attempts remain, otherwise error honestly.
+                    console.warn(
+                      `[media] studio-unresolved-media attempt=${attempt} raw=${rawMediaLen} ` +
+                        `droppedBlob=${normTurn.mediaStats?.droppedUnresolvedBlob || 0} ` +
+                        `droppedHost=${normTurn.mediaStats?.droppedDisallowedHost || 0} ` +
+                        `hosts=${(normTurn.mediaStats?.disallowedHosts || []).join(",") || "-"}`
+                    );
+                    safeEmit("status", {
+                      ...triplet(),
+                      phase: "media_unresolved",
+                      message: "The image rendered upstream but could not be retrieved yet.",
+                    });
+                    unresolvedMediaExpired = true;
+                    stalled = true;
+                    break;
+                  }
+
+                  if (snap.awaitingConfirmation && !hasNormalizedImages) {
+                    stableTicks += 1;
+                    if (stableTicks >= 2) {
+                      completedAttempt = true;
+                      break;
+                    }
+                  } else if (!snap.isGenerating && !waitingBlobBind) {
                     if (hasNormalizedImages) {
                       stableTicks += 1;
                       if (stableTicks >= 2) {
@@ -2518,7 +2764,8 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   !hasObservedOutput &&
                   !seenPendingImage &&
                   !resolvedCid &&
-                  Date.now() - attemptStartedAt >= 35_000
+                  !snap?.awaitingConfirmation &&
+                  Date.now() - attemptStartedAt >= STUDIO_STALL_TIMEOUT_MS
                 ) {
                   await clickStudioStopIfVisible(page, activeRt);
                   stalled = true;
@@ -2533,7 +2780,13 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                 throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Image generation timed out. Please try again later.");
               }
               if (stalled && attempt >= maxAttempts) {
-                throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "The upstream image engine is not responding yet. Click retry or switch models.");
+                throw createWorkspaceError(
+                  504,
+                  "UPSTREAM_TIMEOUT",
+                  unresolvedMediaExpired
+                    ? "The image was generated upstream but could not be retrieved. Please open the conversation or try again."
+                    : "The upstream image engine is not responding yet. Click retry or switch models."
+                );
               }
             }
           }
@@ -2541,7 +2794,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
         {
           signal: controller.signal,
           mutatesPage: true,
-          timeoutMs: 150_000,
+          timeoutMs: deps.studioQueueTimeoutMs || STUDIO_QUEUE_TIMEOUT_MS,
           onQueueUpdate: (info = {}) => {
             safeEmit("queue", {
               ...triplet(),
@@ -2569,6 +2822,8 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
       cid: resolvedCid,
       requestId,
       stopped,
+      awaitingConfirmation: lastActionConfirmation?.status === "pending",
+      actionConfirmation: lastActionConfirmation,
       images: doneEvent.data.turn.media.filter((m) => m.kind === "image"),
       turn: doneEvent.data.turn,
     };
