@@ -1,6 +1,6 @@
-/* M12 全站侧边栏、临时对话无痕横幅、四大高频二级工作区与四大个性化视图样式
- * 严格复用 Luminous (lr26) 浅色与 html.dark 深色设计令牌与全站 z-index 阶梯：
- * 视图正文(1) < 桌面侧边栏(30) < 移动遮罩(50) < 移动侧边抽屉(60) < 弹出菜单(85) < 模态框(120) < 灯箱(150) < 确认框(200) < 轻提示(220)
+/* M12 site-wide sidebar, temporary-chat privacy banner, four high-frequency secondary workspaces and four personalization views
+ * Strictly reuses the Luminous (lr26) light and html.dark dark design tokens and the site-wide z-index ladder:
+ * view body (1) < desktop sidebar (30) < mobile overlay (50) < mobile side drawer (60) < popover menu (85) < modal (120) < lightbox (150) < confirmation dialog (200) < toast (220)
  */
 
 .gem-ws-sr-only {
@@ -24,7 +24,7 @@
   height: 18px;
 }
 
-/* ==================== 侧边栏与折叠轨道（1:1 官方纯白侧栏 + 桌面/移动双端平滑过渡动画） ==================== */
+/* ==================== Sidebar and collapsed rail (1:1 official pure-white sidebar + desktop/mobile smooth transitions) ==================== */
 .gem-ws-sidebar-scrim {
   position: fixed;
   inset: 0;
@@ -304,7 +304,7 @@ html.dark .gem-ws-version-badge-dot {
   padding: 0;
 }
 
-/* ==================== 搜索框 ==================== */
+/* ==================== Search box ==================== */
 .gem-ws-search {
   position: relative;
   display: flex;
@@ -342,7 +342,7 @@ html.dark .gem-ws-version-badge-dot {
   box-shadow: 0 0 0 2px var(--primary-container);
 }
 
-/* ==================== 二级与个性化导航项 ==================== */
+/* ==================== Secondary and personalization nav items ==================== */
 .gem-ws-nav-list {
   display: flex;
   flex-direction: column;
@@ -384,7 +384,7 @@ html.dark .gem-ws-version-badge-dot {
   justify-content: center;
 }
 
-/* ==================== 历史会话分区与游标分页 ==================== */
+/* ==================== Conversation history sections and cursor pagination ==================== */
 .gem-ws-conv-scroll {
   flex: 1;
   min-height: 0;
@@ -504,7 +504,7 @@ html.dark .gem-ws-version-badge-dot {
   cursor: default;
 }
 
-/* ==================== 底部三态主题与退出 ==================== */
+/* ==================== Bottom three-state theme and sign-out ==================== */
 .gem-ws-sidebar-footer {
   display: flex;
   flex-direction: column;
@@ -592,7 +592,7 @@ html.dark .gem-ws-version-badge-dot {
   justify-content: center;
 }
 
-/* ==================== 顶部临时对话隐私无痕横幅 ==================== */
+/* ==================== Top temporary-chat privacy banner ==================== */
 .gem-ws-temp-banner {
   display: flex;
   align-items: center;
@@ -657,7 +657,7 @@ html.dark .gem-ws-temp-banner {
   border-color: var(--outline-variant);
 }
 
-/* ==================== 弹出菜单与模态框（z-index: 85 / 120） ==================== */
+/* ==================== Popover menus and modals (z-index: 85 / 120) ==================== */
 .gem-ws-popover-backdrop {
   position: fixed;
   inset: 0;
@@ -783,7 +783,7 @@ html.dark .gem-ws-temp-banner {
   line-height: 1.45;
 }
 
-/* ==================== 通用二级与个性化工作区壳层 ==================== */
+/* ==================== Generic secondary and personalization workspace shell ==================== */
 .gem-ws-view-shell {
   position: relative;
   z-index: 1;
@@ -822,7 +822,7 @@ html.dark .gem-ws-temp-banner {
   flex: 1 1 220px;
 }
 
-/* 官网二级页面不展示左上“[ 返回 ]”按钮，保留 DOM 兼容测试并通过样式隐藏 */
+/* The official secondary pages do not show a top-left "[ Back ]" button; keep the DOM for compatibility tests and hide it via styles */
 .gem-ws-back-btn {
   display: none !important;
 }
@@ -943,7 +943,7 @@ html.dark .gem-ws-textarea:focus {
   resize: vertical;
 }
 
-/* ==================== 温和中文错态条与空态引导卡片 ==================== */
+/* ==================== Gentle error bar and empty-state guidance card ==================== */
 .gem-ws-error-strip {
   display: flex;
   align-items: center;
@@ -1026,7 +1026,7 @@ html.dark .gem-ws-error-strip {
   color: var(--on-surface-variant);
 }
 
-/* ==================== 筛选胶囊条与卡片通用 ==================== */
+/* ==================== Filter pill bar and generic cards ==================== */
 .gem-ws-filter-bar,
 .gem-ws-chip-row {
   display: flex;
@@ -1133,7 +1133,7 @@ html.dark .gem-ws-badge--active {
   color: var(--on-surface-muted);
 }
 
-/* ==================== 资料库网格与媒体原对话跳转条 ==================== */
+/* ==================== Library grid and jump-to-original-conversation bar for media ==================== */
 
 .gem-ws-doc-grid {
   display: grid;
@@ -1141,7 +1141,7 @@ html.dark .gem-ws-badge--active {
   gap: 14px;
 }
 
-/* ==================== 图像创作工作台 ==================== */
+/* ==================== Image creation studio ==================== */
 .gem-ws-studio-workbench {
   display: grid;
   grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
@@ -1508,7 +1508,7 @@ html.dark .gem-ws-badge--completed {
   grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
 }
 
-/* 1:1 官网 Gems 卡片（06_gems.png）：统一柔和中性卡片 + 圆形柔色徽章，零蓝白边框卡片 */
+/* 1:1 official Gems card (06_gems.png): uniform soft neutral card + round soft-color badge, no blue-white border card */
 .gem-ws-gem-card--blue,
 .gem-ws-gem-card--amber,
 .gem-ws-gem-card--pink,
@@ -1677,7 +1677,7 @@ html.dark .gem-ws-switch.is-on {
   line-height: 1.45;
 }
 
-/* ==================== 响应式断点 ==================== */
+/* ==================== Responsive breakpoints ==================== */
 @media (max-width: 959px) {
   .gem-ws-sidebar {
     position: fixed;
@@ -1848,7 +1848,7 @@ html.dark .gem-ws-switch.is-on {
 }
 
 
-/* ==================== 1:1 官网 Create images（图像创作）样式 ==================== */
+/* ==================== 1:1 official Create images styles ==================== */
 .gem-ws-images-official {
   position: relative;
   max-width: 780px;
@@ -1951,7 +1951,7 @@ html.dark .gem-ws-images-official {
   background: rgba(255, 255, 255, 0.8);
 }
 
-/* 1:1 复刻官网 Images 无内边框文本域（杜绝 textarea:focus 全局蓝框透出） */
+/* 1:1 replica of the official Images borderless text area (preventing the global textarea:focus blue ring) */
 .gem-img-composer-ta,
 .gem-img-composer-ta:focus,
 .gem-img-composer-ta:focus-visible {
@@ -2358,7 +2358,7 @@ html.dark .gem-img-gen-skeleton {
     gap: 20px;
   }
 
-  /* 移动端 1:1 复刻 off_mob_images.png 与用户图 2：模板横向画廊在上方，白色圆角输入卡在底部 */
+  /* Mobile 1:1 replica of off_mob_images.png and user figure 2: template horizontal gallery on top, white rounded input card at the bottom */
   .gem-img-template-carousel {
     order: 1;
   }
@@ -2401,7 +2401,7 @@ html.dark .gem-img-gen-skeleton {
   transition: padding-right 260ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-/* 右侧滑出抽屉（1:1 官网 400px Right Side Pane，无灰暗弹窗背景） */
+/* Right slide-out drawer (1:1 official 400px Right Side Pane, no dimmed dialog background) */
 
 /* ==================== Route Badge (Gemini Luminous Monochrome) ==================== */
 @keyframes gemRoutePopIn {

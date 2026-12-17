@@ -213,7 +213,7 @@ export function parseDurationSeconds(raw) {
     return Number.isFinite(total) ? Math.round(total * 10) / 10 : null;
   }
 
-  // English / Chinese compound durations: e.g. "1h 2m 8.5s", "Thought for 8.5 seconds", "已思考 1 分 5 秒", "12s"
+  // English / Chinese compound durations: e.g. "1h 2m 8.5s", "Thought for 8.5 seconds", "12s" (Chinese duration units also parsed below)
   let totalSec = 0;
   let matchedAny = false;
 
@@ -1199,7 +1199,7 @@ function __createBrowserTurnExtractor() {
 
     const footerBtns = Array.from(cardEl.querySelectorAll(".footer-actions button")).filter(isVisibleDomElement);
     const primaryFooterBtn = footerBtns[footerBtns.length - 1] || null;
-    const submitLabel = primaryFooterBtn ? cleanTextNoIcons(primaryFooterBtn) : "提交";
+    const submitLabel = primaryFooterBtn ? cleanTextNoIcons(primaryFooterBtn) : "Submit";
     const closeBtn = cardEl.querySelector(
       '.card-actions button[aria-label*="Close" i], .card-actions button[aria-label*="关闭"], .card-actions gem-icon-button[fonticonname="close"] button'
     );
@@ -1253,7 +1253,7 @@ function __createBrowserTurnExtractor() {
       questions = [
         {
           index: step.currentStepIndex,
-          title: step.title || "请选择一项以继续",
+          title: step.title || "Choose an option to continue",
           mode: step.mode,
           options: step.options,
           allowCustomInput: step.allowCustomInput,
@@ -1273,7 +1273,7 @@ function __createBrowserTurnExtractor() {
     }));
     actions.push({
       index: actions.length,
-      label: step.submitLabel || "提交",
+      label: step.submitLabel || "Submit",
       ariaLabel: step.submitLabel || "Submit",
       variant: "primary",
       role: "confirm",
@@ -1287,8 +1287,8 @@ function __createBrowserTurnExtractor() {
       nonBlocking: false,
       dismissible: step.dismissible,
       dismissLabel: step.dismissLabel,
-      submitLabel: step.submitLabel || "提交",
-      title: questions[0]?.title || step.title || "请选择一项以继续",
+      submitLabel: step.submitLabel || "Submit",
+      title: questions[0]?.title || step.title || "Choose an option to continue",
       body: "",
       codeBlock: "",
       iconUrl: "",
@@ -1301,7 +1301,7 @@ function __createBrowserTurnExtractor() {
               type: "textarea",
               name: "custom_answer",
               label: "",
-              placeholder: step.customInputPlaceholder || "添加其他回答",
+              placeholder: step.customInputPlaceholder || "Add another answer",
               value: step.customInputValue,
               checked: false,
             },
@@ -1379,7 +1379,7 @@ function __createBrowserTurnExtractor() {
         kind: "follow_up",
         status: "pending",
         nonBlocking: true,
-        title: fuText || "继续追问",
+        title: fuText || "Follow up",
         body: "",
         codeBlock: "",
         iconUrl: "",
@@ -1409,7 +1409,7 @@ function __createBrowserTurnExtractor() {
         kind: "follow_up",
         status: "pending",
         nonBlocking: true,
-        title: fuText || "继续追问",
+        title: fuText || "Follow up",
         body: "",
         codeBlock: "",
         iconUrl: "",
@@ -1472,8 +1472,8 @@ function __createBrowserTurnExtractor() {
           kind: "permission",
           status: gmailBtns.some((b) => !b.disabled && b.getAttribute("aria-disabled") !== "true") ? "pending" : "resolved",
           nonBlocking: false,
-          title: "Gmail 草稿",
-          body: uniqRecipients.length > 0 ? `收件人：${uniqRecipients.join(", ")}` : "",
+          title: "Gmail draft",
+          body: uniqRecipients.length > 0 ? `Recipients: ${uniqRecipients.join(", ")}` : "",
           codeBlock: "",
           iconUrl: /^https?:\/\//i.test(iconUrl) ? iconUrl : "",
           links: [],
@@ -1678,7 +1678,7 @@ function __createBrowserTurnExtractor() {
       kind,
       status: isPending ? "pending" : "resolved",
       nonBlocking: false,
-      title: title || "需要确认",
+      title: title || "Confirmation required",
       body: bodyText,
       codeBlock,
       iconUrl: /^https?:\/\//i.test(iconUrl) ? iconUrl : "",
@@ -2206,7 +2206,7 @@ function __createBrowserTurnExtractor() {
         const titleEl = hostChip.querySelector(".title-container .title, .title-wrapper .title, .card-title, .title");
         const title = cleanTextNoIcons(titleEl) || hostChip.getAttribute("data-title") || "Canvas";
 
-        // 优先提取文档类 inline-preview（避免隐藏 iframe 误判为 html genui）
+        // Prefer document-type inline previews (avoid mistaking a hidden iframe for HTML GenUI)
         if (pmEl) {
           const bodyMd =
             toMd(pmEl, 0, true).replace(/\n{3,}/g, "\n\n").trim() ||
@@ -2225,7 +2225,7 @@ function __createBrowserTurnExtractor() {
           }
         }
 
-        // 若当前页面在桌面宽屏自动展开了右侧 Canvas 面板，直接同步提取匹配文档正文
+        // If the page auto-expanded the right-hand Canvas panel on a wide desktop, extract the matching document body directly
         if (isInlinePreviewNode) {
           const sideDoc =
             document.querySelector(
@@ -2391,7 +2391,7 @@ function __createBrowserTurnExtractor() {
       if (content || frameKey) {
         canvases.push({
           canvasId: host.getAttribute("data-canvas-id") || host.getAttribute("id") || "",
-          title: title || (kindHint === "svg" ? "SVG 图形" : "交互式预览"),
+          title: title || (kindHint === "svg" ? "SVG graphic" : "Interactive preview"),
           language: kindHint === "svg" ? "svg" : "html",
           kindHint,
           content,
@@ -3560,7 +3560,7 @@ function __createBrowserTurnExtractor() {
       const title =
         String(planEl.getAttribute("data-title") || "").trim() ||
         cleanTextNoIcons(planEl.querySelector(".plan-card-title, [data-test-id='title'], .plan-title, .title, h3, h4")) ||
-        "深度研究计划";
+        "Deep research plan";
       const steps = Array.from(planEl.querySelectorAll(".plan-step-title, [data-test-id='plan-step'] .plan-step-title, .plan-step, .research-step, ol li, ul li"))
         .map((li) => cleanTextNoIcons(li))
         .filter(Boolean);
@@ -3769,7 +3769,7 @@ function __createBrowserTurnExtractor() {
         (b) => isVisibleDomElement(b) && cleanTextNoIcons(b) && cleanTextNoIcons(b).length <= 60
       );
       if (btns.length === 0) continue;
-      const heading = cleanTextNoIcons(pfbEl.querySelector("h2, h3, h4, .title, .card-title")) || "建议下一步";
+      const heading = cleanTextNoIcons(pfbEl.querySelector("h2, h3, h4, .title, .card-title")) || "Suggested next steps";
       appendCardIfNew({
         sourceTag: "prompt-flow-bar",
         kind: "follow_up",
@@ -4119,7 +4119,7 @@ export async function resolveInteractiveGenUiFrames(
           item.kindHint = "genui";
           item.language = "html";
         }
-        if (captured.title && (!item.title || item.title === "交互式预览" || item.title === "Canvas")) {
+        if (captured.title && (!item.title || item.title === "Interactive preview" || item.title === "交互式预览" || item.title === "Canvas")) {
           item.title = captured.title;
         }
       }
@@ -4575,11 +4575,11 @@ function normalizeElicitationSpec(rawElicitation) {
       if (!title && options.length === 0 && !allowCustomInput) return null;
       return {
         index: Number.isInteger(q.index) ? q.index : qIdx,
-        title: title || "请选择一项以继续",
+        title: title || "Choose an option to continue",
         mode,
         options,
         allowCustomInput,
-        customInputPlaceholder: String(q.customInputPlaceholder || (mode === "text" ? "输入您的回答" : "添加其他回答"))
+        customInputPlaceholder: String(q.customInputPlaceholder || (mode === "text" ? "Enter your answer" : "Add another answer"))
           .trim()
           .slice(0, 120),
         customInputValue: String(q.customInputValue || "").trim().slice(0, 500),
@@ -4652,7 +4652,7 @@ function normalizeInteractiveCards(rawCards, turnSeed = "") {
       : "confirmation";
     const elicitation = normalizeElicitationSpec(c.elicitation);
     if (actions.length === 0 && inputs.length === 0 && !elicitation && kind !== "scheduled_task") continue;
-    const title = String(c.title || "").trim().slice(0, 240) || "需要确认";
+    const title = String(c.title || "").trim().slice(0, 240) || "Confirmation required";
     const body = String(c.body || "").trim().slice(0, 800);
     const codeBlock = String(c.codeBlock || "").trim().slice(0, 4000);
     const links = Array.isArray(c.links)
@@ -4729,7 +4729,7 @@ function normalizeDeepResearchPlan(rawPlan) {
   if (!rawPlan || typeof rawPlan !== "object") return null;
   const rawStatus = String(rawPlan.status || "").trim().toLowerCase();
   const status = ALLOWED_RESEARCH_PLAN_STATUSES.includes(rawStatus) ? rawStatus : "pending_approval";
-  const title = String(rawPlan.title || "").trim() || "深度研究计划";
+  const title = String(rawPlan.title || "").trim() || "Deep research plan";
   const steps = Array.isArray(rawPlan.steps)
     ? rawPlan.steps.map((s) => String(s ?? "").trim()).filter(Boolean)
     : [];

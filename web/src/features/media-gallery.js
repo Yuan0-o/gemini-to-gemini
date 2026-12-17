@@ -1,11 +1,11 @@
 /**
- * 流式多图自适应画廊、原生流式音视频播放器与客户端 PNG 剪贴板复制（M08 Frontend-Media）。
- * - 图片直连 /api/gemini/media/:token，按原始宽高比排布（1/2/3/4+ 张），严禁拉伸与裁切。
- * - 遇 410 令牌过期或 403 密钥轮换自动经 M07 api-client 单次续签重载，严格防死循环。
- * - 原生流式 <video controls playsinline preload="metadata"> 与 <audio controls preload="metadata">，
- *   无缝衔接服务端 206 Range 拖拽与 ?download=1 原流下载。
- * - 剪贴板复制严格在客户端通过 createImageBitmap + canvas.toBlob("image/png") 完成，保障服务端纯字节中转。
- * - 支持历史用户提问中上传图片的缩略图渲染与灯箱放大。
+ * Streaming multi-image adaptive gallery, native streaming audio/video player, and client-side PNG clipboard copy (M08 Frontend-Media).
+ * - Images load directly from /api/gemini/media/:token and are laid out at their original aspect ratio (1/2/3/4+ images); never stretched or cropped.
+ * - On a 410 expired token or 403 key rotation, reloads once via the M07 api-client renewal, strictly preventing loops.
+ * - Native streaming <video controls playsinline preload="metadata"> and <audio controls preload="metadata">,
+ *   seamlessly backed by server 206 Range seeking and ?download=1 original-stream download.
+ * - Clipboard copy happens strictly on the client via createImageBitmap + canvas.toBlob("image/png"), keeping the server a pure byte relay.
+ * - Supports thumbnails and lightbox zoom for images uploaded in past user messages.
  */
 
 import { Icons } from "../icons.js";
@@ -106,7 +106,7 @@ function getSafeCurrentOrigin() {
       return origin;
     }
   } catch {
-    // 忽略无 location 宿主环境
+    // Ignore host environments without location
   }
   return "";
 }
@@ -389,7 +389,7 @@ function partitionMultiRows(entries, { maxRowRatioSum, targetRowRatio }) {
       ratioSum += entries[idx].aspectRatio;
       const isLastRow = i + k === n;
 
-      // 4 列仅允许极窄竖图组合，常规多图每行 2-3 张
+      // 4 columns only for very narrow portrait combinations; regular galleries use 2-3 per row
       if (k === 4 && ratioSum > Math.min(3.2, maxRowRatioSum)) {
         break;
       }
@@ -403,7 +403,7 @@ function partitionMultiRows(entries, { maxRowRatioSum, targetRowRatio }) {
         if (entries[i].aspectRatio >= 1.7) {
           rowCost += isLastRow ? 0.6 : 0.9;
         } else {
-          // 强烈避免孤立单张竖图/方图（尤其在尾行）
+          // Strongly avoid an orphaned single portrait/square image (especially in the last row)
           rowCost += isLastRow ? 9.5 : 6.0;
         }
       }
@@ -588,7 +588,7 @@ export async function transcodeBlobToPngBlob(
   { createImageBitmapImpl = null, createCanvasImpl = null, doc = globalThis.document ?? null } = {},
 ) {
   if (!sourceBlob) {
-    throw new TypeError("缺少待转码的图像字节数据");
+    throw new TypeError("Missing image byte data to transcode");
   }
   const createBitmap =
     typeof createImageBitmapImpl === "function"
@@ -597,7 +597,7 @@ export async function transcodeBlobToPngBlob(
         ? globalThis.createImageBitmap.bind(globalThis)
         : null;
   if (!createBitmap) {
-    throw new Error("当前浏览器不支持图像位图解码");
+    throw new Error("This browser does not support image bitmap decoding");
   }
 
   const bitmap = await createBitmap(sourceBlob);
@@ -616,14 +616,14 @@ export async function transcodeBlobToPngBlob(
       canvas = new globalThis.OffscreenCanvas(width, height);
     }
     if (!canvas) {
-      throw new Error("当前运行环境不支持画布转码");
+      throw new Error("This runtime does not support canvas transcoding");
     }
 
     canvas.width = width;
     canvas.height = height;
     const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
     if (!ctx || typeof ctx.drawImage !== "function") {
-      throw new Error("无法获取画布二维绘图上下文");
+      throw new Error("Could not get a 2D canvas context");
     }
     ctx.drawImage(bitmap, 0, 0, width, height);
 
@@ -632,7 +632,7 @@ export async function transcodeBlobToPngBlob(
         try {
           canvas.toBlob((blob) => {
             if (blob) resolve(blob);
-            else reject(new Error("画布导出 PNG 失败"));
+            else reject(new Error("Canvas PNG export failed"));
           }, "image/png");
         } catch (err) {
           reject(err);
@@ -645,12 +645,12 @@ export async function transcodeBlobToPngBlob(
       return await canvas.convertToBlob({ type: "image/png" });
     }
 
-    throw new Error("画布不支持导出 PNG 字节流");
+    throw new Error("Canvas does not support exporting a PNG byte stream");
   } finally {
     try {
       bitmap?.close?.();
     } catch {
-      // 忽略位图释放异常
+      // Ignore bitmap release errors
     }
   }
 }
@@ -681,7 +681,7 @@ export async function copyImageAsPngToClipboard(
     typeof clipboard.write !== "function" ||
     typeof ClipboardItemCtor !== "function"
   ) {
-    overlayManager?.toast?.("当前环境暂不支持图片剪贴板，请使用下载原图", {
+    overlayManager?.toast?.("Image clipboard is not supported in this environment; please download the original instead", {
       type: "warning",
     });
     return { ok: false, reason: "clipboard_unsupported" };
@@ -723,7 +723,7 @@ export async function copyImageAsPngToClipboard(
   }
 
   const pngPromise = producePngBlob();
-  // 防止先抛出 ClipboardItem 构造异常时出现未处理拒绝警告
+  // Prevent unhandled-rejection warnings if ClipboardItem construction throws first
   pngPromise.catch(() => {});
 
   try {
@@ -734,7 +734,7 @@ export async function copyImageAsPngToClipboard(
       await pngPromise;
       wroteViaPromise = true;
     } catch (firstErr) {
-      // 若拉取或 PNG 转码本身已失败，直接上抛不再重试写入
+      // If fetching or PNG transcoding already failed, rethrow instead of retrying the write
       const concretePngBlob = await pngPromise;
       if (firstErr?.name === "NotAllowedError") {
         throw firstErr;
@@ -1043,12 +1043,12 @@ export function createMediaRecoveryController({
       };
     }
 
-    // 同一媒体并发错误合流复用在途续签请求
+    // Concurrent errors for the same media share the in-flight renewal request
     if (record.inFlight) {
       return record.inFlight;
     }
 
-    // 无可续签 mediaId 或单轮自动续签次数耗尽：立即终止防死循环
+    // No renewable mediaId or auto-renewal budget exhausted: stop immediately to prevent loops
     if (!record.mediaId || record.autoAttemptCount >= maxAttempts) {
       record.state = MEDIA_STATES.ERROR;
       record.retryExhausted = true;
@@ -1062,7 +1062,7 @@ export function createMediaRecoveryController({
       };
     }
 
-    // 同步递增计数，杜绝异步竞态触发第二次自动续签
+    // Increment the counter synchronously so async races cannot trigger a second auto-renewal
     record.autoAttemptCount += 1;
 
     const promise = executeRefresh(record, { isPoster, isManual: false }).finally(
@@ -1123,7 +1123,7 @@ export function createMediaRecoveryController({
       };
     }
 
-    // 手动重试后将自动配额封顶，若重载仍失败绝不演化为自动循环
+    // After a manual retry, cap the auto quota so a still-failing reload never becomes an auto loop
     record.autoAttemptCount = maxAttempts;
     record.retryExhausted = false;
 
@@ -1144,7 +1144,7 @@ export function createMediaRecoveryController({
         try {
           record.abortController.abort();
         } catch {
-          // 忽略中止异常
+          // Ignore abort errors
         }
       }
       record.abortController = null;
@@ -1189,7 +1189,7 @@ function invokeRemixFallback(payload, { draftStore = null, appStore = null } = {
       }
       draftStore.saveAttachments(targetCid, list);
     } catch {
-      // 忽略临时对话或存储受限回退异常
+      // Ignore temporary-chat or storage-restricted fallback errors
     }
   }
   if (appStore && typeof appStore.setView === "function") {
@@ -1201,7 +1201,7 @@ function invokeRemixFallback(payload, { draftStore = null, appStore = null } = {
         sourceCid: targetCid,
       });
     } catch {
-      // 忽略视图切换异常
+      // Ignore view-switch errors
     }
   }
 }
@@ -1244,7 +1244,7 @@ export function dispatchLightboxOpen({
     });
   }
 
-  // 延迟按需加载默认灯箱单例，彻底规避静态循环依赖
+  // Lazily load the default lightbox singleton on demand, avoiding static circular dependencies
   import("./lightbox.js")
     .then((mod) => {
       if (mod?.lightbox && typeof mod.lightbox.open === "function") {
@@ -1260,7 +1260,7 @@ export function dispatchLightboxOpen({
       }
     })
     .catch(() => {
-      // 忽略非浏览器环境下延迟加载异常
+      // Ignore lazy-load errors in non-browser environments
     });
   return null;
 }
@@ -2014,7 +2014,7 @@ export function createMediaGallery({
         el.removeAttribute?.("src");
         el.load?.();
       } catch {
-        // 忽略媒体释放异常
+        // Ignore media release errors
       }
     }
     mediaElements.clear();
@@ -2089,7 +2089,7 @@ export function createMediaGallery({
       try {
         ctrl.abort();
       } catch {
-        // 忽略中止异常
+        // Ignore abort errors
       }
     }
     activeCopyControllers.clear();
@@ -2262,7 +2262,7 @@ export function createUserImageThumbnails({
       openBtn.className = "gem-user-media-thumb-btn";
       openBtn.setAttribute(
         "aria-label",
-        item.name ? `${UI_COPY.canvasMedia.fullscreenView}：${item.name}` : UI_COPY.canvasMedia.fullscreenView,
+        item.name ? `${UI_COPY.canvasMedia.fullscreenView}: ${item.name}` : UI_COPY.canvasMedia.fullscreenView,
       );
       openBtn.setAttribute("title", item.name || UI_COPY.canvasMedia.fullscreenView);
       openBtn.addEventListener("click", (ev) => {
@@ -2361,7 +2361,7 @@ export function createUserImageThumbnails({
     }
   }
 
-  // 预留 copyDeps 透传至灯箱，避免未用告警
+  // Keep copyDeps passthrough to the lightbox to avoid unused warnings
   void copyDeps;
   updateAttachments(attachments);
 

@@ -1,11 +1,11 @@
 /**
- * 桌面分屏与移动端抽屉式画布工作台（M10 Frontend-Canvas）。
- * - 严格解耦：严禁直接 import 文档渲染模块，非交互文档预览完全经构造参数 renderMarkdown 回调注入。
- * - 接入 M07 app-store / draft-store / overlay-manager / api-client：
- *   2) 支持“实时预览”与“源代码”无缝双态切换、行内编辑、Undo/Redo、全屏展开与桌面可拖拽分屏；
- *   3) 非临时会话自动按 cid 暂存未提交修改至 sessionStorage（顶部展示“已暂存未提交修改”与“放弃未同步修改”一键回滚），临时对话严格零落存；
- *   4) “同步修改到对话”经 POST SSE 实时流式写回上游，严格校验 { userId, cid, requestId } 三元组防串台，失败原子回滚并保留用户草稿；
- *   5) 支持 Markdown / HTML / 源码 / 文档 四格式导出；收起抽屉全程免拦且零原生弹窗。
+ * Desktop split-view and mobile drawer canvas workspace (M10 Frontend-Canvas).
+ * - Strictly decoupled: never imports the document-rendering module directly; non-interactive document preview is injected entirely via the renderMarkdown constructor callback.
+ * - Integrates with M07 app-store / draft-store / overlay-manager / api-client:
+ *   2) Seamless 'Live preview' / 'Source code' switching, inline editing, Undo/Redo, full-screen expand, and a draggable desktop split;
+ *   3) Non-temporary chats auto-stash uncommitted edits per cid in sessionStorage (header shows 'Uncommitted changes stashed' and one-click 'Discard unsynced changes' rollback); temporary chats are never persisted;
+ *   4) 'Sync changes to chat' streams back upstream via POST SSE, strictly validating the { userId, cid, requestId } triple against cross-talk, with atomic rollback on failure that keeps the user draft;
+ *   5) Exports in four formats (Markdown / HTML / source / document); closing the drawer is never blocked and uses zero native dialogs.
  */
 
 import { UI_COPY } from "../core/ui-copy.js";
@@ -95,10 +95,10 @@ const KIND_EXTENSION_MAP = Object.freeze({
 });
 
 const EXPORT_MENU_OPTIONS = Object.freeze([
-  { format: "markdown", label: "导出 Markdown (.md)" },
-  { format: "html", label: "导出 HTML (.html)" },
-  { format: "source", label: "导出源代码" },
-  { format: "document", label: "导出文档 (.doc)" },
+  { format: "markdown", label: "Export Markdown (.md)" },
+  { format: "html", label: "Export HTML (.html)" },
+  { format: "source", label: "Export source code" },
+  { format: "document", label: "Export document (.doc)" },
 ]);
 
 function escapeHtml(text) {
@@ -194,7 +194,7 @@ export function buildExportArtifact({
 } = {}) {
   const normFormat = String(format ?? "").trim().toLowerCase();
   if (!EXPORT_FORMAT_SET.has(normFormat)) {
-    throw new RangeError(`不支持的画布导出格式: ${String(format ?? "")}`);
+    throw new RangeError(`Unsupported canvas export format: ${String(format ?? "")}`);
   }
 
   const rawContent = String(content ?? "");
@@ -253,7 +253,7 @@ export function buildExportArtifact({
         : `<pre><code>${escapeHtml(rawContent)}</code></pre>`;
     const htmlDoc = [
       "<!DOCTYPE html>",
-      '<html lang="zh-CN">',
+      '<html lang="en">',
       "<head>",
       '<meta charset="UTF-8">',
       '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
@@ -273,14 +273,14 @@ export function buildExportArtifact({
     };
   }
 
-  // document 格式：生成兼容 Word / WPS / 打印的 UTF-8 文档信封
+  // document format: build a UTF-8 document envelope compatible with Word / WPS / printing
   const docInnerHtml = renderedHtml
     ? String(renderedHtml)
     : `<article><h1>${escapeHtml(safeTitle)}</h1><pre style="white-space:pre-wrap;font-family:inherit;">${escapeHtml(rawContent)}</pre></article>`;
 
   const wordDoc = [
     "<!DOCTYPE html>",
-    '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" lang="zh-CN">',
+    '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" lang="en">',
     "<head>",
     '<meta charset="UTF-8">',
     `<title>${escapeHtml(safeTitle)}</title>`,
@@ -362,7 +362,7 @@ async function defaultTriggerDownload({ filename, mimeType, content, downloadUrl
     ) {
       const b64 = encodeUtf8ToBase64(String(content ?? ""));
       if (!b64) {
-        throw new Error("导出内容为空");
+        throw new Error("Export content is empty");
       }
       // Group3-#12: STRICTLY await verified disk write from Android native layer before declaring saved!
       return await saveBase64ViaAndroidBridge(androidBridge, {
@@ -400,7 +400,7 @@ async function defaultTriggerDownload({ filename, mimeType, content, downloadUrl
       try {
         globalThis.URL.revokeObjectURL(objectUrl);
       } catch {
-        // 忽略释放 URL 异常
+        // Ignore URL release errors
       }
     }
   }
@@ -415,7 +415,7 @@ async function defaultCopyToClipboard(text, { doc, win } = {}) {
       return true;
     }
   } catch {
-    // 回退至辅助文本域复制
+    // Fall back to helper-textarea copy
   }
   if (!doc || !doc.body || typeof doc.createElement !== "function") return false;
   try {
@@ -456,7 +456,7 @@ export function createCanvasDrawer(options = {}) {
   let splitContainerEl = options.splitContainer ?? null;
   let destroyed = false;
 
-  // 工作台状态
+  // Workspace state
   let isOpen = false;
   let activeCid = "";
   let activeTemporary = false;
@@ -474,11 +474,11 @@ export function createCanvasDrawer(options = {}) {
   let exportMenuOpen = false;
   let loadingUpstream = false;
 
-  // Undo / Redo 历史栈
+  // Undo / Redo history stacks
   let undoStack = [];
   let redoStack = [];
 
-  // 异步并发与防抖句柄
+  // Async concurrency and debounce handles
   let openEpoch = 0;
   let syncEpoch = 0;
   let syncInFlight = false;
@@ -490,12 +490,12 @@ export function createCanvasDrawer(options = {}) {
   let draftTimer = null;
   let lastRenderedSandboxKey = "";
 
-  // 拖拽状态
+  // Drag state
   let isDraggingResizer = false;
   let dragMoveHandler = null;
   let dragEndHandler = null;
 
-  // DOM 引用
+  // DOM references
   const dom = {
     backdropEl: null,
     workbenchEl: null,
@@ -687,7 +687,7 @@ export function createCanvasDrawer(options = {}) {
     resizer.addEventListener("pointerdown", handleResizerPointerDown);
     workbench.appendChild(resizer);
 
-    // 顶栏
+    // Header bar
     const header = doc.createElement("header");
     header.className = "gem-canvas-header";
 
@@ -709,7 +709,7 @@ export function createCanvasDrawer(options = {}) {
     titleGroup.appendChild(titleEl);
     titleGroup.appendChild(kindBadge);
 
-    // 双态分段切换器（实时预览 / 源代码）
+    // Two-state segmented switcher (live preview / source code)
     const modeTabs = doc.createElement("div");
     modeTabs.className = "gem-canvas-mode-tabs";
     modeTabs.setAttribute("role", "tablist");
@@ -733,7 +733,7 @@ export function createCanvasDrawer(options = {}) {
     modeTabs.appendChild(previewTabBtn);
     modeTabs.appendChild(codeTabBtn);
 
-    // 右侧工具条
+    // Right toolbar
     const toolbar = doc.createElement("div");
     toolbar.className = "gem-canvas-toolbar";
 
@@ -741,8 +741,8 @@ export function createCanvasDrawer(options = {}) {
     undoBtn.type = "button";
     undoBtn.className = "gem-canvas-icon-btn";
     undoBtn.setAttribute("data-action", "canvas-undo");
-    undoBtn.setAttribute("aria-label", "撤销");
-    undoBtn.setAttribute("title", "撤销");
+    undoBtn.setAttribute("aria-label", "Undo");
+    undoBtn.setAttribute("title", "Undo");
     undoBtn.innerHTML = Icons.undo;
     undoBtn.addEventListener("click", () => undo());
 
@@ -750,8 +750,8 @@ export function createCanvasDrawer(options = {}) {
     redoBtn.type = "button";
     redoBtn.className = "gem-canvas-icon-btn";
     redoBtn.setAttribute("data-action", "canvas-redo");
-    redoBtn.setAttribute("aria-label", "重做");
-    redoBtn.setAttribute("title", "重做");
+    redoBtn.setAttribute("aria-label", "Redo");
+    redoBtn.setAttribute("title", "Redo");
     redoBtn.innerHTML = Icons.redoCurve;
     redoBtn.addEventListener("click", () => redo());
 
@@ -766,7 +766,7 @@ export function createCanvasDrawer(options = {}) {
       void copyContent();
     });
 
-    // 导出按钮与弹出菜单
+    // Export button and popup menu
     const exportWrap = doc.createElement("div");
     exportWrap.className = "gem-canvas-export-wrap";
 
@@ -811,7 +811,7 @@ export function createCanvasDrawer(options = {}) {
     exportWrap.appendChild(exportBtn);
     exportWrap.appendChild(exportMenu);
 
-    // 同步修改到对话按钮
+    // Sync-changes-to-chat button
     const syncBtn = doc.createElement("button");
     syncBtn.type = "button";
     syncBtn.className = "gem-canvas-sync-btn";
@@ -858,7 +858,7 @@ export function createCanvasDrawer(options = {}) {
     header.appendChild(toolbar);
     workbench.appendChild(header);
 
-    // 顶部未提交修改暂存提示条
+    // Top uncommitted-changes stash banner
     const stashBar = doc.createElement("div");
     stashBar.className = "gem-canvas-stash-bar";
     stashBar.setAttribute("role", "status");
@@ -891,7 +891,7 @@ export function createCanvasDrawer(options = {}) {
     stashBar.appendChild(stashActions);
     workbench.appendChild(stashBar);
 
-    // 同步状态 / 失败回滚条
+    // Sync status / failure rollback bar
     const syncBar = doc.createElement("div");
     syncBar.className = "gem-canvas-sync-bar";
     syncBar.setAttribute("role", "status");
@@ -925,7 +925,7 @@ export function createCanvasDrawer(options = {}) {
     syncBar.appendChild(syncActions);
     workbench.appendChild(syncBar);
 
-    // 主内容区
+    // Main content area
     const body = doc.createElement("div");
     body.className = "gem-canvas-body";
 
@@ -1055,14 +1055,14 @@ export function createCanvasDrawer(options = {}) {
     }
     setElHidden(dom.exportMenuEl, !exportMenuOpen);
 
-    // 顶部未提交修改暂存栏
+    // Top uncommitted-changes stash bar
     const showStash = isOpen && currentDirty;
     setElHidden(dom.stashBarEl, !showStash);
     if (dom.stashTextEl) {
       dom.stashTextEl.textContent = UI_COPY.canvasMedia.unsyncedEditsStashed;
     }
 
-    // 同步状态 / 错误回滚条
+    // Sync status / error rollback bar
     const showSyncBar = isOpen && (syncInFlight || Boolean(syncErrorInfo));
     setElHidden(dom.syncBarEl, !showSyncBar);
     if (dom.syncBarEl) {
@@ -1103,7 +1103,7 @@ export function createCanvasDrawer(options = {}) {
       return;
     }
 
-    // 实时预览态
+    // Live preview state
     setElHidden(dom.editorWrapEl, true);
 
     if (!hasContent) {
@@ -1135,7 +1135,7 @@ export function createCanvasDrawer(options = {}) {
       return;
     }
 
-    // 非交互文档或代码：经构造注入的 renderMarkdown 回调渲染，绝不直接 import 文档渲染模块
+    // Non-interactive document or code: rendered via the injected renderMarkdown callback, never importing the document renderer directly
     sandbox.clear();
     lastRenderedSandboxKey = "";
     setElHidden(dom.sandboxStageEl, true);
@@ -1219,7 +1219,7 @@ export function createCanvasDrawer(options = {}) {
       try {
         activeOpenController.abort(new Error("CANVAS_OPEN_SUPERSEDED"));
       } catch {
-        // 忽略
+        // Ignore
       }
       activeOpenController = null;
     }
@@ -1232,7 +1232,7 @@ export function createCanvasDrawer(options = {}) {
       try {
         activeSyncHandle.abort("CANVAS_SYNC_CANCELLED");
       } catch {
-        // 忽略
+        // Ignore
       }
       activeSyncHandle = null;
     }
@@ -1272,7 +1272,7 @@ export function createCanvasDrawer(options = {}) {
       try {
         onClose({ reason, cid: prevCid, canvasId: prevCanvasId });
       } catch {
-        // 忽略外部关闭回调异常
+        // Ignore external close-callback errors
       }
     }
   }
@@ -1287,7 +1287,7 @@ export function createCanvasDrawer(options = {}) {
       return { opened: false, restoredDraft: false, releasedTask: false, loadedFromUpstream: false };
     }
 
-    // 切换至另一画布前先免拦冲刷前一个画布的未防抖编辑
+    // Before switching to another canvas, flush the previous canvas's undebounced edits
     if (isOpen && currentCanvasId) {
       flushPendingDraft();
     }
@@ -1337,7 +1337,7 @@ export function createCanvasDrawer(options = {}) {
     isOpen = true;
     lastRenderedSandboxKey = "";
 
-    // 写入 appStore 画布展开态
+    // Write canvas open state to appStore
     store.openCanvasPanel({
       canvasId: currentCanvasId,
       title: currentTitle,
@@ -1353,7 +1353,7 @@ export function createCanvasDrawer(options = {}) {
 
     const releasedTask = false;
 
-    // 注册浮层栈（DRAWER 优先级 100），由 overlayManager 统一管理 Escape 与遮罩关闭
+    // Register on the overlay stack (DRAWER priority 100); overlayManager handles Escape and backdrop close
     overlays.register({
       id: CANVAS_OVERLAY_ID,
       type: OVERLAY_TYPES.DRAWER,
@@ -1436,7 +1436,7 @@ export function createCanvasDrawer(options = {}) {
           renderAll({ forceSandboxReload: true });
         }
       } catch {
-        // 按需拉取失败不破坏已打开的画布框架
+        // On-demand fetch failure must not break the already-open canvas frame
       } finally {
         if (myOpenEpoch === openEpoch) {
           loadingUpstream = false;
@@ -1749,7 +1749,7 @@ export function createCanvasDrawer(options = {}) {
                 turn: doneData?.turn || null,
               });
             } catch {
-              // 同步成功外部回调异常不破坏主态
+              // Sync-success external callback errors must not break main state
             }
           }
         },
@@ -1793,7 +1793,7 @@ export function createCanvasDrawer(options = {}) {
       return outcome;
     }
 
-    // 未收到 done 也未收到 error 时按安全回滚收尾
+    // If neither done nor error arrives, finish with a safe rollback
     const fallbackErr = { code: "UPSTREAM_TIMEOUT", message: UI_COPY.feedback.actionRollback };
     const translated = rollbackSync(fallbackErr);
     return { ok: false, rolledBack: true, error: fallbackErr, translated };
@@ -1806,7 +1806,7 @@ export function createCanvasDrawer(options = {}) {
     closeExportMenu();
     const normFormat = String(format ?? "").trim().toLowerCase();
     if (!EXPORT_FORMAT_SET.has(normFormat)) {
-      throw new RangeError(`不支持的画布导出格式: ${String(format ?? "")}`);
+      throw new RangeError(`Unsupported canvas export format: ${String(format ?? "")}`);
     }
 
     const interactive = isSandboxPreviewable({
@@ -1946,7 +1946,7 @@ export function createCanvasDrawer(options = {}) {
     });
   }
 
-  // 订阅 M07 app-store：1) 画布关闭前生命周期钩子立即免拦暂存；2) 主题三态联动沙箱；3) 外部关闭（如切路由）同步回收资源
+  // Subscribe to M07 app-store: 1) pre-close lifecycle hook stashes immediately; 2) three-state theme syncs to the sandbox; 3) external close (e.g. route change) reclaims resources
   const unregisterLifecycleHooks = store.registerPanelLifecycleHooks({
     onBeforeCloseCanvas: () => {
       flushPendingDraft();

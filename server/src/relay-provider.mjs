@@ -79,7 +79,7 @@ function createAbortError(reason) {
 }
 
 export function createRelayError(status, code, message, cause = null) {
-  const err = new Error(String(message || "中转请求失败"));
+  const err = new Error(String(message || "Relay request failed"));
   err.status = Number.isInteger(status) ? status : 500;
   err.code = RELAY_ERROR_CODES.includes(code) ? code : "PROXY_10808_ERROR";
   if (cause !== null && cause !== undefined) {
@@ -178,7 +178,7 @@ export function sanitizeMimeType(mimeType, fallback = "application/octet-stream"
 export function getRelaySecretHex(store = defaultConfigStore) {
   const s = String(store?.getConfig?.("relay_secret", "") ?? "").trim();
   if (!HEX_64_RE.test(s)) {
-    throw createRelayError(500, "FORBIDDEN", "中转签名密钥未配置或格式无效");
+    throw createRelayError(500, "FORBIDDEN", "The relay signing key is not configured or has an invalid format");
   }
   return s;
 }
@@ -186,7 +186,7 @@ export function getRelaySecretHex(store = defaultConfigStore) {
 function resolveSecretKey(secretHex, store = defaultConfigStore) {
   const resolved = secretHex !== undefined && secretHex !== null ? String(secretHex).trim() : getRelaySecretHex(store);
   if (!HEX_64_RE.test(resolved)) {
-    throw createRelayError(500, "FORBIDDEN", "中转签名密钥必须是 64 位十六进制字符串");
+    throw createRelayError(500, "FORBIDDEN", "The relay signing key must be a 64-character hexadecimal string");
   }
   return Buffer.from(resolved, "hex");
 }
@@ -221,21 +221,21 @@ export function signMediaToken(params = {}) {
   const resolvedKind = String(kind ?? k ?? "image").trim().toLowerCase();
 
   if (!resolvedUserId) {
-    throw createRelayError(400, "FORBIDDEN", "签发媒体令牌缺少用户标识");
+    throw createRelayError(400, "FORBIDDEN", "Issuing a media token requires a user identifier");
   }
   if (!resolvedSlotId) {
-    throw createRelayError(400, "FORBIDDEN", "签发媒体令牌缺少槽位标识");
+    throw createRelayError(400, "FORBIDDEN", "Issuing a media token requires a slot identifier");
   }
   if (!isAllowedGoogleUrl(resolvedUrl)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：仅允许签发受信任 Google HTTPS 域名的媒体链接");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: media links may only be issued for trusted Google HTTPS domains");
   }
   if (!ALLOWED_MEDIA_KINDS.has(resolvedKind)) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "不支持的媒体类型");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Unsupported media type");
   }
 
   const numericTtl = Number(ttlMs);
   if (!Number.isFinite(numericTtl) || numericTtl <= 0) {
-    throw createRelayError(400, "FORBIDDEN", "无效的媒体令牌有效期");
+    throw createRelayError(400, "FORBIDDEN", "Invalid media token lifetime");
   }
   const effectiveTtlMs = Math.min(Math.max(Math.trunc(numericTtl), 1000), MEDIA_TOKEN_TTL_MS);
   const now = Number.isFinite(Number(nowMs)) ? Math.trunc(Number(nowMs)) : Date.now();
@@ -271,15 +271,15 @@ export function signMediaToken(params = {}) {
 
 export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store = defaultConfigStore } = {}) {
   if (typeof token !== "string" || !/^[A-Za-z0-9_-]{40,8192}$/.test(token)) {
-    throw createRelayError(403, "FORBIDDEN", "无效的媒体访问令牌");
+    throw createRelayError(403, "FORBIDDEN", "Invalid media access token");
   }
 
   const raw = Buffer.from(token, "base64url");
   if (raw.length < 1 + 12 + 16 + 2 || raw.toString("base64url") !== token) {
-    throw createRelayError(403, "FORBIDDEN", "无效的媒体访问令牌");
+    throw createRelayError(403, "FORBIDDEN", "Invalid media access token");
   }
   if (raw[0] !== MEDIA_TOKEN_VERSION) {
-    throw createRelayError(403, "FORBIDDEN", "不支持的媒体访问令牌版本");
+    throw createRelayError(403, "FORBIDDEN", "Unsupported media access token version");
   }
 
   const key = resolveSecretKey(secretHex, store);
@@ -294,18 +294,18 @@ export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store =
     decipher.setAuthTag(tag);
     plaintext = Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
   } catch {
-    throw createRelayError(403, "FORBIDDEN", "媒体访问令牌签名校验失败");
+    throw createRelayError(403, "FORBIDDEN", "Media access token signature verification failed");
   }
 
   let parsed;
   try {
     parsed = JSON.parse(plaintext);
   } catch {
-    throw createRelayError(403, "FORBIDDEN", "媒体访问令牌载荷损坏");
+    throw createRelayError(403, "FORBIDDEN", "Media access token payload is corrupted");
   }
 
   if (!parsed || typeof parsed !== "object") {
-    throw createRelayError(403, "FORBIDDEN", "媒体访问令牌载荷无效");
+    throw createRelayError(403, "FORBIDDEN", "Invalid media access token payload");
   }
 
   const u = typeof parsed.u === "string" ? parsed.u.trim() : "";
@@ -315,16 +315,16 @@ export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store =
   const exp = Number(parsed.exp);
 
   if (!u || !s || !url || !ALLOWED_MEDIA_KINDS.has(k) || !Number.isFinite(exp) || exp <= 0) {
-    throw createRelayError(403, "FORBIDDEN", "媒体访问令牌字段不完整");
+    throw createRelayError(403, "FORBIDDEN", "Media access token fields are incomplete");
   }
 
   const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
   if (exp <= now) {
-    throw createRelayError(410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+    throw createRelayError(410, "MEDIA_TOKEN_EXPIRED", "Media token expired. Fetching it again…");
   }
 
   if (!isAllowedGoogleUrl(url)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：媒体目标地址不在受信任 Google HTTPS 白名单内");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the media target URL is not on the trusted Google HTTPS allowlist");
   }
 
   return {
@@ -367,7 +367,7 @@ function parseLegacyNodesSanitized(rawNodes) {
     .filter((n) => n && typeof n === "object")
     .map((n, i) => ({
       id: String(n.id || `legacy-${i + 1}`),
-      name: String(n.name || `旧版节点 #${i + 1}`),
+      name: String(n.name || `Legacy node #${i + 1}`),
       provider: String(n.provider || RELAY_PROVIDER_LOCAL_10808),
       baseUrl: String(n.baseUrl || "").trim().replace(/\/+$/, ""),
       enabled: Boolean(n.enabled),
@@ -400,17 +400,17 @@ export function buildSanitizedRelayConfig(rawConfig = null, { store = defaultCon
     relaySecretMasked: maskSecret(secret),
     relaySecretFingerprint: getSecretFingerprint(secret),
     relaySecretRotatedAt: cfg.relay_secret_rotated_at ? String(cfg.relay_secret_rotated_at) : null,
-    securityNotice: "安全提示：中转密钥已脱敏保护，如需变更请点击重新生成",
+    securityNotice: "Security notice: the relay key is masked for protection. To change it, tap regenerate.",
     legacyNodes,
   };
 }
 
 export function updateRelayConfig(patch = {}, { store = defaultConfigStore } = {}) {
   if (!patch || typeof patch !== "object") {
-    throw createRelayError(400, "FORBIDDEN", "配置更新请求格式无效");
+    throw createRelayError(400, "FORBIDDEN", "Invalid configuration update request");
   }
   if (patch.relay_secret !== undefined || patch.relaySecret !== undefined) {
-    throw createRelayError(400, "FORBIDDEN", "禁止通过配置保存接口修改明文中转密钥，请使用显式密钥轮换功能");
+    throw createRelayError(400, "FORBIDDEN", "Changing the plaintext relay key through the configuration save endpoint is not allowed. Use the explicit key rotation feature.");
   }
 
   const prevStoredProxy = normalizeProxyUrl(store.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL));
@@ -445,7 +445,7 @@ export function updateRelayConfig(patch = {}, { store = defaultConfigStore } = {
         clearPassword,
       });
     } catch (err) {
-      throw createRelayError(400, "PROXY_10808_ERROR", err?.message || "代理配置无效");
+      throw createRelayError(400, "PROXY_10808_ERROR", err?.message || "Invalid proxy configuration");
     }
     store.setConfig("default_proxy", built);
   } else {
@@ -459,10 +459,10 @@ export function updateRelayConfig(patch = {}, { store = defaultConfigStore } = {
         try {
           parsed = new URL(normalized);
         } catch {
-          throw createRelayError(400, "PROXY_10808_ERROR", "代理地址格式无效");
+          throw createRelayError(400, "PROXY_10808_ERROR", "Invalid proxy address format");
         }
         if (!["socks5h:", "http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
-          throw createRelayError(400, "PROXY_10808_ERROR", "仅支持 socks5h://、http://、https:// 或 direct 代理协议");
+          throw createRelayError(400, "PROXY_10808_ERROR", "Only socks5h://, http://, https://, or direct proxy schemes are supported");
         }
         // Preserve existing stored password when caller re-submits masked "****" password for same host+port+user
         let finalProxy = normalized;
@@ -484,7 +484,7 @@ export function updateRelayConfig(patch = {}, { store = defaultConfigStore } = {
   if (rawDomain !== undefined) {
     const domain = String(rawDomain).trim();
     if (/[\r\n\x00-\x1f\x7f\s]/.test(domain)) {
-      throw createRelayError(400, "FORBIDDEN", "站点域名包含非法字符");
+      throw createRelayError(400, "FORBIDDEN", "Site domain contains invalid characters");
     }
     store.setConfig("site_domain", domain);
   }
@@ -493,7 +493,7 @@ export function updateRelayConfig(patch = {}, { store = defaultConfigStore } = {
   if (rawChunk !== undefined) {
     const n = Number(rawChunk);
     if (!Number.isInteger(n) || n < MIN_CHUNK_SIZE_BYTES || n > MAX_CHUNK_SIZE_BYTES) {
-      throw createRelayError(400, "UNSUPPORTED_FILE", "分块大小必须是 1MB 到 64MB 之间的整数");
+      throw createRelayError(400, "UNSUPPORTED_FILE", "Chunk size must be an integer between 1MB and 64MB");
     }
     store.setConfig("chunk_size_bytes", String(n));
   }
@@ -545,12 +545,12 @@ export async function initGoogleResumableUpload({
 
   const targetEndpoint = String(endpointUrl || GOOGLE_RESUMABLE_UPLOAD_URL).trim();
   if (!isAllowedGoogleUrl(targetEndpoint)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上传初始化地址不在受信任 Google HTTPS 白名单内");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upload initialization URL is not on the trusted Google HTTPS allowlist");
   }
 
   const numericSize = Number(size);
   if (!Number.isInteger(numericSize) || numericSize < 0) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "无效的上传文件大小");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Invalid upload file size");
   }
 
   const configuredProxy = String(proxyUrl || "").trim() || store?.getConfig?.("default_proxy", DEFAULT_LOCAL_PROXY_URL);
@@ -656,7 +656,7 @@ export async function initGoogleResumableUpload({
         });
 
         res.on("error", (err) => {
-          fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+          fail(createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.", err));
         });
 
         res.on("end", () => {
@@ -678,15 +678,15 @@ export async function initGoogleResumableUpload({
         return;
       }
       if (err?.code === "ETIMEDOUT") {
-        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "初始化上传会话超时，请重试", err));
+        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "Timed out initializing the upload session. Please try again.", err));
         return;
       }
-      fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+      fail(createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.", err));
     });
 
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timer = setTimeout(() => {
-        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "初始化上传会话超时，请重试"));
+        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "Timed out initializing the upload session. Please try again."));
       }, timeoutMs);
     }
 
@@ -694,10 +694,10 @@ export async function initGoogleResumableUpload({
   });
 
   if (resp.status === 401 || resp.status === 403) {
-    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
   }
   if (resp.status === 429 || resp.status === 503) {
-    throw createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+    throw createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
   }
 
   const rawUploadUrl = Array.isArray(resp.headers["x-goog-upload-url"])
@@ -708,11 +708,11 @@ export async function initGoogleResumableUpload({
   if (!uploadUrl || resp.status < 200 || resp.status >= 300) {
     const code = resp.status >= 500 ? "UPSTREAM_BUSY" : "PROXY_10808_ERROR";
     const status = resp.status >= 500 ? 503 : 502;
-    throw createRelayError(status, code, `初始化 Google 断点续传会话失败 (HTTP ${resp.status})`);
+    throw createRelayError(status, code, `Failed to initialize the Google resumable upload session (HTTP ${resp.status})`);
   }
 
   if (!isAllowedGoogleUrl(uploadUrl)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游返回的上传会话地址不在受信任 Google HTTPS 白名单内");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upload session URL returned by the upstream service is not on the trusted Google HTTPS allowlist");
   }
 
   const rawStatus = Array.isArray(resp.headers["x-goog-upload-status"])
@@ -735,7 +735,7 @@ export async function initGoogleResumableUpload({
 export class StreamRelayProvider {
   constructor({
     id = "local-10808-primary",
-    name = "本机 10808 纯流式中转",
+    name = "Local 10808 streaming relay",
     providerName = RELAY_PROVIDER_LOCAL_10808,
     baseUrl = "",
     secretHex,
@@ -747,7 +747,7 @@ export class StreamRelayProvider {
     this.baseUrl = String(baseUrl || "").trim().replace(/\/+$/, "");
     const resolvedSecret = String(secretHex || "").trim();
     if (!HEX_64_RE.test(resolvedSecret)) {
-      throw createRelayError(500, "FORBIDDEN", `流式节点「${this.name}」的中转密钥无效（必须为 64 位十六进制密钥）`);
+      throw createRelayError(500, "FORBIDDEN", `Streaming node "${this.name}" has an invalid relay key (it must be a 64-character hexadecimal key)`);
     }
     this.secretKey = Buffer.from(resolvedSecret, "hex");
     this.enabled = Boolean(enabled);
@@ -767,11 +767,11 @@ export class StreamRelayProvider {
 
   decryptToken(token, { nowMs = Date.now() } = {}) {
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{32,8192}$/.test(token)) {
-      throw createRelayError(403, "FORBIDDEN", "无效的中转令牌");
+      throw createRelayError(403, "FORBIDDEN", "Invalid relay token");
     }
     const raw = Buffer.from(token, "base64url");
     if (raw.length < 12 + 16 + 2) {
-      throw createRelayError(403, "FORBIDDEN", "无效的中转令牌");
+      throw createRelayError(403, "FORBIDDEN", "Invalid relay token");
     }
     const iv = raw.subarray(0, 12);
     const tag = raw.subarray(raw.length - 16);
@@ -781,12 +781,12 @@ export class StreamRelayProvider {
       decipher.setAuthTag(tag);
       const parsed = JSON.parse(Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8"));
       if (parsed?.exp && Number(parsed.exp) <= nowMs) {
-        throw createRelayError(410, "MEDIA_TOKEN_EXPIRED", "中转令牌已过期");
+        throw createRelayError(410, "MEDIA_TOKEN_EXPIRED", "Relay token expired");
       }
       return parsed;
     } catch (err) {
       if (err?.code === "MEDIA_TOKEN_EXPIRED") throw err;
-      throw createRelayError(403, "FORBIDDEN", "中转令牌签名校验失败");
+      throw createRelayError(403, "FORBIDDEN", "Relay token signature verification failed");
     }
   }
 
@@ -851,7 +851,7 @@ export class StreamRelayProvider {
     ttlMs = MEDIA_TOKEN_TTL_MS,
   }) {
     if (!isAllowedGoogleUrl(upstreamUrl)) {
-      throw createRelayError(403, "FORBIDDEN", "安全策略拦截：仅允许签发受信任 Google HTTPS 域名的流式下载链接");
+      throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: streaming download links may only be issued for trusted Google HTTPS domains");
     }
     if (userId && slotId) {
       const signed = signMediaToken({
@@ -867,7 +867,7 @@ export class StreamRelayProvider {
       return buildMediaStreamUrl(signed.token, { download: !inline });
     }
     if (this.providerName === RELAY_PROVIDER_LOCAL_10808 || !this.baseUrl) {
-      throw createRelayError(400, "FORBIDDEN", "本机 10808 流式媒体签发必须提供 userId 与 slotId");
+      throw createRelayError(400, "FORBIDDEN", "Local 10808 streaming media issuance requires userId and slotId");
     }
     const token = this.encryptToken(
       { kind: "download", url: upstreamUrl, headers, filename, contentType },
@@ -936,7 +936,7 @@ export class StreamRelayProvider {
           secretValid: false,
           status: resp.status,
           latencyMs,
-          error: `非 JSON 响应 (HTTP ${resp.status})`,
+          error: `Non-JSON response (HTTP ${resp.status})`,
         };
       }
       return {
@@ -979,7 +979,7 @@ export function getRelayNodesConfig({ store = defaultConfigStore } = {}) {
           if (n.provider === RELAY_PROVIDER_LOCAL_10808) continue;
           legacyNodes.push({
             id: String(n.id || `legacy-${i + 1}`),
-            name: String(n.name || `旧版节点 #${i + 1}`),
+            name: String(n.name || `Legacy node #${i + 1}`),
             provider: n.provider === "standalone-node" ? "standalone-node" : "cloudflare-worker",
             baseUrl: String(n.baseUrl || "").trim().replace(/\/+$/, ""),
             secret: String(n.secret || "").trim(),
@@ -993,7 +993,7 @@ export function getRelayNodesConfig({ store = defaultConfigStore } = {}) {
   return [
     {
       id: "local-10808-primary",
-      name: "本机 10808 纯流式中转",
+      name: "Local 10808 streaming relay",
       provider: RELAY_PROVIDER_LOCAL_10808,
       baseUrl: defaultProxy,
       secret: "",
@@ -1005,22 +1005,22 @@ export function getRelayNodesConfig({ store = defaultConfigStore } = {}) {
 
 export function saveRelayNodesConfig(nodes, { store = defaultConfigStore } = {}) {
   if (!Array.isArray(nodes)) {
-    throw createRelayError(400, "FORBIDDEN", "nodes 必须是数组");
+    throw createRelayError(400, "FORBIDDEN", "nodes must be an array");
   }
   const cleanLegacy = nodes
     .filter((n) => n && typeof n === "object" && n.provider !== RELAY_PROVIDER_LOCAL_10808)
     .map((n, i) => {
       const baseUrl = String(n.baseUrl || "").trim().replace(/\/+$/, "");
       if (baseUrl && !/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
-        throw createRelayError(400, "FORBIDDEN", `节点 #${i + 1} 的地址格式无效`);
+        throw createRelayError(400, "FORBIDDEN", `Node #${i + 1} has an invalid address format`);
       }
       const secret = String(n.secret || "").trim();
       if (secret && !HEX_64_RE.test(secret)) {
-        throw createRelayError(400, "FORBIDDEN", `节点「${n.name || baseUrl}」的独立密钥必须是 64 位十六进制字符串`);
+        throw createRelayError(400, "FORBIDDEN", `Node "${n.name || baseUrl}" must have a 64-character hexadecimal dedicated key`);
       }
       return {
         id: String(n.id || `legacy-${crypto.randomBytes(3).toString("hex")}`),
-        name: String(n.name || `旧版节点 #${i + 1}`).trim(),
+        name: String(n.name || `Legacy node #${i + 1}`).trim(),
         provider: n.provider === "standalone-node" ? "standalone-node" : "cloudflare-worker",
         baseUrl,
         secret,
@@ -1037,7 +1037,7 @@ export function getEnabledRelayProviders({ store = defaultConfigStore } = {}) {
   const globalSecret = getRelaySecretHex(store);
   const primary = new StreamRelayProvider({
     id: "local-10808-primary",
-    name: "本机 10808 纯流式中转",
+    name: "Local 10808 streaming relay",
     providerName: RELAY_PROVIDER_LOCAL_10808,
     baseUrl: "",
     secretHex: globalSecret,
@@ -1066,7 +1066,7 @@ export function createMultiNodeDownloadLinks({
   store = defaultConfigStore,
 }) {
   if (!isAllowedGoogleUrl(upstreamUrl)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：仅允许签发受信任 Google HTTPS 域名的流式下载链接");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: streaming download links may only be issued for trusted Google HTTPS domains");
   }
   const provider = getActiveRelayProvider({ store });
   const url = provider.createDownloadUrl({

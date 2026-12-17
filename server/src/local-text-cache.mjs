@@ -22,12 +22,12 @@ function normalizeCid(raw) {
 export function isGenericConversationTitle(raw) {
   const s = String(raw ?? "").trim();
   if (!s) return true;
-  return /^(untitled chat|gemini|未命名对话|新对话)$/i.test(s);
+  return /^(untitled chat|new chat|gemini|未命名对话|新对话)$/i.test(s);
 }
 
 export function deriveProvisionalTitleFromPrompt(prompt = "") {
   const clean = String(prompt ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return "新对话";
+  if (!clean) return "New chat";
   return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean;
 }
 
@@ -330,7 +330,7 @@ export class LocalTextCacheStore {
     if (!isGenericConversationTitle(clean)) return clean;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
-    if (!this.enabled || !sid || !normCid) return clean || "新对话";
+    if (!this.enabled || !sid || !normCid) return clean || "New chat";
     try {
       const row = this.db
         .prepare("SELECT title, turns_json FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?")
@@ -345,7 +345,7 @@ export class LocalTextCacheStore {
         } catch {}
       }
     } catch {}
-    return clean || "新对话";
+    return clean || "New chat";
   }
 
   saveConversationList(slotId, { items = [], pinnedItems = [] } = {}) {
@@ -386,7 +386,7 @@ export class LocalTextCacheStore {
           } catch {}
           return incoming.slice(0, 200);
         }
-        return String(titleFallbacks.get(cid) || incoming || "新对话").slice(0, 200);
+        return String(titleFallbacks.get(cid) || incoming || "New chat").slice(0, 200);
       };
 
       // NEVER persist ephemeral isGenerating:true into SQLite disk cache;

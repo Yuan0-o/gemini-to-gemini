@@ -1,9 +1,9 @@
 /**
- * 全站响应式折叠侧边栏、历史会话游标分页与置顶、临时对话隐私横幅与导航控制器（M12 Frontend-Workspace）。
- * - 历史会话支持超 40 条游标分页、置顶/近期独立分区去重与实时关键词过滤；分页失败完整保留既有列表并提供温和重试条。
- * - 临时对话常驻隐私无痕横幅，严禁写入历史列表与草稿缓存；切离、关闭横幅与页面隐藏均免拦并幂等销毁上下文。
- * - 修正“个性化定制”直达 saved-info；“管理控制台”严格按 role === "admin" 隐藏与拦截。
- * - 所有抽屉、单项操作菜单、设置菜单与重命名弹窗均由 M07 overlayManager 统一托管，零重复全局键盘监听、零原生弹窗。
+ * Responsive collapsible sidebar, cursor-paginated pinned/history conversations, temporary-chat privacy banner, and navigation controller (M12 Frontend-Workspace).
+ * - History supports cursor pagination beyond 40 items, deduped pinned/recent sections, and live keyword filtering; pagination failures keep the existing list with a gentle retry bar.
+ * - Temporary chats show a persistent privacy banner and never enter history or the draft cache; switching away, closing the banner, or hiding the page destroys the context idempotently without blocking.
+ * - Personalization goes straight to saved-info; the admin console is hidden and blocked unless role === "admin".
+ * - All drawers, item menus, settings menus, and the rename dialog are hosted by the M07 overlayManager: no duplicate global keyboard listeners, no native dialogs.
  */
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
@@ -82,7 +82,7 @@ function normalizeConversationItem(raw, pinnedFallback = false) {
   ) {
     return null;
   }
-  const title = normalizeText(raw.title ?? raw.name) || "未命名对话";
+  const title = normalizeText(raw.title ?? raw.name) || "Untitled chat";
   return {
     ...raw,
     cid,
@@ -340,7 +340,7 @@ export function createSidebar(options = {}) {
       try {
         onStateChange(getState());
       } catch {
-        // 状态监听回调异常不影响主控流程
+        // State-listener callback errors must not affect the main flow
       }
     }
   }
@@ -385,7 +385,7 @@ export function createSidebar(options = {}) {
     try {
       await api.disposeTempChat(candidate, { useBeacon: Boolean(useBeacon) });
     } catch {
-      // 免拦销毁：网络抖动静默兜底，绝不阻塞切离或关闭
+      // Non-blocking destroy: network hiccups fall back silently and never block switching away or closing
     }
 
     try {
@@ -395,7 +395,7 @@ export function createSidebar(options = {}) {
         useBeacon: Boolean(useBeacon),
       });
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
 
     emitStateChange();
@@ -413,7 +413,7 @@ export function createSidebar(options = {}) {
           reason,
         });
       } catch {
-        // 绝不因草稿钩子异常阻断导航
+        // Draft hook errors must never block navigation
       }
     }
   }
@@ -576,7 +576,7 @@ export function createSidebar(options = {}) {
             rawItems.unshift({
               cid: realCid,
               id: realCid,
-              title: normalizeText(rj.title) || "新对话",
+              title: normalizeText(rj.title) || "New chat",
               pinned: false,
               updatedAt: Date.now(),
               isTemp: false,
@@ -653,7 +653,7 @@ export function createSidebar(options = {}) {
       listError = translated;
       paginationError = translated;
       lastFailedMode = "initial";
-      // 保留既有列表与置顶分区，绝不清空已展示会话
+      // Keep the existing list and pinned section; never clear displayed conversations
       store.setConversationsLoading(false, translated);
       if (!unsubscribeStore || silent) {
         render();
@@ -754,7 +754,7 @@ export function createSidebar(options = {}) {
       const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
       const hasMore = Boolean(res?.hasMore && nextCursor);
 
-      // 防止 app-store setConversations(pinnedItems: []) 意外清空已有置顶区
+      // Prevent app-store setConversations(pinnedItems: []) from accidentally clearing the pinned section
       const shouldUpdatePinned = respPinned.length > 0;
       const mergedPinned = shouldUpdatePinned
         ? partitionConversations([...livePinned, ...respPinned], [], { query: "" }).pinned
@@ -796,7 +796,7 @@ export function createSidebar(options = {}) {
       const translated = translateSidebarError(err, "pagination");
       paginationError = translated;
       lastFailedMode = "more";
-      // 100% 保留既有 conversations、pinnedConversations、conversationsCursor 与 conversationsHasMore
+      // Fully preserve existing conversations, pinnedConversations, conversationsCursor, and conversationsHasMore
       render();
       emitStateChange();
       return {
@@ -866,7 +866,7 @@ export function createSidebar(options = {}) {
     try {
       onNewChat?.({ temporary: false, tempId: null });
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
     render();
     emitStateChange();
@@ -897,7 +897,7 @@ export function createSidebar(options = {}) {
     try {
       onNewChat?.({ temporary: true, tempId: nextTempId });
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
     render();
     emitStateChange();
@@ -912,7 +912,7 @@ export function createSidebar(options = {}) {
     try {
       onNewChat?.({ temporary: false, fromTempExit: true });
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
     render();
     emitStateChange();
@@ -1014,7 +1014,7 @@ export function createSidebar(options = {}) {
         params: params && typeof params === "object" ? { ...params } : {},
       });
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
 
     render();
@@ -1045,7 +1045,7 @@ export function createSidebar(options = {}) {
     const targetCid = normalizeText(cid);
     const trimmed = normalizeText(nextTitle);
     if (!targetCid || !trimmed) {
-      return { ok: false, error: { message: "标题不能为空" } };
+      return { ok: false, error: { message: "Title cannot be empty" } };
     }
     if (pendingItemIds.has(targetCid)) {
       return { ok: false, busy: true };
@@ -1053,7 +1053,7 @@ export function createSidebar(options = {}) {
 
     const found = findConversationByCid(targetCid);
     if (!found.item) {
-      return { ok: false, error: { message: "未找到对应对话" } };
+      return { ok: false, error: { message: "Chat not found" } };
     }
     if (found.item.title === trimmed) {
       closeRenameModal();
@@ -1079,7 +1079,7 @@ export function createSidebar(options = {}) {
       emitStateChange();
       return { ok: true };
     } catch (err) {
-      // 条目级原子回滚：仅还原目标会话标题，保留并发修改的其他会话
+      // Per-item atomic rollback: restore only the target chat title, keeping concurrent edits to others
       const liveNow = store.getState();
       const restoredPinned = cloneList(liveNow.pinnedConversations).map((c) =>
         c.cid === targetCid ? { ...c, title: prevTitle } : c,
@@ -1137,7 +1137,7 @@ export function createSidebar(options = {}) {
       emitStateChange();
       return { ok: true, pinned: nextPinnedFlag };
     } catch (err) {
-      // 条目级原子回滚：仅将目标会话移回原分区原位次，不覆盖并发成功写操作
+      // Per-item atomic rollback: move only the target chat back to its original section/position, without overwriting concurrent successful writes
       const liveNow = store.getState();
       const curPinned = cloneList(liveNow.pinnedConversations).filter((c) => c.cid !== targetCid);
       const curRecent = cloneList(liveNow.conversations).filter((c) => c.cid !== targetCid);
@@ -1198,7 +1198,7 @@ export function createSidebar(options = {}) {
           try {
             onNewChat?.({ temporary: false, deletedCid: targetCid });
           } catch {
-            // 忽略回调异常
+            // Ignore callback errors
           }
         } else {
           store.setActiveConversation("", { isTemporary: false, tempId: null });
@@ -1209,7 +1209,7 @@ export function createSidebar(options = {}) {
       emitStateChange();
       return { confirmed: true, ok: true };
     } catch (err) {
-      // 条目级原子回滚：仅还原被删除的目标会话，保留并发变更的其他会话
+      // Per-item atomic rollback: restore only the deleted target chat, keeping concurrent changes to others
       if (prevItem) {
         const liveNow = store.getState();
         const curPinned = cloneList(liveNow.pinnedConversations);
@@ -1621,13 +1621,13 @@ export function createSidebar(options = {}) {
     } catch (err) {
       if (Number(err?.status || 0) !== 401) {
         const translated = translateError(err, { role: store.getState().role });
-        overlays?.toast?.("退出登录未能送达服务器，当前会话可能仍然有效，请检查网络后重试", {
+        overlays?.toast?.("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
           type: "error",
           durationMs: 4200,
         });
         return {
           ok: false,
-          error: translated.message || "退出登录未能送达服务器，请重试",
+          error: translated.message || "Log out did not reach the server. Please try again.",
         };
       }
     }
@@ -1636,7 +1636,7 @@ export function createSidebar(options = {}) {
     try {
       onLogout?.();
     } catch {
-      // 忽略回调异常
+      // Ignore callback errors
     }
     render();
     emitStateChange();
@@ -1755,7 +1755,7 @@ export function createSidebar(options = {}) {
     if (item.pendingConfirmation) {
       const flagBadge = doc.createElement("span");
       flagBadge.className = "gem-ws-conv-flag-badge";
-      flagBadge.setAttribute("title", "等待确认执行");
+      flagBadge.setAttribute("title", "Waiting for confirmation");
       setIconHtml(
         flagBadge,
         `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v17"/><path d="M5 4h11l-2.2 4.5L16 13H5"/></svg>`,
@@ -1771,7 +1771,7 @@ export function createSidebar(options = {}) {
     const menuBtn = doc.createElement("button");
     menuBtn.type = "button";
     menuBtn.className = "gem-ws-conv-menu-btn";
-    menuBtn.setAttribute("aria-label", `${item.title} 操作菜单`);
+    menuBtn.setAttribute("aria-label", `${item.title} actions menu`);
     menuBtn.setAttribute("data-conv-menu-trigger", item.cid);
     setIconHtml(menuBtn, Icons.dotsVertical);
     menuBtn.addEventListener("click", (ev) => {
@@ -1807,7 +1807,7 @@ export function createSidebar(options = {}) {
     const prevSelStart = wasSearchFocused ? prevActive.selectionStart : null;
     const prevSelEnd = wasSearchFocused ? prevActive.selectionEnd : null;
 
-    // 持久化保留 <aside> 与遮罩节点，仅原地更新 .is-collapsed / .is-mobile-open 以确保桌面端与移动端展开/收起平滑动画
+    // Keep the <aside> and backdrop nodes persistent; only toggle .is-collapsed / .is-mobile-open in place for smooth desktop/mobile expand-collapse animation
     const shellMounted = Boolean(
       rootEl && scrimEl && rootEl.parentNode === containerEl && scrimEl.parentNode === containerEl
     );
@@ -1823,7 +1823,7 @@ export function createSidebar(options = {}) {
 
       rootEl = doc.createElement("aside");
       rootEl.className = "gem-ws-sidebar";
-      rootEl.setAttribute("aria-label", "Gemini 主导航");
+      rootEl.setAttribute("aria-label", "Gemini main navigation");
 
       containerEl.appendChild(scrimEl);
       containerEl.appendChild(rootEl);
@@ -1847,7 +1847,7 @@ export function createSidebar(options = {}) {
     lastSidebarStoreSig = computeSidebarStoreSignature(state);
     lastSidebarStructureSig = computeSidebarStructureSignature(state);
 
-    // 顶部栏：展开态左侧 Gemini + 右侧搜索/折叠；折叠态顶部展示星标按钮（点击展开，1:1 对齐 off_desk_sidebar_collapsed.png）
+    // Top bar: expanded shows Gemini on the left + search/collapse on the right; collapsed shows the sparkle button on top (click to expand, 1:1 with off_desk_sidebar_collapsed.png)
     const topBar = doc.createElement("div");
     topBar.className = "gem-ws-sidebar-top";
 
@@ -1926,7 +1926,7 @@ export function createSidebar(options = {}) {
     brandGroup.className = "gem-ws-brand-group";
     brandGroup.appendChild(brand);
 
-    // 仅管理员端且检测到新版本时，在左上角图标旁显示温和黄色版本胶囊（无弹窗、普通用户不可见）
+    // Only for admins when a new version is detected: a gentle yellow version pill next to the top-left icon (no popup, invisible to regular users)
     if (isAdminRole(state.user) && state.updateInfo && state.updateInfo.hasUpdate === true) {
       const curVer = normalizeText(state.updateInfo.currentVersion).replace(/^v/i, "");
       const latestVer = normalizeText(state.updateInfo.latestVersion).replace(/^v/i, "");
@@ -1936,9 +1936,9 @@ export function createSidebar(options = {}) {
         : "https://github.com/mumuhaha487/gemini-to-gemini/releases";
       const tipText = latestVer
         ? curVer
-          ? `发现新版本 v${latestVer}（当前 v${curVer}），点击查看更新`
-          : `发现新版本 v${latestVer}，点击查看更新`
-        : "发现新版本，点击查看更新";
+          ? `New version v${latestVer} available (current v${curVer}). Click to view the update.`
+          : `New version v${latestVer} available. Click to view the update.`
+        : "New version available. Click to view the update.";
 
       const badge = doc.createElement("a");
       badge.className = "gem-ws-version-badge";
@@ -1954,7 +1954,7 @@ export function createSidebar(options = {}) {
 
       const verText = doc.createElement("span");
       verText.className = "gem-ws-version-badge-text";
-      verText.textContent = curVer ? `v${curVer}` : "有新版本";
+      verText.textContent = curVer ? `v${curVer}` : "Update available";
 
       const dot = doc.createElement("span");
       dot.className = "gem-ws-version-badge-dot";
@@ -1970,7 +1970,7 @@ export function createSidebar(options = {}) {
     topBar.appendChild(brandGroup);
     topBar.appendChild(topIcons);
 
-    // 核心操作行：单行发起新对话胶囊（桌面端临时对话移至右上顶栏，保留 DOM 供移动抽屉与自测复用）
+    // Core action row: single-line New chat pill (desktop temporary chat lives in the top-right bar; DOM kept for the mobile drawer and self-tests)
     const primaryActions = doc.createElement("div");
     primaryActions.className = "gem-ws-primary-actions";
 
@@ -2018,7 +2018,7 @@ export function createSidebar(options = {}) {
     primaryActions.appendChild(newChatBtn);
     primaryActions.appendChild(tempChatBtn);
 
-    // 内嵌临时横幅兜底位（未提供外部 bannerContainer 时）
+    // Embedded temporary-banner fallback slot (when no external bannerContainer is provided)
     inlineBannerHostEl = doc.createElement("div");
     inlineBannerHostEl.className = "gem-ws-inline-temp-banner-host";
     if (!bannerHostEl) {
@@ -2027,7 +2027,7 @@ export function createSidebar(options = {}) {
       inlineBannerHostEl.hidden = true;
     }
 
-    // 搜索对话（点击顶栏搜索图标或存在关键词时展开）
+    // Search chats (expands when the top-bar search icon is clicked or a keyword exists)
     const searchWrap = doc.createElement("div");
     searchWrap.className = isSearchOpen ? "gem-ws-search is-expanded" : "gem-ws-search";
     const searchIcon = doc.createElement("span");
@@ -2050,7 +2050,7 @@ export function createSidebar(options = {}) {
 
     const navList = doc.createElement("nav");
     navList.className = "gem-ws-nav-list";
-    navList.setAttribute("aria-label", "工作区功能入口");
+    navList.setAttribute("aria-label", "Workspace features");
 
     const PRIMARY_NAV_KEYS = new Set(["images"]);
     const primaryNavItems = [];
@@ -2096,7 +2096,7 @@ export function createSidebar(options = {}) {
     }
 
 
-    // 历史对话滚动区：已置顶 + 近期对话 + 分页加载与错态重试条
+    // History scroll area: pinned + recent + pagination and error retry bar
     const scrollArea = doc.createElement("div");
     scrollArea.className = "gem-ws-conv-scroll";
 
@@ -2160,7 +2160,7 @@ export function createSidebar(options = {}) {
     }
     scrollArea.appendChild(recentSec);
 
-    // 底部游标分页与温和错态重试条（分页失败保留既有列表）
+    // Bottom cursor pagination and gentle error retry bar (pagination failures keep the existing list)
     const activeErr = paginationError || listError;
     if (activeErr) {
       const errStrip = doc.createElement("div");
@@ -2201,14 +2201,14 @@ export function createSidebar(options = {}) {
       scrollArea.appendChild(moreBtn);
     }
 
-    // 底部：用户头像 + 账号/Ultra 等级 + 设置齿轮（1:1 对齐官方底栏；三态主题与直出按钮由设置菜单承载并保留兼容 DOM）
+    // Bottom: user avatar + account/Ultra tier + settings gear (1:1 with the official bottom bar; three-state theme and direct buttons live in the settings menu, compat DOM kept)
     const footer = doc.createElement("div");
     footer.className = "gem-ws-sidebar-footer";
 
     const themeSeg = doc.createElement("div");
     themeSeg.className = "gem-ws-theme-segment gem-ws-desktop-sr";
     themeSeg.setAttribute("role", "group");
-    themeSeg.setAttribute("aria-label", "主题模式");
+    themeSeg.setAttribute("aria-label", "Theme mode");
 
     for (const opt of SIDEBAR_THEME_OPTIONS) {
       const tBtn = doc.createElement("button");
@@ -2286,8 +2286,8 @@ export function createSidebar(options = {}) {
     settingsBtn.type = "button";
     settingsBtn.className = "gem-ws-icon-btn gem-ws-footer-gear-btn";
     settingsBtn.setAttribute("data-sidebar-action", "settings-menu");
-    settingsBtn.setAttribute("aria-label", "设置与账号");
-    settingsBtn.setAttribute("title", "设置与账号");
+    settingsBtn.setAttribute("aria-label", "Settings and account");
+    settingsBtn.setAttribute("title", "Settings and account");
     const gearIcon = doc.createElement("span");
     gearIcon.className = "gem-ws-icon";
     setIconHtml(gearIcon, Icons.gear);
@@ -2345,7 +2345,7 @@ export function createSidebar(options = {}) {
         try {
           searchInputEl.setSelectionRange(prevSelStart, prevSelEnd);
         } catch {
-          // 忽略非文本控件选区恢复异常
+          // Ignore selection-restore errors for non-text controls
         }
       }
     }
@@ -2367,7 +2367,7 @@ export function createSidebar(options = {}) {
         const newTempId = nowTemp ? normalizeText(nextState.tempId || nextState.cid) : "";
         const leftTempToOtherView = nowTemp && nextState.view !== "chat";
 
-        // 外部状态切换离开临时对话时自动免拦幂等销毁
+        // When external state switches away from a temporary chat, destroy it idempotently without blocking
         if (wasTemp && oldTempId && (!nowTemp || newTempId !== oldTempId || nextState.view !== "chat")) {
           void disposeActiveTempChat({ tempId: oldTempId, reason: "route_or_chat_leave" });
         }
@@ -2389,7 +2389,7 @@ export function createSidebar(options = {}) {
         prevStoreIsTemporary = nowTemp && nextState.view === "chat";
         prevStoreTempId = nowTemp && nextState.view === "chat" ? newTempId : "";
 
-        // 仅在侧边栏真正关心的状态发生变化时更新；若仅 view/cid 高亮变化则原地切换 .is-active，严禁重建 DOM 吞掉快速点击
+        // Update only when state the sidebar cares about changes; view/cid highlight changes just toggle .is-active in place (never rebuild DOM and swallow fast clicks)
         const nextSig = computeSidebarStoreSignature(nextState);
         if (nextSig !== lastSidebarStoreSig) {
           const nextStructSig = computeSidebarStructureSignature(nextState);

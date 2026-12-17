@@ -8,23 +8,23 @@ export function renderSlotMigrationContextPrompt({
 } = {}) {
   const sections = [];
   sections.push(
-    "[SLOT_MIGRATION_CONTEXT]\n以下是同一会话跨账号无缝接续的上下文快照。请直接无缝继承全部上下文并回复最后一条【用户最新消息】，**不要**向用户提及或解释槽位切换/迁移过程。"
+    "[SLOT_MIGRATION_CONTEXT]\nBelow is a context snapshot for seamlessly continuing the same conversation across accounts. Inherit the full context and reply to the final [Latest user message]. **Do not** mention or explain the slot switch/migration to the user."
   );
 
   if (String(earlySummary || "").trim()) {
-    sections.push(`### 【早期对话要点】\n${String(earlySummary).trim()}`);
+    sections.push(`### [Key points from earlier in the conversation]\n${String(earlySummary).trim()}`);
   }
 
   if (Array.isArray(recentTurns) && recentTurns.length > 0) {
     const rendered = recentTurns
       .map((t) => {
-        const tag = t.role === "user" ? "用户" : "助手";
+        const tag = t.role === "user" ? "User" : "Assistant";
         const atts = Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [];
         const attNotes = atts
           .map((a) => {
-            const name = String(a?.name || a?.filename || "未命名附件").trim();
+            const name = String(a?.name || a?.filename || "Untitled attachment").trim();
             const mime = String(a?.mimeType || a?.kind || "file").trim();
-            return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请重新上传]`;
+            return `[Historical cloud attachment: ${name} (${mime}) — not directly readable across slots; re-upload it if you need to view it]`;
           })
           .join("\n");
         const body = String(t.markdown || "").trim();
@@ -32,10 +32,10 @@ export function renderSlotMigrationContextPrompt({
         return `[${tag}]\n${combined}`;
       })
       .join("\n\n");
-    sections.push(`### 【近期对话原文】\n${rendered}`);
+    sections.push(`### [Recent conversation, verbatim]\n${rendered}`);
   }
 
-  sections.push(`### 【用户最新消息】\n${String(latestUserMessage || "").trim()}`);
+  sections.push(`### [Latest user message]\n${String(latestUserMessage || "").trim()}`);
   return sections.join("\n\n");
 }
 
@@ -71,14 +71,14 @@ export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096)
   const lines = [];
   for (const t of earlyTurns) {
     if (!t || t.isMigrationInjection || t.role === "bridge_result") continue;
-    const roleTag = t.role === "user" ? "用户" : "助手";
+    const roleTag = t.role === "user" ? "User" : "Assistant";
     let body = String(t.markdown || "").trim();
 
     // Strip huge fenced code/log blocks (> 180 chars) into compact single-line summaries
     body = body.replace(/```[^\n]*\n([\s\S]*?)```/g, (_m, codeBody) => {
       const len = String(codeBody || "").length;
       if (len <= 180) return `\`${String(codeBody || "").replace(/\s+/g, " ").trim()}\``;
-      return `[代码/日志片段已裁剪，共 ${len} 字符]`;
+      return `[Code/log excerpt trimmed, ${len} characters in total]`;
     });
 
     body = body.replace(/\s+/g, " ").trim();
@@ -90,9 +90,9 @@ export function summarizeEarlyTurnsSingleLayer(earlyTurns = [], maxBytes = 4096)
     const atts = Array.isArray(t.attachmentsMeta) ? t.attachmentsMeta : [];
     const attNotes = atts
       .map((a) => {
-        const name = String(a?.name || a?.filename || "未命名附件").trim();
+        const name = String(a?.name || a?.filename || "Untitled attachment").trim();
         const mime = String(a?.mimeType || a?.kind || "file").trim();
-        return `[历史云端附件：${name} (${mime}) — 跨槽位不可直接读取，如需查看请重新上传]`;
+        return `[Historical cloud attachment: ${name} (${mime}) — not directly readable across slots; re-upload it if you need to view it]`;
       })
       .join(" ");
 
@@ -142,7 +142,7 @@ export function createConversationMigrationManager({
   function resolveSlotDisplayName(slotId, fallback = "") {
     if (fallback && String(fallback).trim()) return String(fallback).trim();
     const sid = String(slotId ?? "").trim();
-    if (!sid) return "未分配槽位";
+    if (!sid) return "No slot assigned";
     try {
       const row = dbHandle.prepare("SELECT name FROM gemini_slots WHERE id = ?").get(sid);
       if (row?.name) return String(row.name);
@@ -153,7 +153,7 @@ export function createConversationMigrationManager({
   function ensureLogicalConversation({
     localConvId = "",
     ownerUserId = "",
-    title = "新对话",
+    title = "New chat",
     activeSlotId = "",
     activeSlotName = "",
     upstreamConvId = "",
@@ -173,7 +173,7 @@ export function createConversationMigrationManager({
 
     if (existing) {
       const nextTitle =
-        title && title !== "新对话" && title !== "Untitled Chat" ? String(title).slice(0, 200) : existing.title;
+        title && !/^(new chat|untitled chat|新对话|未命名对话)$/i.test(String(title).trim()) ? String(title).slice(0, 200) : existing.title;
       const nextSlotId = existing.active_slot_id || String(activeSlotId || "");
       const nextSlotName = existing.active_slot_name || resolvedSlotName;
       const nextUpstream = existing.upstream_conv_id || cleanUpstream;
@@ -214,7 +214,7 @@ export function createConversationMigrationManager({
       .run(
         cleanLocal,
         uid,
-        String(title || "新对话").slice(0, 200),
+        String(title || "New chat").slice(0, 200),
         String(activeSlotId || ""),
         resolvedSlotName,
         cleanUpstream,
@@ -265,7 +265,7 @@ export function createConversationMigrationManager({
       cid: row.local_conv_id,
       id: row.local_conv_id,
       ownerUserId: row.owner_user_id,
-      title: row.title || "新对话",
+      title: row.title || "New chat",
       activeSlotId: row.active_slot_id,
       activeSlotName: row.active_slot_name || resolveSlotDisplayName(row.active_slot_id),
       upstreamConvId: row.upstream_conv_id,
@@ -330,8 +330,8 @@ export function createConversationMigrationManager({
     const shortUpstream = upstreamConvId || localConvId;
     const badgeLabel =
       migrationGen > 0
-        ? `${activeSlotName} · 官网 ID: ${shortUpstream}（已接续 ${migrationGen} 次）`
-        : `${activeSlotName} · 官网 ID: ${shortUpstream}`;
+        ? `${activeSlotName} · Upstream ID: ${shortUpstream} (continued ${migrationGen} time${migrationGen === 1 ? "" : "s"})`
+        : `${activeSlotName} · Upstream ID: ${shortUpstream}`;
 
     const chainText = chain
       .map((hop) => `${hop.slotName}:#${hop.upstreamConvId}`)
@@ -657,7 +657,7 @@ export function createConversationMigrationManager({
     if (targetTurnIndex !== null && targetTurnIndex !== undefined) {
       const idx = Math.trunc(Number(targetTurnIndex));
       if (!Number.isInteger(idx) || idx < 0) {
-        const err = new Error("目标重新生成轮次索引无效");
+        const err = new Error("Invalid target regeneration turn index");
         err.status = 400;
         err.code = "INVALID_TURN_INDEX";
         throw err;
@@ -685,7 +685,7 @@ export function createConversationMigrationManager({
     }
 
     if (hasExplicitTarget && !targetAsst) {
-      const err = new Error("未找到对应的助手回复轮次，已中止同步以防覆盖错误轮次");
+      const err = new Error("Could not find the corresponding assistant reply turn; sync aborted to avoid overwriting the wrong turn");
       err.status = 404;
       err.code = "TARGET_TURN_NOT_FOUND";
       throw err;
@@ -745,7 +745,7 @@ export function createConversationMigrationManager({
       .prepare("SELECT owner_user_id FROM logical_conversations WHERE local_conv_id = ?")
       .get(cleanLocal);
     if (existing && !isAdmin && ownerUserId && existing.owner_user_id !== String(ownerUserId)) {
-      const err = new Error("无权删除该对话");
+      const err = new Error("You do not have permission to delete this conversation");
       err.status = 403;
       err.code = "FORBIDDEN";
       throw err;
@@ -809,7 +809,7 @@ export function createConversationMigrationManager({
     // reject BEFORE sending so the client keeps the draft intact and DB commits zero false records.
     if (minimalBytes > effectiveTotalLimit) {
       const err = new Error(
-        `本轮消息过长（${utf8Bytes(latestUserMessage)} 字节），跨槽位迁移单次请求上限为 ${effectiveTotalLimit} 字节；消息未发送且草稿已保留，请精简或分段发送。`
+        `This message is too long (${utf8Bytes(latestUserMessage)} bytes). The per-request limit for cross-slot migration is ${effectiveTotalLimit} bytes. The message was not sent and your draft was kept; please shorten it or send it in parts.`
       );
       err.status = 413;
       err.code = "MIGRATION_MESSAGE_TOO_LARGE";
@@ -934,7 +934,7 @@ export function createConversationMigrationManager({
         ensureLogicalConversation({
           localConvId: resolvedLocal,
           ownerUserId,
-          title: res?.title || String(latestUserMessage || "新对话").slice(0, 42),
+          title: res?.title || String(latestUserMessage || "New chat").slice(0, 42),
           activeSlotId: targetSlotId,
           activeSlotName: targetSlotName,
           upstreamConvId: newUpstream || resolvedLocal,
@@ -1025,7 +1025,7 @@ export function createConversationMigrationManager({
           });
           const newUpstreamCid = normalizeConvId(res?.upstreamConvId || res?.cid || "");
           if (!newUpstreamCid) {
-            throw new Error("新槽位未返回有效的新建上游会话 ID");
+            throw new Error("The new slot did not return a valid new upstream conversation ID");
           }
 
           // PHASE 2: Atomic single-transaction commit (ONLY after new slot succeeded!)
@@ -1130,7 +1130,7 @@ export function createConversationMigrationManager({
         }
       }
 
-      throw lastErr || new Error("槽位懒迁移失败，已完整回滚状态");
+      throw lastErr || new Error("Lazy slot migration failed; state has been fully rolled back");
     });
   }
 

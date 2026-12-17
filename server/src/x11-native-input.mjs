@@ -293,7 +293,7 @@ export async function x11AttachFilesOnPage(
         'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
       const edPt = await queryScreenPoint(page, editorSel);
       if (!edPt) {
-        throw new Error("未找到 Gemini 文本输入区域以粘贴图片");
+        throw new Error("Could not find the Gemini text input area to paste the image");
       }
       await smoothMouseMove(display, 240, 260, edPt.x, edPt.y, { steps: 5, signal });
       await sleep(100, signal);
@@ -374,7 +374,7 @@ export async function x11AttachFilesOnPage(
       await dismissOverlayIfOpen(page, display, signal);
 
       if (!attachedOther) {
-        throw new Error("未能通过原生 X11 触发上游文件上传选择器");
+        throw new Error("Could not trigger the upstream file upload picker via native X11");
       }
     });
 
@@ -957,7 +957,7 @@ export async function x11SubmitPromptOnPage(
       'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea[data-test-id="composer-input"], rich-textarea textarea, textarea';
     const edPt = await queryScreenPoint(page, editorSel);
     if (!edPt) {
-      throw new Error("未找到上游对话输入框");
+      throw new Error("Could not find the upstream chat input box");
     }
 
     await smoothMouseMove(display, cursor.x, cursor.y, edPt.x, edPt.y, { steps: 6, signal });

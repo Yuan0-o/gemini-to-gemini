@@ -1,9 +1,9 @@
 /**
- * 免拦自动草稿暂存器（M07 Frontend-Core）。
- * - 严格基于 sessionStorage 按 cid 存取未发送正文、待发附件胶囊元数据与画布未同步编辑。
- * - 严格排除临时对话：绝不写入持久化键，离开立即清除。
- * - 附件字段白名单消毒：严禁将任何文件正文、Blob、Base64 或 dataUrl 写入浏览器存储。
- * - 严禁注册任何页面离开拦截监听。
+ * Non-blocking automatic draft store (M07 Frontend-Core).
+ * - Stores unsent text, pending-attachment metadata, and unsynced canvas edits in sessionStorage, keyed by cid.
+ * - Temporary chats are strictly excluded: never persisted, cleared on leave.
+ * - Attachment fields are allowlist-sanitized: no file contents, Blobs, Base64, or dataUrls ever enter browser storage.
+ * - Never registers any page-leave interception listener.
  */
 
 export const DRAFT_STORAGE_PREFIX = "gem_draft_v1:";
@@ -147,7 +147,7 @@ function resolveSessionStorage(injectedStorage) {
       return ss;
     }
   } catch {
-    // 隐私模式或无浏览器环境回退内存存储
+    // Fall back to in-memory storage in private mode or non-browser environments
   }
   return createMemoryStorageAdapter();
 }

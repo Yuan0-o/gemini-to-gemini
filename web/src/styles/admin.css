@@ -1,7 +1,7 @@
 /**
- * 管理控制台与远程登录交互浏览器样式表（M13 Frontend-Admin）。
- * 严格复用 Luminous（lr26）浅色与 html.dark 深色变量，零覆盖全局基线。
- * z-index 层级：页面内容 1 < 表单模态框 120 < 二次确认框 200 < 轻提示 220。
+ * Admin console and remote-login interactive browser stylesheet (M13 Frontend-Admin).
+ * Strictly reuses the Luminous (lr26) light and html.dark dark variables, with zero overrides of the global baseline.
+ * z-index layers: page content 1 < form modal 120 < confirmation dialog 200 < toast 220.
  */
 
 .gem-admin-shell {
@@ -106,7 +106,7 @@ html.dark .gem-admin-tab.is-active {
   gap: 16px;
 }
 
-/* ===== 按钮与图标 ===== */
+/* ===== Buttons and icons ===== */
 .gem-admin-icon {
   display: inline-flex;
   align-items: center;
@@ -197,7 +197,7 @@ html.dark .gem-admin-btn.is-danger {
   color: var(--on-surface-strong);
 }
 
-/* ===== 状态徽章与圆点 ===== */
+/* ===== Status badges and dots ===== */
 .gem-admin-badge-group {
   display: inline-flex;
   align-items: center;
@@ -260,7 +260,7 @@ html.dark .gem-admin-btn.is-danger {
   }
 }
 
-/* ===== 权限拦截卡片 ===== */
+/* ===== Permission gate card ===== */
 .gem-admin-forbidden-wrap {
   display: flex;
   align-items: center;
@@ -311,7 +311,7 @@ html.dark .gem-admin-btn.is-danger {
   color: var(--on-surface-variant);
 }
 
-/* ===== 局部错态重试条与 10808 状态条 ===== */
+/* ===== Local error retry bar and 10808 status bar ===== */
 .gem-admin-error-strip {
   display: flex;
   align-items: center;
@@ -379,7 +379,7 @@ html.dark .gem-admin-btn.is-danger {
   color: var(--on-surface-muted);
 }
 
-/* ===== 系统概览 KPI 与未登录槽位引导 ===== */
+/* ===== System overview KPIs and signed-out slot guidance ===== */
 .gem-admin-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -460,7 +460,7 @@ html.dark .gem-admin-btn.is-danger {
   flex-wrap: wrap;
 }
 
-/* ===== 工具栏与通用卡片 ===== */
+/* ===== Toolbar and generic cards ===== */
 .gem-admin-toolbar {
   display: flex;
   align-items: center;
@@ -538,7 +538,7 @@ html.dark .gem-admin-btn.is-danger {
   font-size: 14px;
 }
 
-/* ===== 账号槽位网格 ===== */
+/* ===== Account slot grid ===== */
 .gem-admin-slot-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -633,7 +633,7 @@ html.dark .gem-admin-btn.is-danger {
   border-top: 1px solid var(--outline-low);
 }
 
-/* ===== 用户管理表格 ===== */
+/* ===== User management table ===== */
 .gem-admin-table-wrap {
   border-radius: 20px;
   background: var(--surface-bright);
@@ -697,7 +697,7 @@ html.dark .gem-admin-btn.is-danger {
   font-weight: 500;
 }
 
-/* ===== 代理与中转面板 & 脱敏密钥卡片 ===== */
+/* ===== Proxy and relay panel & redacted key cards ===== */
 .gem-admin-relay-grid {
   display: flex;
   flex-direction: column;
@@ -782,7 +782,7 @@ html.dark .gem-admin-security-notice {
   border-color: var(--outline-low);
 }
 
-/* ===== 表单与 CRUD 模态框（z-index: 120 < M07 二次确认框 200） ===== */
+/* ===== Forms and CRUD modals (z-index: 120 < M07 confirmation dialog 200) ===== */
 .gem-admin-form {
   display: flex;
   flex-direction: column;
@@ -891,7 +891,7 @@ html.dark .gem-admin-select:focus {
   padding-top: 6px;
 }
 
-/* ===== 远程登录独立交互窗口（单屏自适应，免滚动） ===== */
+/* ===== Remote-login standalone interactive window (single-screen adaptive, no scrolling) ===== */
 .gem-rlogin-shell {
   width: 100%;
   height: 100dvh;
@@ -1105,7 +1105,7 @@ html.dark .gem-admin-select:focus {
   padding: 6px 12px;
 }
 
-/* ===== 响应式适配与减弱动画尊重 ===== */
+/* ===== Responsive adaptation and reduced-motion respect ===== */
 @media (max-width: 959px) {
   .gem-admin-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1178,7 +1178,7 @@ html.dark .gem-admin-select:focus {
   }
 }
 
-/* ===== 多机集群与从节点后台专用样式 ===== */
+/* ===== Multi-machine cluster and worker-node admin styles ===== */
 .gem-slave-admin-root {
   min-height: 100vh;
   min-height: var(--vvh, 100vh);

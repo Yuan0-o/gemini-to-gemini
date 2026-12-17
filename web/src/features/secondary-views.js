@@ -1,8 +1,8 @@
 /**
- * 全站四大高频二级工作区视图控制器（M12 Frontend-Workspace）。
- * - 图像创作台（images）：提示词、画幅比例、画面风格、既有媒体令牌参考图与流式上传（进度/取消/重试），
- *   经 POST SSE 实时生图（严禁自动重放与串台），作品集支持“以此图为参考继续创作”。
- * - 每日简报（daily-brief）：真实摘要卡片、空态引导与“立即刷新”（失败完整保留既有简报并提供原地重试）。
+ * Controllers for the four high-frequency secondary workspace views (M12 Frontend-Workspace).
+ * - Image Studio (images): prompt, aspect ratio, image style, existing media-token reference images and streaming upload (progress/cancel/retry),
+ *   generating in real time via POST SSE (never auto-replaying or crossing sessions); the gallery supports 'continue creating from this image as a reference'.
+ * - Daily Brief (daily-brief): real summary cards, empty-state guidance, and 'Refresh now' (failures keep the existing brief intact with in-place retry).
  */
 
 import { Icons } from "../icons.js";
@@ -50,28 +50,28 @@ export const IMAGE_STUDIO_ASPECT_RATIOS = Object.freeze([
 ]);
 
 export const IMAGE_STUDIO_STYLES = Object.freeze([
-  Object.freeze({ key: "auto", label: "自动" }),
-  Object.freeze({ key: "photorealistic", label: "写实摄影" }),
-  Object.freeze({ key: "illustration", label: "插画" }),
-  Object.freeze({ key: "anime", label: "动漫" }),
-  Object.freeze({ key: "cinematic", label: "电影质感" }),
-  Object.freeze({ key: "watercolor", label: "水彩" }),
-  Object.freeze({ key: "oil_painting", label: "油画" }),
-  Object.freeze({ key: "3d_render", label: "3D 渲染" }),
-  Object.freeze({ key: "sketch", label: "素描" }),
-  Object.freeze({ key: "minimalist", label: "极简" }),
-  Object.freeze({ key: "digital_art", label: "数字艺术" }),
+  Object.freeze({ key: "auto", label: "Auto" }),
+  Object.freeze({ key: "photorealistic", label: "Photorealistic" }),
+  Object.freeze({ key: "illustration", label: "Illustration" }),
+  Object.freeze({ key: "anime", label: "Anime" }),
+  Object.freeze({ key: "cinematic", label: "Cinematic" }),
+  Object.freeze({ key: "watercolor", label: "Watercolor" }),
+  Object.freeze({ key: "oil_painting", label: "Oil painting" }),
+  Object.freeze({ key: "3d_render", label: "3D render" }),
+  Object.freeze({ key: "sketch", label: "Sketch" }),
+  Object.freeze({ key: "minimalist", label: "Minimalist" }),
+  Object.freeze({ key: "digital_art", label: "Digital art" }),
 ]);
 
 export const IMAGE_STUDIO_MAX_REFERENCES = 8;
 export const STUDIO_REF_PICKER_OVERLAY_ID = "gem-studio-ref-picker-modal";
 
 export const SECONDARY_EXTENDED_COPY = Object.freeze({
-  aspectRatio: "画幅比例",
-  imageStyle: "画面风格",
-  addReferenceImage: "添加参考图",
-  startGenerate: "开始生成",
-  refreshingBrief: "正在刷新简报…",
+  aspectRatio: "Aspect ratio",
+  imageStyle: "Image style",
+  addReferenceImage: "Add reference image",
+  startGenerate: "Generate",
+  refreshingBrief: "Refreshing brief...",
 });
 
 const VALID_STYLE_KEYS = new Set(IMAGE_STUDIO_STYLES.map((s) => s.key));
@@ -210,7 +210,7 @@ function normalizeDailyBrief(raw) {
         .filter((s) => s && typeof s === "object")
         .map((s, idx) => ({
           id: normalizeText(s.id) || `sec_${idx}`,
-          title: normalizeText(s.title ?? s.heading) || `简报要点 ${idx + 1}`,
+          title: normalizeText(s.title ?? s.heading) || `Brief highlight ${idx + 1}`,
           summary: normalizeText(s.summary ?? s.text ?? s.markdown),
           category: normalizeText(s.category),
           url: sanitizeExternalHttpUrl(s.url),
@@ -226,7 +226,7 @@ function normalizeDailyBrief(raw) {
           if (!safeUrl) return null;
           return {
             index: Number.isInteger(Number(c.index)) && Number(c.index) > 0 ? Number(c.index) : idx + 1,
-            title: normalizeText(c.title) || normalizeText(c.domain) || "来源",
+            title: normalizeText(c.title) || normalizeText(c.domain) || "Source",
             url: safeUrl,
             domain: normalizeText(c.domain),
           };
@@ -374,7 +374,7 @@ export function createSecondaryViews(options = {}) {
       try {
         onStateChange(getState());
       } catch {
-        // 忽略外部状态订阅异常
+        // Ignore external state-subscription errors
       }
     }
   }
@@ -425,7 +425,7 @@ export function createSecondaryViews(options = {}) {
     }
   }
 
-  // ===== 2. 图像创作台（images） =====
+  // ===== 2. Image Studio (images) =====
   async function loadImagesStudio({ force = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
     const cacheFresh =
@@ -485,7 +485,7 @@ export function createSecondaryViews(options = {}) {
       const translated = translateLocalError(err, "images");
       studioState.loading = false;
       studioState.error = translated;
-      // 保留既有作品集
+      // Keep the existing gallery
       render();
       emitStateChange();
       return { ok: false, items: cloneList(studioState.items), error: translated };
@@ -710,7 +710,7 @@ export function createSecondaryViews(options = {}) {
         await api.cancelFileUpload(targetId);
       }
     } catch {
-      // 免拦取消上传：忽略后端已结束或网络清理异常
+      // Non-blocking upload cancel: ignore already-finished backend or network cleanup errors
     }
   }
 
@@ -718,7 +718,7 @@ export function createSecondaryViews(options = {}) {
     const targetId = normalizeText(uploadId);
     const idx = studioState.references.findIndex((r) => r.uploadId === targetId);
     if (idx < 0) {
-      return { ok: false, uploadId: "", error: { message: "未找到待重试的参考图" } };
+      return { ok: false, uploadId: "", error: { message: "Reference image to retry not found" } };
     }
     const entry = studioState.references[idx];
     const fileRef = entry.fileRef;
@@ -870,13 +870,13 @@ export function createSecondaryViews(options = {}) {
       ...(activeModel ? { model: activeModel } : {}),
     });
     if (!basePayload.prompt) {
-      return { ok: false, requestId: "", images: [], error: { message: "请输入图像描述提示词" } };
+      return { ok: false, requestId: "", images: [], error: { message: "Please enter an image description prompt" } };
     }
     if (studioState.references.some((r) => r.status === "uploading")) {
-      return { ok: false, requestId: "", images: [], error: { message: "请等待参考图流式上传完成" } };
+      return { ok: false, requestId: "", images: [], error: { message: "Please wait for the reference image upload to finish" } };
     }
 
-    // 1:1 复刻官网 Create images 交互：提交后直接进入实时对话流页面（#/chat/<cid>），不在创作台堆叠重复卡片
+    // 1:1 replica of the upstream Create images flow: submitting goes straight to the live chat page (#/chat/<cid>) instead of stacking duplicate cards in the studio
     if (typeof onSubmitToChat === "function") {
       const handoffPayload = {
         ...basePayload,
@@ -1156,13 +1156,13 @@ export function createSecondaryViews(options = {}) {
     try {
       handle?.abort?.("USER_STOP");
     } catch {
-      // 忽略中止异常
+      // Ignore abort errors
     }
 
     try {
       await api.stopGeneration({ requestId: reqId, cid: activeCid });
     } catch {
-      // 停止接口幂等兜底，绝不阻塞
+      // Stop endpoint is idempotent as a fallback and never blocks
     }
 
     overlays?.toast?.(UI_COPY.streaming.stoppedRetained, { type: "info" });
@@ -1208,7 +1208,7 @@ export function createSecondaryViews(options = {}) {
       dailyBriefState.loading = false;
       dailyBriefState.lastFailedAction = "load";
       dailyBriefState.error = translated;
-      // 保留既有简报卡片
+      // Keep existing brief cards
       render();
       emitStateChange();
       return {
@@ -1231,7 +1231,7 @@ export function createSecondaryViews(options = {}) {
 
     const seq = ++viewSeq["daily-brief"];
     const prevBrief = dailyBriefState.brief ? { ...dailyBriefState.brief } : null;
-    // 抢占在途 loadDailyBrief 时同步清除 loading，防止空简报永久不渲染空态
+    // When preempting an in-flight loadDailyBrief, clear loading synchronously so an empty brief still renders its empty state
     dailyBriefState.loading = false;
     dailyBriefState.refreshing = true;
     dailyBriefState.error = null;
@@ -1262,7 +1262,7 @@ export function createSecondaryViews(options = {}) {
         return { ok: false, stale: true, brief: prevBrief };
       }
       const translated = translateLocalError(err, "mutation");
-      // 刷新失败 100% 保留先前已展示的简报卡片
+      // On refresh failure, keep 100% of the previously shown brief cards
       dailyBriefState.brief = prevBrief;
       dailyBriefState.loading = false;
       dailyBriefState.refreshing = false;
@@ -1280,7 +1280,7 @@ export function createSecondaryViews(options = {}) {
     }
   }
 
-  // ===== 渲染辅助 =====
+  // ===== Rendering helpers =====
   function createHeader(titleText, actionBtnSpec = null) {
     const header = doc.createElement("header");
     header.className = "gem-ws-view-header";
@@ -1387,15 +1387,15 @@ export function createSecondaryViews(options = {}) {
   const NANO_BANANA_SVG = `<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M8.5 15.5c3.5 1 7.2-1.2 8-5.5-1.2.4-2.5.4-3.3-.2-.8 2.2-2.6 4.1-4.7 5.7z" fill="#fbbc04" stroke="#1f1f1f" stroke-width="1.3"/></svg>`;
 
   const OFFICIAL_IMAGE_TEMPLATES = Object.freeze([
-    { key: "dappled", label: "Dappled", style: "photorealistic", prompt: "柔和斑驳日光穿透树影的人像摄影风格：", bg: "linear-gradient(155deg,#c9b497 0%,#8f7e6a 55%,#4f4338 100%)" },
-    { key: "hollywood", label: "Hollywood", style: "cinematic", prompt: "经典黑白好莱坞电影棚拍人像风格：", bg: "linear-gradient(155deg,#8d8d8d 0%,#4e4e4e 55%,#202020 100%)" },
-    { key: "claw", label: "Claw", style: "3d_render", prompt: "梦幻抓娃娃机毛绒玩偶微缩3D风格：", bg: "linear-gradient(155deg,#8ea2ff 0%,#a97ad6 55%,#463868 100%)" },
-    { key: "mural", label: "Mural", style: "illustration", prompt: "色彩浓郁的街头砖墙彩绘壁画风格：", bg: "linear-gradient(155deg,#b57853 0%,#5f7958 55%,#2b3634 100%)" },
-    { key: "headshot", label: "Headshot", style: "photorealistic", prompt: "现代自然光专业商务肖像风格：", bg: "linear-gradient(155deg,#b69f83 0%,#5a4b3f 55%,#141414 100%)" },
-    { key: "origami", label: "Origami", style: "3d_render", prompt: "低多边形折纸几何雕塑艺术风格：", bg: "linear-gradient(155deg,#d9b48f 0%,#9e7450 55%,#4a3822 100%)" },
-    { key: "bloom", label: "Bloom", style: "photorealistic", prompt: "花店自然柔光与繁花围绕的清新纪实摄影风格：", bg: "linear-gradient(155deg,#d6c3b3 0%,#9f8b7d 55%,#564b42 100%)" },
-    { key: "monstera", label: "Monstera", style: "photorealistic", prompt: "热带温室龟背竹叶片掩映的清新光影人像风格：", bg: "linear-gradient(155deg,#99b88b 0%,#4b7044 55%,#243a21 100%)" },
-    { key: "bento", label: "Bento", style: "3d_render", prompt: "精致微缩便当盒手工黏土场景风格：", bg: "linear-gradient(155deg,#d4a872 0%,#915c36 55%,#3d2718 100%)" },
+    { key: "dappled", label: "Dappled", style: "photorealistic", prompt: "Portrait photography style with soft dappled sunlight filtering through tree shadows: ", bg: "linear-gradient(155deg,#c9b497 0%,#8f7e6a 55%,#4f4338 100%)" },
+    { key: "hollywood", label: "Hollywood", style: "cinematic", prompt: "Classic black-and-white Hollywood studio portrait style: ", bg: "linear-gradient(155deg,#8d8d8d 0%,#4e4e4e 55%,#202020 100%)" },
+    { key: "claw", label: "Claw", style: "3d_render", prompt: "Dreamy claw-machine plush toy miniature 3D style: ", bg: "linear-gradient(155deg,#8ea2ff 0%,#a97ad6 55%,#463868 100%)" },
+    { key: "mural", label: "Mural", style: "illustration", prompt: "Richly colored street brick-wall mural painting style: ", bg: "linear-gradient(155deg,#b57853 0%,#5f7958 55%,#2b3634 100%)" },
+    { key: "headshot", label: "Headshot", style: "photorealistic", prompt: "Modern natural-light professional business headshot style: ", bg: "linear-gradient(155deg,#b69f83 0%,#5a4b3f 55%,#141414 100%)" },
+    { key: "origami", label: "Origami", style: "3d_render", prompt: "Low-poly origami geometric sculpture art style: ", bg: "linear-gradient(155deg,#d9b48f 0%,#9e7450 55%,#4a3822 100%)" },
+    { key: "bloom", label: "Bloom", style: "photorealistic", prompt: "Fresh documentary photography style in a flower shop with soft natural light and blooms all around: ", bg: "linear-gradient(155deg,#d6c3b3 0%,#9f8b7d 55%,#564b42 100%)" },
+    { key: "monstera", label: "Monstera", style: "photorealistic", prompt: "Fresh light-and-shadow portrait style nestled among monstera leaves in a tropical greenhouse: ", bg: "linear-gradient(155deg,#99b88b 0%,#4b7044 55%,#243a21 100%)" },
+    { key: "bento", label: "Bento", style: "3d_render", prompt: "Exquisite miniature bento box handmade clay scene style: ", bg: "linear-gradient(155deg,#d4a872 0%,#915c36 55%,#3d2718 100%)" },
   ]);
 
   let studioPopoverEl = null;
@@ -1447,7 +1447,7 @@ export function createSecondaryViews(options = {}) {
     const heading = doc.createElement("div");
     heading.className = "gem-studio-opt-title";
     heading.textContent =
-      targetKind === "aspect" ? "Aspect ratio" : targetKind === "model" ? "选择模型" : "Format";
+      targetKind === "aspect" ? "Aspect ratio" : targetKind === "model" ? "Select model" : "Format";
     menu.appendChild(heading);
 
     if (targetKind === "model") {
@@ -1574,8 +1574,8 @@ export function createSecondaryViews(options = {}) {
   }
 
   function renderImagesStudioView(shell) {
-    // 1:1 复刻官网 Create images（off_desk_images.png & off_mob_images.png & 用户图 2）：
-    // 零表单框、零“立即刷新”、零旧版大蓝“开始生成”按钮；居中 Nano Banana 图标 + 标题副标题 + 悬浮白色图像输入卡 + 横向肖像风格模板画廊
+    // 1:1 replica of upstream Create images (off_desk_images.png & off_mob_images.png & user image 2):
+    // No form box, no 'Refresh now', no old big blue 'Generate' button; centered Nano Banana icon + title/subtitle + floating white image input card + horizontal portrait style template gallery
     shell.classList.add("gem-ws-images-official");
 
     const hero = doc.createElement("div");
@@ -1597,15 +1597,15 @@ export function createSecondaryViews(options = {}) {
     const errStrip = createErrorStrip(studioState.error, () => void loadImagesStudio({ force: true }));
     if (errStrip) shell.appendChild(errStrip);
 
-    // 主舞台容器（桌面端：输入卡在上、模板在下方；移动端 CSS order 自动切为模板在上、输入卡固定在下方，1:1 对齐双端截图）
+    // Main stage container (desktop: input card on top, templates below; mobile CSS order puts templates on top and pins the input card below, matching both screenshots 1:1)
     const stage = doc.createElement("div");
     stage.className = "gem-img-stage";
 
-    // A. 悬浮白色圆角图像输入卡
+    // A. Floating white rounded image input card
     const card = doc.createElement("div");
     card.className = "gem-img-composer-card";
 
-    // 移动端顶部 / 桌面端行内 [🍌 Images ×] 胶囊
+    // Mobile-top / desktop-inline [🍌 Images ×] pill
     const badgeRow = doc.createElement("div");
     badgeRow.className = "gem-img-badge-row";
     const imgPill = doc.createElement("button");
@@ -1619,7 +1619,7 @@ export function createSecondaryViews(options = {}) {
     badgeRow.appendChild(imgPill);
     card.appendChild(badgeRow);
 
-    // 已选参考图预览条（支持显示缩略图 + 上传进度）
+    // Selected reference image preview strip (thumbnails + upload progress)
     if (studioState.references.length > 0 || studioState.selectedTemplateLabel) {
       const refList = doc.createElement("div");
       refList.className = "gem-ws-ref-list";
@@ -1629,7 +1629,7 @@ export function createSecondaryViews(options = {}) {
         tplPill.className = "gem-ws-ref-pill gem-ws-tpl-chip";
         const tSpan = doc.createElement("span");
         tSpan.className = "gem-ws-ref-name";
-        tSpan.textContent = `风格：${studioState.selectedTemplateLabel}`;
+        tSpan.textContent = `Style: ${studioState.selectedTemplateLabel}`;
         tplPill.appendChild(tSpan);
         const tRm = doc.createElement("button");
         tRm.type = "button";
@@ -1654,7 +1654,7 @@ export function createSecondaryViews(options = {}) {
           const thumb = doc.createElement("img");
           thumb.className = "gem-ws-ref-thumb";
           thumb.src = ref.streamUrl;
-          thumb.alt = ref.name || "参考图";
+          thumb.alt = ref.name || "Reference image";
           pill.appendChild(thumb);
         }
         const nameSpan = doc.createElement("span");
@@ -1690,8 +1690,8 @@ export function createSecondaryViews(options = {}) {
       const label = hasVal
         ? SECONDARY_EXTENDED_COPY.startGenerate
         : isRec
-          ? "停止语音输入"
-          : "语音输入";
+          ? "Stop voice input"
+          : "Voice input";
       sendBtnRef.setAttribute("aria-label", label);
       sendBtnRef.setAttribute("title", label);
     }
@@ -1704,7 +1704,7 @@ export function createSecondaryViews(options = {}) {
           try {
             activeSpeechRecognition.abort?.();
           } catch {
-            // 忽略
+            // Ignore
           }
         }
         activeSpeechRecognition = null;
@@ -1722,13 +1722,13 @@ export function createSecondaryViews(options = {}) {
       }
       const SpeechCtor = win?.SpeechRecognition || win?.webkitSpeechRecognition;
       if (typeof SpeechCtor !== "function") {
-        overlays?.toast?.("当前浏览器暂不支持语音听写", { type: "info" });
+        overlays?.toast?.("Voice dictation is not supported in this browser", { type: "info" });
         textareaEl?.focus?.();
         return;
       }
       try {
         const rec = new SpeechCtor();
-        rec.lang = "zh-CN";
+        rec.lang = "en-US";
         rec.interimResults = false;
         rec.maxAlternatives = 1;
         activeSpeechRecognition = rec;
@@ -1759,7 +1759,7 @@ export function createSecondaryViews(options = {}) {
           studioState.recording = false;
           if (activeSpeechRecognition === rec) activeSpeechRecognition = null;
           syncStudioSubmitButtonUi();
-          overlays?.toast?.("语音听写未能识别，请重试或直接输入", { type: "warning" });
+          overlays?.toast?.("Dictation could not recognize that; please retry or type instead", { type: "warning" });
         };
         rec.onend = () => {
           studioState.recording = false;
@@ -1771,7 +1771,7 @@ export function createSecondaryViews(options = {}) {
         studioState.recording = false;
         activeSpeechRecognition = null;
         syncStudioSubmitButtonUi();
-        overlays?.toast?.("当前浏览器无法启动语音听写", { type: "warning" });
+        overlays?.toast?.("This browser could not start voice dictation", { type: "warning" });
         textareaEl?.focus?.();
       }
     }
@@ -1817,7 +1817,7 @@ export function createSecondaryViews(options = {}) {
     });
     card.appendChild(uploadInput);
 
-    // 中间工具行：+ 按钮 + 桌面端 Images 胶囊（左） / 可交互模型选择器 + 发送/停止按钮（右）
+    // Middle tool row: + button + desktop Images pill (left) / interactive model selector + send/stop button (right)
     const midRow = doc.createElement("div");
     midRow.className = "gem-img-mid-row";
 
@@ -1828,7 +1828,7 @@ export function createSecondaryViews(options = {}) {
     plusBtn.className = "gem-img-icon-btn";
     plusBtn.setAttribute("data-studio-upload-ref", "true");
     plusBtn.setAttribute("aria-label", UI_COPY.composer.uploadImage);
-    plusBtn.setAttribute("title", "上传参考图（图生图）");
+    plusBtn.setAttribute("title", "Upload a reference image (image-to-image)");
     setIconHtml(plusBtn, Icons.plus);
     plusBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
@@ -1849,7 +1849,7 @@ export function createSecondaryViews(options = {}) {
     deskModelBtn.type = "button";
     deskModelBtn.className = "gem-img-desk-model gem-img-model-btn";
     deskModelBtn.setAttribute("data-studio-open-model", "true");
-    deskModelBtn.setAttribute("aria-label", `切换生图模型 (${modelLbl})`);
+    deskModelBtn.setAttribute("aria-label", `Switch image model (${modelLbl})`);
     deskModelBtn.innerHTML = `<span>${modelLbl}</span><span class="gem-ws-icon">${Icons.chevronDown}</span>`;
     deskModelBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
@@ -1893,7 +1893,7 @@ export function createSecondaryViews(options = {}) {
     midRow.appendChild(midRight);
     card.appendChild(midRow);
 
-    // 底部 50/50 选项胶囊：[▭ Aspect ratio ⌄] 与 [Format ⌄]
+    // Bottom 50/50 option pills: [▭ Aspect ratio ⌄] and [Format ⌄]
     const optRow = doc.createElement("div");
     optRow.className = "gem-img-opt-row";
 
@@ -1938,7 +1938,7 @@ export function createSecondaryViews(options = {}) {
       if (genErrStrip) card.appendChild(genErrStrip);
     }
 
-    // B. 横向肖像风格模板画廊（优先渲染官网实时签发代理缩略图，离线/加载中自动回退优雅渐变）
+    // B. Horizontal portrait style template gallery (prefers live upstream-issued proxied thumbnails; falls back to elegant gradients offline/while loading)
     const carousel = doc.createElement("div");
     carousel.className = "gem-img-template-carousel";
     carousel.setAttribute("role", "list");
@@ -2006,7 +2006,7 @@ export function createSecondaryViews(options = {}) {
 
     stage.appendChild(card);
 
-    // C. 本次生成进度骨架 / 最新生成结果展示区（位于输入卡与模板之间，生成结果一目了然）
+    // C. Generation progress skeleton / latest result area (between input card and templates, results at a glance)
     if (studioState.generating) {
       const genStage = doc.createElement("div");
       genStage.className = "gem-img-result-stage is-generating";
@@ -2044,11 +2044,11 @@ export function createSecondaryViews(options = {}) {
         const imgBtn = doc.createElement("button");
         imgBtn.type = "button";
         imgBtn.className = "gem-img-result-preview-btn";
-        imgBtn.setAttribute("aria-label", "点击查看大图");
+        imgBtn.setAttribute("aria-label", "Click to view full size");
         const imgEl = doc.createElement("img");
         imgEl.className = "gem-img-result-img";
         imgEl.src = imgItem.streamUrl;
-        imgEl.alt = imgItem.alt || studioState.prompt || "生成图像";
+        imgEl.alt = imgItem.alt || studioState.prompt || "Generated image";
         imgBtn.appendChild(imgEl);
         imgBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
@@ -2066,14 +2066,14 @@ export function createSecondaryViews(options = {}) {
           : `${imgItem.streamUrl}?download=1`;
         dlLink.setAttribute("download", "");
         dlLink.setAttribute("data-studio-download", "true");
-        dlLink.innerHTML = `<span class="gem-ws-icon">${Icons.download}</span><span>下载原图</span>`;
+        dlLink.innerHTML = `<span class="gem-ws-icon">${Icons.download}</span><span>Download original</span>`;
         bar.appendChild(dlLink);
 
         const remixBtn = doc.createElement("button");
         remixBtn.type = "button";
         remixBtn.className = "gem-img-result-btn";
         remixBtn.setAttribute("data-studio-remix", "true");
-        remixBtn.textContent = "以此图继续改图";
+        remixBtn.textContent = "Remix this image";
         remixBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
           addReferenceFromMedia(imgItem);
@@ -2086,7 +2086,7 @@ export function createSecondaryViews(options = {}) {
           chatBtn.type = "button";
           chatBtn.className = "gem-img-result-btn";
           chatBtn.setAttribute("data-studio-open-chat", resultCid);
-          chatBtn.textContent = "在对话中继续修改";
+          chatBtn.textContent = "Continue editing in chat";
           chatBtn.addEventListener("click", (ev) => {
             ev.stopPropagation?.();
             handleJumpToChat({ cid: resultCid });
@@ -2112,7 +2112,7 @@ export function createSecondaryViews(options = {}) {
     stage.appendChild(carousel);
     shell.appendChild(stage);
 
-    // 已有作品展示（生产环境提交直达对话流，创作台保持 1:1 官网极简画布；独立挂载/测试模式保留画廊）
+    // Existing works display (in production, submitting goes straight to the chat stream and the studio stays a 1:1 upstream minimal canvas; standalone/test mode keeps the gallery)
     if (typeof onSubmitToChat !== "function" && studioState.items.length > 0) {
       const galleryPane = doc.createElement("div");
       galleryPane.className = "gem-ws-studio-gallery";
@@ -2176,16 +2176,16 @@ export function createSecondaryViews(options = {}) {
       }
       const h3 = doc.createElement("h3");
       h3.className = "gem-ws-brief-showcase-title";
-      h3.textContent = "你的一天，井井有条";
+      h3.textContent = "Your day, beautifully organized";
       const subP = doc.createElement("p");
       subP.className = "gem-ws-brief-showcase-sub";
-      subP.textContent = "汇聚邮件、日程与近期对话精华，每天清晨为你呈上专属简报。";
+      subP.textContent = "Bringing together the highlights of your mail, schedule, and recent chats into a personal brief every morning.";
       const feats = doc.createElement("ul");
       feats.className = "gem-ws-brief-feature-list";
       for (const line of [
-        "快速浏览重要对话脉络、邮件重点与每日动态摘要",
-        "提前梳理今日日程安排、待办事项与关键准备要点",
-        "支持一键追问与展开深度跟进，随时刷新最新简报",
+        "Quickly scan key conversation threads, mail highlights, and a summary of the day",
+        "Get ahead of today's schedule, to-dos, and key preparation points",
+        "Ask follow-ups and dig deeper with one click, and refresh for the latest brief anytime",
       ]) {
         const li = doc.createElement("li");
         li.textContent = line;
@@ -2364,7 +2364,7 @@ export function createSecondaryViews(options = {}) {
         try {
           promptInputEl.setSelectionRange(prevSelStart, prevSelEnd);
         } catch {
-          // 忽略非文本控件选区恢复异常
+          // Ignore selection-restore errors for non-text controls
         }
       }
     }
@@ -2501,12 +2501,12 @@ export function createSecondaryViews(options = {}) {
     try {
       studioState.activeStreamHandle?.abort?.("DESTROY");
     } catch {
-      // 忽略
+      // Ignore
     }
     try {
       activeSpeechRecognition?.abort?.();
     } catch {
-      // 忽略
+      // Ignore
     }
     activeSpeechRecognition = null;
     studioState.recording = false;

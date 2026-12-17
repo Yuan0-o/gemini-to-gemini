@@ -1,11 +1,11 @@
 /**
- * 独立远程登录交互浏览器视图（M13 Frontend-Admin）。
- * - 承载 #remote-login/<slotId> 视图，严格校验 role === "admin"。
- * - 连接只读 GET /api/admin/slots/:id/login/stream 渲染实时 CDP 画面与瞬断自动重连轻提示。
- * - 按真实视口比例转发点击、双击、拖拽（mousedown/mousemove/mouseup）、滚轮、键盘与剪贴板粘贴至 POST /api/admin/slots/:id/login/input。
- * - 登录验证成功后自动广播同步刷新槽位状态。
- * - 严格注册 pagehide 经 navigator.sendBeacon 调用 POST /api/admin/slots/:id/login/stop 回收 Xvfb/Chromium/Profile 锁。
- * - 严禁拦截页面关闭弹窗、严禁原生对话框、严禁注册全局键盘监听。
+ * Standalone remote-login interactive browser view (M13 Frontend-Admin).
+ * - Hosts the #remote-login/<slotId> view and strictly requires role === "admin".
+ * - Connects to read-only GET /api/admin/slots/:id/login/stream to render the live CDP view with a subtle auto-reconnect notice on brief drops.
+ * - Forwards clicks, double-clicks, drags (mousedown/mousemove/mouseup), wheel, keyboard, and clipboard paste at true viewport scale to POST /api/admin/slots/:id/login/input.
+ * - After successful sign-in verification, broadcasts a sync refresh of slot status.
+ * - Registers pagehide to call POST /api/admin/slots/:id/login/stop via navigator.sendBeacon, reclaiming Xvfb/Chromium/Profile locks.
+ * - Never blocks page close with a dialog, never uses native dialogs, and never registers global keyboard listeners.
  */
 
 import { UI_COPY } from "../core/ui-copy.js";
@@ -36,21 +36,21 @@ export const LOGIN_MODIFIER_ONLY_KEYS = Object.freeze([
 ]);
 
 export const REMOTE_LOGIN_COPY = Object.freeze({
-  inProgress: "远程登录进行中，请在新窗口完成账号验证",
-  verifiedSynced: "登录验证成功，已同步槽位状态",
-  forbiddenDesc: "需要管理员身份登录后才能使用远程登录浏览器。",
-  connecting: "正在通过本机 10808 通道拉起隔离登录浏览器…",
-  saving: "检测到 Google 登录成功，正在持久化并恢复槽位…",
-  navBack: "后退",
-  navReload: "刷新",
-  navHome: "登录页",
-  quickPlaceholder: "直接点击画面输入，或在此安全粘贴账号/密码（支持掩码）…",
-  sendAndEnter: "填入并回车",
-  sendOnly: "仅填入",
-  backspace: "退格",
-  checkStatus: "核验登录态",
-  closeWindow: "关闭窗口",
-  stillOnGoogleAuthHint: "检测到页面仍在 Google 登录页，请完成账号选择并进入 Gemini 主页",
+  inProgress: "Remote login in progress; please complete account verification in the new window",
+  verifiedSynced: "Sign-in verified; slot status synced",
+  forbiddenDesc: "You need to sign in as an admin to use the remote login browser.",
+  connecting: "Starting the isolated login browser through the local 10808 channel...",
+  saving: "Google sign-in detected; saving the session and restoring the slot...",
+  navBack: "Back",
+  navReload: "Reload",
+  navHome: "Sign-in page",
+  quickPlaceholder: "Click the view to type, or securely paste your account/password here (masking supported)...",
+  sendAndEnter: "Fill and press Enter",
+  sendOnly: "Fill only",
+  backspace: "Backspace",
+  checkStatus: "Verify sign-in",
+  closeWindow: "Close window",
+  stillOnGoogleAuthHint: "The page is still on Google sign-in; please finish choosing an account and reach the Gemini home page",
 });
 
 const VALID_SLOT_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
@@ -162,7 +162,7 @@ export function parseRemoteLoginHash(hash = "") {
 export function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
   const id = String(slotId ?? "").trim();
   if (!VALID_SLOT_ID_RE.test(id)) {
-    throw new RangeError("无效的槽位标识");
+    throw new RangeError("Invalid slot ID");
   }
   const base = `${REMOTE_LOGIN_HASH_PREFIX}${encodeURIComponent(id)}`;
   const cleanName = String(slotName ?? "").trim();
@@ -257,7 +257,7 @@ export function buildLoginKeyInputPayload(keyEvent) {
   const altKey = Boolean(keyEvent.altKey);
   const shiftKey = Boolean(keyEvent.shiftKey);
 
-  // Ctrl/Cmd+V 交给 paste 事件统一转发，避免重复输入或空按键
+  // Ctrl/Cmd+V is forwarded uniformly by the paste event, avoiding duplicate input or empty keystrokes
   if ((ctrlKey || metaKey) && key.toLowerCase() === "v") {
     return null;
   }
@@ -402,7 +402,7 @@ export function createRemoteLoginView({
     try {
       onStateChange(getState());
     } catch {
-      // 状态回调异常不中断远程登录视图
+      // Status-callback errors must not interrupt the remote login view
     }
   }
 
@@ -439,7 +439,7 @@ export function createRemoteLoginView({
       try {
         streamHandle.abort();
       } catch {
-        // 忽略中止异常
+        // Ignore abort errors
       }
     }
     streamHandle = null;
@@ -538,7 +538,7 @@ export function createRemoteLoginView({
         ch?.postMessage?.(message);
         ch?.close?.();
       } catch {
-        // 忽略广播异常
+        // Ignore broadcast errors
       }
     }
 
@@ -548,7 +548,7 @@ export function createRemoteLoginView({
         win.opener.postMessage(message, origin);
       }
     } catch {
-      // 忽略跨窗口通知异常
+      // Ignore cross-window notification errors
     }
   }
 
@@ -630,7 +630,7 @@ export function createRemoteLoginView({
           payload: data,
         });
       } catch {
-        // 回调异常不外抛
+        // Callback errors are not rethrown
       }
     }
 
@@ -908,7 +908,7 @@ export function createRemoteLoginView({
         try {
           onStop({ slotId: activeSlotId, reason, viaBeacon: true });
         } catch {
-          // 忽略回调异常
+          // Ignore callback errors
         }
       }
       return { ok, stopped: true, viaBeacon: true };
@@ -924,7 +924,7 @@ export function createRemoteLoginView({
         try {
           onStop({ slotId: activeSlotId, reason, viaBeacon: false });
         } catch {
-          // 忽略回调异常
+          // Ignore callback errors
         }
       }
       return { ok: Boolean(res?.ok !== false), stopped: true, viaBeacon: false };
@@ -1026,7 +1026,7 @@ export function createRemoteLoginView({
       return Promise.resolve({ sent: false, reason: "invalid_payload" });
     }
     if (inputQueue.length >= LOGIN_INPUT_MAX_QUEUE) {
-      // 丢弃最旧的非终结 mousemove，保证队列有界
+      // Drop the oldest non-final mousemove to keep the queue bounded
       const dropIdx = inputQueue.findIndex((i) => i.payload?.type === "mousemove");
       if (dropIdx >= 0) {
         const [dropped] = inputQueue.splice(dropIdx, 1);
@@ -1303,7 +1303,7 @@ export function createRemoteLoginView({
     pageHideBound = false;
   }
 
-  // ==================== DOM 渲染 ====================
+  // ==================== DOM rendering ====================
 
   function clearNode(el) {
     if (!el) return;
@@ -1406,7 +1406,7 @@ export function createRemoteLoginView({
     if (!shellRefs) return;
     const isInactive = signedIn || loginState === "closed";
 
-    const nextTitle = `${activeSlotName || activeSlotId} · 远程登录验证`;
+    const nextTitle = `${activeSlotName || activeSlotId} · Remote login verification`;
     if (shellRefs.titleEl.textContent !== nextTitle) {
       shellRefs.titleEl.textContent = nextTitle;
     }
@@ -1451,7 +1451,7 @@ export function createRemoteLoginView({
       }
     }
 
-    // 保留用户输入与焦点：绝不重建或清空 quickInputEl，仅同步 disabled 与掩码切换按钮
+    // Preserve user input and focus: never rebuild or clear quickInputEl; only sync disabled and the mask toggle
     setElDisabled(quickInputEl, isInactive);
     setElDisabled(shellRefs.maskBtnEl, isInactive);
     setElDisabled(shellRefs.sendEnterBtnEl, isInactive);
@@ -1472,18 +1472,18 @@ export function createRemoteLoginView({
       return { cls: "is-green", label: UI_COPY.admin.loggedIn };
     }
     if (connectionState === "reconnecting") {
-      return { cls: "is-amber", label: "重连中" };
+      return { cls: "is-amber", label: "Reconnecting" };
     }
     if (connectionState === "connected" || loginState === "remote_browser") {
-      return { cls: "is-green", label: "画面已连接" };
+      return { cls: "is-green", label: "View connected" };
     }
     if (loginState === "error" || connectionState === "error") {
       return { cls: "is-red", label: UI_COPY.admin.statusAbnormal };
     }
     if (loginState === "closed") {
-      return { cls: "is-neutral", label: "已停止" };
+      return { cls: "is-neutral", label: "Stopped" };
     }
-    return { cls: "is-amber", label: "连接中" };
+    return { cls: "is-amber", label: "Connecting" };
   }
 
   function render() {
@@ -1505,14 +1505,14 @@ export function createRemoteLoginView({
         attrs: { "data-rlogin-forbidden": "true", role: "alert" },
       });
       const card = createEl("div", { className: "gem-admin-forbidden-card" });
-      card.appendChild(createEl("h2", { className: "gem-admin-forbidden-title", text: "无权限访问远程登录浏览器" }));
+      card.appendChild(createEl("h2", { className: "gem-admin-forbidden-title", text: "No permission to access the remote login browser" }));
       card.appendChild(createEl("p", { className: "gem-admin-forbidden-desc", text: REMOTE_LOGIN_COPY.forbiddenDesc }));
       wrap.appendChild(card);
       mountContainer.appendChild(wrap);
       return;
     }
 
-    // 关键性能优化与防回顶修复：已挂载的交互壳体仅原地增量更新，绝不销毁 DOM 或打断输入框焦点/滚动条！
+    // Key performance / anti-scroll-reset fix: an already-mounted interactive shell is only updated in place, never destroying the DOM or interrupting input focus/scroll!
     if (renderedMode === "shell" && shellRefs && mountContainer.firstChild) {
       patchShellInPlace();
       return;
@@ -1533,14 +1533,14 @@ export function createRemoteLoginView({
     });
     const card = createEl("div", { className: "gem-rlogin-card" });
 
-    // 顶栏
+    // Header bar
     const header = createEl("header", { className: "gem-rlogin-header" });
     const titleBox = createEl("div", { className: "gem-rlogin-title-box" });
     titleBox.appendChild(createIconSpan("monitor"));
     const headingWrap = createEl("div");
     const titleEl = createEl("h1", {
       className: "gem-rlogin-title",
-      text: `${activeSlotName || activeSlotId} · 远程登录验证`,
+      text: `${activeSlotName || activeSlotId} · Remote login verification`,
     });
     const subtitleEl = createEl("p", { className: "gem-rlogin-subtitle", text: heading });
     headingWrap.appendChild(titleEl);
@@ -1597,14 +1597,14 @@ export function createRemoteLoginView({
     header.appendChild(headRight);
     card.appendChild(header);
 
-    // 独立横幅容器（仅重连/成功/错误状态变化时局部刷新，不影响画布与输入框）
+    // Separate banner container (refreshed locally only on reconnect/success/error changes; does not affect canvas or input)
     const bannersEl = createEl("div", {
       className: "gem-rlogin-banners",
       attrs: { "data-rlogin-banners": "true" },
     });
     card.appendChild(bannersEl);
 
-    // 浏览器导航栏
+    // Browser navigation bar
     const toolbar = createEl("div", { className: "gem-rlogin-toolbar" });
     const navGroup = createEl("div", { className: "gem-rlogin-nav-group" });
     const navBtns = [];
@@ -1633,13 +1633,13 @@ export function createRemoteLoginView({
     toolbar.appendChild(urlEl);
     card.appendChild(toolbar);
 
-    // 实时 CDP 交互视口（键盘与粘贴仅绑定该局部元素，严禁绑定全局 window/document）
+    // Live CDP interactive viewport (keyboard and paste bind only to this local element, never to global window/document)
     const vp = createEl("div", {
       className: "gem-rlogin-viewport",
       attrs: {
         tabindex: "0",
         role: "application",
-        "aria-label": `${activeSlotName || activeSlotId} 远程浏览器画面`,
+        "aria-label": `${activeSlotName || activeSlotId} remote browser view`,
         "data-rlogin-viewport": "true",
       },
     });
@@ -1648,7 +1648,7 @@ export function createRemoteLoginView({
     const img = createEl("img", {
       className: "gem-rlogin-frame",
       attrs: {
-        alt: "远程登录实时画面",
+        alt: "Remote login live view",
         draggable: "false",
         "data-rlogin-frame": "true",
       },
@@ -1684,7 +1684,7 @@ export function createRemoteLoginView({
 
     card.appendChild(vp);
 
-    // 底部掩码快捷输入栏（发送后即焚，零留存；按 Enter 直接填入并回车）
+    // Bottom masked quick-input bar (burned after sending, zero retention; Enter fills and submits)
     const quickBar = createEl("div", { className: "gem-rlogin-quick-bar" });
     const qInput = createEl("input", {
       className: "gem-admin-input gem-rlogin-quick-input",
@@ -1709,13 +1709,13 @@ export function createRemoteLoginView({
 
     const maskBtnEl = createEl("button", {
       className: "gem-admin-btn is-secondary is-sm",
-      text: maskQuickInput ? "显示字符" : "掩码隐藏",
+      text: maskQuickInput ? "Show characters" : "Mask input",
       attrs: { type: "button" },
     });
     maskBtnEl.addEventListener("click", () => {
       maskQuickInput = !maskQuickInput;
       qInput.setAttribute("type", maskQuickInput ? "password" : "text");
-      maskBtnEl.textContent = maskQuickInput ? "显示字符" : "掩码隐藏";
+      maskBtnEl.textContent = maskQuickInput ? "Show characters" : "Mask input";
     });
     quickBar.appendChild(maskBtnEl);
 
@@ -1816,7 +1816,7 @@ export function createRemoteLoginView({
         try {
           onUnauthorized({ role: currentUser?.role ?? "guest", reason: "forbidden" });
         } catch {
-          // 忽略回调异常
+          // Ignore callback errors
         }
       }
       return { authorized: false, started: false };
@@ -1825,7 +1825,7 @@ export function createRemoteLoginView({
     if (!VALID_SLOT_ID_RE.test(activeSlotId)) {
       authorized = true;
       loginState = "error";
-      errorMessage = "无效的槽位标识，无法建立远程登录连接";
+      errorMessage = "Invalid slot ID; cannot establish a remote login connection";
       render();
       notifyStateChange();
       return { authorized: true, started: false };

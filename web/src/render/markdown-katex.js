@@ -1,19 +1,19 @@
 /**
- * 四阶段防互伤 Markdown + LaTeX + highlight.js + DOMPurify 安全渲染管线（M09 Frontend-Render）。
+ * Four-stage, interference-proof Markdown + LaTeX + highlight.js + DOMPurify safe rendering pipeline (M09 Frontend-Render).
  *
- * 阶段一：优先提取并占位保护围栏代码块（``` 与 ~~~，未闭合尾块按流式代码平滑展示）及行内代码（`...`），
- *        彻底隔绝代码中的 $HOME、$10、$19.99 与反斜杠，杜绝与公式互伤。
- * 阶段二：仅在非代码区按块级优先解析 $$...$$、\[...\]、\(...\) 与 $...$（严格规避 $19.99 等纯货币金额误判），
- *        调用 katex.renderToString({ output: "htmlAndMathml", throwOnError: false, trust: false })，
- *        并对流式未闭合公式平滑兜底、闭合瞬间无缝升级。
- * 阶段三：使用 marked 渲染完整 GFM，支持列对齐表格（:--- / :---: / ---:）与“复制表格 / 导出 CSV”、
- *        删除线（<del>/~~）、上标 <sup>、下标 <sub>、折叠块 <details>/<summary>、任务列表、
- *        highlight.js 语法高亮及代码块头部“复制代码 / 开启自动换行 / 关闭自动换行”。
- * 阶段四：还原代码块与公式占位符后执行安全净化，显式白名单放行 MathML（21+ 标签）、KaTeX 必要属性
- *        与 del/s/sup/sub/details/summary，彻底剥离 script、事件处理器与 javascript: 协议；
- *        支持注入自定义 sanitizer 以供 Node 端确定性测试。
+ * Stage 1: extract and placeholder-protect fenced code blocks (``` and ~~~; an unclosed tail block is shown smoothly as streaming code) and inline code (`...`),
+ *        fully isolating $HOME, $10, $19.99 and backslashes inside code so they never clash with formulas.
+ * Stage 2: in non-code regions only, parse $$...$$, \[...\], \(...\) and $...$ block-first (strictly avoiding misreading pure currency amounts such as $19.99),
+ *        call katex.renderToString({ output: "htmlAndMathml", throwOnError: false, trust: false }),
+ *        with smooth fallback for unclosed streaming formulas and seamless upgrade the moment they close.
+ * Stage 3: render full GFM with marked, supporting column-aligned tables (:--- / :---: / ---:) with "Copy table / Export CSV",
+ *        strikethrough (<del>/~~), superscript <sup>, subscript <sub>, collapsible <details>/<summary>, task lists,
+ *        highlight.js syntax highlighting and code-block headers ("Copy code / Enable word wrap / Disable word wrap").
+ * Stage 4: after restoring code-block and formula placeholders, sanitize with an explicit allowlist for MathML (21+ tags), the KaTeX attributes
+ *        and del/s/sup/sub/details/summary, stripping script, event handlers and javascript: URLs entirely;
+ *        a custom sanitizer can be injected for deterministic Node-side tests.
  *
- * 严格遵循边界约束：零全局 Escape 监听、零原生 alert/confirm/prompt、零直接 import M10。
+ * Strict boundary rules: no global Escape listener, no native alert/confirm/prompt, no direct import of M10.
  */
 
 import { Marked, Renderer } from "marked";
@@ -26,30 +26,30 @@ import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { Icons } from "../icons.js";
 
 export const RENDER_EXTENDED_COPY = Object.freeze({
-  copyTable: "复制表格",
-  exportCsv: "导出 CSV",
-  csvExported: "已导出 CSV",
-  saveAndRegenerate: "保存并重新生成",
-  shareInternalScope: "站内登录成员可见",
-  sharePublicScope: "公开链接任何人可查看",
-  copyInternalLink: "复制站内直链",
-  generatePublicShareLink: "生成公开分享链接",
-  tableLabel: "表格",
-  codeLabel: "代码",
-  youtubeLabel: "YouTube 视频",
-  mapsLabel: "Google 地图",
+  copyTable: "Copy table",
+  exportCsv: "Export CSV",
+  csvExported: "CSV exported",
+  saveAndRegenerate: "Save and regenerate",
+  shareInternalScope: "Visible to signed-in members",
+  sharePublicScope: "Anyone with the public link can view",
+  copyInternalLink: "Copy internal link",
+  generatePublicShareLink: "Create public share link",
+  tableLabel: "Table",
+  codeLabel: "Code",
+  youtubeLabel: "YouTube video",
+  mapsLabel: "Google Maps",
   workspaceLabel: "Google Workspace",
-  webLabel: "网页来源",
-  researchPlanTitle: "深度研究计划",
-  researchSourcesTemplate: "预计参考 {count} 个来源",
-  researchRunning: "正在执行深度研究…",
-  researchCompleted: "深度研究已完成",
-  researchCancelled: "已取消研究，已回到普通对话",
-  ttsUnsupported: "当前浏览器暂不支持语音朗读",
-  shareUnavailableTemp: "临时对话不支持生成分享链接",
-  expandSources: "展开来源",
-  collapseSources: "收起来源",
-  cancelEdit: "取消编辑",
+  webLabel: "Web source",
+  researchPlanTitle: "Deep Research plan",
+  researchSourcesTemplate: "About {count} sources",
+  researchRunning: "Running Deep Research…",
+  researchCompleted: "Deep Research complete",
+  researchCancelled: "Research cancelled; back to regular chat",
+  ttsUnsupported: "Text-to-speech is not supported in this browser",
+  shareUnavailableTemp: "Share links are not available for temporary chats",
+  expandSources: "Show sources",
+  collapseSources: "Hide sources",
+  cancelEdit: "Cancel editing",
 });
 
 export const KATEX_MATHML_TAGS = Object.freeze([
@@ -448,7 +448,7 @@ function sanitizeInlineStyleValue(rawStyle) {
   ) {
     return "";
   }
-  // 过滤分号拆分后的每条属性声明，仅保留安全样式名与安全值
+  // Filter each declaration after splitting on semicolons, keeping only safe style names and values
   const safeParts = [];
   for (const decl of raw.split(";")) {
     const idx = decl.indexOf(":");
@@ -489,7 +489,7 @@ function normalizeCodeLanguage(rawInfo) {
 }
 
 /**
- * 阶段一：优先提取并占位保护围栏代码块（``` 与 ~~~，兼容流式未闭合尾块）与行内代码（`...`）。
+ * Stage 1: extract and placeholder-protect fenced code blocks (``` and ~~~, including unclosed streaming tail blocks) and inline code (`...`).
  */
 export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
   const normalized = String(markdown ?? "").replace(/\r\n?/g, "\n");
@@ -535,7 +535,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
         const marker = m[3];
         const info = m[4] || "";
         const ch = marker[0];
-        // CommonMark: 反引号围栏的 info string 不能包含反引号；行首同行闭合波浪号（如 ~~~strike~~~）不能误判为围栏
+        // CommonMark: a backtick fence's info string cannot contain backticks; a same-line closing tilde run (e.g. ~~~strike~~~) must not be mistaken for a fence
         if (
           !(ch === "`" && info.includes("`")) &&
           !(ch === "~" && /~{3,}/.test(info))
@@ -553,7 +553,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
       continue;
     }
 
-    // 检查闭合围栏
+    // Check for the closing fence
     let restLine = line;
     if (fenceQuotePrefix) {
       const expectedDepth = (fenceQuotePrefix.match(/>/g) || []).length;
@@ -590,7 +590,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
     fenceBuffer.push(restLine);
   }
 
-  // 文件尾未闭合围栏代码块始终占位保护（彻底隔绝 $HOME/$10/反斜杠），unclosed 仅在流式态标记
+  // An unclosed fenced code block at end of file is always placeholder-protected (isolating $HOME/$10/backslashes); unclosed is only flagged while streaming
   if (inFence) {
     const index = fencedBlocks.length;
     const placeholder = `GEMPH${safeNonce}FB${index}Z`;
@@ -608,7 +608,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
 
   const afterFences = outLines.join("\n");
 
-  // 提取行内代码（遵循 CommonMark 多反引号匹配；未闭合尾段反引号仅在 streaming:true 保护）
+  // Extract inline code (following CommonMark multi-backtick matching; an unclosed tail backtick run is only protected when streaming:true)
   let result = "";
   let pos = 0;
   const totalLen = afterFences.length;
@@ -627,7 +627,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
     }
     const tickLen = runEnd - pos;
 
-    // 向后寻找长度恰好等于 tickLen 的闭合反引号序列
+    // Search forward for a closing backtick run of exactly tickLen
     let search = runEnd;
     let foundCloseStart = -1;
     let foundCloseEnd = -1;
@@ -673,7 +673,7 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
       continue;
     }
 
-    // 未找到闭合反引号：仅在 streaming === true 且位于尾段（后续无空行）时按流式行内代码保护
+    // No closing backtick found: only protect as streaming inline code when streaming === true and it is in the tail segment (no blank line after it)
     const tail = afterFences.slice(runEnd);
     if (streaming && tail.length > 0 && !tail.includes("\n\n")) {
       const index = inlineCodes.length;
@@ -752,11 +752,11 @@ function hasUnbalancedOpenParen(str) {
 }
 
 /**
- * Pass 2D 铁律（a）：起始 `$` 货币预拒判。
- * 若起始 `$` 紧跟货币金额及非数学边界（如 $19.99、$19.99;、$19.99/mo、$1,200.50 USD、
- * $19.99 (see $x^2$)、$50k and、$10.00.），立即按字面输出 "$" 并前进 i += 1；
- * 绝不误杀合法数字起始公式（如 $1+1=2$、$5 + 10 = 15$、$19.99 + 0.01 = 20.00$、
- * $3.14 r^2$、$0.5\pi$、$10\text{ m}$、$1/2$、$10/x$、$1, 2, 3$、$2(x+1)$）。
+ * Pass 2D rule (a): currency pre-rejection at the opening `$`.
+ * If the opening `$` is immediately followed by a currency amount and a non-math boundary (e.g. $19.99, $19.99;, $19.99/mo, $1,200.50 USD,
+ * $19.99 (see $x^2$), $50k and, $10.00.), emit a literal "$" at once and advance i += 1;
+ * never kill a legitimate number-led formula (e.g. $1+1=2$, $5 + 10 = 15$, $19.99 + 0.01 = 20.00$,
+ * $3.14 r^2$, $0.5\pi$, $10\text{ m}$, $1/2$, $10/x$, $1, 2, 3$, $2(x+1)$).
  */
 export function isStartingCurrencyDollar(text, openIdx = 0) {
   const src = String(text ?? "");
@@ -772,10 +772,10 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
   const numStr = numMatch[1];
   const afterNum = rest.slice(numStr.length);
 
-  // 1. 文件尾或换行
+  // 1. End of file or newline
   if (afterNum === "" || /^\r?\n/.test(afterNum)) return true;
 
-  // 2. 货币代码或中文金额单位（如 $1,200.50 USD、$50 美元、$100元）
+  // 2. Currency code or Chinese amount unit (e.g. $1,200.50 USD, or a Chinese currency unit right after the amount)
   if (
     /^\s*(?:USD|CNY|RMB|EUR|GBP|JPY|HKD|CAD|AUD|SGD|TWD|KRW|INR|CHF|元|美元|美金|块|万|亿|千|百)(?![A-Za-z0-9_\\^])/i.test(
       afterNum,
@@ -784,10 +784,10 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
     return true;
   }
 
-  // 3. 计费周期单位（如 $19.99/mo、$99.99/yr，绝不误杀 $1/2$、$10/x$）
+  // 3. Billing-period unit (e.g. $19.99/mo, $99.99/yr; never kill $1/2$ or $10/x$)
   if (BILLING_UNIT_RE.test(afterNum)) return true;
 
-  // 4. 金融量级缩写后接非数学分隔（如 $50k and、$100M,、$5B。）
+  // 4. Financial magnitude suffix followed by a non-math separator (e.g. $50k and, $100M,, $5B.)
   if (
     /^(?:k|K|m|M|b|B|bn|mn|BN|MN)(?=[\s,，;；。！？!?:：、)）\]}–—~\/|]|$|\.(?:\s|$))/.test(
       afterNum,
@@ -796,7 +796,7 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
     return true;
   }
 
-  // 4b. 金额加号（如 $5+、$5+,、$5+ per month，不误杀 $5+ 10 = 15$ 或 $5+x=10$）
+  // 4b. Amount plus sign (e.g. $5+, $5+,, $5+ per month; do not kill $5+ 10 = 15$ or $5+x=10$)
   if (
     /^\+(?:$|\r?\n|[,，;；。！？!?:：、)）\]}–—~\/|]|\s*(?:[\u4e00-\u9fff]|$)|\s+[A-Za-z]{2,}(?![A-Za-z0-9_\\^]))/.test(
       afterNum,
@@ -808,14 +808,14 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
     }
   }
 
-  // 5. 紧接算符直连下一美元金额（如 $10-$20、$19.99+$10、$19.99=$20、$10~$20）
+  // 5. Operator directly joining the next dollar amount (e.g. $10-$20, $19.99+$10, $19.99=$20, $10~$20)
   if (/^[+\-–—~*/=]\s*\$/.test(afterNum)) return true;
 
-  // 6. 紧接非数学标点（如 $19.99;、$29.99，满足、$10.00.、$10.00!、|$19.99|）
+  // 6. Immediately followed by non-math punctuation (e.g. $19.99;, $10.00., $10.00!, |$19.99|)
   if (/^[，;；。！？!?:：、)）\]}（【「『–—~|]/.test(afterNum)) return true;
   if (/^\.(?=\s|$|[^0-9])/.test(afterNum)) return true;
 
-  // 7. 紧接 ASCII 逗号：后接 EOF/换行/$/中文/标点或非数学英文词（如 $19.99, then，不误杀 $1, 2, 3$）
+  // 7. Immediately followed by an ASCII comma: then EOF/newline/$/Chinese text/punctuation or a non-math English word (e.g. $19.99, then; do not kill $1, 2, 3$)
   if (afterNum[0] === ",") {
     const afterComma = afterNum.slice(1);
     if (
@@ -833,7 +833,7 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
     }
   }
 
-  // 8. 紧接括号引导美元/中文/非数学英文词（如 $19.99($x^2$)、$19.99(见公式)，不误杀 $2(x+1)$）
+  // 8. Immediately followed by a parenthesis leading into a dollar amount, Chinese text or a non-math English word (e.g. $19.99($x^2$); do not kill $2(x+1)$)
   if (afterNum[0] === "(") {
     if (/^\(\s*(?:\$|[\u4e00-\u9fff])/.test(afterNum)) return true;
     const parenWord = afterNum.match(/^\(\s*([A-Za-z]{3,})(?![A-Za-z0-9_\\^])/);
@@ -842,7 +842,7 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
     }
   }
 
-  // 9. 紧接空白后的自然语言/金额/标点边界（如 $19.99 (see $x^2$)、$19.99 现价、$19.99 vs、$5 + $10、| $19.99 |）
+  // 9. Natural-language/amount/punctuation boundary after following whitespace (e.g. $19.99 (see $x^2$), $19.99 vs, $5 + $10, | $19.99 |)
   if (/^[ \t]/.test(afterNum)) {
     const afterSpace = afterNum.replace(/^[ \t]+/, "");
     if (afterSpace === "" || /^\r?\n/.test(afterSpace)) return true;
@@ -865,42 +865,42 @@ export function isStartingCurrencyDollar(text, openIdx = 0) {
 }
 
 /**
- * 判断候选单美元符 `$inner$` 是否属于纯货币金额或自然语言金额片段，严格规避误判。
+ * Decide whether a candidate single-dollar span `$inner$` is a pure currency amount or a natural-language amount fragment, strictly avoiding misreads.
  */
 export function isLikelyCurrencyExpression(inner, fullText = "", openIdx = 0, closeIdx = -1) {
   const content = String(inner ?? "");
   const trimmed = content.trim();
   if (!trimmed) return true;
 
-  // 规则 0：内部严禁出现任意未转义 `$`（杜绝跨段吞并后续公式）
+  // Rule 0: no unescaped `$` anywhere inside (prevents swallowing a later formula across segments)
   if (hasUnescapedDollar(content)) return true;
 
-  // 规则 1：起始 `$` 紧邻空白或闭合 `$` 紧邻空白
+  // Rule 1: whitespace immediately after the opening `$` or immediately before the closing `$`
   if (/^\s/.test(content) || /\s$/.test(content)) return true;
 
-  // 规则 2：起始 `$` 前接 ASCII 字母或数字（如 US$10、CA$20、foo$bar）
+  // Rule 2: ASCII letter or digit immediately before the opening `$` (e.g. US$10, CA$20, foo$bar)
   if (openIdx > 0 && fullText && /[A-Za-z0-9]/.test(fullText[openIdx - 1])) {
     return true;
   }
 
-  // 规则 3：闭合 `$` 后紧跟 ASCII 数字（如 "$19.99 到 $29.99"、"$10-$20"）
+  // Rule 3: ASCII digit immediately after the closing `$` (e.g. "$10-$20")
   if (closeIdx >= 0 && fullText && closeIdx + 1 < fullText.length) {
     if (/[0-9]/.test(fullText[closeIdx + 1])) {
       return true;
     }
   }
 
-  // 规则 4：包含占位符（防止金额 `$10` 跨越行内代码误配后文 `$`）
+  // Rule 4: contains a placeholder (prevents an amount `$10` from pairing across inline code with a later `$`)
   if (/GEMPH[a-zA-Z0-9]+(?:FB|IC|MB|MI)\d+Z/.test(content)) {
     return true;
   }
 
-  // 规则 5：纯货币金额（如 $19.99、$100、$1,200.50 USD、$50 美元、$19.99/mo）
+  // Rule 5: pure currency amount (e.g. $19.99, $100, $1,200.50 USD, $19.99/mo, or an amount with a Chinese currency unit)
   if (CURRENCY_PURE_RE.test(trimmed)) {
     return true;
   }
 
-  // 规则 6：以数字金额起始并衔接自然语言标点/中文/英文货币词/未闭合左括号（且非明确 LaTeX 数学式）
+  // Rule 6: starts with a numeric amount followed by natural-language punctuation/Chinese text/English currency words/an unclosed opening parenthesis (and is not clearly LaTeX math)
   if (CURRENCY_PREFIX_RE.test(trimmed)) {
     const hasCjkWithoutTextCmd =
       /[\u4e00-\u9fff]/.test(trimmed) && !/\\(?:text|mathrm|operatorname)\{/.test(trimmed);
@@ -924,7 +924,7 @@ export function isLikelyCurrencyExpression(inner, fullText = "", openIdx = 0, cl
     }
   }
 
-  // 规则 7：多行跨段且无显式数学记号
+  // Rule 7: spans multiple lines with no explicit math notation
   if (trimmed.includes("\n") && !EXPLICIT_MATH_TOKEN_RE.test(trimmed)) {
     return true;
   }
@@ -956,8 +956,8 @@ function renderStreamingMathFallback(rawTex, displayMode) {
 }
 
 /**
- * 阶段二：仅在阶段一占位保护后的非代码区按块级优先解析 $$...$$、\[...\]、\(...\) 与 $...$，
- * 调用 KaTeX 生成 HTML+MathML，并对流式未闭合公式平滑降级。
+ * Stage 2: in the non-code regions left after Stage 1 placeholder protection, parse $$...$$, \[...\], \(...\) and $...$ block-first,
+ * render HTML+MathML with KaTeX, and degrade unclosed streaming formulas smoothly.
  */
 export function extractAndRenderLatex(
   text,
@@ -990,7 +990,7 @@ export function extractAndRenderLatex(
     return placeholder;
   }
 
-  // Pass 2A：块级 $$...$$
+  // Pass 2A: block $$...$$
   let stage = "";
   let i = 0;
   while (i < input.length) {
@@ -1031,7 +1031,7 @@ export function extractAndRenderLatex(
         continue;
       }
 
-      // 流式未闭合 $$...
+      // Unclosed streaming $$...
       const tail = input.slice(i + 2);
       if (streaming && tail.trim().length > 0 && !/GEMPH[a-zA-Z0-9]+FB\d+Z/.test(tail)) {
         const ph = registerFormula({
@@ -1052,7 +1052,7 @@ export function extractAndRenderLatex(
     i += 1;
   }
 
-  // Pass 2B：块级 \[...\]
+  // Pass 2B: block \[...\]
   let stageB = "";
   i = 0;
   while (i < stage.length) {
@@ -1107,7 +1107,7 @@ export function extractAndRenderLatex(
     i += 1;
   }
 
-  // Pass 2C：行内 \(...\)
+  // Pass 2C: inline \(...\)
   let stageC = "";
   i = 0;
   while (i < stageB.length) {
@@ -1165,7 +1165,7 @@ export function extractAndRenderLatex(
     i += 1;
   }
 
-  // Pass 2D：行内 $...$（强制双铁律：起始货币预拒判 + 单跨度严禁越过内部未转义 $）
+  // Pass 2D: inline $...$ (two hard rules: opening currency pre-rejection + a single span must never cross an inner unescaped $)
   let stageD = "";
   i = 0;
   while (i < stageC.length) {
@@ -1174,7 +1174,7 @@ export function extractAndRenderLatex(
       stageC[i + 1] !== "$" &&
       countPrecedingBackslashes(stageC, i) % 2 === 0
     ) {
-      // 铁律（a）：起始 `$` 不能前接字母/数字、不能后接空白、且不得直接构成货币金额
+      // Rule (a): the opening `$` must not be preceded by a letter/digit, followed by whitespace, or directly form a currency amount
       const prevChar = i > 0 ? stageC[i - 1] : "";
       const nextChar = i + 1 < stageC.length ? stageC[i + 1] : "";
       if (
@@ -1188,7 +1188,7 @@ export function extractAndRenderLatex(
         continue;
       }
 
-      // 铁律（b）：在当前段落内仅检测遇到的首个未转义 `$`，校验无论成败立即终止扫描，绝不跨段吞并后续真实公式
+      // Rule (b): within the current paragraph, only check the first unescaped `$` encountered; stop scanning whether it passes or fails, never swallow a later real formula across segments
       let j = i + 1;
       let closeIdx = -1;
       while (j < stageC.length) {
@@ -1224,7 +1224,7 @@ export function extractAndRenderLatex(
         continue;
       }
 
-      // 流式未闭合单 `$`：仅当尾段无后续未转义 `$`、含明确 LaTeX 语法特征且非货币金额时平滑降级展示
+      // Unclosed streaming single `$`: degrade smoothly only when the tail segment has no later unescaped `$`, shows clear LaTeX syntax, and is not a currency amount
       if (streaming) {
         const tail = stageC.slice(i + 1);
         const trimmedTail = tail.trim();
@@ -1291,7 +1291,7 @@ function highlightCodeSafe(code, lang) {
 }
 
 /**
- * 构建带头部语言标签、“复制代码”、“开启自动换行 / 关闭自动换行”的 Luminous 代码块 HTML。
+ * Build Luminous code-block HTML with a header language label, "Copy code" and "Enable word wrap / Disable word wrap".
  */
 export function buildCodeBlockHtml(block, { allowCanvasAction = false } = {}) {
   const index = Number.isFinite(Number(block?.index)) ? Number(block.index) : 0;
@@ -1327,7 +1327,7 @@ export function buildCodeBlockHtml(block, { allowCanvasAction = false } = {}) {
 }
 
 /**
- * 构建显式放行 MathML、KaTeX 必要属性与 del/s/sup/sub/details/summary 的 DOMPurify 白名单配置。
+ * Build the DOMPurify allowlist config explicitly allowing MathML, the required KaTeX attributes and del/s/sup/sub/details/summary.
  */
 export function buildDomPurifyConfig() {
   const allowedTags = Array.from(
@@ -1375,7 +1375,7 @@ function parseAttributesString(rawAttrStr) {
 }
 
 /**
- * Node 无浏览器 DOM 环境下的同规格严格白名单 HTML/MathML 净化回退实现。
+ * Same-spec strict-allowlist HTML/MathML sanitizer fallback for Node environments without a browser DOM.
  */
 export function sanitizeHtmlAllowlistFallback(dirtyHtml, config = buildDomPurifyConfig()) {
   let html = String(dirtyHtml ?? "");
@@ -1401,10 +1401,10 @@ export function sanitizeHtmlAllowlistFallback(dirtyHtml, config = buildDomPurify
     (config?.FORBID_ATTR || FORBIDDEN_SANITIZE_ATTRS).map((a) => String(a).toLowerCase()),
   );
 
-  // 1. 移除 HTML 注释
+  // 1. Remove HTML comments
   html = html.replace(/<!--[\s\S]*?-->/g, "");
 
-  // 2. 循环剥离所有危险容器标签及其内部文本（防止嵌套重构绕过）
+  // 2. Repeatedly strip every dangerous container tag and its inner text (prevents nested reconstruction bypasses)
   const stripTagNames = Array.from(
     new Set([...STRIP_WITH_CONTENT_TAGS, ...forbidTagSet]),
   ).filter((t) => STRIP_WITH_CONTENT_TAGS.has(t));
@@ -1424,7 +1424,7 @@ export function sanitizeHtmlAllowlistFallback(dirtyHtml, config = buildDomPurify
     guard += 1;
   } while (html !== prev && guard < 10);
 
-  // 3. 逐标签过滤白名单与属性
+  // 3. Filter tags one by one against the allowlist and attribute rules
   const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*?)?\s*(\/?)>/g;
   return html.replace(tagRe, (_, closingSlash, rawTagName, rawAttrs = "", selfClosing = "") => {
     const tag = rawTagName.toLowerCase();
@@ -1447,7 +1447,7 @@ export function sanitizeHtmlAllowlistFallback(dirtyHtml, config = buildDomPurify
 
     for (const attr of parsedAttrs) {
       const lowerName = attr.name.toLowerCase();
-      // 严禁任意 on* 事件处理器与禁用属性
+      // Never allow any on* event handler or banned attribute
       if (lowerName.startsWith("on") || forbidAttrSet.has(lowerName)) {
         continue;
       }
@@ -1592,7 +1592,7 @@ function ensureDomPurifyHooks(domPurifyImpl) {
 }
 
 /**
- * 阶段四：执行安全净化（优先注入 sanitizer -> 浏览器 DOMPurify -> Node 严格白名单回退）。
+ * Stage 4: sanitize (injected sanitizer first -> browser DOMPurify -> Node strict-allowlist fallback).
  */
 export function sanitizeRenderedHtml(
   dirtyHtml,
@@ -1663,7 +1663,7 @@ function injectInlineCitationBadges(html, citations = []) {
       const cite = byIndex.get(idx);
       if (!cite) return full;
       referencedSet.add(idx);
-      const label = cite.title || cite.domain || `来源 ${idx}`;
+      const label = cite.title || cite.domain || `Source ${idx}`;
       return `<button type="button" class="gem-citation-badge" data-action="citation" data-citation-index="${idx}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${idx}</button>`;
     });
   });
@@ -1775,7 +1775,7 @@ function createMarkdownParser({ onTableRendered }) {
 }
 
 /**
- * 完整编排四阶段防互伤渲染管线。
+ * Orchestrate the full four-stage interference-proof rendering pipeline.
  */
 export function renderMarkdownPipeline(markdown, options = {}) {
   const {
@@ -1800,17 +1800,17 @@ export function renderMarkdownPipeline(markdown, options = {}) {
     };
   }
 
-  // 阶段一：提取并占位保护围栏代码块与行内代码（按 streaming 严守流式/非流式未闭合边界）
+  // Stage 1: extract and placeholder-protect fenced code blocks and inline code (strict streaming/non-streaming unclosed boundaries)
   const stage1 = protectCodeRegions(source, { streaming });
 
-  // 阶段二：在非代码区按块级优先解析四种 LaTeX 定界符
+  // Stage 2: parse the four LaTeX delimiters block-first in non-code regions
   const stage2 = extractAndRenderLatex(stage1.text, {
     nonce: stage1.nonce,
     katexImpl,
     streaming,
   });
 
-  // 阶段三：marked 渲染完整 GFM + 列对齐表格头 + 内联引用角标
+  // Stage 3: marked renders full GFM + column-aligned table headers + inline citation badges
   let tablesCount = 0;
   const parser = createMarkdownParser({
     onTableRendered: () => {
@@ -1825,7 +1825,7 @@ export function renderMarkdownPipeline(markdown, options = {}) {
   const citationPass = injectInlineCitationBadges(html, citations);
   html = citationPass.html;
 
-  // 阶段四：还原块级/行内占位符并执行安全净化
+  // Stage 4: restore block/inline placeholders and sanitize
   const blockPlaceholders = new Map();
   for (const fb of stage1.fencedBlocks) {
     blockPlaceholders.set(
@@ -1839,18 +1839,18 @@ export function renderMarkdownPipeline(markdown, options = {}) {
     }
   }
 
-  // 自动解包 `<p>BLOCK_PLACEHOLDER</p>` 避免块级 div 嵌套在 p 内导致布局破裂
+  // Auto-unwrap `<p>BLOCK_PLACEHOLDER</p>` so a block-level div is not nested inside a p and breaks layout
   const blockPhRe = new RegExp(
     `<p>\\s*(GEMPH${stage1.nonce}(?:FB|MB)\\d+Z)\\s*<\\/p>`,
     "g",
   );
   html = html.replace(blockPhRe, (_, ph) => blockPlaceholders.get(ph) ?? ph);
 
-  // 还原剩余块级占位符（例如位于列表、引用或表格单元格内）
+  // Restore remaining block placeholders (e.g. inside lists, quotes or table cells)
   const anyBlockPhRe = new RegExp(`GEMPH${stage1.nonce}(?:FB|MB)\\d+Z`, "g");
   html = html.replace(anyBlockPhRe, (ph) => blockPlaceholders.get(ph) ?? ph);
 
-  // 还原行内代码占位符
+  // Restore inline-code placeholders
   const inlineCodeMap = new Map();
   for (const ic of stage1.inlineCodes) {
     const streamAttr = ic.unclosed ? ' data-streaming="true"' : "";
@@ -1865,7 +1865,7 @@ export function renderMarkdownPipeline(markdown, options = {}) {
     html = html.replace(icRe, (ph) => inlineCodeMap.get(ph) ?? ph);
   }
 
-  // 还原行内公式占位符
+  // Restore inline-formula placeholders
   const inlineMathMap = new Map();
   for (const fm of stage2.formulas) {
     if (!fm.displayMode) {
@@ -1905,14 +1905,14 @@ export function renderMarkdownPipeline(markdown, options = {}) {
 }
 
 /**
- * 便捷单入口（100% 兼容 M10 createCanvasDrawer({ renderMarkdown }) 回调契约）。
+ * Convenient single entry point (100% compatible with the M10 createCanvasDrawer({ renderMarkdown }) callback contract).
  */
 export function renderMarkdown(markdown, options = {}) {
   return renderMarkdownPipeline(markdown, options).html;
 }
 
 /**
- * 从表格 DOM 元素提取表头与行数据。
+ * Extract header and row data from a table DOM element.
  */
 export function extractTableDataFromElement(tableEl) {
   if (!tableEl) return { headers: [], rows: [] };
@@ -1955,7 +1955,7 @@ export function extractTableDataFromElement(tableEl) {
     rows.push(getCells(tr).map(readCellText));
   }
 
-  // 兜底：若 DOM 无 thead/tbody 嵌套则直接读全部 tr
+  // Fallback: if the DOM has no thead/tbody nesting, read all tr directly
   if (headers.length === 0 && rows.length === 0 && typeof tableEl.querySelectorAll === "function") {
     const allTr = Array.from(tableEl.querySelectorAll("tr"));
     allTr.forEach((tr, idx) => {
@@ -1969,7 +1969,7 @@ export function extractTableDataFromElement(tableEl) {
 }
 
 /**
- * 将表格数据序列化为 TSV（用于“复制表格”粘贴到电子表格）。
+ * Serialize table data as TSV (for "Copy table" pasting into a spreadsheet).
  */
 export function serializeTableToTsv(headers = [], rows = []) {
   const cleanCell = (val) =>
@@ -1998,7 +1998,7 @@ function escapeCsvCell(value) {
 }
 
 /**
- * 将表格数据序列化为严格 RFC 4180 CSV（默认带 UTF-8 BOM 防 Excel 中文乱码）。
+ * Serialize table data as strict RFC 4180 CSV (with a UTF-8 BOM by default so Excel does not garble non-ASCII text).
  */
 export function serializeTableToCsv(headers = [], rows = [], { includeBom = true } = {}) {
   const lines = [];
@@ -2069,7 +2069,7 @@ async function defaultTriggerCsvDownload(
   ) {
     const b64 = encodeUtf8ToBase64(csvContent);
     if (!b64) {
-      throw new Error("导出内容为空");
+      throw new Error("Nothing to export");
     }
     // Group3-#12: STRICTLY await real disk write completion from Android before returning success!
     return await saveBase64ViaAndroidBridge(androidBridge, {
@@ -2098,7 +2098,7 @@ async function defaultTriggerCsvDownload(
       try {
         urlApi.revokeObjectURL(objectUrl);
       } catch {
-        // 忽略释放异常
+        // Ignore release errors
       }
     }, 1000).unref?.();
   }
@@ -2126,11 +2126,11 @@ function findDescendant(rootEl, predicate) {
 }
 
 /**
- * 绑定单容器局部点击委托（零全局监听）：
- * - 代码块“复制代码”与“开启自动换行 / 关闭自动换行”
- * - 表格“复制表格”与“导出 CSV”
- * - 内联引用角标点击跳转
- * - 可选代码块“打开画布”回调
+ * Bind single-container delegated clicks (no global listeners):
+ * - Code-block "Copy code" and "Enable word wrap / Disable word wrap"
+ * - Table "Copy table" and "Export CSV"
+ * - Inline citation badge click-to-jump
+ * - Optional code-block "Open in Canvas" callback
  */
 export function bindMarkdownInteractions(
   containerEl,

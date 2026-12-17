@@ -67,8 +67,8 @@ export const VALID_SHARE_MODES = Object.freeze(["upstream_public", "internal_lin
 export const VALID_CANVAS_EXPORT_FORMATS = Object.freeze(["markdown", "html", "source", "document"]);
 export const VALID_RESEARCH_ACTIONS = Object.freeze(["start", "edit", "cancel"]);
 export const SHARE_VISIBILITY_LABELS = Object.freeze({
-  upstream_public: "公开链接任何人可查看",
-  internal_link: "站内登录成员可见",
+  upstream_public: "Public link, anyone can view",
+  internal_link: "Visible to signed-in members of this site",
 });
 export const CHAT_SSE_EVENTS = Object.freeze([
   "queue",
@@ -154,7 +154,7 @@ const pageMutationBridges = new WeakMap();
 
 function getRuntimeState(runtime) {
   if (!runtime || typeof runtime !== "object") {
-    throw createRelayError(500, "PROXY_10808_ERROR", "槽位运行上下文不可用");
+    throw createRelayError(500, "PROXY_10808_ERROR", "The slot runtime context is unavailable");
   }
   let state = runtimeStates.get(runtime);
   if (!state) {
@@ -207,26 +207,26 @@ function normalizeActionError(
   err,
   fallbackStatus = 502,
   fallbackCode = "UPSTREAM_BUSY",
-  fallbackMessage = "上游服务暂时不可用，请稍后重试"
+  fallbackMessage = "The upstream service is temporarily unavailable. Please try again later."
 ) {
   if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code) && Number.isInteger(err.status)) {
     return err;
   }
   const msg = String(err?.message || "");
   if (/timeout|timed out|超时/i.test(msg)) {
-    return createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试", err);
+    return createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
   }
   if (/auth|login|sign.?in|登录|SNlM0e|401/i.test(msg)) {
-    return createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证", err);
+    return createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.", err);
   }
   if (/busy|429|503|锁定|接管/i.test(msg)) {
-    return createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试", err);
+    return createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.", err);
   }
   if (/not found|未找到|未能定位|不存在|404/i.test(msg)) {
-    return createRelayError(404, "NOT_FOUND", msg || "未找到目标内容", err);
+    return createRelayError(404, "NOT_FOUND", msg || "The target content was not found", err);
   }
   if (/proxy|socks|10808|ECONNREFUSED|ECONNRESET|ENOTFOUND|EPIPE|sorry/i.test(msg)) {
-    return createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err);
+    return createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.", err);
   }
   return createRelayError(fallbackStatus, fallbackCode, msg || fallbackMessage, err);
 }
@@ -272,7 +272,7 @@ function createLinkedController(externalSignal) {
 function assertNonEmptyCid(cid) {
   const clean = normalizeCid(cid);
   if (!clean) {
-    throw createRelayError(400, "FORBIDDEN", "缺少有效的会话标识 cid");
+    throw createRelayError(400, "FORBIDDEN", "Missing a valid chat identifier cid");
   }
   return clean;
 }
@@ -280,17 +280,17 @@ function assertNonEmptyCid(cid) {
 function assertNonNegativeInteger(value, fieldName) {
   const num = Number(value);
   if (!Number.isInteger(num) || num < 0) {
-    throw createRelayError(400, "FORBIDDEN", `参数 ${fieldName} 必须为非负整数`);
+    throw createRelayError(400, "FORBIDDEN", `Parameter ${fieldName} must be a non-negative integer`);
   }
   return num;
 }
 
 function assertRuntimeAvailable(runtime, { cid = "", userId = "", requiresPageNavigation = true } = {}) {
   if (!runtime || typeof runtime !== "object") {
-    throw createRelayError(500, "PROXY_10808_ERROR", "槽位运行上下文不可用");
+    throw createRelayError(500, "PROXY_10808_ERROR", "The slot runtime context is unavailable");
   }
   if (typeof runtime.isLoginLocked === "function" && runtime.isLoginLocked()) {
-    throw createRelayError(503, "UPSTREAM_BUSY", "当前账号槽位正在执行远程登录验证，请稍后再试");
+    throw createRelayError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
   }
 }
 
@@ -347,7 +347,7 @@ function normalizeUploadList(uploads) {
     if (!item || typeof item !== "object") continue;
     const uploadPath = String(item.uploadPath || item.remoteFileId || "").trim();
     if (!uploadPath) {
-      throw createRelayError(400, "UNSUPPORTED_FILE", "附件缺少有效的流式上传路径，请重新上传");
+      throw createRelayError(400, "UNSUPPORTED_FILE", "The attachment is missing a valid streaming upload path. Please upload it again.");
     }
     const name = sanitizeMediaFilename(item.name || item.filename || "attachment.bin", "attachment.bin");
     const mimeType = sanitizeMimeType(item.mimeType || item.type || "application/octet-stream");
@@ -381,7 +381,7 @@ export function validateModifyStyle(style) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的回复调整风格（仅允许 ${VALID_MODIFY_STYLES.join(" / ")}）`
+      `Unsupported reply adjustment style (allowed: ${VALID_MODIFY_STYLES.join(" / ")})`
     );
   }
   return norm;
@@ -393,7 +393,7 @@ export function validateFeedbackRating(rating) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的反馈评价类型（仅允许 ${VALID_FEEDBACK_RATINGS.join(" / ")}）`
+      `Unsupported feedback rating type (allowed: ${VALID_FEEDBACK_RATINGS.join(" / ")})`
     );
   }
   return norm;
@@ -405,7 +405,7 @@ export function validateShareMode(mode) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的分享模式（仅允许 ${VALID_SHARE_MODES.join(" / ")}）`
+      `Unsupported share mode (allowed: ${VALID_SHARE_MODES.join(" / ")})`
     );
   }
   return norm;
@@ -417,7 +417,7 @@ export function validateCanvasExportFormat(format) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的画布导出格式（仅允许 ${VALID_CANVAS_EXPORT_FORMATS.join(" / ")}）`
+      `Unsupported canvas export format (allowed: ${VALID_CANVAS_EXPORT_FORMATS.join(" / ")})`
     );
   }
   return norm;
@@ -429,7 +429,7 @@ export function validateResearchAction(action) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的深度研究审批动作（仅允许 ${VALID_RESEARCH_ACTIONS.join(" / ")}）`
+      `Unsupported deep research approval action (allowed: ${VALID_RESEARCH_ACTIONS.join(" / ")})`
     );
   }
   return norm;
@@ -608,15 +608,15 @@ async function navigatePageIfNeeded(
     throw createAbortError(signal.reason || "USER_STOP");
   }
   if (!page || isPageClosed(page)) {
-    throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+    throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
   }
 
   const currentUrl = typeof page.url === "function" ? String(page.url() || "") : "";
   if (/\/sorry\//i.test(currentUrl)) {
-    throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
+    throw createRelayError(502, "PROXY_10808_ERROR", "The proxy exit triggered an upstream unusual-traffic check. Please check the proxy node.");
   }
   if (isGoogleAuthUrl(currentUrl)) {
-    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
 
   // If a synthetic test page loaded via setContent() (about:blank / data:) already holds DOM nodes,
@@ -819,10 +819,10 @@ async function navigatePageIfNeeded(
       }
       const landedUrl = typeof page.url === "function" ? String(page.url() || "") : "";
       if (/\/sorry\//i.test(landedUrl)) {
-        throw createRelayError(502, "PROXY_10808_ERROR", "代理出口触发上游异常流量验证，请检查代理节点");
+        throw createRelayError(502, "PROXY_10808_ERROR", "The proxy exit triggered an upstream unusual-traffic check. Please check the proxy node.");
       }
       if (isGoogleAuthUrl(landedUrl)) {
-        throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+        throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
       }
       if (waitSelector && typeof page.waitForSelector === "function") {
         await awaitWithAbort(
@@ -1346,7 +1346,7 @@ export async function runPageStreamingLoop({
   while (!controller.signal.aborted) {
     const nowMs = Date.now();
     if (nowMs > deadline) {
-      throw createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+      throw createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
     }
     if (stallTimeoutMs > 0 && !hasObservedOutput && nowMs - loopStartedAt >= stallTimeoutMs) {
       const stallErr = new Error("UPSTREAM_STREAM_STALL");
@@ -1354,12 +1354,12 @@ export async function runPageStreamingLoop({
       throw stallErr;
     }
     if (isPageClosed(page)) {
-      throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面已关闭，请重试");
+      throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page was closed. Please try again.");
     }
 
     const snap = await readSnapshot();
     if (snap?.signInGate) {
-      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
     if (snap?.error) {
       throw normalizeActionError(new Error(snap.error));
@@ -1413,7 +1413,7 @@ export async function runPageStreamingLoop({
         lastTaskUiSig = "__gen_img__";
         tripletEmitter.emitEvent("status", {
           stage: "generating_image",
-          message: "正在绘制图像，请稍候…",
+          message: "Drawing the image, please wait…",
         });
       }
 
@@ -2523,7 +2523,7 @@ async function submitPromptOnPage(page, promptText) {
         document.querySelector('textarea[data-test-id="composer-input"]') ||
         document.querySelector('textarea[aria-label*="Gemini" i]') ||
         document.querySelector("rich-textarea textarea, textarea");
-      if (!editor) return { ok: false, error: "未找到上游对话输入框" };
+      if (!editor) return { ok: false, error: "Could not find the upstream chat input box" };
       const curVal = String(editor.value !== undefined ? editor.value : editor.textContent || "").trim();
       if (!curVal && text.trim()) {
         editor.focus?.();
@@ -2540,7 +2540,7 @@ async function submitPromptOnPage(page, promptText) {
     }, textStr);
 
     if (!filled?.ok) {
-      throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "上游输入框不可用");
+      throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "The upstream input box is unavailable");
     }
 
     // Record pre-submit DOM counts/path so we NEVER double-submit in Task Mode when Angular takes >450ms to clear editor
@@ -2679,7 +2679,7 @@ async function submitPromptOnPage(page, promptText) {
       document.querySelector('textarea[data-test-id="composer-input"]') ||
       document.querySelector('textarea[aria-label*="Gemini" i]') ||
       document.querySelector("rich-textarea textarea, textarea");
-    if (!editor) return { ok: false, error: "未找到上游对话输入框" };
+    if (!editor) return { ok: false, error: "Could not find the upstream chat input box" };
 
     editor.focus?.();
     if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
@@ -2707,7 +2707,7 @@ async function submitPromptOnPage(page, promptText) {
   }, promptText);
 
   if (!filled?.ok) {
-    throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "上游输入框不可用");
+    throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "The upstream input box is unavailable");
   }
   if (filled.submittedBy === "enter" && page.keyboard && typeof page.keyboard.press === "function") {
     await page.keyboard.press("Enter");
@@ -2858,7 +2858,7 @@ async function attachFilesOnPage(page, stagedFiles = [], signal = null) {
   }
 
   if (!attached) {
-    throw createRelayError(502, "UPSTREAM_BUSY", "未能触发上游文件上传选择器，请稍后重试");
+    throw createRelayError(502, "UPSTREAM_BUSY", "Could not trigger the upstream file upload picker. Please try again later.");
   }
 
   // 3. Wait for NEW Gemini composer attachment chip/thumbnail to render and finish uploading
@@ -2921,7 +2921,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
   // Hard guard: legacy inlineFiles base64 transport is completely abolished
   if (hasInlineFilesPayload(inlineFiles)) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Inline inlineFiles transfer has been removed. Please use the streaming upload channel.");
   }
 
   // Agent/task mode was removed: every send is a chat send, and the
@@ -2935,7 +2935,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(
       400,
       "FORBIDDEN",
-      `不支持的思考深度（仅允许 ${VALID_THINKING_LEVELS.join(" / ")}）`
+      `Unsupported thinking level (allowed: ${VALID_THINKING_LEVELS.join(" / ")})`
     );
   }
 
@@ -2946,7 +2946,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     : [];
   const promptText = String(prompt ?? "");
   if (!promptText.trim() && normalizedUploads.length === 0) {
-    throw createRelayError(400, "FORBIDDEN", "请输入消息内容或附加流式上传文件");
+    throw createRelayError(400, "FORBIDDEN", "Please enter a message or attach a streaming upload file");
   }
 
   const initialCid = normalizeCid(cid);
@@ -2954,7 +2954,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   const isTemporary = Boolean(temporary) || Boolean(initialCid && runtime?.isTempSession?.(initialCid));
   const hasStagedOnlyUploads = normalizedUploads.some((u) => String(u.uploadPath || "").startsWith("staged://"));
   if (hasStagedOnlyUploads && validStagedFiles.length < normalizedUploads.length) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "附件临时缓存已失效，请重新添加附件后再发送");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "The attachment temporary cache has expired. Please add the attachment again before sending.");
   }
   const canUsePageNativeAttach =
     normalizedUploads.length > 0 &&
@@ -3036,7 +3036,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
         if (useRpcUploadPath) {
           tripletEmitter.emitEvent("status", {
             stage: "streaming",
-            message: "正在流式发送至 Gemini…",
+            message: "Streaming to Gemini…",
           });
 
           let wiz = wizTokens && typeof wizTokens === "object" ? wizTokens : null;
@@ -3050,7 +3050,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               .catch(() => null);
           }
           if (!wiz || !String(wiz.at || "").trim()) {
-            throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+            throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
           }
 
           const cookieHeader = (await runtime.getGoogleCookieHeader?.("https://gemini.google.com")) || "";
@@ -3105,7 +3105,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 throw createRelayError(
                   frame.error.status || 502,
                   frame.error.code || "PROXY_10808_ERROR",
-                  frame.error.message || "上游 RPC 返回异常"
+                  frame.error.message || "The upstream RPC returned an error"
                 );
               }
               if (frame?.cid) {
@@ -3159,7 +3159,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
         // Path B: Page interactive streaming via MutationObserver push bridge + 80ms fallback
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -3222,7 +3222,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           if (canUsePageNativeAttach && validStagedFiles.length > 0) {
             tripletEmitter.emitEvent("status", {
               stage: "streaming",
-              message: "正在上传附件至 Gemini…",
+              message: "Uploading attachments to Gemini…",
             });
             if (nativeX11Display) {
               await x11AttachFilesOnPage(page, validStagedFiles, {
@@ -3288,7 +3288,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             tripletEmitter.emitEvent("status", {
               stage: attempt > 1 ? "retrying" : "streaming",
               message:
-                attempt > 1 ? "上游模型通道暂无响应，正在自动重新发送…" : "正在生成回复…",
+                attempt > 1 ? "Retrying — the upstream model channel is not responding; resending automatically…" : "Generating reply…",
             });
 
             const streamStartedAt = Date.now();
@@ -3371,11 +3371,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   }
                   continue;
                 }
-                const modelTag = String(effectivePageModel || model || "当前").trim();
+                const modelTag = String(effectivePageModel || model || "current").trim();
                 throw createRelayError(
                   504,
                   "UPSTREAM_TIMEOUT",
-                  `Google 上游 ${modelTag} 模型通道（processSession）连续两次无响应，请点击重试或切换代理出口 / Auto 模型`
+                  `The Google upstream ${modelTag} model channel (processSession) did not respond twice in a row. Click retry, or switch the proxy exit / use the Auto model.`
                 );
               }
               throw loopErr;
@@ -3677,7 +3677,7 @@ export async function editUserTurn(
   const targetTurnIndex = assertNonNegativeInteger(turnIndex, "turnIndex");
   const nextPrompt = String(prompt ?? "").trim();
   if (!nextPrompt) {
-    throw createRelayError(400, "FORBIDDEN", "编辑后的提问内容不能为空");
+    throw createRelayError(400, "FORBIDDEN", "The edited prompt must not be empty");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -3718,7 +3718,7 @@ export async function editUserTurn(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -3743,12 +3743,12 @@ export async function editUserTurn(
               document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
             );
             const userEl = allTurns[idx];
-            if (!userEl) return { ok: false, code: "NOT_FOUND", message: "未找到目标提问轮次" };
+            if (!userEl) return { ok: false, code: "NOT_FOUND", message: "Could not find the target prompt turn" };
             const isUser =
               userEl.tagName.toLowerCase() === "user-query" ||
               String(userEl.getAttribute("data-role") || "").toLowerCase() === "user";
             if (!isUser) {
-              return { ok: false, code: "NOT_FOUND", message: "目标轮次不是用户提问，无法执行就地编辑" };
+              return { ok: false, code: "NOT_FOUND", message: "The target turn is not a user prompt; in-place editing is not possible" };
             }
             userEl.scrollIntoView?.({ block: "center" });
             const editBtn =
@@ -3757,14 +3757,14 @@ export async function editUserTurn(
               userEl.querySelector('button[aria-label*="Edit" i]') ||
               userEl.querySelector('button[aria-label*="编辑"]');
             if (!editBtn || editBtn.disabled) {
-              return { ok: false, code: "NOT_FOUND", message: "未找到上游就地编辑按钮" };
+              return { ok: false, code: "NOT_FOUND", message: "Could not find the upstream in-place edit button" };
             }
             editBtn.click();
             return { ok: true };
           }, targetTurnIndex);
 
           if (!opened?.ok) {
-            throw createRelayError(404, "NOT_FOUND", opened?.message || "未找到目标提问轮次");
+            throw createRelayError(404, "NOT_FOUND", opened?.message || "Could not find the target prompt turn");
           }
 
           // Wait briefly for inline input to mount inside the target user turn
@@ -3789,7 +3789,7 @@ export async function editUserTurn(
 
           tripletEmitter.emitEvent("status", {
             stage: "editing",
-            message: "正在重新生成分支回复…",
+            message: "Regenerating the branch reply…",
           });
 
           const submitted = await page.evaluate(
@@ -3798,9 +3798,9 @@ export async function editUserTurn(
                 document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
               );
               const userEl = allTurns[idx];
-              if (!userEl) return { ok: false, message: "目标提问轮次已失效" };
+              if (!userEl) return { ok: false, message: "The target prompt turn is no longer valid" };
               const input = userEl.querySelector('textarea, [contenteditable="true"], input[type="text"]');
-              if (!input) return { ok: false, message: "未找到就地编辑输入框" };
+              if (!input) return { ok: false, message: "Could not find the in-place edit input" };
 
               input.focus?.();
               if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
@@ -3821,7 +3821,7 @@ export async function editUserTurn(
                 userEl.querySelector('button[aria-label*="保存"]') ||
                 userEl.querySelector('button.update-button, button[type="submit"]');
               if (!saveBtn || saveBtn.disabled) {
-                return { ok: false, message: "未找到就地编辑保存按钮" };
+                return { ok: false, message: "Could not find the in-place edit Save button" };
               }
               saveBtn.click();
               return { ok: true };
@@ -3830,7 +3830,7 @@ export async function editUserTurn(
           );
 
           if (!submitted?.ok) {
-            throw createRelayError(502, "PROXY_10808_ERROR", submitted?.message || "就地编辑提交失败");
+            throw createRelayError(502, "PROXY_10808_ERROR", submitted?.message || "In-place edit submission failed");
           }
 
           const loopRes = await runPageStreamingLoop({
@@ -3996,7 +3996,7 @@ export async function regenerateTurn(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -4013,7 +4013,7 @@ export async function regenerateTurn(
             turnIndex: targetTurnIndex,
           });
           if (!beforeSnap?.found) {
-            throw createRelayError(404, "NOT_FOUND", "未找到目标助手回复轮次");
+            throw createRelayError(404, "NOT_FOUND", "Could not find the target assistant reply turn");
           }
           const previousFingerprint = fingerprintRawTurn(beforeSnap.rawTurn);
 
@@ -4022,7 +4022,7 @@ export async function regenerateTurn(
 
           tripletEmitter.emitEvent("status", {
             stage: "regenerating",
-            message: "正在重新生成回复…",
+            message: "Regenerating reply…",
           });
 
           const triggered = await page.evaluate(async (idx) => {
@@ -4039,7 +4039,7 @@ export async function regenerateTurn(
             ) {
               target = modelTurns[idx] || null;
             }
-            if (!target) return { ok: false, message: "未找到目标助手回复轮次" };
+            if (!target) return { ok: false, message: "Could not find the target assistant reply turn" };
 
             const findRedo = (scope) =>
               scope.querySelector('[data-test-id="regenerate"]') ||
@@ -4059,14 +4059,14 @@ export async function regenerateTurn(
               }
             }
             if (!btn || btn.disabled) {
-              return { ok: false, message: "未找到上游重新生成按钮" };
+              return { ok: false, message: "Could not find the upstream regenerate button" };
             }
             btn.click();
             return { ok: true };
           }, targetTurnIndex);
 
           if (!triggered?.ok) {
-            throw createRelayError(404, "NOT_FOUND", triggered?.message || "未找到上游重新生成按钮");
+            throw createRelayError(404, "NOT_FOUND", triggered?.message || "Could not find the upstream regenerate button");
           }
 
           const loopRes = await runPageStreamingLoop({
@@ -4190,7 +4190,7 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
       await activeRt.ensureReady?.();
       const page = activeRt.page;
       if (!page || isPageClosed(page)) {
-        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
       }
 
       await navigatePageIfNeeded(page, runtime, {
@@ -4214,13 +4214,13 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
           ) {
             target = modelTurns[idx] || null;
           }
-          if (!target) return { ok: false, code: "NOT_FOUND", message: "未找到目标助手回复轮次" };
+          if (!target) return { ok: false, code: "NOT_FOUND", message: "Could not find the target assistant reply turn" };
 
           const scope = target.querySelector(
             ".draft-switcher, [data-test-id*='draft'], draft-picker, [data-draft-count], .drafts-container"
           );
           if (!scope) {
-            return { ok: false, code: "NOT_FOUND", message: "当前回复未提供多草稿切换器" };
+            return { ok: false, code: "NOT_FOUND", message: "This reply does not provide a multi-draft switcher" };
           }
 
           // Expand collapsed drafts drawer if a toggle button exists
@@ -4236,13 +4236,13 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
 
           if (tabs.length > 0) {
             if (wantedDraft >= tabs.length) {
-              return { ok: false, code: "NOT_FOUND", message: `草稿索引 ${wantedDraft} 超出可用范围（共 ${tabs.length} 个）` };
+              return { ok: false, code: "NOT_FOUND", message: `Draft index ${wantedDraft} is out of range (${tabs.length} available)` };
             }
             const exact =
               tabs.find((t) => Number.parseInt(t.getAttribute("data-draft-index") || "", 10) === wantedDraft) ||
               tabs[wantedDraft];
             if (!exact) {
-              return { ok: false, code: "NOT_FOUND", message: "目标草稿项不存在" };
+              return { ok: false, code: "NOT_FOUND", message: "The target draft item does not exist" };
             }
             exact.click();
             await wait(80);
@@ -4271,7 +4271,7 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
 
           const initial = readCounter();
           if (wantedDraft >= initial.total) {
-            return { ok: false, code: "NOT_FOUND", message: `草稿索引 ${wantedDraft} 超出可用范围（共 ${initial.total} 个）` };
+            return { ok: false, code: "NOT_FOUND", message: `Draft index ${wantedDraft} is out of range (${initial.total} available)` };
           }
           const prevBtn = scope.querySelector('button[data-draft-nav="prev"], button[aria-label*="Previous" i], button[aria-label*="上一个"]');
           const nextBtn = scope.querySelector('button[data-draft-nav="next"], button[aria-label*="Next" i], button[aria-label*="下一个"]');
@@ -4291,7 +4291,7 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
       );
 
       if (!switched?.ok) {
-        throw createRelayError(404, "NOT_FOUND", switched?.message || "切换草稿失败");
+        throw createRelayError(404, "NOT_FOUND", switched?.message || "Failed to switch drafts");
       }
 
       const snap = await readModelTurnSnapshotFromPage(page, {
@@ -4299,7 +4299,7 @@ export async function switchDraft(runtime, { userId = "", cid = "", turnIndex, d
         turnIndex: targetTurnIndex,
       });
       if (!snap?.found || !snap?.rawTurn) {
-        throw createRelayError(404, "NOT_FOUND", "切换草稿后未能读取目标轮次");
+        throw createRelayError(404, "NOT_FOUND", "Could not read the target turn after switching drafts");
       }
 
       const turn = await normalizeTurnWithGenUi(page, snap.rawTurn, {
@@ -4388,7 +4388,7 @@ export async function modifyResponse(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -4405,7 +4405,7 @@ export async function modifyResponse(
             turnIndex: targetTurnIndex,
           });
           if (!beforeSnap?.found) {
-            throw createRelayError(404, "NOT_FOUND", "未找到目标助手回复轮次");
+            throw createRelayError(404, "NOT_FOUND", "Could not find the target assistant reply turn");
           }
           const previousFingerprint = fingerprintRawTurn(beforeSnap.rawTurn);
 
@@ -4415,7 +4415,7 @@ export async function modifyResponse(
           tripletEmitter.emitEvent("status", {
             stage: "modifying",
             style: validStyle,
-            message: "正在调整回复风格…",
+            message: "Adjusting reply style…",
           });
 
           const styleWords = MODIFY_STYLE_MATCHERS[validStyle] || [validStyle];
@@ -4434,7 +4434,7 @@ export async function modifyResponse(
               ) {
                 target = modelTurns[idx] || null;
               }
-              if (!target) return { ok: false, message: "未找到目标助手回复轮次" };
+              if (!target) return { ok: false, message: "Could not find the target assistant reply turn" };
 
               const modifyBtn =
                 target.querySelector('[data-test-id="modify"]') ||
@@ -4462,7 +4462,7 @@ export async function modifyResponse(
 
               const opt = findOption();
               if (!opt || opt.disabled) {
-                return { ok: false, message: `未找到上游「${wantedStyle}」回复风格选项` };
+                return { ok: false, message: `Could not find the upstream "${wantedStyle}" reply style option` };
               }
               opt.click();
               return { ok: true };
@@ -4471,7 +4471,7 @@ export async function modifyResponse(
           );
 
           if (!triggered?.ok) {
-            throw createRelayError(404, "NOT_FOUND", triggered?.message || "未找到上游调整回复选项");
+            throw createRelayError(404, "NOT_FOUND", triggered?.message || "Could not find the upstream adjust-reply option");
           }
 
           const loopRes = await runPageStreamingLoop({
@@ -4595,7 +4595,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
       await activeRt.ensureReady?.();
       const page = activeRt.page;
       if (!page || isPageClosed(page)) {
-        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
       }
 
       await navigatePageIfNeeded(page, runtime, {
@@ -4635,7 +4635,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
               target = modelTurns[idx] || null;
             }
             if (!target) {
-              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到目标助手回复轮次" };
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "Could not find the target assistant reply turn" };
             }
 
             const upBtn = target.querySelector(
@@ -4676,7 +4676,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
             else btnToClick = current === "up" ? upBtn : downBtn;
 
             if (!btnToClick || btnToClick.disabled) {
-              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到上游反馈操作按钮" };
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "Could not find the upstream feedback button" };
             }
 
             target.removeAttribute("data-feedback-error");
@@ -4704,7 +4704,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
                 ok: false,
                 status: 502,
                 code: "PROXY_10808_ERROR",
-                message: "上游反馈状态未生效，请重试",
+                message: "The upstream feedback state did not take effect. Please try again.",
               };
             }
             return { ok: true, state: finalState, unchanged: false };
@@ -4716,7 +4716,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
           throw createRelayError(
             networkWriteError === 401 || networkWriteError === 403 ? 401 : 502,
             networkWriteError === 401 || networkWriteError === 403 ? "SLOT_AUTH_EXPIRED" : "PROXY_10808_ERROR",
-            `上游反馈回写失败（HTTP ${networkWriteError}）`
+            `Upstream feedback write-back failed (HTTP ${networkWriteError})`
           );
         }
 
@@ -4724,7 +4724,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
           throw createRelayError(
             res?.status || 502,
             res?.code || "PROXY_10808_ERROR",
-            res?.message || "反馈提交失败，请重试"
+            res?.message || "Failed to submit feedback. Please try again."
           );
         }
 
@@ -4792,7 +4792,7 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
 
   // upstream_public mode: strictly forbid temporary sessions and verify real upstream link
   if (typeof runtime?.isTempSession === "function" && runtime.isTempSession(cleanCid)) {
-    throw createRelayError(400, "FORBIDDEN", "临时对话不支持生成公开分享链接");
+    throw createRelayError(400, "FORBIDDEN", "Temporary chats do not support public share links");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -4805,7 +4805,7 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
       await activeRt.ensureReady?.();
       const page = activeRt.page;
       if (!page || isPageClosed(page)) {
-        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
       }
 
       await navigatePageIfNeeded(page, runtime, {
@@ -4823,7 +4823,7 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
             document.querySelector('button[aria-label*="Share" i]') ||
             document.querySelector('button[aria-label*="分享"]');
           if (!shareTrigger || shareTrigger.disabled) {
-            return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到上游分享入口" };
+            return { ok: false, status: 404, code: "NOT_FOUND", message: "Could not find the upstream share entry" };
           }
           shareTrigger.click();
           await wait(150);
@@ -4848,7 +4848,7 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
             const dlg = findDialog();
             const errNode = dlg.querySelector('[data-test-id="share-error"], [data-share-error]');
             if (errNode) {
-              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error") || "分享失败").trim() };
+              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error") || "Sharing failed").trim() };
             }
             const input =
               dlg.querySelector('input[data-test-id="share-url"]') ||
@@ -4879,20 +4879,20 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
             await wait(60);
           }
 
-          return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "等待上游生成公开分享链接超时" };
+          return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "Timed out waiting for the upstream to generate a public share link" };
         });
 
         if (!extracted?.ok) {
           throw createRelayError(
             extracted?.status || 502,
             extracted?.code || "PROXY_10808_ERROR",
-            extracted?.message || "未能获取上游公开分享链接"
+            extracted?.message || "Could not obtain the upstream public share link"
           );
         }
 
         const shareUrl = String(extracted.url || "").trim();
         if (!isTrustedPublicShareUrl(shareUrl)) {
-          throw createRelayError(403, "FORBIDDEN", "上游返回的公开分享链接未通过安全域名校验");
+          throw createRelayError(403, "FORBIDDEN", "The public share link returned by the upstream failed the safe-domain check");
         }
 
         return {
@@ -5168,7 +5168,7 @@ async function clickCanvasChipIfNeeded(page, { canvasId = "", turnIndex = -1, bl
         if (existingPanel) {
           return { ok: true, alreadyOpen: true };
         }
-        return { ok: false, message: "未能在上游会话中定位到目标画布卡片" };
+        return { ok: false, message: "Could not locate the target canvas card in the upstream chat" };
       }
 
       const buttons = Array.from(targetChip.querySelectorAll("button"));
@@ -5215,7 +5215,7 @@ export async function openCanvas(
       await activeRt.ensureReady?.();
       const page = activeRt.page;
       if (!page || isPageClosed(page)) {
-        throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+        throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
       }
 
       await navigatePageIfNeeded(page, runtime, {
@@ -5226,7 +5226,7 @@ export async function openCanvas(
 
       const clicked = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, blockIndex, title });
       if (!clicked?.ok) {
-        throw createRelayError(404, "NOT_FOUND", clicked?.message || "未找到目标画布卡片");
+        throw createRelayError(404, "NOT_FOUND", clicked?.message || "Could not find the target canvas card");
       }
 
       if (typeof page.waitForFunction === "function") {
@@ -5255,7 +5255,7 @@ export async function openCanvas(
       });
 
       if (!extracted) {
-        throw createRelayError(404, "NOT_FOUND", "未能读取到画布内容，请重试");
+        throw createRelayError(404, "NOT_FOUND", "Could not read the canvas content. Please try again.");
       }
 
       const resolvedCanvasId =
@@ -5308,7 +5308,7 @@ export async function syncCanvasEdit(
   const cleanInstruction = String(instruction ?? "").trim();
   const hasContent = typeof content === "string" && content.length > 0;
   if (!cleanInstruction && !hasContent) {
-    throw createRelayError(400, "FORBIDDEN", "请提供画布修改内容或行内修改指令");
+    throw createRelayError(400, "FORBIDDEN", "Please provide canvas edit content or an inline edit instruction");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -5350,7 +5350,7 @@ export async function syncCanvasEdit(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -5364,7 +5364,7 @@ export async function syncCanvasEdit(
 
           const opened = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, title });
           if (!opened?.ok) {
-            throw createRelayError(404, "NOT_FOUND", opened?.message || "未找到目标画布面板");
+            throw createRelayError(404, "NOT_FOUND", opened?.message || "Could not find the target canvas panel");
           }
 
           const beforePanel = await extractOpenCanvasPanel(page, {
@@ -5379,7 +5379,7 @@ export async function syncCanvasEdit(
 
           tripletEmitter.emitEvent("status", {
             stage: "syncing_canvas",
-            message: "正在同步修改到上游画布…",
+            message: "Syncing edits to the upstream canvas…",
           });
 
           // Write instruction and/or inline edited content back to upstream Canvas panel
@@ -5390,7 +5390,7 @@ export async function syncCanvasEdit(
                 document.querySelector("code-immersive-panel") ||
                 document.querySelector('[data-test-id="canvas-panel"]') ||
                 document.querySelector(".inline-preview-container");
-              if (!panel) return { ok: false, status: 404, code: "NOT_FOUND", message: "上游画布面板未打开" };
+              if (!panel) return { ok: false, status: 404, code: "NOT_FOUND", message: "The upstream canvas panel is not open" };
 
               panel.removeAttribute("data-canvas-sync-error");
 
@@ -5444,7 +5444,7 @@ export async function syncCanvasEdit(
               }
 
               if (!touched) {
-                return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "上游画布无可写编辑控件" };
+                return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "The upstream canvas has no writable edit control" };
               }
               return { ok: true };
             },
@@ -5455,7 +5455,7 @@ export async function syncCanvasEdit(
             throw createRelayError(
               writeRes?.status || 502,
               writeRes?.code || "PROXY_10808_ERROR",
-              writeRes?.message || "画布写回失败"
+              writeRes?.message || "Canvas write-back failed"
             );
           }
 
@@ -5468,10 +5468,10 @@ export async function syncCanvasEdit(
 
           while (!controller.signal.aborted) {
             if (Date.now() > deadline) {
-              throw createRelayError(504, "UPSTREAM_TIMEOUT", "画布同步超时，请重试");
+              throw createRelayError(504, "UPSTREAM_TIMEOUT", "Canvas sync timed out. Please try again.");
             }
             if (isPageClosed(page)) {
-              throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面已关闭，请重试");
+              throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page was closed. Please try again.");
             }
 
             const panelSnap = await extractOpenCanvasPanel(page, {
@@ -5480,7 +5480,7 @@ export async function syncCanvasEdit(
               fallbackLanguage: language || beforePanel?.language,
             });
             if (!panelSnap) {
-              throw createRelayError(502, "PROXY_10808_ERROR", "上游画布面板意外关闭");
+              throw createRelayError(502, "PROXY_10808_ERROR", "The upstream canvas panel closed unexpectedly");
             }
             if (panelSnap.syncError) {
               throw createRelayError(502, "PROXY_10808_ERROR", panelSnap.syncError);
@@ -5715,7 +5715,7 @@ export async function exportCanvas(
   }
 
   if (!resolvedContent) {
-    throw createRelayError(400, "NOT_FOUND", "缺少可导出的画布内容");
+    throw createRelayError(400, "NOT_FOUND", "Missing canvas content to export");
   }
 
   const stem = resolveBaseStem(resolvedTitle, resolvedCanvasId);
@@ -5741,7 +5741,7 @@ export async function exportCanvas(
     } else if (resolvedKind === "svg" || /^<svg\b/i.test(trimmed)) {
       output = [
         "<!DOCTYPE html>",
-        '<html lang="zh-CN">',
+        '<html lang="en">',
         "<head>",
         '  <meta charset="utf-8">',
         `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
@@ -5753,7 +5753,7 @@ export async function exportCanvas(
     } else {
       output = [
         "<!DOCTYPE html>",
-        '<html lang="zh-CN">',
+        '<html lang="en">',
         "<head>",
         '  <meta charset="utf-8">',
         `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
@@ -5853,7 +5853,7 @@ export async function approveDeepResearch(
   const cleanCid = assertNonEmptyCid(cid);
   const formattedEditedPlan = validAction === "edit" ? normalizeEditedResearchPlan(editedPlan) : "";
   if (validAction === "edit" && !formattedEditedPlan) {
-    throw createRelayError(400, "FORBIDDEN", "调整研究计划时必须提供非空的 editedPlan 内容");
+    throw createRelayError(400, "FORBIDDEN", "Adjusting the research plan requires non-empty editedPlan content");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -5895,7 +5895,7 @@ export async function approveDeepResearch(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -5942,14 +5942,14 @@ export async function approveDeepResearch(
           });
 
           if (!locateRes?.found) {
-            throw createRelayError(404, "NOT_FOUND", "当前会话中未找到待审批的深度研究计划");
+            throw createRelayError(404, "NOT_FOUND", "No deep research plan awaiting approval was found in this chat");
           }
 
           const targetTurnIndex = locateRes.turnIndex;
           activeRecord.turnIndex = targetTurnIndex;
           const previousPlan = locateRes.rawTurn?.deepResearchPlan || {
             status: "pending_approval",
-            title: "深度研究计划",
+            title: "Deep research plan",
             steps: [],
             sourcesCount: 0,
           };
@@ -5961,7 +5961,7 @@ export async function approveDeepResearch(
               const planEl = document.querySelector(
                 "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
               );
-              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+              if (!planEl) return { ok: false, message: "The deep research plan card does not exist" };
               const cancelBtn =
                 planEl.querySelector('button[data-action="cancel"]') ||
                 planEl.querySelector('button[data-test-id="research-cancel"]') ||
@@ -5972,14 +5972,14 @@ export async function approveDeepResearch(
                   /cancel|取消/i.test(String(b.textContent || ""))
                 );
               if (!cancelBtn || cancelBtn.disabled) {
-                return { ok: false, message: "未找到上游取消研究按钮" };
+                return { ok: false, message: "Could not find the upstream cancel-research button" };
               }
               cancelBtn.click();
               return { ok: true };
             });
 
             if (!cancelled?.ok) {
-              throw createRelayError(404, "NOT_FOUND", cancelled?.message || "取消研究失败");
+              throw createRelayError(404, "NOT_FOUND", cancelled?.message || "Failed to cancel the research");
             }
 
             if (typeof page.waitForFunction === "function") {
@@ -6014,7 +6014,7 @@ export async function approveDeepResearch(
               : buildPartialTurnFromTracker(tracker, { turnIndex: targetTurnIndex });
 
             const cancelledPlan = {
-              title: normTurn?.deepResearchPlan?.title || previousPlan.title || "深度研究计划",
+              title: normTurn?.deepResearchPlan?.title || previousPlan.title || "Deep research plan",
               steps: normTurn?.deepResearchPlan?.steps?.length ? normTurn.deepResearchPlan.steps : previousPlan.steps || [],
               sourcesCount: normTurn?.deepResearchPlan?.sourcesCount ?? previousPlan.sourcesCount ?? 0,
               status: "cancelled",
@@ -6058,7 +6058,7 @@ export async function approveDeepResearch(
           if (validAction === "edit") {
             tripletEmitter.emitEvent("status", {
               stage: "editing_plan",
-              message: "正在同步调整后的研究计划…",
+              message: "Syncing the adjusted research plan…",
             });
 
             const edited = await page.evaluate(async (planText) => {
@@ -6066,7 +6066,7 @@ export async function approveDeepResearch(
               const planEl = document.querySelector(
                 "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
               );
-              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+              if (!planEl) return { ok: false, message: "The deep research plan card does not exist" };
 
               const editBtn =
                 planEl.querySelector('button[data-action="edit"]') ||
@@ -6077,7 +6077,7 @@ export async function approveDeepResearch(
                   /edit plan|调整研究计划|编辑计划/i.test(String(b.textContent || ""))
                 );
               if (!editBtn || editBtn.disabled) {
-                return { ok: false, message: "未找到上游调整研究计划按钮" };
+                return { ok: false, message: "Could not find the upstream edit-research-plan button" };
               }
               editBtn.click();
               await wait(120);
@@ -6086,7 +6086,7 @@ export async function approveDeepResearch(
                 planEl.querySelector('textarea, [contenteditable="true"], input[type="text"]') ||
                 document.querySelector('rich-textarea .ql-editor[contenteditable="true"], textarea[data-test-id="composer-input"]');
               if (!editor) {
-                return { ok: false, message: "未找到研究计划编辑输入框" };
+                return { ok: false, message: "Could not find the research plan edit input" };
               }
               editor.focus?.();
               if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
@@ -6104,27 +6104,27 @@ export async function approveDeepResearch(
                 planEl.querySelector('button[aria-label*="Save" i], button[aria-label*="Update" i], button[aria-label*="提交"], button[aria-label*="保存"], button[type="submit"]') ||
                 document.querySelector('button[data-test-id="send-button"], button[aria-label="Send message"]');
               if (!submitBtn || submitBtn.disabled) {
-                return { ok: false, message: "未找到研究计划提交按钮" };
+                return { ok: false, message: "Could not find the research plan submit button" };
               }
               submitBtn.click();
               return { ok: true };
             }, formattedEditedPlan);
 
             if (!edited?.ok) {
-              throw createRelayError(404, "NOT_FOUND", edited?.message || "调整研究计划失败");
+              throw createRelayError(404, "NOT_FOUND", edited?.message || "Failed to adjust the research plan");
             }
           } else {
             // validAction === "start"
             tripletEmitter.emitEvent("status", {
               stage: "researching",
-              message: "正在检索相关来源…",
+              message: "Searching for relevant sources…",
             });
 
             const started = await page.evaluate(() => {
               const planEl = document.querySelector(
                 "deep-research-plan, research-plan-card, [data-test-id*='research-plan'], .research-plan-card, .deep-research-plan"
               );
-              if (!planEl) return { ok: false, message: "深度研究计划卡片不存在" };
+              if (!planEl) return { ok: false, message: "The deep research plan card does not exist" };
               const startBtn =
                 planEl.querySelector('button[data-action="start"]') ||
                 planEl.querySelector('button[data-test-id="research-start"]') ||
@@ -6134,14 +6134,14 @@ export async function approveDeepResearch(
                   /start research|开始研究/i.test(String(b.textContent || ""))
                 );
               if (!startBtn || startBtn.disabled) {
-                return { ok: false, message: "未找到上游开始研究按钮" };
+                return { ok: false, message: "Could not find the upstream start-research button" };
               }
               startBtn.click();
               return { ok: true };
             });
 
             if (!started?.ok) {
-              throw createRelayError(404, "NOT_FOUND", started?.message || "启动深度研究失败");
+              throw createRelayError(404, "NOT_FOUND", started?.message || "Failed to start deep research");
             }
 
             tripletEmitter.emitEvent("research_plan", {
@@ -6265,7 +6265,7 @@ export function validateActionDecision(rawDecision) {
   const clean = String(rawDecision ?? "").trim().toLowerCase();
   if (clean === "allow" || clean === "approve") return "allow";
   if (clean === "deny" || clean === "reject" || clean === "dont_allow") return "deny";
-  throw createRelayError(400, "FORBIDDEN", "操作审批参数 decision 必须为 allow 或 deny");
+  throw createRelayError(400, "FORBIDDEN", "The action approval parameter decision must be allow or deny");
 }
 
 export async function confirmTurnAction(
@@ -6326,7 +6326,7 @@ export async function confirmTurnAction(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -6408,12 +6408,12 @@ export async function confirmTurnAction(
               }
 
               if (!targetCard) {
-                return { ok: false, message: "当前操作确认卡片已处理或不存在" };
+                return { ok: false, message: "This action confirmation card has already been handled or does not exist" };
               }
 
               const btn = pickDecisionBtn(targetCard);
               if (!btn) {
-                return { ok: false, message: "操作确认按钮已不可点击" };
+                return { ok: false, message: "The action confirmation button is no longer clickable" };
               }
 
               const beforeRawTurn = targetTurnEl ? extractor.extractModelTurnElement(targetTurnEl) : null;
@@ -6430,7 +6430,7 @@ export async function confirmTurnAction(
           );
 
           if (!clickRes?.ok) {
-            throw createRelayError(404, "NOT_FOUND", clickRes?.message || "未找到待确认的操作卡片");
+            throw createRelayError(404, "NOT_FOUND", clickRes?.message || "Could not find the action card awaiting confirmation");
           }
 
           const beforeModelCount = Number(clickRes.beforeModelCount) || 0;
@@ -6444,7 +6444,7 @@ export async function confirmTurnAction(
 
           tripletEmitter.emitEvent("status", {
             stage: validDecision === "allow" ? "executing_action" : "cancelling_action",
-            message: validDecision === "allow" ? "已允许执行，正在同步任务输出…" : "已拒绝该操作，正在同步状态…",
+            message: validDecision === "allow" ? "Allowed. Syncing task output…" : "Action denied. Syncing state…",
           });
 
           const loopRes = await runPageStreamingLoop({
@@ -6614,7 +6614,7 @@ export async function triggerInteractiveCardAction(
   const reqElicitAction = String(elicitationAction ?? "").trim().toLowerCase();
   const reqElicitAnswers = Array.isArray(elicitationAnswers) ? elicitationAnswers : null;
   if (!reqActionLabel && reqActionIndex < 0 && !reqElicitAction) {
-    throw createRelayError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识");
+    throw createRelayError(400, "FORBIDDEN", "Missing the identifier of the interactive button to click.");
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -6656,7 +6656,7 @@ export async function triggerInteractiveCardAction(
         await activeRt.ensureReady?.();
         const page = activeRt.page;
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
 
         activeRecord.startedOnPage = true;
@@ -6882,7 +6882,7 @@ export async function triggerInteractiveCardAction(
                   .catch(() => {});
                 tripletEmitter.emitEvent("status", {
                   stage: "cancelling_action",
-                  message: "已关闭选择卡片，正在恢复输入框…",
+                  message: "Selection card dismissed. Restoring the input box…",
                 });
                 cardHidden = await waitUntilHidden(6, 120);
               }
@@ -6905,7 +6905,7 @@ export async function triggerInteractiveCardAction(
               }
 
               if (!cardHidden) {
-                throw createRelayError(502, "UPSTREAM_BUSY", "关闭选择卡片未生效，请重试");
+                throw createRelayError(502, "UPSTREAM_BUSY", "Dismissing the selection card did not take effect. Please try again.");
               }
 
               await sleepMs(350);
@@ -6938,7 +6938,7 @@ export async function triggerInteractiveCardAction(
                 turn: resolvedTurn,
                 extra: {
                   cardId: String(cardId || ""),
-                  actionLabel: "已关闭",
+                  actionLabel: "Dismissed",
                   dismissed: true,
                   appendedNewTurn: false,
                   sourceTurnIndex: baseTurnIndex,
@@ -6949,7 +6949,7 @@ export async function triggerInteractiveCardAction(
                 cid: cleanCid,
                 requestId,
                 cardId: String(cardId || ""),
-                actionLabel: "已关闭",
+                actionLabel: "Dismissed",
                 dismissed: true,
                 stopped: false,
                 turn: donePayload?.turn || resolvedTurn,
@@ -6978,9 +6978,9 @@ export async function triggerInteractiveCardAction(
                 ...(Array.isArray(a?.selectedLabels) ? a.selectedLabels.map((s) => String(s || "").trim()).filter(Boolean) : []),
                 ...(String(a?.customText || "").trim() ? [String(a.customText).trim()] : []),
               ];
-              if (chosen.length > 0) answerSummaryParts.push(chosen.join("、"));
+              if (chosen.length > 0) answerSummaryParts.push(chosen.join(", "));
             }
-            const summaryLabel = answerSummaryParts.join(" / ").slice(0, 120) || reqActionLabel || "提交";
+            const summaryLabel = answerSummaryParts.join(" / ").slice(0, 120) || reqActionLabel || "Submit";
 
             // Return card to step 0 before stepping sequentially through all questions
             for (let b = 0; b < (Number(elicitationCheck.currentStepIndex) || 0); b += 1) {
@@ -7224,7 +7224,7 @@ export async function triggerInteractiveCardAction(
               submittedSuccessfully = !checkGone.visible;
             }
             if (!submittedSuccessfully) {
-              throw createRelayError(502, "UPSTREAM_BUSY", "提交交互选择卡片失败，请重试");
+              throw createRelayError(502, "UPSTREAM_BUSY", "Failed to submit the interactive selection card. Please try again.");
             }
 
             const beforeModelCount = Number(elicitationCheck.beforeModelCount) || 0;
@@ -7234,7 +7234,7 @@ export async function triggerInteractiveCardAction(
 
             tripletEmitter.emitEvent("status", {
               stage: "executing_action",
-              message: `已提交选择「${summaryLabel}」，正在继续执行任务…`,
+              message: `Submitted selection "${summaryLabel}". Continuing the task…`,
             });
 
             const loopRes = await runPageStreamingLoop({
@@ -7438,7 +7438,7 @@ export async function triggerInteractiveCardAction(
               }
 
               if (!targetBtn) {
-                return { ok: false, message: "当前交互确认按钮已失效、已处理或不存在" };
+                return { ok: false, message: "This interactive confirmation button has expired, been handled, or does not exist" };
               }
 
               // Fill optional inline inputs inside the card before clicking submit/confirm
@@ -7542,7 +7542,7 @@ export async function triggerInteractiveCardAction(
                 isFollowUp: true,
               };
             } else {
-              throw createRelayError(404, "NOT_FOUND", effectiveLocated?.message || "未找到对应的交互确认按钮");
+              throw createRelayError(404, "NOT_FOUND", effectiveLocated?.message || "Could not find the corresponding interactive confirmation button");
             }
           }
 
@@ -7656,7 +7656,7 @@ export async function triggerInteractiveCardAction(
             }
 
             if (!clicked) {
-              throw createRelayError(502, "UPSTREAM_BUSY", "触发上游交互按钮点击失败，请重试");
+              throw createRelayError(502, "UPSTREAM_BUSY", "Failed to trigger the upstream interactive button click. Please try again.");
             }
           }
 
@@ -7674,10 +7674,10 @@ export async function triggerInteractiveCardAction(
           tripletEmitter.emitEvent("status", {
             stage: isDismissAction ? "cancelling_action" : "executing_action",
             message: isFollowUpClick
-              ? `已发送追问「${effectiveLocated.clickedLabel || reqActionLabel}」，正在等待回复…`
+              ? `Sent follow-up "${effectiveLocated.clickedLabel || reqActionLabel}". Waiting for the reply…`
               : isDismissAction
-                ? `已点击「${effectiveLocated.clickedLabel || reqActionLabel}」，正在同步状态…`
-                : `已确认「${effectiveLocated.clickedLabel || reqActionLabel}」，正在继续执行任务…`,
+                ? `Clicked "${effectiveLocated.clickedLabel || reqActionLabel}". Syncing state…`
+                : `Confirmed "${effectiveLocated.clickedLabel || reqActionLabel}". Continuing the task…`,
           });
 
           const loopRes = await runPageStreamingLoop({
@@ -7835,7 +7835,7 @@ export async function downloadGeneratedFile(
 ) {
   const cleanCid = normalizeCid(cid);
   if (!cleanCid) {
-    throw createRelayError(400, "NOT_FOUND", "缺少有效的会话 ID");
+    throw createRelayError(400, "NOT_FOUND", "Missing a valid chat ID");
   }
   const reqTurnIdx = Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1;
   const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
@@ -7937,7 +7937,7 @@ export async function downloadGeneratedFile(
         } catch {}
 
         if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "上游会话页面未就绪");
+          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
         }
         await navigatePageIfNeeded(page, activeRt, {
           cid: cleanCid,
@@ -7978,7 +7978,7 @@ export async function downloadGeneratedFile(
               targetChip = pickFromScope(document);
             }
             if (!targetChip) {
-              return { ok: false, message: "未找到对应的生成文件下载卡片" };
+              return { ok: false, message: "Could not find the corresponding generated-file download card" };
             }
             const clickTarget =
               targetChip.querySelector("button[aria-label*='Download' i], button[aria-label*='下载'], .download-icon-button button, .chip-lr.clickable") ||
@@ -7993,7 +7993,7 @@ export async function downloadGeneratedFile(
         );
 
         if (!located?.ok) {
-          throw createRelayError(404, "NOT_FOUND", located?.message || "未找到生成的文件下载入口");
+          throw createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
         }
 
         const locator = page.locator(`[data-gem-dl-target="${tagId}"]`).first();
@@ -8055,7 +8055,7 @@ export async function downloadGeneratedFile(
         const readStream = await download.createReadStream();
         if (!readStream) {
           const failure = await download.failure?.().catch(() => null);
-          throw createRelayError(502, "UPSTREAM_BUSY", failure || "上游文件下载流初始化失败");
+          throw createRelayError(502, "UPSTREAM_BUSY", failure || "Failed to initialize the upstream file download stream");
         }
 
         const abortRead = () => {
@@ -8100,9 +8100,9 @@ export async function downloadGeneratedFile(
       if (!directRes?.ok) {
         resolvedGeneratedFileUrlCache.delete(cacheKey);
         if (directRes?.status === 401 || directRes?.status === 403) {
-          throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+          throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
         }
-        throw createRelayError(502, "UPSTREAM_BUSY", `上游文件流返回状态 ${directRes?.status || 502}`);
+        throw createRelayError(502, "UPSTREAM_BUSY", `The upstream file stream returned status ${directRes?.status || 502}`);
       }
       return directRes;
     }

@@ -47,13 +47,13 @@ const FORBIDDEN_RELAY_KEYS = new Set([
 ]);
 
 function createRouteError(status, code, message) {
-  const err = new Error(String(message || "请求处理失败"));
+  const err = new Error(String(message || "Request failed"));
   err.status = Number.isInteger(status) ? status : 400;
   err.code = RELAY_ERROR_CODES.includes(code) ? code : "FORBIDDEN";
   return err;
 }
 
-function sendError(res, err, fallbackStatus = 500, fallbackCode = "UPSTREAM_BUSY", fallbackMsg = "管理请求处理失败") {
+function sendError(res, err, fallbackStatus = 500, fallbackCode = "UPSTREAM_BUSY", fallbackMsg = "Admin request failed") {
   if (res.headersSent || res.writableEnded) return;
   const status = Number.isInteger(err?.status) ? err.status : fallbackStatus;
   const code = RELAY_ERROR_CODES.includes(err?.code)
@@ -114,25 +114,25 @@ function validateProxyUrl(raw, { allowEmpty = false } = {}) {
     return "direct";
   }
   if (/[\r\n\s\x00-\x1f\x7f]/.test(s)) {
-    throw createRouteError(400, "PROXY_10808_ERROR", "代理地址包含非法字符");
+    throw createRouteError(400, "PROXY_10808_ERROR", "Proxy address contains invalid characters");
   }
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) && !/^(socks5h?|https?):\/\//i.test(s)) {
-    throw createRouteError(400, "PROXY_10808_ERROR", "仅支持 http://、https://、socks5h:// 或 direct 代理协议");
+    throw createRouteError(400, "PROXY_10808_ERROR", "Only http://, https://, socks5h://, or direct proxy schemes are supported");
   }
   const normalized = normalizeProxyUrl(s);
   let parsed;
   try {
     parsed = new URL(normalized);
   } catch {
-    throw createRouteError(400, "PROXY_10808_ERROR", "代理地址格式无效");
+    throw createRouteError(400, "PROXY_10808_ERROR", "Invalid proxy address format");
   }
   if (!["socks5h:", "http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
-    throw createRouteError(400, "PROXY_10808_ERROR", "仅支持 http://、https://、socks5h:// 或 direct 代理协议");
+    throw createRouteError(400, "PROXY_10808_ERROR", "Only http://, https://, socks5h://, or direct proxy schemes are supported");
   }
   if (parsed.port) {
     const p = Number(parsed.port);
     if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      throw createRouteError(400, "PROXY_10808_ERROR", "代理端口无效");
+      throw createRouteError(400, "PROXY_10808_ERROR", "Invalid proxy port");
     }
   }
   return normalized;
@@ -141,7 +141,7 @@ function validateProxyUrl(raw, { allowEmpty = false } = {}) {
 function assertValidSlotId(slotId) {
   const id = String(slotId ?? "").trim();
   if (!VALID_SLOT_ID_RE.test(id)) {
-    throw createRouteError(400, "FORBIDDEN", "无效的槽位标识");
+    throw createRouteError(400, "FORBIDDEN", "Invalid slot identifier");
   }
   return id;
 }
@@ -204,7 +204,7 @@ function enforceStrictAdminRole(req, res, next) {
     res.status(403).json({
       ok: false,
       code: "FORBIDDEN",
-      error: "需要管理员权限",
+      error: "Administrator access required",
     });
     return;
   }
@@ -248,7 +248,7 @@ function parseBeaconOrJsonBody(req, res, next) {
       res.status(413).json({
         ok: false,
         code: "UNSUPPORTED_FILE",
-        error: "停止登录请求体过大",
+        error: "Stop-login request body is too large",
       });
       return;
     }
@@ -362,7 +362,7 @@ export function createAdminRouter({
     const slotsRoot = path.resolve(resolveSlotsDir());
     const rawStr = String(rawProfileOrSlotDir || "").trim();
     if (!rawStr) {
-      return { ok: false, error: "待清理路径为空，已拒绝执行删除" };
+      return { ok: false, error: "Cleanup path is empty; deletion refused" };
     }
     const candidate =
       path.basename(rawStr) === "profile" ? path.resolve(path.dirname(rawStr)) : path.resolve(rawStr);
@@ -373,17 +373,17 @@ export function createAdminRouter({
       rel.startsWith("..") ||
       path.isAbsolute(rel)
     ) {
-      return { ok: false, error: "待清理路径不在受管槽位目录范围内，已拒绝递归删除" };
+      return { ok: false, error: "Cleanup path is outside the managed slot directory; recursive deletion refused" };
     }
     try {
       if (fs.existsSync(candidate)) {
         const st = fs.lstatSync(candidate);
         if (st.isSymbolicLink()) {
-          return { ok: false, error: "待清理路径为符号链接，已拒绝递归删除" };
+          return { ok: false, error: "Cleanup path is a symbolic link; recursive deletion refused" };
         }
       }
     } catch (err) {
-      return { ok: false, error: `检查待清理路径失败：${String(err?.message || err)}` };
+      return { ok: false, error: `Failed to check cleanup path: ${String(err?.message || err)}` };
     }
     return { ok: true, targetDir: candidate };
   };
@@ -427,7 +427,7 @@ export function createAdminRouter({
         return {
           ok: false,
           unsafePath: false,
-          error: "目标目录清理后仍存在残留文件（可能仍被进程占用）",
+          error: "Files remain in the target directory after cleanup (they may still be in use by a process)",
           targetDir: validated.targetDir,
         };
       }
@@ -436,7 +436,7 @@ export function createAdminRouter({
       return {
         ok: false,
         unsafePath: false,
-        error: String(err?.code || err?.message || "磁盘目录清理失败").slice(0, 240),
+        error: String(err?.code || err?.message || "Failed to clean up the on-disk directory").slice(0, 240),
         targetDir: validated.targetDir,
       };
     }
@@ -585,7 +585,7 @@ export function createAdminRouter({
       res.status(403).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "缺少认证中间件，拒绝访问管理接口",
+        error: "Authentication middleware is missing; admin endpoint access denied",
       });
       return;
     }
@@ -606,7 +606,7 @@ export function createAdminRouter({
     try {
       const slotId = assertValidSlotId(req.params.id);
       if (!loginManager || typeof loginManager.stopLogin !== "function") {
-        throw createRouteError(500, "UPSTREAM_BUSY", "远程登录管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Remote login manager is not initialized");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const reason = String(body.reason || "manual_stop").trim().slice(0, 120) || "manual_stop";
@@ -615,18 +615,18 @@ export function createAdminRouter({
       const result = await loginManager.stopLogin(slotId, { reason, cancel, sessionId });
       res.json({ ok: true, ...result });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "停止远程登录失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to stop remote login");
     }
   });
 
   adminSubRouter.post("/cluster/nodes/:nodeId/slots/:slotId/login/stop", parseBeaconOrJsonBody, (req, res) => {
     try {
       if (resolvedNodeType !== "master" || !clusterManager) {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持代理操作从节点远程登录");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can proxy remote login for a slave node");
       }
       const node = clusterManager.getNodeById(req.params.nodeId, { includeSecret: true });
       if (!node) {
-        throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+        throw createRouteError(404, "NOT_FOUND", "Slave node not found");
       }
       const slotId = assertValidSlotId(req.params.slotId);
       res.once("finish", () => {
@@ -639,7 +639,7 @@ export function createAdminRouter({
         targetPath: `/api/cluster/v1/slots/${encodeURIComponent(slotId)}/login/stop`,
       });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "停止从节点远程登录失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to stop slave node remote login");
     }
   });
 
@@ -650,7 +650,7 @@ export function createAdminRouter({
       res.status(400).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "JSON 请求体格式无效",
+        error: "Invalid JSON request body",
       });
       return;
     }
@@ -658,7 +658,7 @@ export function createAdminRouter({
       res.status(413).json({
         ok: false,
         code: "UNSUPPORTED_FILE",
-        error: "请求体超出大小限制",
+        error: "Request body exceeds the size limit",
       });
       return;
     }
@@ -673,7 +673,7 @@ export function createAdminRouter({
       const info = await resolvedVersionChecker.checkForUpdates({ force });
       res.json(info);
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "检查版本更新失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to check for updates");
     }
   });
 
@@ -697,7 +697,7 @@ export function createAdminRouter({
           tcpOpen: false,
           latencyMs: null,
           httpStatus: 0,
-          error: err?.message || "代理探活失败",
+          error: err?.message || "Proxy connectivity check failed",
         };
       }
 
@@ -753,7 +753,7 @@ export function createAdminRouter({
           direct: isDirectProxy(defaultProxy),
           latencyMs: proxyResult?.latencyMs ?? null,
           httpStatus: Number(proxyResult?.httpStatus || 0),
-          error: proxyResult?.ok ? null : proxyResult?.error || "代理通道连接异常，请管理员检查代理配置",
+          error: proxyResult?.ok ? null : proxyResult?.error || "The proxy channel is not connecting. Ask an administrator to check the proxy configuration.",
         },
         activeUploads,
         queueDepth,
@@ -770,7 +770,7 @@ export function createAdminRouter({
         checkedAt: new Date().toISOString(),
       });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取系统概览失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the system overview");
     }
   });
 
@@ -808,7 +808,7 @@ export function createAdminRouter({
             clearPassword,
           });
         } catch (err) {
-          throw createRouteError(400, "PROXY_10808_ERROR", err?.message || "代理配置无效");
+          throw createRouteError(400, "PROXY_10808_ERROR", err?.message || "Invalid proxy configuration");
         }
       } else {
         const rawInput =
@@ -844,14 +844,14 @@ export function createAdminRouter({
         tcpOpen: Boolean(result?.tcpOpen),
         latencyMs,
         httpStatus: Number(result?.httpStatus || 0),
-        error: ok ? null : result?.error || "本机 10808 中转通道连接异常，请管理员检查代理服务",
+        error: ok ? null : result?.error || "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.",
         code: ok ? null : "PROXY_10808_ERROR",
         message: ok
-          ? `连通正常（延迟 ${latencyMs ?? 0} 毫秒）`
-          : "本机 10808 中转通道连接异常，请管理员检查代理服务",
+          ? `Connected (latency ${latencyMs ?? 0} ms)`
+          : "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.",
       });
     } catch (err) {
-      sendError(res, err, 400, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务");
+      sendError(res, err, 400, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.");
     }
   });
 
@@ -881,14 +881,14 @@ export function createAdminRouter({
     const parsed = parseCompositeSlotTarget(rawSlotId, rawRemoteNodeId, rawRemoteSlotId);
     if (parsed.isRemote) {
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持将用户绑定到从节点槽位");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can link users to slave node slots");
       }
       const node = clusterManager?.getNodeById?.(parsed.remoteNodeId) || null;
       if (!node) {
-        throw createRouteError(400, "NOT_FOUND", "指定的从节点不存在");
+        throw createRouteError(400, "NOT_FOUND", "The specified slave node does not exist");
       }
       if (!VALID_SLOT_ID_RE.test(parsed.remoteSlotId)) {
-        throw createRouteError(400, "FORBIDDEN", "指定的从节点槽位标识无效");
+        throw createRouteError(400, "FORBIDDEN", "The specified slave node slot identifier is invalid");
       }
       return {
         slotId: null,
@@ -900,7 +900,7 @@ export function createAdminRouter({
     if (parsed.localSlotId) {
       const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(parsed.localSlotId);
       if (!slotExists) {
-        throw createRouteError(400, "NOT_FOUND", "指定的 Gemini 槽位不存在");
+        throw createRouteError(400, "NOT_FOUND", "The specified Gemini slot does not exist");
       }
       return {
         slotId: parsed.localSlotId,
@@ -931,7 +931,7 @@ export function createAdminRouter({
         users: rows.map((row) => formatUserRow(row, { remoteNodeMap })),
       });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取用户列表失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the user list");
     }
   });
 
@@ -944,13 +944,13 @@ export function createAdminRouter({
       const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
 
       if (!username || username.length > 100) {
-        throw createRouteError(400, "FORBIDDEN", "用户名不能为空且长度不能超过 100 个字符");
+        throw createRouteError(400, "FORBIDDEN", "Username must not be empty and must be at most 100 characters");
       }
       if (!password || password.length < 4) {
-        throw createRouteError(400, "FORBIDDEN", "密码不能为空且长度至少为 4 位");
+        throw createRouteError(400, "FORBIDDEN", "Password must not be empty and must be at least 4 characters");
       }
       if (!VALID_ROLES.has(role)) {
-        throw createRouteError(400, "FORBIDDEN", "无效的用户角色，仅支持 user 或 admin");
+        throw createRouteError(400, "FORBIDDEN", "Invalid user role; only user or admin are supported");
       }
 
       const binding = resolveAndValidateUserSlotBinding(body, null);
@@ -976,7 +976,7 @@ export function createAdminRouter({
           );
       } catch (err) {
         if (isUniqueConstraintError(err)) {
-          throw createRouteError(409, "UPSTREAM_BUSY", "用户名已存在");
+          throw createRouteError(409, "UPSTREAM_BUSY", "Username already exists");
         }
         throw err;
       }
@@ -996,7 +996,7 @@ export function createAdminRouter({
         user: formatUserRow(created, { remoteNodeMap }),
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "创建用户失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to create user");
     }
   });
 
@@ -1005,7 +1005,7 @@ export function createAdminRouter({
       const id = String(req.params.id || "").trim();
       const existing = dbHandle.prepare("SELECT * FROM users WHERE id = ?").get(id);
       if (!existing) {
-        throw createRouteError(404, "NOT_FOUND", "用户不存在");
+        throw createRouteError(404, "NOT_FOUND", "User not found");
       }
 
       const body = req.body || {};
@@ -1015,20 +1015,20 @@ export function createAdminRouter({
       const hasPasswordPatch = body.password !== undefined && String(body.password) !== "";
 
       if (!username || username.length > 100) {
-        throw createRouteError(400, "FORBIDDEN", "用户名不能为空且长度不能超过 100 个字符");
+        throw createRouteError(400, "FORBIDDEN", "Username must not be empty and must be at most 100 characters");
       }
       if (!VALID_ROLES.has(role)) {
-        throw createRouteError(400, "FORBIDDEN", "无效的用户角色，仅支持 user 或 admin");
+        throw createRouteError(400, "FORBIDDEN", "Invalid user role; only user or admin are supported");
       }
       if (hasPasswordPatch && String(body.password).length < 4) {
-        throw createRouteError(400, "FORBIDDEN", "新密码长度至少为 4 位");
+        throw createRouteError(400, "FORBIDDEN", "New password must be at least 4 characters");
       }
       if (id === req.user.id) {
         if (!enabled) {
-          throw createRouteError(400, "FORBIDDEN", "不能停用当前登录的管理员账号");
+          throw createRouteError(400, "FORBIDDEN", "You cannot disable the administrator account you are signed in with");
         }
         if (role !== "admin") {
-          throw createRouteError(400, "FORBIDDEN", "不能降级当前登录的管理员账号权限");
+          throw createRouteError(400, "FORBIDDEN", "You cannot demote the administrator account you are signed in with");
         }
       }
 
@@ -1055,7 +1055,7 @@ export function createAdminRouter({
           );
       } catch (err) {
         if (isUniqueConstraintError(err)) {
-          throw createRouteError(409, "UPSTREAM_BUSY", "用户名已存在");
+          throw createRouteError(409, "UPSTREAM_BUSY", "Username already exists");
         }
         throw err;
       }
@@ -1077,7 +1077,7 @@ export function createAdminRouter({
         user: formatUserRow(updated, { remoteNodeMap }),
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "更新用户失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to update user");
     }
   };
 
@@ -1088,17 +1088,17 @@ export function createAdminRouter({
     try {
       const id = String(req.params.id || "").trim();
       if (id === req.user.id) {
-        throw createRouteError(400, "FORBIDDEN", "不能删除当前登录的管理员账号");
+        throw createRouteError(400, "FORBIDDEN", "You cannot delete the administrator account you are signed in with");
       }
       const existing = dbHandle.prepare("SELECT id FROM users WHERE id = ?").get(id);
       if (!existing) {
-        throw createRouteError(404, "NOT_FOUND", "用户不存在");
+        throw createRouteError(404, "NOT_FOUND", "User not found");
       }
       dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       dbHandle.prepare("DELETE FROM users WHERE id = ?").run(id);
       res.json({ ok: true, id, deleted: true });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "删除用户失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to delete user");
     }
   });
 
@@ -1110,7 +1110,7 @@ export function createAdminRouter({
       const pendingCleanups = listPendingSlotCleanups();
       res.json({ ok: true, slots, pendingCleanups });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取槽位列表失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the slot list");
     }
   });
 
@@ -1118,7 +1118,7 @@ export function createAdminRouter({
     try {
       res.json({ ok: true, pendingCleanups: listPendingSlotCleanups() });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取待清理槽位任务失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load pending slot cleanup tasks");
     }
   });
 
@@ -1127,7 +1127,7 @@ export function createAdminRouter({
       const cleanupId = String(req.params.cleanupId || "").trim();
       const row = dbHandle.prepare("SELECT * FROM slot_cleanup_tasks WHERE id = ?").get(cleanupId);
       if (!row) {
-        throw createRouteError(404, "NOT_FOUND", "清理任务不存在");
+        throw createRouteError(404, "NOT_FOUND", "Cleanup task not found");
       }
       const attempt = attemptSlotDiskCleanup(row.target_dir);
       if (attempt.unsafePath) {
@@ -1165,7 +1165,7 @@ export function createAdminRouter({
         cleanupError: attempt.error,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "重试清理槽位目录失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to retry slot directory cleanup");
     }
   });
 
@@ -1179,7 +1179,7 @@ export function createAdminRouter({
       const proxyOverride = validateProxyUrl(rawProxyOverride ?? "", { allowEmpty: true });
 
       if (!name || name.length > 100) {
-        throw createRouteError(400, "FORBIDDEN", "槽位名称不能为空且长度不能超过 100 个字符");
+        throw createRouteError(400, "FORBIDDEN", "Slot name must not be empty and must be at most 100 characters");
       }
 
       const id = `slot-${crypto.randomBytes(4).toString("hex")}`;
@@ -1199,7 +1199,7 @@ export function createAdminRouter({
           fs.rmSync(slotRootDir, { recursive: true, force: true });
         } catch {}
         if (isUniqueConstraintError(err)) {
-          throw createRouteError(409, "UPSTREAM_BUSY", "槽位名称已存在");
+          throw createRouteError(409, "UPSTREAM_BUSY", "Slot name already exists");
         }
         throw err;
       }
@@ -1216,7 +1216,7 @@ export function createAdminRouter({
         slot: createdSlot,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "创建槽位失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to create slot");
     }
   });
 
@@ -1225,7 +1225,7 @@ export function createAdminRouter({
       const id = assertValidSlotId(req.params.id);
       const existing = dbHandle.prepare("SELECT * FROM gemini_slots WHERE id = ?").get(id);
       if (!existing) {
-        throw createRouteError(404, "NOT_FOUND", "槽位不存在");
+        throw createRouteError(404, "NOT_FOUND", "Slot not found");
       }
 
       const body = req.body || {};
@@ -1239,7 +1239,7 @@ export function createAdminRouter({
         : existing.proxy_override;
 
       if (!name || name.length > 100) {
-        throw createRouteError(400, "FORBIDDEN", "槽位名称不能为空且长度不能超过 100 个字符");
+        throw createRouteError(400, "FORBIDDEN", "Slot name must not be empty and must be at most 100 characters");
       }
 
       try {
@@ -1250,7 +1250,7 @@ export function createAdminRouter({
           .run(name, description, enabled ? 1 : 0, proxyOverride, new Date().toISOString(), id);
       } catch (err) {
         if (isUniqueConstraintError(err)) {
-          throw createRouteError(409, "UPSTREAM_BUSY", "槽位名称已存在");
+          throw createRouteError(409, "UPSTREAM_BUSY", "Slot name already exists");
         }
         throw err;
       }
@@ -1269,7 +1269,7 @@ export function createAdminRouter({
         slot: updatedSlot,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "更新槽位失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to update slot");
     }
   };
 
@@ -1281,7 +1281,7 @@ export function createAdminRouter({
       const id = assertValidSlotId(req.params.id);
       const existing = dbHandle.prepare("SELECT * FROM gemini_slots WHERE id = ?").get(id);
       if (!existing) {
-        throw createRouteError(404, "NOT_FOUND", "槽位不存在");
+        throw createRouteError(404, "NOT_FOUND", "Slot not found");
       }
 
       if (typeof loginManager?.stopLogin === "function") {
@@ -1338,7 +1338,7 @@ export function createAdminRouter({
         cleanupTask,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "删除槽位失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to delete slot");
     }
   });
 
@@ -1347,7 +1347,7 @@ export function createAdminRouter({
       const id = assertValidSlotId(req.params.id);
       const existing = dbHandle.prepare("SELECT * FROM gemini_slots WHERE id = ?").get(id);
       if (!existing) {
-        throw createRouteError(404, "NOT_FOUND", "槽位不存在");
+        throw createRouteError(404, "NOT_FOUND", "Slot not found");
       }
 
       if (typeof loginManager?.stopLogin === "function") {
@@ -1370,7 +1370,7 @@ export function createAdminRouter({
         result,
       });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "重置槽位登录状态失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to reset the slot sign-in state");
     }
   });
 
@@ -1380,7 +1380,7 @@ export function createAdminRouter({
     try {
       const id = assertValidSlotId(req.params.id);
       if (!loginManager || typeof loginManager.startLogin !== "function") {
-        throw createRouteError(500, "UPSTREAM_BUSY", "远程登录管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Remote login manager is not initialized");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const result = await loginManager.startLogin(id, req.user.id, {
@@ -1389,7 +1389,7 @@ export function createAdminRouter({
       });
       res.json({ ok: true, ...result });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "启动远程登录失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to start remote login");
     }
   });
 
@@ -1397,12 +1397,12 @@ export function createAdminRouter({
     try {
       const id = assertValidSlotId(req.params.id);
       if (!loginManager || typeof loginManager.sendInput !== "function") {
-        throw createRouteError(500, "UPSTREAM_BUSY", "远程登录管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Remote login manager is not initialized");
       }
       const result = await loginManager.sendInput(id, req.body || {});
       res.json({ ok: true, ...result });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "远程登录输入发送失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to send remote login input");
     }
   });
 
@@ -1410,11 +1410,11 @@ export function createAdminRouter({
     try {
       const id = assertValidSlotId(req.params.id);
       if (!loginManager || typeof loginManager.attachStream !== "function") {
-        throw createRouteError(500, "UPSTREAM_BUSY", "远程登录管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Remote login manager is not initialized");
       }
       loginManager.attachStream(id, req, res);
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "建立远程登录画面流失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to start the remote login screen stream");
     }
   });
 
@@ -1422,12 +1422,12 @@ export function createAdminRouter({
     try {
       const id = assertValidSlotId(req.params.id);
       if (!loginManager || typeof loginManager.getStatus !== "function") {
-        throw createRouteError(500, "UPSTREAM_BUSY", "远程登录管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Remote login manager is not initialized");
       }
       const status = await loginManager.getStatus(id);
       res.json({ ok: true, ...status });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "获取远程登录状态失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to load the remote login status");
     }
   });
 
@@ -1438,7 +1438,7 @@ export function createAdminRouter({
       const config = buildSanitizedRelayConfig(null, { store: configStore });
       res.json({ ok: true, config });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "读取中转配置失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to read the relay configuration");
     }
   });
 
@@ -1446,7 +1446,7 @@ export function createAdminRouter({
     try {
       const patch = req.body;
       if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-        throw createRouteError(400, "FORBIDDEN", "配置更新请求格式无效");
+        throw createRouteError(400, "FORBIDDEN", "Invalid configuration update request");
       }
 
       for (const key of Object.keys(patch)) {
@@ -1454,7 +1454,7 @@ export function createAdminRouter({
           throw createRouteError(
             400,
             "FORBIDDEN",
-            "安全提示：禁止通过配置接口写入明文中转密钥，请使用重新生成密钥功能"
+            "Security notice: writing a plaintext relay key through the configuration endpoint is not allowed. Use the regenerate-key feature instead."
           );
         }
       }
@@ -1464,13 +1464,13 @@ export function createAdminRouter({
         throw createRouteError(
           400,
           "FORBIDDEN",
-          "安全策略锁定仅允许本机 10808 纯流式中转模式，禁止切换至外部中转节点"
+          "Security policy locks relaying to the local 10808 streaming mode; switching to an external relay node is not allowed"
         );
       }
 
       const rawMode = patch.relay_mode !== undefined ? patch.relay_mode : patch.relayMode;
       if (rawMode !== undefined && String(rawMode).trim() !== "" && String(rawMode).trim() !== RELAY_MODE_LOCAL_10808) {
-        throw createRouteError(400, "FORBIDDEN", "安全策略锁定仅允许本机 10808 纯流式中转模式");
+        throw createRouteError(400, "FORBIDDEN", "Security policy locks relaying to the local 10808 streaming mode");
       }
 
       const rawProxy = patch.default_proxy !== undefined ? patch.default_proxy : patch.defaultProxy;
@@ -1495,11 +1495,11 @@ export function createAdminRouter({
 
       res.json({
         ok: true,
-        message: "配置已更新生效",
+        message: "Configuration updated and in effect",
         config,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "更新中转配置失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to update the relay configuration");
     }
   });
 
@@ -1508,11 +1508,11 @@ export function createAdminRouter({
       const rotated = rotateRelaySecret({ store: configStore });
       res.json({
         ok: true,
-        message: "密钥已轮换生效",
+        message: "Key rotated and in effect",
         ...rotated,
       });
     } catch (err) {
-      sendError(res, err, 500, "FORBIDDEN", "轮换中转密钥失败");
+      sendError(res, err, 500, "FORBIDDEN", "Failed to rotate the relay key");
     }
   });
 
@@ -1522,7 +1522,7 @@ export function createAdminRouter({
   adminSubRouter.get("/cluster/keys", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       res.json({
         ok: true,
@@ -1530,17 +1530,17 @@ export function createAdminRouter({
         keys: clusterManager.listKeys(),
       });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取连接密钥列表失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the connection key list");
     }
   });
 
   adminSubRouter.post("/cluster/keys", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "slave") {
-        throw createRouteError(400, "FORBIDDEN", "当前为主节点（MASTER），仅从节点（NODE_TYPE=slave）支持创建主节点连接密钥");
+        throw createRouteError(400, "FORBIDDEN", "This is the master node (MASTER). Only a slave node (NODE_TYPE=slave) can create a master connection key.");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const created = clusterManager.createKey({ name: body.name || "" });
@@ -1550,14 +1550,14 @@ export function createAdminRouter({
         plainKey: created.key,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "创建连接密钥失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to create connection key");
     }
   });
 
   adminSubRouter.patch("/cluster/keys/:id", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const updated = clusterManager.updateKey(req.params.id, {
@@ -1566,19 +1566,19 @@ export function createAdminRouter({
       });
       res.json({ ok: true, key: updated });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "更新连接密钥失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to update connection key");
     }
   });
 
   adminSubRouter.delete("/cluster/keys/:id", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       const result = clusterManager.deleteKey(req.params.id);
       res.json({ ok: true, id: result.id, deleted: true });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "删除连接密钥失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to delete connection key");
     }
   });
 
@@ -1586,7 +1586,7 @@ export function createAdminRouter({
   adminSubRouter.get("/cluster/nodes", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       res.json({
         ok: true,
@@ -1595,17 +1595,17 @@ export function createAdminRouter({
         remoteSlots: clusterManager.listAllRemoteSlots(),
       });
     } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "获取从节点列表失败");
+      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the slave node list");
     }
   });
 
   adminSubRouter.post("/cluster/nodes/test", async (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持测试连接从节点");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can test slave node connections");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       let apiKey = String(body.apiKey || body.api_key || "").trim();
@@ -1616,7 +1616,7 @@ export function createAdminRouter({
       if (body.nodeId) {
         const existing = clusterManager.getNodeById(body.nodeId, { includeSecret: true });
         if (!existing) {
-          throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+          throw createRouteError(404, "NOT_FOUND", "Slave node not found");
         }
         if (!apiKey) apiKey = existing.apiKey;
         if (!baseUrl && !host) {
@@ -1635,17 +1635,17 @@ export function createAdminRouter({
       });
       res.json(result);
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "测试连接从节点失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to test the slave node connection");
     }
   });
 
   adminSubRouter.post("/cluster/nodes", async (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "当前为从节点（SLAVE），仅主节点支持添加从节点");
+        throw createRouteError(400, "FORBIDDEN", "This is a slave node (SLAVE). Only the master node can add slave nodes.");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const allowOffline = Boolean(body.allowOffline);
@@ -1659,7 +1659,7 @@ export function createAdminRouter({
           apiKey,
         });
         if (!probe.ok) {
-          throw createRouteError(400, "FORBIDDEN", probe.error || "无法连接到从节点，请核对 IP、端口和密钥");
+          throw createRouteError(400, "FORBIDDEN", probe.error || "Could not connect to the slave node. Check the IP address, port, and key.");
         }
       }
       const created = clusterManager.createNode({
@@ -1674,7 +1674,7 @@ export function createAdminRouter({
       const synced = await clusterManager.syncNode(created.id).catch((err) => ({
         ok: false,
         node: created,
-        error: err?.message || "同步失败",
+        error: err?.message || "Sync failed",
       }));
       res.status(201).json({
         ok: true,
@@ -1684,17 +1684,17 @@ export function createAdminRouter({
         syncError: synced.error || null,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "添加从节点失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to add slave node");
     }
   });
 
   const handleUpdateClusterNode = async (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持修改从节点");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can edit slave nodes");
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const updated = clusterManager.updateNode(req.params.id, {
@@ -1711,7 +1711,7 @@ export function createAdminRouter({
         synced = await clusterManager.syncNode(updated.id).catch((err) => ({
           ok: false,
           node: updated,
-          error: err?.message || "同步失败",
+          error: err?.message || "Sync failed",
         }));
       }
       res.json({
@@ -1721,7 +1721,7 @@ export function createAdminRouter({
         syncError: synced.error || null,
       });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "更新从节点失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to update slave node");
     }
   };
 
@@ -1731,25 +1731,25 @@ export function createAdminRouter({
   adminSubRouter.delete("/cluster/nodes/:id", (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持删除从节点");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can delete slave nodes");
       }
       const result = clusterManager.deleteNode(req.params.id);
       res.json({ ok: true, id: result.id, deleted: true });
     } catch (err) {
-      sendError(res, err, 400, "FORBIDDEN", "删除从节点失败");
+      sendError(res, err, 400, "FORBIDDEN", "Failed to delete slave node");
     }
   });
 
   adminSubRouter.post("/cluster/nodes/:id/sync", async (req, res) => {
     try {
       if (!clusterManager) {
-        throw createRouteError(500, "UPSTREAM_BUSY", "集群管理器未初始化");
+        throw createRouteError(500, "UPSTREAM_BUSY", "Cluster manager is not initialized");
       }
       if (resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持同步从节点");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can sync slave nodes");
       }
       const result = await clusterManager.syncNode(req.params.id);
       res.json({
@@ -1759,7 +1759,7 @@ export function createAdminRouter({
         error: result.error || null,
       });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "同步从节点状态失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to sync slave node status");
     }
   });
 
@@ -1767,11 +1767,11 @@ export function createAdminRouter({
   const proxyClusterNodeSlots = (req, res) => {
     try {
       if (!clusterManager || resolvedNodeType !== "master") {
-        throw createRouteError(400, "FORBIDDEN", "仅主节点支持管理从节点槽位");
+        throw createRouteError(400, "FORBIDDEN", "Only the master node can manage slave node slots");
       }
       const node = clusterManager.getNodeById(req.params.nodeId, { includeSecret: true });
       if (!node) {
-        throw createRouteError(404, "NOT_FOUND", "从节点不存在");
+        throw createRouteError(404, "NOT_FOUND", "Slave node not found");
       }
       const suffix = req.params[0] ? `/${req.params[0]}` : "";
       const qsIdx = String(req.originalUrl || "").indexOf("?");
@@ -1831,7 +1831,7 @@ export function createAdminRouter({
           : {}),
       });
     } catch (err) {
-      sendError(res, err, 400, "UPSTREAM_BUSY", "代理操作从节点槽位失败");
+      sendError(res, err, 400, "UPSTREAM_BUSY", "Failed to proxy the slave node slot operation");
     }
   };
 
@@ -1843,7 +1843,7 @@ export function createAdminRouter({
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "管理接口不存在或已废弃",
+      error: "This admin endpoint does not exist or has been retired.",
     });
   });
 

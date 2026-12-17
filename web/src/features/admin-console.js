@@ -1,10 +1,10 @@
 /**
- * 管理员专属运维控制台（M13 Frontend-Admin）。
- * - 严格校验 role === "admin"，非管理员立即拦截并拒绝任何 /api/admin/* 请求。
- * - 提供四大页签：系统概览、账号槽位、用户管理、代理与中转。
- * - 10808 本机通道实时探活与诊断、未登录/失效槽位一键引导远程登录、密钥恒定脱敏与安全轮换。
- * - 彻底移除旧外部 Worker 节点池与明文部署命令面板，客户端与服务端双层拒绝明文密钥提交。
- * - 零原生 alert/confirm/prompt、零重复全局 Escape 监听（全部弹窗与二次确认由 M07 overlayManager 托管）。
+ * Admin-only operations console (M13 Frontend-Admin).
+ * - Strictly requires role === "admin"; non-admins are blocked immediately and no /api/admin/* requests are made.
+ * - Four tabs: system overview, account slots, user management, proxy & relay.
+ * - Live health checks and diagnostics for the local 10808 channel, one-click remote-login guidance for signed-out/expired slots, and always-masked keys with safe rotation.
+ * - The old external Worker node pool and plaintext deployment-command panel are fully removed; both client and server reject plaintext key submission.
+ * - Zero native alert/confirm/prompt and zero duplicate global Escape listeners (all dialogs and confirmations are hosted by the M07 overlayManager).
  */
 
 import { UI_COPY, formatProxyLatency } from "../core/ui-copy.js";
@@ -31,17 +31,17 @@ export const ADMIN_TAB_LABELS = Object.freeze({
 
 const EXTENDED_TAB_LABELS = Object.freeze({
   ...ADMIN_TAB_LABELS,
-  cluster: "多机集群",
+  cluster: "Cluster",
 });
 
 export const ADMIN_EXTENDED_COPY = Object.freeze({
-  createUser: "新建用户",
-  createSlot: "新建槽位",
-  resetLoginState: "重置登录状态",
-  remoteLoginInProgress: "远程登录进行中，请在新窗口完成账号验证",
-  loginVerifiedSynced: "登录验证成功，已同步槽位状态",
-  forbiddenTitle: "无权限访问管理控制台",
-  forbiddenDesc: "仅管理员账号可查看系统概览、槽位登录状态与本机 10808 中转配置。",
+  createUser: "New user",
+  createSlot: "New slot",
+  resetLoginState: "Reset sign-in state",
+  remoteLoginInProgress: "Remote login in progress; please complete account verification in the new window",
+  loginVerifiedSynced: "Sign-in verified; slot status synced",
+  forbiddenTitle: "No permission to access the admin console",
+  forbiddenDesc: "Only admin accounts can view the system overview, slot sign-in status, and the local 10808 relay configuration.",
 });
 
 export const ADMIN_SLOT_MODAL_OVERLAY_ID = "gem-admin-slot-modal";
@@ -98,7 +98,7 @@ const DEFAULT_MEDIA_TOKEN_TTL_MS = 15 * 60 * 1000;
 const ALLOWED_RELAY_KEY_SET = new Set(ALLOWED_RELAY_CONFIG_KEYS);
 const FORBIDDEN_RELAY_KEY_SET = new Set(FORBIDDEN_RELAY_CONFIG_KEYS);
 const FORBIDDEN_RELAY_KEY_RE = /(?:secret|deploy.?command|worker|nodes|base.?url|r2|token|cookie|password)/i;
-const SLOT_AUTH_EXPIRED_RE = /(?:slot_auth_expired|unauthorized|expired|captcha|verify|login|失效|过期|验证|登录)/i;
+const SLOT_AUTH_EXPIRED_RE = /(?:slot_auth_expired|unauthorized|session expired|login expired|sign[- ]?in (?:expired|required)|signed out|authentication (?:expired|required|failed)|expired|captcha|verify|login|失效|过期|验证|登录)/i;
 const VALID_ROLES = new Set(["user", "admin"]);
 
 export function isStrictAdminUser(user) {
@@ -164,7 +164,7 @@ export function formatProxyProbeResult(result, { role = "admin" } = {}) {
 export function sanitizeMaskedSecretDisplay(rawMasked, configured = false) {
   const text = String(rawMasked ?? "").trim();
   if (!text) {
-    return configured ? "已配置（****）" : "未配置";
+    return configured ? "Configured (****)" : "Not configured";
   }
   const hasLongHex = /[a-f0-9]{24,}/i.test(text);
   const hasTokenPrefix = /\bcfat_[A-Za-z0-9_-]{6,}\b/i.test(text);
@@ -291,30 +291,30 @@ function validateProxyUrlClient(raw, { allowEmpty = false } = {}) {
   const text = String(raw ?? "").trim();
   if (!text) {
     if (allowEmpty) return { valid: true, value: "" };
-    return { valid: false, reason: "代理地址不能为空" };
+    return { valid: false, reason: "Proxy address must not be empty" };
   }
   if (/^(direct|none)$/i.test(text)) {
     return { valid: true, value: "direct" };
   }
   if (/[\r\n\s\x00-\x1f\x7f]/.test(text)) {
-    return { valid: false, reason: "代理地址包含非法空白或控制字符" };
+    return { valid: false, reason: "Proxy address contains invalid whitespace or control characters" };
   }
   if (!/^(socks5h|https?):\/\//i.test(text)) {
-    return { valid: false, reason: "仅支持 http://、https://、socks5h:// 或 direct 代理协议" };
+    return { valid: false, reason: "Only http://, https://, socks5h://, or direct proxy schemes are supported" };
   }
   let parsed;
   try {
     parsed = new URL(text);
   } catch {
-    return { valid: false, reason: "代理地址格式无效" };
+    return { valid: false, reason: "Invalid proxy address format" };
   }
   if (!["socks5h:", "http:", "https:"].includes(parsed.protocol) || !parsed.hostname) {
-    return { valid: false, reason: "仅支持 http://、https://、socks5h:// 或 direct 代理协议" };
+    return { valid: false, reason: "Only http://, https://, socks5h://, or direct proxy schemes are supported" };
   }
   if (parsed.port) {
     const portNum = Number(parsed.port);
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return { valid: false, reason: "代理端口范围无效（1-65535）" };
+      return { valid: false, reason: "Invalid proxy port range (1-65535)" };
     }
   }
   return { valid: true, value: text };
@@ -334,19 +334,19 @@ export function validateRelayConfigPatch(patch = {}) {
   });
 
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-    return reject("中转配置更新参数必须为对象", "配置参数格式无效");
+    return reject("Relay configuration update must be an object", "Invalid configuration format");
   }
 
   for (const key of Object.keys(patch)) {
     if (FORBIDDEN_RELAY_KEY_SET.has(key)) {
-      return reject(`安全策略禁止通过配置接口提交敏感或已废弃字段: ${key}`);
+      return reject(`Security policy forbids submitting sensitive or deprecated fields via the configuration API: ${key}`);
     }
     if (key === "relayProvider" || key === "relay_provider") {
       const val = String(patch[key] ?? "").trim();
       if (val && val !== LOCKED_RELAY_PROVIDER) {
         return reject(
-          `安全策略锁定仅允许 ${LOCKED_RELAY_PROVIDER}，拒绝切换为 ${val}`,
-          "安全策略锁定仅允许本机 10808 纯流式中转模式，禁止切换至外部中转节点",
+          `Security policy locks the relay provider to ${LOCKED_RELAY_PROVIDER}; refusing to switch to ${val}`,
+          "Security policy locks relaying to the local 10808 pure-streaming mode; switching to an external relay node is forbidden",
         );
       }
       continue;
@@ -355,8 +355,8 @@ export function validateRelayConfigPatch(patch = {}) {
       const val = String(patch[key] ?? "").trim();
       if (val && val !== LOCKED_RELAY_MODE) {
         return reject(
-          `安全策略锁定仅允许 ${LOCKED_RELAY_MODE}，拒绝切换为 ${val}`,
-          "安全策略锁定仅允许本机 10808 纯流式中转模式",
+          `Security policy locks the relay mode to ${LOCKED_RELAY_MODE}; refusing to switch to ${val}`,
+          "Security policy locks relaying to the local 10808 pure-streaming mode",
         );
       }
       continue;
@@ -365,9 +365,9 @@ export function validateRelayConfigPatch(patch = {}) {
       continue;
     }
     if (FORBIDDEN_RELAY_KEY_RE.test(key)) {
-      return reject(`安全策略禁止通过配置接口提交敏感或已废弃字段: ${key}`);
+      return reject(`Security policy forbids submitting sensitive or deprecated fields via the configuration API: ${key}`);
     }
-    return reject(`不允许修改未在白名单内的配置字段: ${key}`, "包含不支持的配置字段");
+    return reject(`Modifying non-allowlisted configuration fields is not allowed: ${key}`, "Contains unsupported configuration fields");
   }
 
   const sanitizedPatch = {};
@@ -383,7 +383,7 @@ export function validateRelayConfigPatch(patch = {}) {
   if (hasStructuredProxy) {
     const mode = String(patch.proxyMode ?? patch.proxy_mode ?? "http").trim().toLowerCase();
     if (!["http", "https", "socks5h", "direct"].includes(mode)) {
-      return reject("不支持的代理协议", "仅支持 HTTP、HTTPS、SOCKS5h 或直连模式");
+      return reject("Unsupported proxy scheme", "Only HTTP, HTTPS, SOCKS5h, or direct mode is supported");
     }
     sanitizedPatch.proxyMode = mode;
     if (mode !== "direct") {
@@ -391,16 +391,16 @@ export function validateRelayConfigPatch(patch = {}) {
       const portStr = String(patch.proxyPort ?? patch.proxy_port ?? "").trim();
       const portNum = Number(portStr);
       if (!host || /[\r\n\s/\\@#?\x00-\x1f\x7f]/.test(host)) {
-        return reject("代理 IP / 主机无效", "请填写有效的代理 IP 或主机地址");
+        return reject("Invalid proxy IP / host", "Please enter a valid proxy IP or host address");
       }
       if (!portStr || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-        return reject("代理端口无效", "请填写有效的代理端口（1-65535）");
+        return reject("Invalid proxy port", "Please enter a valid proxy port (1-65535)");
       }
       const username = String(patch.proxyUsername ?? patch.proxy_username ?? "").trim();
       const password = String(patch.proxyPassword ?? patch.proxy_password ?? "");
       const clearProxyPassword = Boolean(patch.clearProxyPassword ?? patch.clear_proxy_password ?? false);
       if (!username && password && !clearProxyPassword) {
-        return reject("填写代理密码时必须填写用户名", "填写代理密码时请同时填写代理用户名");
+        return reject("A username is required when a proxy password is set", "Please also enter a proxy username when setting a proxy password");
       }
       sanitizedPatch.proxyHost = host;
       sanitizedPatch.proxyPort = String(portNum);
@@ -430,7 +430,7 @@ export function validateRelayConfigPatch(patch = {}) {
     const rawDomain = patch.siteDomain !== undefined ? patch.siteDomain : patch.site_domain;
     const domain = String(rawDomain ?? "").trim();
     if (domain.length > 255 || /[\r\n\s\x00-\x1f\x7f]/.test(domain)) {
-      return reject("站点域名包含非法字符或超过 255 字符", "站点域名格式无效");
+      return reject("Site domain contains invalid characters or exceeds 255 characters", "Invalid site domain format");
     }
     sanitizedPatch.siteDomain = domain;
   }
@@ -442,8 +442,8 @@ export function validateRelayConfigPatch(patch = {}) {
     const num = Number(rawChunk);
     if (!Number.isInteger(num) || num < MIN_CHUNK_SIZE_BYTES || num > MAX_CHUNK_SIZE_BYTES) {
       return reject(
-        `分片大小必须为 ${MIN_CHUNK_SIZE_BYTES}-${MAX_CHUNK_SIZE_BYTES} 之间的整数`,
-        "分片大小必须在 1 MiB 至 64 MiB 之间",
+        `Chunk size must be an integer between ${MIN_CHUNK_SIZE_BYTES} and ${MAX_CHUNK_SIZE_BYTES}`,
+        "Chunk size must be between 1 MiB and 64 MiB",
       );
     }
     sanitizedPatch.chunkSizeBytes = num;
@@ -655,7 +655,7 @@ export function createAdminConsole({
     try {
       onStateChange(getState());
     } catch {
-      // 状态回调异常不影响主控台
+      // Status-callback errors must not affect the console
     }
   }
 
@@ -762,7 +762,7 @@ export function createAdminConsole({
           reason,
         });
       } catch {
-        // 回调异常不外抛
+        // Callback errors are not rethrown
       }
     }
   }
@@ -1070,12 +1070,12 @@ export function createAdminConsole({
 
   async function testProxy10808(proxyInput) {
     if (destroyed || !assertAdminOrRevoke()) {
-      return formatProxyProbeResult({ ok: false, error: "无管理员权限" }, { role: "user" });
+      return formatProxyProbeResult({ ok: false, error: "Admin permission required" }, { role: "user" });
     }
     if (proxyProbeInFlight) {
       return (
         proxyProbe ||
-        formatProxyProbeResult({ ok: false, error: "代理探活进行中" }, { role: "admin" })
+        formatProxyProbeResult({ ok: false, error: "Proxy health check in progress" }, { role: "admin" })
       );
     }
 
@@ -1093,7 +1093,7 @@ export function createAdminConsole({
       });
       if (!checkStructured.valid) {
         const invalidRes = formatProxyProbeResult(
-          { ok: false, error: checkStructured.error?.userMessage || "代理配置无效" },
+          { ok: false, error: checkStructured.error?.userMessage || "Invalid proxy configuration" },
           { role: "admin" },
         );
         proxyProbe = { ...invalidRes, proxyUrl: "", checkedAt: new Date().toISOString() };
@@ -1240,7 +1240,7 @@ export function createAdminConsole({
     const rawProxyOverride = String(formData.proxyOverride ?? formData.proxy_override ?? "").trim();
 
     if (!name || name.length > 100) {
-      slotModalError = "槽位名称不能为空且长度不能超过 100 个字符";
+      slotModalError = "Slot name must not be empty and must be at most 100 characters";
       updateSlotModalErrorDom();
       return { ok: false, error: { code: "FORBIDDEN", message: slotModalError } };
     }
@@ -1455,13 +1455,13 @@ export function createAdminConsole({
     }
 
     const targetSlot = slots.find((s) => s.id === id);
-    const slotLabel = targetSlot?.name ? `「${targetSlot.name}」` : `(${id})`;
+    const slotLabel = targetSlot?.name ? `"${targetSlot.name}"` : `(${id})`;
     const confirmFn =
       typeof overlays?.confirmAction === "function"
         ? () =>
             overlays.confirmAction({
-              title: "删除账号槽位",
-              message: `确认删除账号槽位 ${slotLabel}？删除后将停止对应浏览器并清除登录态，已绑定用户将自动解绑。`,
+              title: "Delete account slot",
+              message: `Delete account slot ${slotLabel}? This stops its browser, clears its sign-in state, and automatically unbinds any bound users.`,
               confirmText: UI_COPY.confirmToast.confirm,
               cancelText: UI_COPY.confirmToast.cancel,
               danger: true,
@@ -1483,18 +1483,18 @@ export function createAdminConsole({
       if (destroyed || !isCurrentUserAdmin()) return { confirmed: true, ok: false };
       slots = slots.filter((s) => s.id !== id);
       if (res && res.diskCleaned === false) {
-        overlays?.toast?.("账号槽位已删除（磁盘目录暂被占用，已加入后台清理队列）", {
+        overlays?.toast?.("Account slot deleted (its disk directory is busy and was queued for background cleanup)", {
           type: "info",
           durationMs: 3600,
         });
       } else {
-        overlays?.toast?.("账号槽位已删除", { type: "info" });
+        overlays?.toast?.("Account slot deleted", { type: "info" });
       }
       await Promise.all([loadSlots(), loadOverview(), loadUsers()]);
       return { confirmed: true, ok: true, result: res };
     } catch (err) {
       const errState = formatErrorState(err, "mutation");
-      overlays?.toast?.(errState?.userMessage || "删除账号槽位失败", { type: "error" });
+      overlays?.toast?.(errState?.userMessage || "Failed to delete the account slot", { type: "error" });
       return { confirmed: true, ok: false, error: errState };
     } finally {
       busySlotIds.delete(id);
@@ -1573,33 +1573,33 @@ export function createAdminConsole({
     const slotId = rawSlotId || null;
 
     if (!username || username.length > 100) {
-      userModalError = "用户名不能为空且长度不能超过 100 个字符";
+      userModalError = "Username must not be empty and must be at most 100 characters";
       updateUserModalErrorDom();
       return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
     }
     if (!VALID_ROLES.has(role)) {
-      userModalError = "无效的用户角色，仅支持 user 或 admin";
+      userModalError = "Invalid user role; only user or admin is supported";
       updateUserModalErrorDom();
       return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
     }
     if (!isEdit && password.length < 4) {
-      userModalError = "新建用户密码长度至少为 4 位";
+      userModalError = "New user password must be at least 4 characters";
       updateUserModalErrorDom();
       return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
     }
     if (isEdit && password && password.length < 4) {
-      userModalError = "新密码长度至少为 4 位";
+      userModalError = "New password must be at least 4 characters";
       updateUserModalErrorDom();
       return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
     }
     if (isEdit && targetId === getCurrentUserId()) {
       if (!enabled) {
-        userModalError = "不能停用当前登录的管理员账号";
+        userModalError = "You cannot disable the currently signed-in admin account";
         updateUserModalErrorDom();
         return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
       }
       if (role !== "admin") {
-        userModalError = "不能降级当前登录的管理员账号权限";
+        userModalError = "You cannot demote the currently signed-in admin account";
         updateUserModalErrorDom();
         return { ok: false, error: { code: "FORBIDDEN", message: userModalError } };
       }
@@ -1655,8 +1655,8 @@ export function createAdminConsole({
     if (id === getCurrentUserId()) {
       const errState = {
         code: "FORBIDDEN",
-        message: "不能停用当前登录的管理员账号",
-        detail: "[FORBIDDEN] 不能停用当前登录的管理员账号",
+        message: "You cannot disable the currently signed-in admin account",
+        detail: "[FORBIDDEN] You cannot disable the currently signed-in admin account",
       };
       overlays?.toast?.(errState.message, { type: "error" });
       return { ok: false, error: errState };
@@ -1664,7 +1664,7 @@ export function createAdminConsole({
 
     const idx = users.findIndex((u) => u.id === id);
     if (idx < 0) {
-      return { ok: false, error: { code: "NOT_FOUND", message: "用户不存在" } };
+      return { ok: false, error: { code: "NOT_FOUND", message: "User not found" } };
     }
 
     const snapshot = users.map((u) => ({ ...u }));
@@ -1709,8 +1709,8 @@ export function createAdminConsole({
     if (id === getCurrentUserId()) {
       const errState = {
         code: "FORBIDDEN",
-        message: "不能删除当前登录的管理员账号",
-        detail: "[FORBIDDEN] 不能删除当前登录的管理员账号",
+        message: "You cannot delete the currently signed-in admin account",
+        detail: "[FORBIDDEN] You cannot delete the currently signed-in admin account",
       };
       overlays?.toast?.(errState.message, { type: "error" });
       return { confirmed: false, ok: false, error: errState };
@@ -1935,7 +1935,7 @@ export function createAdminConsole({
     head.appendChild(
       createEl("h3", {
         className: "gem-admin-modal-title",
-        text: isEdit ? `编辑从节点：${editingNode.name}` : "添加从节点（Slave）",
+        text: isEdit ? `Edit slave node: ${editingNode.name}` : "Add slave node",
       }),
     );
     const closeBtn = createEl("button", {
@@ -1952,10 +1952,10 @@ export function createAdminConsole({
     const form = createEl("form", { className: "gem-admin-form" });
 
     const nameField = createEl("label", { className: "gem-admin-field" });
-    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "从节点名称" }));
+    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "Slave node name" }));
     const nameInput = createEl("input", {
       className: "gem-admin-input",
-      attrs: { type: "text", name: "name", maxlength: "64", required: true, placeholder: "例如：美国节点-01 或 东京节点" },
+      attrs: { type: "text", name: "name", maxlength: "64", required: true, placeholder: "e.g. US-node-01 or Tokyo-node" },
     });
     nameInput.value = editingNode?.name || "";
     nameField.appendChild(nameInput);
@@ -1963,7 +1963,7 @@ export function createAdminConsole({
 
     const endpointRow = createEl("div", { className: "gem-admin-inline-grid-3" });
     const protoField = createEl("label", { className: "gem-admin-field" });
-    protoField.appendChild(createEl("span", { className: "gem-admin-label", text: "协议" }));
+    protoField.appendChild(createEl("span", { className: "gem-admin-label", text: "Protocol" }));
     const protoSelect = createEl("select", { className: "gem-admin-select", attrs: { name: "protocol" } });
     protoSelect.appendChild(createEl("option", { text: "HTTP", attrs: { value: "http" } }));
     protoSelect.appendChild(createEl("option", { text: "HTTPS", attrs: { value: "https" } }));
@@ -1972,17 +1972,17 @@ export function createAdminConsole({
     endpointRow.appendChild(protoField);
 
     const hostField = createEl("label", { className: "gem-admin-field" });
-    hostField.appendChild(createEl("span", { className: "gem-admin-label", text: "从节点 IP / 域名" }));
+    hostField.appendChild(createEl("span", { className: "gem-admin-label", text: "Slave node IP / domain" }));
     const hostInput = createEl("input", {
       className: "gem-admin-input",
-      attrs: { type: "text", name: "host", required: true, placeholder: "例如：10.0.0.8 或 slave.example.com" },
+      attrs: { type: "text", name: "host", required: true, placeholder: "e.g. 10.0.0.8 or slave.example.com" },
     });
     hostInput.value = editingNode?.host || "";
     hostField.appendChild(hostInput);
     endpointRow.appendChild(hostField);
 
     const portField = createEl("label", { className: "gem-admin-field" });
-    portField.appendChild(createEl("span", { className: "gem-admin-label", text: "端口" }));
+    portField.appendChild(createEl("span", { className: "gem-admin-label", text: "Port" }));
     const portInput = createEl("input", {
       className: "gem-admin-input",
       attrs: { type: "number", name: "port", min: "1", max: "65535", required: true, placeholder: "18848" },
@@ -1996,7 +1996,7 @@ export function createAdminConsole({
     keyField.appendChild(
       createEl("span", {
         className: "gem-admin-label",
-        text: isEdit ? "连接密钥（留空保持原密钥不变）" : "从节点连接密钥（在从节点后台「多机集群」生成）",
+        text: isEdit ? "Connection key (leave blank to keep the current key)" : "Slave node connection key (generate it in the slave node's Cluster tab)",
       }),
     );
     const keyInput = createEl("input", {
@@ -2005,7 +2005,7 @@ export function createAdminConsole({
         type: "password",
         name: "apiKey",
         autocomplete: "off",
-        placeholder: isEdit ? `${editingNode?.apiKeyMasked || "••••••••"}（留空不修改）` : "g2g_sk_...",
+        placeholder: isEdit ? `${editingNode?.apiKeyMasked || "••••••••"} (leave blank to keep unchanged)` : "g2g_sk_...",
       },
     });
     keyField.appendChild(keyInput);
@@ -2015,7 +2015,7 @@ export function createAdminConsole({
     const enabledCheck = createEl("input", { attrs: { type: "checkbox", name: "enabled" } });
     enabledCheck.checked = editingNode ? Boolean(editingNode.enabled) : true;
     checkWrap.appendChild(enabledCheck);
-    checkWrap.appendChild(createEl("span", { text: "启用该从节点并自动同步槽位" }));
+    checkWrap.appendChild(createEl("span", { text: "Enable this slave node and sync slots automatically" }));
     form.appendChild(checkWrap);
 
     const testBanner = createEl("div", {
@@ -2035,7 +2035,7 @@ export function createAdminConsole({
     const actions = createEl("div", { className: "gem-admin-modal-actions" });
     const testBtn = createEl("button", {
       className: "gem-admin-btn is-secondary",
-      text: "测试连接",
+      text: "Test connection",
       attrs: { type: "button", "data-node-test-btn": "true" },
     });
     testBtn.addEventListener("click", async () => {
@@ -2055,10 +2055,10 @@ export function createAdminConsole({
           const slotCount = Array.isArray(res.slots) ? res.slots.length : 0;
           nodeTestResult = {
             ok: true,
-            text: `连接成功（延迟 ${res.latencyMs ?? 0}ms），发现 ${slotCount} 个从节点账号槽位`,
+            text: `Connected (${res.latencyMs ?? 0}ms latency); found ${slotCount} slave account slot(s)`,
           };
         } else {
-          nodeTestResult = { ok: false, text: res?.error || "连接失败，请检查地址、端口和密钥" };
+          nodeTestResult = { ok: false, text: res?.error || "Connection failed; please check the address, port, and key" };
         }
       } catch (err) {
         nodeTestResult = { ok: false, text: formatErrorState(err, "cluster").message };
@@ -2079,7 +2079,7 @@ export function createAdminConsole({
 
     const saveBtn = createEl("button", {
       className: "gem-admin-btn is-primary",
-      text: isEdit ? UI_COPY.workspace.save : "验证并添加从节点",
+      text: isEdit ? UI_COPY.workspace.save : "Verify and add slave node",
       attrs: { type: "submit" },
     });
 
@@ -2096,17 +2096,17 @@ export function createAdminConsole({
       const port = Number(portInput.value) || 18848;
       const apiKey = keyInput.value.trim();
       if (!name) {
-        nodeModalError = "请填写从节点名称";
+        nodeModalError = "Please enter a slave node name";
         updateNodeModalStateDom();
         return;
       }
       if (!host) {
-        nodeModalError = "请填写从节点 IP 或域名";
+        nodeModalError = "Please enter the slave node IP or domain";
         updateNodeModalStateDom();
         return;
       }
       if (!isEdit && !apiKey) {
-        nodeModalError = "请填写从节点连接密钥";
+        nodeModalError = "Please enter the slave node connection key";
         updateNodeModalStateDom();
         return;
       }
@@ -2128,7 +2128,7 @@ export function createAdminConsole({
           await api.createClusterNode(payload);
         }
         closeNodeModal();
-        overlays?.toast?.(isEdit ? "从节点配置已更新" : "从节点已连接并同步槽位", { type: "info" });
+        overlays?.toast?.(isEdit ? "Slave node configuration updated" : "Slave node connected and slots synced", { type: "info" });
         await Promise.all([loadCluster(), loadOverview()]);
       } catch (err) {
         nodeFormSubmitting = false;
@@ -2150,11 +2150,11 @@ export function createAdminConsole({
       if (res?.plainKey) {
         newlyCreatedPlainKey = {
           id: res.key?.id || "",
-          name: res.key?.name || name || "主节点连接密钥",
+          name: res.key?.name || name || "Master node connection key",
           plainKey: res.plainKey,
         };
       }
-      overlays?.toast?.("连接密钥已生成，请立即复制保存", { type: "info" });
+      overlays?.toast?.("Connection key generated; copy and save it now", { type: "info" });
       await Promise.all([loadCluster(), loadOverview()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2167,7 +2167,7 @@ export function createAdminConsole({
     render();
     try {
       await api.updateClusterKey(keyItem.id, { enabled: !keyItem.enabled });
-      overlays?.toast?.(keyItem.enabled ? "密钥已停用" : "密钥已启用", { type: "info" });
+      overlays?.toast?.(keyItem.enabled ? "Key disabled" : "Key enabled", { type: "info" });
       await Promise.all([loadCluster(), loadOverview()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2184,7 +2184,7 @@ export function createAdminConsole({
     try {
       await api.deleteClusterKey(keyItem.id);
       if (newlyCreatedPlainKey?.id === keyItem.id) newlyCreatedPlainKey = null;
-      overlays?.toast?.("连接密钥已删除", { type: "info" });
+      overlays?.toast?.("Connection key deleted", { type: "info" });
       await Promise.all([loadCluster(), loadOverview()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2200,7 +2200,7 @@ export function createAdminConsole({
     render();
     try {
       const res = await api.syncClusterNode(nodeId);
-      overlays?.toast?.(res?.syncOk ? "从节点槽位已同步" : res?.error || "从节点离线", {
+      overlays?.toast?.(res?.syncOk ? "Slave node slots synced" : res?.error || "Slave node offline", {
         type: res?.syncOk ? "info" : "error",
       });
       await Promise.all([loadCluster(), loadOverview()]);
@@ -2218,7 +2218,7 @@ export function createAdminConsole({
     render();
     try {
       await api.updateClusterNode(node.id, { enabled: !node.enabled });
-      overlays?.toast?.(node.enabled ? "从节点已停用" : "从节点已启用", { type: "info" });
+      overlays?.toast?.(node.enabled ? "Slave node disabled" : "Slave node enabled", { type: "info" });
       await Promise.all([loadCluster(), loadOverview()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2234,7 +2234,7 @@ export function createAdminConsole({
     render();
     try {
       await api.deleteClusterNode(node.id);
-      overlays?.toast?.(`已移除从节点「${node.name}」`, { type: "info" });
+      overlays?.toast?.(`Removed slave node "${node.name}"`, { type: "info" });
       await Promise.all([loadCluster(), loadOverview(), loadUsers()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2252,11 +2252,11 @@ export function createAdminConsole({
     try {
       await api.createRemoteNodeSlot(node.id, {
         name: `${node.name}-Slot-${nextIdx}`,
-        description: "由主节点远程创建",
+        description: "Created remotely by the master node",
         enabled: true,
       });
       await api.syncClusterNode(node.id);
-      overlays?.toast?.(`已在从节点「${node.name}」新增账号槽位`, { type: "info" });
+      overlays?.toast?.(`Added an account slot on slave node "${node.name}"`, { type: "info" });
       await Promise.all([loadCluster(), loadOverview()]);
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2274,7 +2274,7 @@ export function createAdminConsole({
     try {
       await api.resetRemoteNodeSlot(node.id, remoteSlot.slotId);
       await api.syncClusterNode(node.id);
-      overlays?.toast?.(`已重置从节点槽位「${remoteSlot.name}」登录状态`, { type: "info" });
+      overlays?.toast?.(`Reset sign-in state for slave slot "${remoteSlot.name}"`, { type: "info" });
       await loadCluster();
     } catch (err) {
       overlays?.toast?.(formatErrorState(err, "mutation").message, { type: "error" });
@@ -2446,7 +2446,7 @@ export function createAdminConsole({
         broadcastChannel.onmessage = null;
         broadcastChannel.close?.();
       } catch {
-        // 忽略关闭异常
+        // Ignore close errors
       }
       broadcastChannel = null;
     }
@@ -2456,7 +2456,7 @@ export function createAdminConsole({
     }
   }
 
-  // ==================== DOM 渲染辅助 ====================
+  // ==================== DOM rendering helpers ====================
 
   function updateSlotModalErrorDom() {
     if (!activeSlotModalEl) return;
@@ -2519,7 +2519,7 @@ export function createAdminConsole({
     const form = createEl("form", { className: "gem-admin-form" });
 
     const nameField = createEl("label", { className: "gem-admin-field" });
-    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "槽位名称" }));
+    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "Slot name" }));
     const nameInput = createEl("input", {
       className: "gem-admin-input",
       attrs: {
@@ -2527,7 +2527,7 @@ export function createAdminConsole({
         name: "name",
         maxlength: "100",
         required: true,
-        placeholder: "例如：Gemini-Slot-1",
+        placeholder: "e.g. Gemini-Slot-1",
       },
     });
     nameInput.value = editingSlot?.name || "";
@@ -2535,10 +2535,10 @@ export function createAdminConsole({
     form.appendChild(nameField);
 
     const descField = createEl("label", { className: "gem-admin-field" });
-    descField.appendChild(createEl("span", { className: "gem-admin-label", text: "备注说明（可选）" }));
+    descField.appendChild(createEl("span", { className: "gem-admin-label", text: "Notes (optional)" }));
     const descInput = createEl("input", {
       className: "gem-admin-input",
-      attrs: { type: "text", name: "description", placeholder: "记录用途或归属分组" },
+      attrs: { type: "text", name: "description", placeholder: "Record its purpose or group" },
     });
     descInput.value = editingSlot?.description || "";
     descField.appendChild(descInput);
@@ -2548,7 +2548,7 @@ export function createAdminConsole({
     proxyField.appendChild(
       createEl("span", {
         className: "gem-admin-label",
-        text: "代理覆盖地址（留空默认使用本机 10808）",
+        text: "Proxy override address (leave blank to use the local 10808 by default)",
       }),
     );
     const proxyInput = createEl("input", {
@@ -2655,7 +2655,7 @@ export function createAdminConsole({
     const form = createEl("form", { className: "gem-admin-form" });
 
     const nameField = createEl("label", { className: "gem-admin-field" });
-    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "用户名" }));
+    nameField.appendChild(createEl("span", { className: "gem-admin-label", text: "Username" }));
     const nameInput = createEl("input", {
       className: "gem-admin-input",
       attrs: {
@@ -2674,7 +2674,7 @@ export function createAdminConsole({
     pwField.appendChild(
       createEl("span", {
         className: "gem-admin-label",
-        text: isEdit ? "重置密码（留空不修改）" : "登录密码（至少 4 位）",
+        text: isEdit ? "Reset password (leave blank to keep unchanged)" : "Sign-in password (at least 4 characters)",
       }),
     );
     const pwInput = createEl("input", {
@@ -2683,7 +2683,7 @@ export function createAdminConsole({
         type: "password",
         name: "password",
         autocomplete: "new-password",
-        placeholder: isEdit ? "留空保持原密码不变" : "请输入初始登录密码",
+        placeholder: isEdit ? "Leave blank to keep the current password" : "Enter an initial sign-in password",
       },
     });
     pwInput.value = "";
@@ -2691,13 +2691,13 @@ export function createAdminConsole({
     form.appendChild(pwField);
 
     const roleField = createEl("label", { className: "gem-admin-field" });
-    roleField.appendChild(createEl("span", { className: "gem-admin-label", text: "账号角色" }));
+    roleField.appendChild(createEl("span", { className: "gem-admin-label", text: "Account role" }));
     const roleSelect = createEl("select", {
       className: "gem-admin-select",
       attrs: { name: "role" },
     });
-    const optUser = createEl("option", { text: "普通用户（user）", attrs: { value: "user" } });
-    const optAdmin = createEl("option", { text: "管理员（admin）", attrs: { value: "admin" } });
+    const optUser = createEl("option", { text: "Regular user (user)", attrs: { value: "user" } });
+    const optAdmin = createEl("option", { text: "Admin (admin)", attrs: { value: "admin" } });
     roleSelect.appendChild(optUser);
     roleSelect.appendChild(optAdmin);
     roleSelect.value = editingUser?.role || "user";
@@ -2706,23 +2706,23 @@ export function createAdminConsole({
     form.appendChild(roleField);
 
     const slotField = createEl("label", { className: "gem-admin-field" });
-    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "绑定账号槽位（支持本机与从节点槽位）" }));
+    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "Bound account slot (local and slave slots supported)" }));
     const slotSelect = createEl("select", {
       className: "gem-admin-select",
       attrs: { name: "slotId" },
     });
-    slotSelect.appendChild(createEl("option", { text: "未绑定槽位", attrs: { value: "" } }));
+    slotSelect.appendChild(createEl("option", { text: "No slot bound", attrs: { value: "" } }));
     const enabledClusterNodes =
       currentNodeType === "master"
         ? clusterNodes.filter((n) => n.enabled && Array.isArray(n.remoteSlots) && n.remoteSlots.length > 0)
         : [];
     if (enabledClusterNodes.length > 0) {
       if (slots.length > 0) {
-        const localGroup = createEl("optgroup", { attrs: { label: "本机槽位（Master）" } });
+        const localGroup = createEl("optgroup", { attrs: { label: "Local slots (Master)" } });
         for (const s of slots) {
           localGroup.appendChild(
             createEl("option", {
-              text: `${s.name}（${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+              text: `${s.name} (${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
               attrs: { value: s.id },
             }),
           );
@@ -2731,12 +2731,12 @@ export function createAdminConsole({
       }
       for (const node of enabledClusterNodes) {
         const remoteGroup = createEl("optgroup", {
-          attrs: { label: `从节点：${node.name}（${node.host}:${node.port}）` },
+          attrs: { label: `Slave node: ${node.name} (${node.host}:${node.port})` },
         });
         for (const rs of node.remoteSlots) {
           remoteGroup.appendChild(
             createEl("option", {
-              text: `[${node.name}] ${rs.name}（${rs.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+              text: `[${node.name}] ${rs.name} (${rs.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
               attrs: { value: `node:${node.id}:${rs.slotId}` },
             }),
           );
@@ -2747,7 +2747,7 @@ export function createAdminConsole({
       for (const s of slots) {
         slotSelect.appendChild(
           createEl("option", {
-            text: `${s.name}（${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn}）`,
+            text: `${s.name} (${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
             attrs: { value: s.id },
           }),
         );
@@ -2901,7 +2901,7 @@ export function createAdminConsole({
         text: activeProbe
           ? activeProbe.statusLabel
           : loadingTabs.overview
-            ? "检测中…"
+            ? "Checking..."
             : UI_COPY.admin.statusAbnormal,
       }),
     );
@@ -2911,7 +2911,7 @@ export function createAdminConsole({
         className: "gem-admin-health-msg",
         text: activeProbe
           ? activeProbe.message
-          : "正在读取本机 10808 纯流式中转通道状态…",
+          : "Reading local 10808 pure-streaming relay channel status...",
       }),
     );
     if (activeProbe && !activeProbe.ok && activeProbe.detail) {
@@ -2940,15 +2940,15 @@ export function createAdminConsole({
     const kpiGrid = createEl("div", { className: "gem-admin-kpi-grid" });
     const kpis = [
       {
-        label: "服务与 10808 通道",
+        label: "Service & 10808 channel",
         value: activeProbe ? activeProbe.statusLabel : "—",
         sub: `${overview?.proxyUrl || relay?.defaultProxy || DEFAULT_LOCAL_PROXY} · ${LOCKED_RELAY_MODE}`,
         tone: activeProbe ? (isProxyHealthy ? "green" : "red") : "neutral",
       },
       {
-        label: "已登录 / 在线槽位",
+        label: "Signed-in / online slots",
         value: `${overview?.signedInSlotsCount ?? slots.filter((s) => s.googleSignedIn).length} / ${overview?.slotsCount ?? slots.length}`,
-        sub: `已启用 ${overview?.enabledSlotsCount ?? slots.filter((s) => s.enabled).length} 个 · 登录中 ${overview?.activeLoginsCount ?? slots.filter((s) => s.loginInProgress).length} 个`,
+        sub: `${overview?.enabledSlotsCount ?? slots.filter((s) => s.enabled).length} enabled · ${overview?.activeLoginsCount ?? slots.filter((s) => s.loginInProgress).length} signing in`,
         tone:
           (overview?.slotsCount ?? slots.length) > 0 &&
           (overview?.signedInSlotsCount ?? slots.filter((s) => s.googleSignedIn).length) > 0
@@ -2956,28 +2956,28 @@ export function createAdminConsole({
             : "amber",
       },
       {
-        label: "活跃流式上传",
+        label: "Active streaming uploads",
         value: String(overview?.activeUploads ?? 0),
-        sub: "纯流式零落盘（O(1) 内存背压）",
+        sub: "Pure streaming, zero disk writes (O(1) memory backpressure)",
         tone: "neutral",
       },
       {
-        label: "排队任务概览",
+        label: "Queued tasks overview",
         value: String(overview?.queueDepth ?? 0),
-        sub: `已启用用户 ${overview?.enabledUsersCount ?? users.filter((u) => u.enabled).length} / ${overview?.usersCount ?? users.length}`,
+        sub: `Enabled users ${overview?.enabledUsersCount ?? users.filter((u) => u.enabled).length} / ${overview?.usersCount ?? users.length}`,
         tone: (overview?.queueDepth ?? 0) > 0 ? "amber" : "neutral",
       },
       currentNodeType === "slave"
         ? {
-            label: "多机集群（从节点）",
-            value: `${overview?.cluster?.activeKeysCount ?? clusterKeys.filter((k) => k.enabled).length} 把密钥`,
-            sub: "仅开放后台管理端 · 等待主节点通过密钥接入",
+            label: "Cluster (slave node)",
+            value: `${overview?.cluster?.activeKeysCount ?? clusterKeys.filter((k) => k.enabled).length} key(s)`,
+            sub: "Admin console only · waiting for a master node to connect with a key",
             tone: "amber",
           }
         : {
-            label: "多机集群（从节点）",
-            value: `${overview?.cluster?.onlineNodesCount ?? clusterNodes.filter((n) => n.enabled && n.status === "online").length} / ${overview?.cluster?.nodesCount ?? clusterNodes.length} 在线`,
-            sub: `远程可用槽位 ${overview?.cluster?.remoteSlotsCount ?? remoteSlots.length} 个`,
+            label: "Cluster (slave node)",
+            value: `${overview?.cluster?.onlineNodesCount ?? clusterNodes.filter((n) => n.enabled && n.status === "online").length} / ${overview?.cluster?.nodesCount ?? clusterNodes.length} online`,
+            sub: `${overview?.cluster?.remoteSlotsCount ?? remoteSlots.length} remote slot(s) available`,
             tone: (overview?.cluster?.onlineNodesCount ?? 0) > 0 ? "green" : "neutral",
           },
     ];
@@ -3000,12 +3000,12 @@ export function createAdminConsole({
       const alertCopy = createEl("div", { className: "gem-admin-alert-copy" });
       alertCopy.appendChild(
         createEl("strong", {
-          text: `发现 ${unauthSlots.length} 个未登录或登录失效的账号槽位，请及时引导验证`,
+          text: `Found ${unauthSlots.length} account slot(s) signed out or with expired sign-in; please guide them through verification soon`,
         }),
       );
       alertCopy.appendChild(
         createEl("span", {
-          text: unauthSlots.map((s) => s.name).join("、"),
+          text: unauthSlots.map((s) => s.name).join(", "),
         }),
       );
       alertStrip.appendChild(alertCopy);
@@ -3052,7 +3052,7 @@ export function createAdminConsole({
     toolbar.appendChild(
       createEl("div", {
         className: "gem-admin-section-title",
-        text: `${UI_COPY.admin.slots}（${slots.length}）`,
+        text: `${UI_COPY.admin.slots} (${slots.length})`,
       }),
     );
     const barActions = createEl("div", { className: "gem-admin-toolbar-actions" });
@@ -3084,7 +3084,7 @@ export function createAdminConsole({
       grid.appendChild(
         createEl("div", {
           className: "gem-admin-empty-box",
-          text: loadingTabs.slots ? "正在加载账号槽位…" : "暂无账号槽位，点击“新建槽位”添加。",
+          text: loadingTabs.slots ? "Loading account slots..." : "No account slots yet; click 'New slot' to add one.",
         }),
       );
     }
@@ -3116,7 +3116,7 @@ export function createAdminConsole({
       loginBadge.appendChild(
         createEl("span", {
           text: slot.loginInProgress
-            ? "远程登录中"
+            ? "Remote login in progress"
             : slot.googleSignedIn
               ? UI_COPY.admin.loggedIn
               : UI_COPY.admin.notLoggedIn,
@@ -3137,14 +3137,14 @@ export function createAdminConsole({
       metaList.appendChild(
         createEl("div", {
           className: "gem-admin-meta-item",
-          text: `排队任务：${slot.queueDepth} · 代理通道：${slot.effectiveProxy}`,
+          text: `Queued tasks: ${slot.queueDepth} · Proxy channel: ${slot.effectiveProxy}`,
         }),
       );
       if (slot.googleAccount) {
         metaList.appendChild(
           createEl("div", {
             className: "gem-admin-meta-item",
-            text: `已登录账号：${slot.googleAccount}`,
+            text: `Signed-in account: ${slot.googleAccount}`,
           }),
         );
       }
@@ -3152,7 +3152,7 @@ export function createAdminConsole({
         metaList.appendChild(
           createEl("div", {
             className: "gem-admin-meta-item is-error",
-            text: `诊断提示：${slot.lastError}`,
+            text: `Diagnostic: ${slot.lastError}`,
           }),
         );
       }
@@ -3162,7 +3162,7 @@ export function createAdminConsole({
       boundRow.appendChild(
         createEl("span", {
           className: "gem-admin-bound-label",
-          text: `绑定用户（${boundUsers.length || slot.boundUsersCount}）：`,
+          text: `Bound users (${boundUsers.length || slot.boundUsersCount}):`,
         }),
       );
       if (boundUsers.length > 0) {
@@ -3170,13 +3170,13 @@ export function createAdminConsole({
           boundRow.appendChild(
             createEl("span", {
               className: `gem-admin-user-chip ${u.enabled ? "" : "is-disabled"}`,
-              text: `${u.username}${u.role === "admin" ? " (管理员)" : ""}`,
+              text: `${u.username}${u.role === "admin" ? " (admin)" : ""}`,
             }),
           );
         }
       } else {
         boundRow.appendChild(
-          createEl("span", { className: "gem-admin-muted", text: "暂无绑定成员" }),
+          createEl("span", { className: "gem-admin-muted", text: "No bound members" }),
         );
       }
       metaList.appendChild(boundRow);
@@ -3230,7 +3230,7 @@ export function createAdminConsole({
         attrs: { type: "button", "data-admin-slot-delete": slot.id, disabled: isBusy },
       });
       deleteBtn.appendChild(createIconSpan("trash"));
-      deleteBtn.appendChild(createEl("span", { text: "删除槽位" }));
+      deleteBtn.appendChild(createEl("span", { text: "Delete slot" }));
       deleteBtn.addEventListener("click", () => {
         void deleteSlot(slot.id);
       });
@@ -3258,7 +3258,7 @@ export function createAdminConsole({
     toolbar.appendChild(
       createEl("div", {
         className: "gem-admin-section-title",
-        text: `${UI_COPY.admin.users}（${users.length}）`,
+        text: `${UI_COPY.admin.users} (${users.length})`,
       }),
     );
     const barActions = createEl("div", { className: "gem-admin-toolbar-actions" });
@@ -3288,7 +3288,7 @@ export function createAdminConsole({
 
     const thead = createEl("thead");
     const headRow = createEl("tr");
-    for (const label of ["用户名", "角色", "绑定槽位", "状态", "操作"]) {
+    for (const label of ["Username", "Role", "Bound slot", "Status", "Actions"]) {
       headRow.appendChild(createEl("th", { text: label }));
     }
     thead.appendChild(headRow);
@@ -3301,7 +3301,7 @@ export function createAdminConsole({
       const emptyTr = createEl("tr");
       const emptyTd = createEl("td", {
         className: "gem-admin-table-empty",
-        text: loadingTabs.users ? "正在加载用户列表…" : "暂无用户记录",
+        text: loadingTabs.users ? "Loading user list..." : "No user records",
         attrs: { colspan: "5" },
       });
       emptyTr.appendChild(emptyTd);
@@ -3313,32 +3313,32 @@ export function createAdminConsole({
       const isBusy = busyUserIds.has(user.id);
       const tr = createEl("tr", { attrs: { "data-user-id": user.id } });
 
-      const tdName = createEl("td", { attrs: { "data-label": "用户名" } });
+      const tdName = createEl("td", { attrs: { "data-label": "Username" } });
       tdName.appendChild(createEl("strong", { text: user.username }));
       if (isSelf) {
         tdName.appendChild(
-          createEl("span", { className: "gem-admin-self-tag", text: "当前账号" }),
+          createEl("span", { className: "gem-admin-self-tag", text: "Current account" }),
         );
       }
       tr.appendChild(tdName);
 
-      const tdRole = createEl("td", { attrs: { "data-label": "角色" } });
+      const tdRole = createEl("td", { attrs: { "data-label": "Role" } });
       tdRole.appendChild(
         createEl("span", {
           className: `gem-admin-badge ${user.role === "admin" ? "is-amber" : "is-neutral"}`,
-          text: user.role === "admin" ? "管理员" : "普通用户",
+          text: user.role === "admin" ? "Admin" : "Regular user",
         }),
       );
       tr.appendChild(tdRole);
 
       const tdSlot = createEl("td", {
-        attrs: { "data-label": "绑定槽位" },
+        attrs: { "data-label": "Bound slot" },
       });
       if (user.isRemoteSlot) {
         tdSlot.appendChild(
           createEl("span", {
             className: "gem-admin-badge is-amber",
-            text: `从节点 · ${user.nodeName || user.remoteNodeId}`,
+            text: `Slave node · ${user.nodeName || user.remoteNodeId}`,
           }),
         );
         tdSlot.appendChild(
@@ -3348,11 +3348,11 @@ export function createAdminConsole({
           }),
         );
       } else {
-        tdSlot.textContent = user.slotName || user.slotId || "未绑定";
+        tdSlot.textContent = user.slotName || user.slotId || "Not bound";
       }
       tr.appendChild(tdSlot);
 
-      const tdStatus = createEl("td", { attrs: { "data-label": "状态" } });
+      const tdStatus = createEl("td", { attrs: { "data-label": "Status" } });
       tdStatus.appendChild(
         createEl("span", {
           className: `gem-admin-badge ${user.enabled ? "is-green" : "is-red"}`,
@@ -3363,7 +3363,7 @@ export function createAdminConsole({
 
       const tdOps = createEl("td", {
         className: "gem-admin-table-actions",
-        attrs: { "data-label": "操作" },
+        attrs: { "data-label": "Actions" },
       });
 
       const editBtn = createEl("button", {
@@ -3376,7 +3376,7 @@ export function createAdminConsole({
 
       const toggleBtn = createEl("button", {
         className: "gem-admin-btn is-secondary is-sm",
-        text: user.enabled ? "停用" : "启用",
+        text: user.enabled ? "Disable" : "Enable",
         attrs: {
           type: "button",
           "data-admin-user-toggle": user.id,
@@ -3397,7 +3397,7 @@ export function createAdminConsole({
         },
       });
       delBtn.appendChild(createIconSpan("trash"));
-      delBtn.appendChild(createEl("span", { text: "删除" }));
+      delBtn.appendChild(createEl("span", { text: "Delete" }));
       delBtn.addEventListener("click", () => {
         void deleteUser(user.id);
       });
@@ -3431,17 +3431,17 @@ export function createAdminConsole({
     relayFormDraft = draft;
     const activeProxyMode = String(draft.proxyMode || "http").toLowerCase();
 
-    // 1. 代理与出口实时探活卡片
+    // 1. Proxy & egress live health-check card
     const proxyCard = createEl("section", {
       className: "gem-admin-card gem-admin-proxy-card",
       attrs: { "data-admin-proxy-card": "true" },
     });
     const proxyHead = createEl("div", { className: "gem-admin-card-head" });
-    proxyHead.appendChild(createEl("h3", { className: "gem-admin-card-title", text: "代理出口与全链路实时体检" }));
+    proxyHead.appendChild(createEl("h3", { className: "gem-admin-card-title", text: "Proxy egress & end-to-end live health check" }));
     proxyHead.appendChild(
       createEl("span", {
         className: "gem-admin-badge is-green",
-        text: activeProxyMode === "direct" ? "直连出口（无代理）" : `${activeProxyMode.toUpperCase()} 代理 · ${cfg.defaultProxy}`,
+        text: activeProxyMode === "direct" ? "Direct egress (no proxy)" : `${activeProxyMode.toUpperCase()} proxy · ${cfg.defaultProxy}`,
       }),
     );
     proxyCard.appendChild(proxyHead);
@@ -3458,7 +3458,7 @@ export function createAdminConsole({
     testBtn.appendChild(createIconSpan("bolt"));
     testBtn.appendChild(
       createEl("span", {
-        text: proxyProbeInFlight ? "正在检测出口代理连通性…" : "测试当前代理连通性",
+        text: proxyProbeInFlight ? "Checking egress proxy connectivity..." : "Test current proxy connectivity",
       }),
     );
     testBtn.addEventListener("click", () => {
@@ -3491,35 +3491,35 @@ export function createAdminConsole({
       probeBox.appendChild(
         createEl("span", {
           className: "gem-admin-muted",
-          text: "点击上方按钮，使用下方填写的 HTTP/HTTPS/SOCKS5h 代理（或直连模式）实时检测至 Google 上游的连通性与延迟。",
+          text: "Click the button above to test connectivity and latency to the Google upstream in real time using the HTTP/HTTPS/SOCKS5h proxy below (or direct mode).",
         }),
       );
     }
     proxyCard.appendChild(probeBox);
     panel.appendChild(proxyCard);
 
-    // 2. HTTP 代理与中转参数配置表单（同时作用于共享浏览器与服务端全链路流式转发）
+    // 2. HTTP proxy & relay settings form (applies to both the shared browser and server-side streaming forwarding)
     const cfgCard = createEl("section", {
       className: "gem-admin-card",
       attrs: { "data-admin-relay-config-card": "true" },
     });
     cfgCard.appendChild(
-      createEl("h3", { className: "gem-admin-card-title", text: "HTTP 代理与纯流式中转配置" }),
+      createEl("h3", { className: "gem-admin-card-title", text: "HTTP proxy & pure-streaming relay settings" }),
     );
     const metaChips = createEl("div", { className: "gem-admin-meta-chips" });
     metaChips.appendChild(
-      createEl("span", { className: "gem-admin-code-chip", text: `存储策略：${cfg.storagePolicy}` }),
+      createEl("span", { className: "gem-admin-code-chip", text: `Storage policy: ${cfg.storagePolicy}` }),
     );
     metaChips.appendChild(
       createEl("span", {
         className: "gem-admin-code-chip",
-        text: `媒体令牌有效期：${Math.round(cfg.mediaTokenTtlMs / 60000)} 分钟`,
+        text: `Media token TTL: ${Math.round(cfg.mediaTokenTtlMs / 60000)} min`,
       }),
     );
     metaChips.appendChild(
       createEl("span", {
         className: "gem-admin-code-chip",
-        text: `当前分片：${formatChunkSizeLabel(cfg.chunkSizeBytes)}`,
+        text: `Current chunk size: ${formatChunkSizeLabel(cfg.chunkSizeBytes)}`,
       }),
     );
     cfgCard.appendChild(metaChips);
@@ -3531,17 +3531,17 @@ export function createAdminConsole({
 
     const modeField = createEl("label", { className: "gem-admin-field" });
     modeField.appendChild(
-      createEl("span", { className: "gem-admin-label", text: "出口代理模式（同时应用于浏览器与服务器媒体/文件转发）" }),
+      createEl("span", { className: "gem-admin-label", text: "Egress proxy mode (applies to both the browser and server media/file forwarding)" }),
     );
     const modeSelect = createEl("select", {
       className: "gem-admin-input",
       attrs: { name: "proxyMode", "data-admin-proxy-mode": "true" },
     });
     const modeOpts = [
-      { value: "direct", label: "直连模式（默认，使用本机原始网络环境）" },
-      { value: "http", label: "HTTP 代理（IP + 端口 + 可选账密）" },
-      { value: "https", label: "HTTPS 代理" },
-      { value: "socks5h", label: "SOCKS5h 代理（远端解析 DNS）" },
+      { value: "direct", label: "Direct mode (default; uses this machine's own network)" },
+      { value: "http", label: "HTTP proxy (IP + port + optional credentials)" },
+      { value: "https", label: "HTTPS proxy" },
+      { value: "socks5h", label: "SOCKS5h proxy (remote DNS resolution)" },
     ];
     for (const opt of modeOpts) {
       const optEl = createEl("option", { text: opt.label, attrs: { value: opt.value } });
@@ -3558,10 +3558,10 @@ export function createAdminConsole({
 
     if (draft.proxyMode !== "direct") {
       const hostField = createEl("label", { className: "gem-admin-field" });
-      hostField.appendChild(createEl("span", { className: "gem-admin-label", text: "代理服务器 IP / 主机" }));
+      hostField.appendChild(createEl("span", { className: "gem-admin-label", text: "Proxy server IP / host" }));
       const hostInput = createEl("input", {
         className: "gem-admin-input",
-        attrs: { type: "text", name: "proxyHost", placeholder: "例如：127.0.0.1 或 proxy.example.com" },
+        attrs: { type: "text", name: "proxyHost", placeholder: "e.g. 127.0.0.1 or proxy.example.com" },
       });
       hostInput.value = draft.proxyHost;
       hostInput.addEventListener("input", () => {
@@ -3571,10 +3571,10 @@ export function createAdminConsole({
       cfgForm.appendChild(hostField);
 
       const portField = createEl("label", { className: "gem-admin-field" });
-      portField.appendChild(createEl("span", { className: "gem-admin-label", text: "代理端口（1 - 65535）" }));
+      portField.appendChild(createEl("span", { className: "gem-admin-label", text: "Proxy port (1 - 65535)" }));
       const portInput = createEl("input", {
         className: "gem-admin-input",
-        attrs: { type: "number", name: "proxyPort", min: "1", max: "65535", placeholder: "例如：8080" },
+        attrs: { type: "number", name: "proxyPort", min: "1", max: "65535", placeholder: "e.g. 8080" },
       });
       portInput.value = draft.proxyPort;
       portInput.addEventListener("input", () => {
@@ -3585,11 +3585,11 @@ export function createAdminConsole({
 
       const userField = createEl("label", { className: "gem-admin-field" });
       userField.appendChild(
-        createEl("span", { className: "gem-admin-label", text: "代理用户名（可选，无认证请留空）" }),
+        createEl("span", { className: "gem-admin-label", text: "Proxy username (optional; leave blank if no auth)" }),
       );
       const userInput = createEl("input", {
         className: "gem-admin-input",
-        attrs: { type: "text", name: "proxyUsername", autocomplete: "off", placeholder: "无账号认证请留空" },
+        attrs: { type: "text", name: "proxyUsername", autocomplete: "off", placeholder: "Leave blank if no account auth" },
       });
       userInput.value = draft.proxyUsername;
       userInput.addEventListener("input", () => {
@@ -3603,8 +3603,8 @@ export function createAdminConsole({
         createEl("span", {
           className: "gem-admin-label",
           text: draft.hasPassword
-            ? "代理密码（已加密保存，留空保持不变，或输入新密码覆盖）"
-            : "代理密码（可选，无认证请留空）",
+            ? "Proxy password (saved encrypted; leave blank to keep, or enter a new one to replace)"
+            : "Proxy password (optional; leave blank if no auth)",
         }),
       );
       const passInput = createEl("input", {
@@ -3613,7 +3613,7 @@ export function createAdminConsole({
           type: "password",
           name: "proxyPassword",
           autocomplete: "new-password",
-          placeholder: draft.hasPassword ? "••••••••（留空保持原密码）" : "无密码认证请留空",
+          placeholder: draft.hasPassword ? "•••••••• (leave blank to keep current password)" : "Leave blank if no password auth",
         },
       });
       passInput.value = draft.proxyPassword;
@@ -3633,16 +3633,16 @@ export function createAdminConsole({
           relayFormDraft = { ...relayFormDraft, clearProxyPassword: Boolean(clearCheck.checked) };
         });
         clearWrap.appendChild(clearCheck);
-        clearWrap.appendChild(createEl("span", { text: "清除已保存的代理密码（改为无密码连接）" }));
+        clearWrap.appendChild(createEl("span", { text: "Clear the saved proxy password (switch to passwordless connection)" }));
         cfgForm.appendChild(clearWrap);
       }
     }
 
     const domainField = createEl("label", { className: "gem-admin-field" });
-    domainField.appendChild(createEl("span", { className: "gem-admin-label", text: "对外访问域名" }));
+    domainField.appendChild(createEl("span", { className: "gem-admin-label", text: "Public access domain" }));
     const domainInput = createEl("input", {
       className: "gem-admin-input",
-      attrs: { type: "text", name: "siteDomain", placeholder: "例如：gemini.example.com" },
+      attrs: { type: "text", name: "siteDomain", placeholder: "e.g. gemini.example.com" },
     });
     domainInput.value = draft.siteDomain;
     domainInput.addEventListener("input", () => {
@@ -3653,7 +3653,7 @@ export function createAdminConsole({
 
     const chunkField = createEl("label", { className: "gem-admin-field" });
     chunkField.appendChild(
-      createEl("span", { className: "gem-admin-label", text: "流式分片大小（字节，1 MiB - 64 MiB）" }),
+      createEl("span", { className: "gem-admin-label", text: "Streaming chunk size (bytes, 1 MiB - 64 MiB)" }),
     );
     const chunkInput = createEl("input", {
       className: "gem-admin-input",
@@ -3684,7 +3684,7 @@ export function createAdminConsole({
 
     const saveBtn = createEl("button", {
       className: "gem-admin-btn is-primary",
-      text: "保存代理与中转配置（立即热生效）",
+      text: "Save proxy & relay settings (applies immediately)",
       attrs: { type: "submit", "data-admin-action": "save-relay-config", disabled: relaySaving },
     });
     cfgForm.appendChild(saveBtn);
@@ -3713,13 +3713,13 @@ export function createAdminConsole({
     cfgCard.appendChild(cfgForm);
     panel.appendChild(cfgCard);
 
-    // 3. 中转密钥脱敏展示与安全轮换卡片
+    // 3. Relay key masked display & safe rotation card
     const secretCard = createEl("section", {
       className: "gem-admin-card gem-admin-secret-card",
       attrs: { "data-admin-secret-card": "true" },
     });
     secretCard.appendChild(
-      createEl("h3", { className: "gem-admin-card-title", text: "中转签名密钥保护" }),
+      createEl("h3", { className: "gem-admin-card-title", text: "Relay signing key protection" }),
     );
 
     const secretRow = createEl("div", { className: "gem-admin-secret-row" });
@@ -3734,7 +3734,7 @@ export function createAdminConsole({
       secretRow.appendChild(
         createEl("span", {
           className: "gem-admin-code-chip",
-          text: `指纹：${cfg.relaySecretFingerprint}`,
+          text: `Fingerprint: ${cfg.relaySecretFingerprint}`,
         }),
       );
     }
@@ -3742,7 +3742,7 @@ export function createAdminConsole({
       secretRow.appendChild(
         createEl("span", {
           className: "gem-admin-muted",
-          text: `最近轮换：${formatDateTimeShort(cfg.relaySecretRotatedAt)}`,
+          text: `Last rotated: ${formatDateTimeShort(cfg.relaySecretRotatedAt)}`,
         }),
       );
     }
@@ -3789,27 +3789,27 @@ export function createAdminConsole({
       // ===== SLAVE MODE: CONNECTION KEY MANAGEMENT =====
       const introCard = createEl("section", { className: "gem-admin-card" });
       const introHead = createEl("div", { className: "gem-admin-card-head" });
-      introHead.appendChild(createEl("h3", { className: "gem-admin-card-title", text: "从节点连接密钥（NODE_TYPE=slave）" }));
-      introHead.appendChild(createEl("span", { className: "gem-admin-badge is-amber", text: "从节点模式 · 仅后台管理端" }));
+      introHead.appendChild(createEl("h3", { className: "gem-admin-card-title", text: "Slave node connection keys (NODE_TYPE=slave)" }));
+      introHead.appendChild(createEl("span", { className: "gem-admin-badge is-amber", text: "Slave mode · admin console only" }));
       introCard.appendChild(introHead);
       introCard.appendChild(
         createEl("p", {
           className: "gem-admin-muted",
-          text: "当前节点运行在从节点模式（不开放直接对话前端）。在此生成连接密钥后，请前往主节点后台「多机集群 → 添加从节点」，填入本机 IP / 端口 与下方密钥即可把本机的 Google 账号槽位接入主节点集群。",
+          text: "This node runs in slave mode (no direct chat frontend). Generate a connection key here, then go to the master node's admin console under 'Cluster -> Add slave node' and enter this machine's IP / port and the key below to join this machine's Google account slots to the master cluster.",
         }),
       );
 
       const createForm = createEl("form", { className: "gem-admin-inline-create-row" });
       const nameInput = createEl("input", {
         className: "gem-admin-input",
-        attrs: { type: "text", name: "keyName", maxlength: "64", placeholder: "备注名称，例如：北京主节点-01（可留空）" },
+        attrs: { type: "text", name: "keyName", maxlength: "64", placeholder: "Label, e.g. Beijing-master-01 (optional)" },
       });
       const createBtn = createEl("button", {
         className: "gem-admin-btn is-primary",
         attrs: { type: "submit", "data-admin-action": "create-cluster-key" },
       });
       createBtn.appendChild(createIconSpan("plus"));
-      createBtn.appendChild(createEl("span", { text: "生成新连接密钥" }));
+      createBtn.appendChild(createEl("span", { text: "Generate new connection key" }));
       createForm.appendChild(nameInput);
       createForm.appendChild(createBtn);
       createForm.addEventListener("submit", (ev) => {
@@ -3827,29 +3827,29 @@ export function createAdminConsole({
         });
         revealBox.appendChild(
           createEl("strong", {
-            text: `密钥「${newlyCreatedPlainKey.name}」已生成（明文仅展示这一次，请立即复制）：`,
+            text: `Key "${newlyCreatedPlainKey.name}" generated (shown in plaintext only this once; copy it now):`,
           }),
         );
         const keyLine = createEl("div", { className: "gem-admin-key-reveal-row" });
         keyLine.appendChild(createEl("code", { className: "gem-admin-secret-code", text: newlyCreatedPlainKey.plainKey }));
         const copyBtn = createEl("button", {
           className: "gem-admin-btn is-primary is-sm",
-          text: "一键复制密钥",
+          text: "Copy key",
           attrs: { type: "button" },
         });
         copyBtn.addEventListener("click", () => {
           const raw = newlyCreatedPlainKey?.plainKey || "";
           if (win?.navigator?.clipboard?.writeText) {
             void win.navigator.clipboard.writeText(raw).then(() => {
-              overlays?.toast?.("已复制到剪贴板", { type: "info" });
+              overlays?.toast?.("Copied to clipboard", { type: "info" });
             });
           } else {
-            overlays?.toast?.("请手动选中上方密钥复制", { type: "info" });
+            overlays?.toast?.("Please select the key above and copy it manually", { type: "info" });
           }
         });
         const dismissBtn = createEl("button", {
           className: "gem-admin-btn is-secondary is-sm",
-          text: "我已保存",
+          text: "I have saved it",
           attrs: { type: "button" },
         });
         dismissBtn.addEventListener("click", () => {
@@ -3868,7 +3868,7 @@ export function createAdminConsole({
       const table = createEl("table", { className: "gem-admin-table" });
       const thead = createEl("thead");
       const hRow = createEl("tr");
-      for (const col of ["密钥名称", "密钥前缀", "状态", "最近使用", "创建时间", "操作"]) {
+      for (const col of ["Key name", "Key prefix", "Status", "Last used", "Created", "Actions"]) {
         hRow.appendChild(createEl("th", { text: col }));
       }
       thead.appendChild(hRow);
@@ -3880,7 +3880,7 @@ export function createAdminConsole({
         emptyTr.appendChild(
           createEl("td", {
             className: "gem-admin-table-empty",
-            text: loadingTabs.cluster ? "正在加载连接密钥…" : "尚未生成连接密钥，点击上方“生成新连接密钥”创建。",
+            text: loadingTabs.cluster ? "Loading connection keys..." : "No connection keys yet; click 'Generate new connection key' above to create one.",
             attrs: { colspan: "6" },
           }),
         );
@@ -3889,12 +3889,12 @@ export function createAdminConsole({
       for (const k of clusterKeys) {
         const isBusy = busyClusterIds.has(k.id);
         const tr = createEl("tr", { attrs: { "data-cluster-key-id": k.id } });
-        tr.appendChild(createEl("td", { text: k.name, attrs: { "data-label": "密钥名称" } }));
-        const tdPrefix = createEl("td", { attrs: { "data-label": "密钥前缀" } });
+        tr.appendChild(createEl("td", { text: k.name, attrs: { "data-label": "Key name" } }));
+        const tdPrefix = createEl("td", { attrs: { "data-label": "Key prefix" } });
         tdPrefix.appendChild(createEl("code", { className: "gem-admin-code-chip", text: k.keyPrefix }));
         tr.appendChild(tdPrefix);
 
-        const tdState = createEl("td", { attrs: { "data-label": "状态" } });
+        const tdState = createEl("td", { attrs: { "data-label": "Status" } });
         tdState.appendChild(
           createEl("span", {
             className: `gem-admin-badge ${k.enabled ? "is-green" : "is-red"}`,
@@ -3902,13 +3902,13 @@ export function createAdminConsole({
           }),
         );
         tr.appendChild(tdState);
-        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.lastUsedAt), attrs: { "data-label": "最近使用" } }));
-        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.createdAt), attrs: { "data-label": "创建时间" } }));
+        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.lastUsedAt), attrs: { "data-label": "Last used" } }));
+        tr.appendChild(createEl("td", { text: formatDateTimeShort(k.createdAt), attrs: { "data-label": "Created" } }));
 
-        const tdOps = createEl("td", { className: "gem-admin-table-actions", attrs: { "data-label": "操作" } });
+        const tdOps = createEl("td", { className: "gem-admin-table-actions", attrs: { "data-label": "Actions" } });
         const toggleBtn = createEl("button", {
           className: "gem-admin-btn is-secondary is-sm",
-          text: k.enabled ? "停用" : "启用",
+          text: k.enabled ? "Disable" : "Enable",
           attrs: { type: "button", disabled: isBusy },
         });
         toggleBtn.addEventListener("click", () => void toggleSlaveClusterKey(k));
@@ -3916,7 +3916,7 @@ export function createAdminConsole({
 
         const delBtn = createEl("button", {
           className: "gem-admin-btn is-danger is-sm",
-          text: "吊销删除",
+          text: "Revoke & delete",
           attrs: { type: "button", disabled: isBusy },
         });
         delBtn.addEventListener("click", () => void deleteSlaveClusterKey(k));
@@ -3936,7 +3936,7 @@ export function createAdminConsole({
     toolbar.appendChild(
       createEl("div", {
         className: "gem-admin-section-title",
-        text: `多机集群 · 从节点管理（${clusterNodes.length} 个节点 · ${remoteSlots.length} 个远程槽位）`,
+        text: `Cluster · Slave node management (${clusterNodes.length} node(s) · ${remoteSlots.length} remote slot(s))`,
       }),
     );
     const barActions = createEl("div", { className: "gem-admin-toolbar-actions" });
@@ -3945,7 +3945,7 @@ export function createAdminConsole({
       attrs: { type: "button", disabled: loadingTabs.cluster },
     });
     refreshBtn.appendChild(createIconSpan("refresh"));
-    refreshBtn.appendChild(createEl("span", { text: "刷新节点列表" }));
+    refreshBtn.appendChild(createEl("span", { text: "Refresh node list" }));
     refreshBtn.addEventListener("click", () => void loadCluster());
 
     const addNodeBtn = createEl("button", {
@@ -3953,7 +3953,7 @@ export function createAdminConsole({
       attrs: { type: "button", "data-admin-action": "add-cluster-node" },
     });
     addNodeBtn.appendChild(createIconSpan("plus"));
-    addNodeBtn.appendChild(createEl("span", { text: "添加从节点" }));
+    addNodeBtn.appendChild(createEl("span", { text: "Add slave node" }));
     addNodeBtn.addEventListener("click", () => openNodeModal(null));
     barActions.appendChild(refreshBtn);
     barActions.appendChild(addNodeBtn);
@@ -3965,8 +3965,8 @@ export function createAdminConsole({
       emptyBox.appendChild(
         createEl("div", {
           text: loadingTabs.cluster
-            ? "正在加载从节点列表…"
-            : "尚未接入任何从节点。在其他服务器以 NODE_TYPE=slave 启动容器后，进入从节点后台生成连接密钥，点击右上角「添加从节点」填入从节点 IP + 端口 + 密钥即可统一管理与分配从节点账号槽位。",
+            ? "Loading slave node list..."
+            : "No slave nodes connected yet. Start the container on another server with NODE_TYPE=slave, generate a connection key in that node's admin console, then click 'Add slave node' at the top right and enter its IP + port + key to manage and assign its account slots centrally.",
         }),
       );
       panel.appendChild(emptyBox);
@@ -3996,17 +3996,17 @@ export function createAdminConsole({
       statusBadge.appendChild(
         createEl("span", {
           text: !node.enabled
-            ? "已停用"
+            ? "Disabled"
             : isOnline
-              ? `在线${node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ""}`
-              : "离线 / 连接异常",
+              ? `Online${node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ""}`
+              : "Offline / connection error",
         }),
       );
       badges.appendChild(statusBadge);
       badges.appendChild(
         createEl("span", {
           className: "gem-admin-badge is-neutral",
-          text: `槽位 ${node.onlineSlotCount}/${node.slotCount}`,
+          text: `Slots ${node.onlineSlotCount}/${node.slotCount}`,
         }),
       );
       head.appendChild(badges);
@@ -4016,14 +4016,14 @@ export function createAdminConsole({
       meta.appendChild(
         createEl("div", {
           className: "gem-admin-meta-item",
-          text: `连接密钥：${node.apiKeyMasked || "****"} · 最近同步：${formatDateTimeShort(node.lastSeenAt)}`,
+          text: `Connection key: ${node.apiKeyMasked || "****"} · Last synced: ${formatDateTimeShort(node.lastSeenAt)}`,
         }),
       );
       if (node.lastError) {
         meta.appendChild(
           createEl("div", {
             className: "gem-admin-meta-item is-error",
-            text: `连接诊断：${node.lastError}`,
+            text: `Connection diagnostic: ${node.lastError}`,
           }),
         );
       }
@@ -4035,7 +4035,7 @@ export function createAdminConsole({
         attrs: { type: "button", disabled: isBusy },
       });
       syncBtn.appendChild(createIconSpan("refresh"));
-      syncBtn.appendChild(createEl("span", { text: "同步槽位" }));
+      syncBtn.appendChild(createEl("span", { text: "Sync slots" }));
       syncBtn.addEventListener("click", () => void syncSingleClusterNode(node.id));
       nodeActions.appendChild(syncBtn);
 
@@ -4044,13 +4044,13 @@ export function createAdminConsole({
         attrs: { type: "button", disabled: isBusy || !node.enabled },
       });
       addRemoteSlotBtn.appendChild(createIconSpan("plus"));
-      addRemoteSlotBtn.appendChild(createEl("span", { text: "在从节点新增槽位" }));
+      addRemoteSlotBtn.appendChild(createEl("span", { text: "Add slot on slave node" }));
       addRemoteSlotBtn.addEventListener("click", () => void createSlotOnSlaveNode(node));
       nodeActions.appendChild(addRemoteSlotBtn);
 
       const editBtn = createEl("button", {
         className: "gem-admin-btn is-secondary is-sm",
-        text: "编辑",
+        text: "Edit",
         attrs: { type: "button", disabled: isBusy },
       });
       editBtn.addEventListener("click", () => openNodeModal(node));
@@ -4058,7 +4058,7 @@ export function createAdminConsole({
 
       const toggleBtn = createEl("button", {
         className: "gem-admin-btn is-secondary is-sm",
-        text: node.enabled ? "停用" : "启用",
+        text: node.enabled ? "Disable" : "Enable",
         attrs: { type: "button", disabled: isBusy },
       });
       toggleBtn.addEventListener("click", () => void toggleClusterNodeEnabled(node));
@@ -4066,7 +4066,7 @@ export function createAdminConsole({
 
       const delBtn = createEl("button", {
         className: "gem-admin-btn is-danger is-sm",
-        text: "移除节点",
+        text: "Remove node",
         attrs: { type: "button", disabled: isBusy },
       });
       delBtn.addEventListener("click", () => void deleteClusterNodeById(node));
@@ -4080,12 +4080,12 @@ export function createAdminConsole({
       slotsBox.appendChild(
         createEl("div", {
           className: "gem-admin-remote-slots-title",
-          text: `该从节点下的 Google 账号槽位（${remoteList.length} 个 — 可在「用户管理」中直接分配给平台用户）`,
+          text: `Google account slots on this slave node (${remoteList.length} - assignable to platform users directly in 'User management')`,
         }),
       );
       if (remoteList.length === 0) {
         slotsBox.appendChild(
-          createEl("div", { className: "gem-admin-muted", text: "暂未发现槽位，请点击“同步槽位”或“在从节点新增槽位”。" }),
+          createEl("div", { className: "gem-admin-muted", text: "No slots found yet; click 'Sync slots' or 'Add slot on slave node'." }),
         );
       } else {
         for (const rs of remoteList) {
@@ -4104,7 +4104,7 @@ export function createAdminConsole({
             left.appendChild(createEl("span", { className: "gem-admin-muted", text: rs.googleEmail }));
           }
           left.appendChild(
-            createEl("span", { className: "gem-admin-muted", text: `出口：${rs.effectiveProxy || "direct"}` }),
+            createEl("span", { className: "gem-admin-muted", text: `Egress: ${rs.effectiveProxy || "direct"}` }),
           );
           row.appendChild(left);
 
@@ -4114,7 +4114,7 @@ export function createAdminConsole({
             attrs: { type: "button", disabled: rsBusy || !node.enabled },
           });
           loginBtn.appendChild(createIconSpan("monitor"));
-          loginBtn.appendChild(createEl("span", { text: rs.googleSignedIn ? "重新登录" : "远程登录" }));
+          loginBtn.appendChild(createEl("span", { text: rs.googleSignedIn ? "Sign in again" : "Remote login" }));
           loginBtn.addEventListener("click", () => {
             void startRemoteLogin(rs.slotId, {
               slotName: `[${node.name}] ${rs.name}`,
@@ -4125,7 +4125,7 @@ export function createAdminConsole({
 
           const resetBtn = createEl("button", {
             className: "gem-admin-btn is-danger is-sm",
-            text: "重置登录",
+            text: "Reset sign-in",
             attrs: { type: "button", disabled: rsBusy || !node.enabled },
           });
           resetBtn.addEventListener("click", () => void resetSlotOnSlaveNode(node, rs));
@@ -4194,13 +4194,13 @@ export function createAdminConsole({
     heading.appendChild(
       createEl("h1", {
         className: "gem-admin-title",
-        text: currentNodeType === "slave" ? "从节点后台管理端" : UI_COPY.nav.adminConsole,
+        text: currentNodeType === "slave" ? "Slave node admin console" : UI_COPY.nav.adminConsole,
       }),
     );
     heading.appendChild(
       createEl("span", {
         className: `gem-admin-badge ${currentNodeType === "slave" ? "is-amber" : "is-green"}`,
-        text: currentNodeType === "slave" ? "SLAVE · 仅后台" : "MASTER · 主节点",
+        text: currentNodeType === "slave" ? "SLAVE · Admin only" : "MASTER · Master node",
       }),
     );
     titleGroup.appendChild(heading);
@@ -4221,7 +4221,7 @@ export function createAdminConsole({
     if (currentNodeType === "slave" && typeof onLogout === "function") {
       const logoutBtn = createEl("button", {
         className: "gem-admin-btn is-danger is-sm",
-        text: "退出登录",
+        text: "Sign out",
         attrs: { type: "button", "data-admin-action": "slave-logout" },
       });
       logoutBtn.addEventListener("click", () => {
@@ -4244,8 +4244,8 @@ export function createAdminConsole({
         text:
           tabKey === "cluster"
             ? currentNodeType === "slave"
-              ? "连接密钥"
-              : "多机集群"
+              ? "Connection keys"
+              : "Cluster"
             : EXTENDED_TAB_LABELS[tabKey],
         attrs: {
           type: "button",

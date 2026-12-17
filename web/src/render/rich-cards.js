@@ -1,11 +1,11 @@
 /**
- * 内联引用角标、可展开“引用来源（N）”卡片抽屉、四类富卡片（YouTube / Google Maps /
- * Google Workspace / 网页）与深度研究交互式计划审批卡（M09 Frontend-Render）。
+ * Inline citation badges, an expandable "Sources (N)" card drawer, four rich-card types (YouTube / Google Maps /
+ * Google Workspace / Web) and the Deep Research interactive plan-approval card (M09 Frontend-Render).
  *
- * 严格遵循安全与解耦约束：
- * - 所有外部链接与缩略图均经协议白名单校验（阻断 javascript:/vbscript:/data:）
- * - 所有用户/上游文本通过 textContent 写入杜绝 DOM XSS
- * - 零全局 Escape 监听、零原生 alert/confirm/prompt、零直接 import M10
+ * Strict safety and decoupling rules:
+ * - All external links and thumbnails pass a protocol allowlist (blocking javascript:/vbscript:/data:)
+ * - All user/upstream text is written via textContent to prevent DOM XSS
+ * - No global Escape listener, no native alert/confirm/prompt, no direct import of M10
  */
 
 import { UI_COPY, formatCitationsCount, formatCopy } from "../core/ui-copy.js";
@@ -98,7 +98,7 @@ export function normalizeCitationItem(raw, fallbackIndex = 1) {
 
   return {
     index,
-    title: rawTitle || domain || `来源 ${index}`,
+    title: rawTitle || domain || `Source ${index}`,
     url: safeUrl,
     domain,
     snippet,
@@ -239,8 +239,8 @@ const FOLLOWUP_SPARK_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill
 
 function localizeElicitationPlaceholder(raw, mode = "single") {
   const s = String(raw ?? "").trim();
-  if (!s || /^add something else$/i.test(s)) return "添加其他回答";
-  if (/^your answer$/i.test(s)) return "输入您的回答";
+  if (!s || /^add something else$/i.test(s)) return "Add something else";
+  if (/^your answer$/i.test(s)) return "Your answer";
   return s;
 }
 
@@ -271,7 +271,7 @@ function normalizeElicitationClientSpec(rawElicitation) {
             : "single";
       return {
         index: Number.isInteger(q.index) ? q.index : qIdx,
-        title: String(q.title || "请选择一项以继续").trim(),
+        title: String(q.title || "Select an option to continue").trim(),
         mode,
         options,
         allowCustomInput: q.allowCustomInput !== false,
@@ -340,9 +340,9 @@ export function normalizeInteractiveCardsList(rawCards) {
       nonBlocking,
       dismissible: Boolean(c.dismissible),
       dismissLabel: String(c.dismissLabel || "Close").trim(),
-      submitLabel: String(c.submitLabel || "提交").trim(),
+      submitLabel: String(c.submitLabel || "Submit").trim(),
       selectedSummary: String(c.selectedSummary || "").trim(),
-      title: String(c.title || "需要确认").trim(),
+      title: String(c.title || "Confirmation required").trim(),
       body: String(c.body || "").trim(),
       ...(c.scheduledTaskId ? { scheduledTaskId: String(c.scheduledTaskId).trim() } : {}),
       codeBlock: String(c.codeBlock || "").trim(),
@@ -374,7 +374,7 @@ function clearChildren(el) {
 }
 
 /**
- * 构建单个内联引用角标按钮。
+ * Build a single inline citation badge button.
  */
 export function createInlineCitationBadge(
   citation,
@@ -402,7 +402,7 @@ export function createInlineCitationBadge(
 }
 
 /**
- * 可展开“引用来源（N）”卡片抽屉（支持正文角标点击展开并定位高亮）。
+ * Expandable "Sources (N)" card drawer (body badges can expand it and scroll to/highlight the source).
  */
 export function createCitationsDrawer({
   citations = [],
@@ -639,7 +639,7 @@ function resolveWorkspaceAppIcon(appName = "") {
 }
 
 /**
- * 渲染 YouTube 视频卡、Google Maps 地点卡、Google Workspace 文档卡与网页富卡片条带。
+ * Render the strip of YouTube video cards, Google Maps place cards, Google Workspace document cards and web rich cards.
  */
 export function createRichCardsStrip({
   cards = [],
@@ -806,7 +806,7 @@ export function createRichCardsStrip({
       return el;
     }
 
-    // web 富卡片
+    // Web rich card
     if (card.thumbnailUrl) {
       const thumb = doc.createElement("div");
       thumb.className = "gem-rc-web-thumb";
@@ -883,8 +883,8 @@ export function createRichCardsStrip({
 }
 
 /**
- * 深度研究交互式计划审批卡：
- * 展示步骤列表、来源数及“开始研究”、“调整研究计划”（内联编辑 + 免拦零请求取消）、“取消研究”按钮。
+ * Deep Research interactive plan-approval card:
+ * Shows the step list, source count and "Start research", "Adjust research plan" (inline edit + cancel with no request) and "Cancel research" buttons.
  */
 export function createResearchPlanCard({
   plan = null,
@@ -1166,8 +1166,8 @@ export function createResearchPlanCard({
 }
 
 /**
- * 安全命令执行确认卡（1:1 复刻官网 remy-confirmation-card-v2）：
- * 展示 Run Command 标题、高危提醒、可折叠灰色命令摘要框、Review risks 链接及 Don't allow / Allow 按钮。
+ * Safe command-execution confirmation card (1:1 replica of the official remy-confirmation-card-v2):
+ * Shows the Run Command title, high-risk warning, collapsible gray command summary box, Review risks link and Don't allow / Allow buttons.
  */
 export function createActionConfirmationCard({
   confirmation = null,
@@ -1229,7 +1229,7 @@ export function createActionConfirmationCard({
         chevronBtn.type = "button";
         chevronBtn.className = "gem-confirm-cmd-chevron";
         chevronBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
-        chevronBtn.setAttribute("aria-label", expanded ? "收起命令详情" : "展开命令详情");
+        chevronBtn.setAttribute("aria-label", expanded ? "Hide command details" : "Show command details");
         setSvgIcon(chevronBtn, expanded ? Icons.chevronUp : Icons.chevronDown);
         chevronBtn.addEventListener("click", (ev) => {
           ev?.stopPropagation?.();
@@ -1320,7 +1320,7 @@ export function createActionConfirmationCard({
           ? current.allowLabel
           : current.status === "denied"
             ? current.denyLabel
-            : "已处理";
+            : "Done";
       rootEl.appendChild(statusEl);
     }
   }
@@ -1353,7 +1353,7 @@ export function createActionConfirmationCard({
 }
 
 /**
- * 通用交互确认 / 扩展授权 / 对话框透传卡片组件（1:1 贴合官网 Google Drive Connect / No thanks 等卡片风格）。
+ * Generic interactive confirmation / extension authorization / dialog passthrough card component (1:1 with official cards such as Google Drive Connect / No thanks).
  */
 export function createInteractiveCardsStrip({
   cards = [],
@@ -1424,10 +1424,10 @@ export function createInteractiveCardsStrip({
       execHead.appendChild(spinSpan);
       const txt = doc.createElement("span");
       txt.textContent = card.selectedLabel
-        ? card.selectedLabel === "已关闭"
-          ? "正在关闭选择卡片…"
-          : `正在提交选择：${card.selectedLabel}…`
-        : "正在提交选择…";
+        ? card.selectedLabel === "Dismissed"
+          ? "Dismissing selection card…"
+          : `Submitting selection: ${card.selectedLabel}…`
+        : "Submitting selection…";
       execHead.appendChild(txt);
       sec.appendChild(execHead);
       return sec;
@@ -1442,12 +1442,12 @@ export function createInteractiveCardsStrip({
       resolvedHead.appendChild(iconSpan);
       const txt = doc.createElement("span");
       txt.textContent = card.selectedLabel
-        ? card.selectedLabel === "已关闭"
-          ? "已关闭选择卡片"
-          : `已选择：${card.selectedLabel}`
+        ? card.selectedLabel === "Dismissed"
+          ? "Selection card dismissed"
+          : `Selected: ${card.selectedLabel}`
         : card.selectedSummary
-          ? `已选择：${card.selectedSummary}`
-          : "已提交选择";
+          ? `Selected: ${card.selectedSummary}`
+          : "Selection submitted";
       resolvedHead.appendChild(txt);
       sec.appendChild(resolvedHead);
       return sec;
@@ -1472,7 +1472,7 @@ export function createInteractiveCardsStrip({
       const prevBtn = doc.createElement("button");
       prevBtn.type = "button";
       prevBtn.className = "gem-elicit-icon-btn";
-      prevBtn.setAttribute("aria-label", "上一题");
+      prevBtn.setAttribute("aria-label", "Previous question");
       prevBtn.setAttribute("data-elicit-nav", "prev");
       prevBtn.disabled = locked || stepIdx <= 0;
       setSvgIcon(prevBtn, CHEVRON_LEFT_SM_SVG);
@@ -1491,7 +1491,7 @@ export function createInteractiveCardsStrip({
       const nextBtn = doc.createElement("button");
       nextBtn.type = "button";
       nextBtn.className = "gem-elicit-icon-btn";
-      nextBtn.setAttribute("aria-label", "下一题");
+      nextBtn.setAttribute("aria-label", "Next question");
       nextBtn.setAttribute("data-elicit-nav", "next");
       nextBtn.disabled = locked || stepIdx >= totalSteps - 1;
       setSvgIcon(nextBtn, CHEVRON_RIGHT_SM_SVG);
@@ -1509,7 +1509,7 @@ export function createInteractiveCardsStrip({
       const closeBtn = doc.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "gem-elicit-icon-btn gem-elicit-close-btn";
-      closeBtn.setAttribute("aria-label", "关闭选择卡片");
+      closeBtn.setAttribute("aria-label", "Dismiss selection card");
       closeBtn.setAttribute("data-elicit-dismiss", "true");
       closeBtn.disabled = locked;
       setSvgIcon(closeBtn, CLOSE_X_SVG);
@@ -1519,7 +1519,7 @@ export function createInteractiveCardsStrip({
           cardId: card.cardId,
           cardTitle: card.title,
           cardKind: "elicitation",
-          actionLabel: "已关闭",
+          actionLabel: "Dismissed",
           elicitationAction: "dismiss",
         });
       });
@@ -1545,12 +1545,12 @@ export function createInteractiveCardsStrip({
           selectedLabels: selLabels,
           customText,
         });
-        const joined = [...selLabels, ...(customText ? [customText] : [])].join("、");
+        const joined = [...selLabels, ...(customText ? [customText] : [])].join(", ");
         if (joined) summaryParts.push(joined);
       });
       return {
         answers,
-        summaryLabel: summaryParts.join(" / ").slice(0, 120) || "提交",
+        summaryLabel: summaryParts.join(" / ").slice(0, 120) || "Submit",
       };
     };
 
@@ -1658,7 +1658,7 @@ export function createInteractiveCardsStrip({
       const ta = doc.createElement("textarea");
       ta.className = "gem-elicit-input";
       ta.rows = 1;
-      ta.placeholder = question.customInputPlaceholder || "添加其他回答";
+      ta.placeholder = question.customInputPlaceholder || "Add something else";
       ta.value = stepAns.customText || "";
       ta.disabled = locked;
       ta.setAttribute("aria-label", ta.placeholder);
@@ -1671,7 +1671,7 @@ export function createInteractiveCardsStrip({
           return Boolean(a && (a.selectedIndices.size > 0 || String(a.customText || "").trim().length > 0));
         });
         if (!isLastStep) {
-          submitBtn.textContent = curHas ? "下一步" : "跳过";
+          submitBtn.textContent = curHas ? "Next" : "Skip";
           submitBtn.classList.toggle("is-active", curHas);
         } else {
           submitBtn.classList.toggle("is-active", anyHas);
@@ -1715,14 +1715,14 @@ export function createInteractiveCardsStrip({
     submitBtn.setAttribute("data-elicit-submit", isLastStep ? "submit" : "next");
     submitBtn.disabled = locked;
     if (card.status === "executing") {
-      submitBtn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>提交中…</span>`;
+      submitBtn.innerHTML = `<span class="gem-btn-inline-spin">${Icons.spinnerRing}</span><span>Submitting…</span>`;
     } else if (!isLastStep) {
-      submitBtn.textContent = stepHasAnswer ? "下一步" : "跳过";
+      submitBtn.textContent = stepHasAnswer ? "Next" : "Skip";
     } else {
       const rawSubmit = String(card.submitLabel || "").trim();
       submitBtn.textContent =
         !rawSubmit || /^(submit|skip|next|add option|跳过|下一步|添加选项)$/i.test(rawSubmit)
-          ? "提交"
+          ? "Submit"
           : rawSubmit;
     }
     submitBtn.addEventListener("click", () => {
@@ -1834,7 +1834,7 @@ export function createInteractiveCardsStrip({
     } else {
       const resolvedEl = doc.createElement("div");
       resolvedEl.className = "gem-confirm-resolved is-resolved";
-      resolvedEl.textContent = card.selectedLabel ? `已选择：${card.selectedLabel}` : "已继续";
+      resolvedEl.textContent = card.selectedLabel ? `Selected: ${card.selectedLabel}` : "Continued";
       sec.appendChild(resolvedEl);
     }
     return sec;
@@ -1930,7 +1930,7 @@ export function createInteractiveCardsStrip({
             box.disabled = isBusy || card.status !== "pending";
             row.appendChild(box);
             const span = doc.createElement("span");
-            span.textContent = inp.label || inp.name || "选项";
+            span.textContent = inp.label || inp.name || "Option";
             row.appendChild(span);
             inputEls.push({ meta: inp, el: box });
           } else {
@@ -2002,7 +2002,7 @@ export function createInteractiveCardsStrip({
       } else {
         const resolvedEl = doc.createElement("div");
         resolvedEl.className = "gem-confirm-resolved is-resolved";
-        resolvedEl.textContent = card.selectedLabel ? `已选择：${card.selectedLabel}` : "已处理";
+        resolvedEl.textContent = card.selectedLabel ? `Selected: ${card.selectedLabel}` : "Done";
         sec.appendChild(resolvedEl);
       }
 

@@ -1,9 +1,9 @@
 /**
- * 强隔离 GenUI 实时预览安全沙箱（M10 Frontend-Canvas）。
- * - 强制构造 <iframe sandbox="allow-scripts">，严禁 allow-same-origin、allow-top-navigation、allow-popups 及任何提权令牌。
- * - 首行强制注入严格 CSP：default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;
- * - 注入 window.onerror / capture error / unhandledrejection / securitypolicyviolation 异常捕获桥，
- *   经五重校验 postMessage 仅向当前预览容器反馈，触发温和中文降级提示与一键切换源码，绝不影响主站状态与 Cookie 安全。
+ * Strongly isolated GenUI live-preview security sandbox (M10 Frontend-Canvas).
+ * - Always builds <iframe sandbox="allow-scripts">; never allows allow-same-origin, allow-top-navigation, allow-popups, or any privilege-escalating token.
+ * - Injects a strict CSP first: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;
+ * - Injects an error-capture bridge for window.onerror / capture error / unhandledrejection / securitypolicyviolation,
+ *   reporting via five-fold-validated postMessage only to the current preview container, triggering a gentle fallback notice and one-click switch to source, never affecting main-site state or cookie security.
  */
 
 import { UI_COPY } from "../core/ui-copy.js";
@@ -384,10 +384,10 @@ function injectPreambleIntoHtmlDocument(sanitizedHtml, headPreamble, theme) {
   if (/^<!doctype\b[^>]*>/i.test(html)) {
     return html.replace(
       /^<!doctype\b[^>]*>/i,
-      (match) => `${match}\n<html lang="zh-CN" data-gem-theme="${theme}">\n<head>\n${headPreamble}\n</head>`,
+      (match) => `${match}\n<html lang="en" data-gem-theme="${theme}">\n<head>\n${headPreamble}\n</head>`,
     );
   }
-  return `<!DOCTYPE html>\n<html lang="zh-CN" data-gem-theme="${theme}">\n<head>\n${headPreamble}\n</head>\n<body>\n${html}\n</body>\n</html>`;
+  return `<!DOCTYPE html>\n<html lang="en" data-gem-theme="${theme}">\n<head>\n${headPreamble}\n</head>\n<body>\n${html}\n</body>\n</html>`;
 }
 
 export function buildSandboxSrcdoc({
@@ -440,7 +440,7 @@ export function buildSandboxSrcdoc({
     });
     srcdoc = [
       "<!DOCTYPE html>",
-      `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+      `<html lang="en" data-gem-theme="${resolvedTheme}">`,
       "<head>",
       headPreamble,
       "</head>",
@@ -457,7 +457,7 @@ export function buildSandboxSrcdoc({
       : `<div class="gem-svg-stage"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"></svg></div>`;
     srcdoc = [
       "<!DOCTYPE html>",
-      `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+      `<html lang="en" data-gem-theme="${resolvedTheme}">`,
       "<head>",
       headPreamble,
       "</head>",
@@ -480,7 +480,7 @@ export function buildSandboxSrcdoc({
       });
       srcdoc = [
         "<!DOCTYPE html>",
-        `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+        `<html lang="en" data-gem-theme="${resolvedTheme}">`,
         "<head>",
         headPreamble,
         "</head>",
@@ -498,7 +498,7 @@ export function buildSandboxSrcdoc({
         : `<div id="root"></div><script>${escapeClosingScriptTags(cleaned)}</script>`;
       srcdoc = [
         "<!DOCTYPE html>",
-        `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+        `<html lang="en" data-gem-theme="${resolvedTheme}">`,
         "<head>",
         headPreamble,
         "</head>",
@@ -515,7 +515,7 @@ export function buildSandboxSrcdoc({
         ? injectPreambleIntoHtmlDocument(cleaned, headPreamble, resolvedTheme)
         : [
             "<!DOCTYPE html>",
-            `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+            `<html lang="en" data-gem-theme="${resolvedTheme}">`,
             "<head>",
             headPreamble,
             "</head>",
@@ -534,7 +534,7 @@ export function buildSandboxSrcdoc({
       });
       srcdoc = [
         "<!DOCTYPE html>",
-        `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+        `<html lang="en" data-gem-theme="${resolvedTheme}">`,
         "<head>",
         headPreamble,
         "</head>",
@@ -547,7 +547,7 @@ export function buildSandboxSrcdoc({
     } else {
       srcdoc = [
         "<!DOCTYPE html>",
-        `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+        `<html lang="en" data-gem-theme="${resolvedTheme}">`,
         "<head>",
         headPreamble,
         "</head>",
@@ -564,7 +564,7 @@ export function buildSandboxSrcdoc({
       ? injectPreambleIntoHtmlDocument(cleaned, headPreamble, resolvedTheme)
       : [
           "<!DOCTYPE html>",
-          `<html lang="zh-CN" data-gem-theme="${resolvedTheme}">`,
+          `<html lang="en" data-gem-theme="${resolvedTheme}">`,
           "<head>",
           headPreamble,
           "</head>",
@@ -642,7 +642,7 @@ export function validateSandboxMessage(
   { expectedSource = null, expectedChannelId = "", expectedRenderSeq = undefined } = {},
 ) {
   if (!event || typeof event !== "object") return null;
-  // 必须来自无 allow-same-origin 的不透明沙箱源（字符串 "null"）
+  // Must come from the opaque sandbox origin without allow-same-origin (the string "null")
   if (event.origin !== "null") return null;
   if (!expectedSource || event.source !== expectedSource) return null;
 
@@ -682,7 +682,7 @@ export function createSandboxIframeElement({
   srcdoc = "",
 } = {}) {
   if (!doc || typeof doc.createElement !== "function") {
-    throw new TypeError("createSandboxIframeElement 需要有效的 document 实例");
+    throw new TypeError("createSandboxIframeElement requires a valid document instance");
   }
 
   const iframe = doc.createElement("iframe");
@@ -701,7 +701,7 @@ export function createSandboxIframeElement({
 
   const check = validateSandboxAttributes(iframe);
   if (!check.valid) {
-    throw new Error(`GenUI 沙箱属性校验失败: ${check.violations.join(", ")}`);
+    throw new Error(`GenUI sandbox attribute validation failed: ${check.violations.join(", ")}`);
   }
 
   iframe.setAttribute("srcdoc", String(srcdoc ?? ""));
@@ -758,7 +758,7 @@ export function createGenUiSandbox({
       try {
         onStateChange(getSnapshot());
       } catch {
-        // 状态回调异常不破坏沙箱主流程
+        // Status-callback errors must not break the sandbox flow
       }
     }
   }
@@ -863,7 +863,7 @@ export function createGenUiSandbox({
       try {
         iframeEl.setAttribute("srcdoc", "");
       } catch {
-        // 忽略卸载中 iframe 清理异常
+        // Ignore iframe cleanup errors during teardown
       }
       if (typeof iframeEl.remove === "function") {
         iframeEl.remove();
@@ -903,7 +903,7 @@ export function createGenUiSandbox({
           renderSeq: state.renderSeq,
         });
       } catch {
-        // 降级回调异常不向上抛
+        // Fallback-callback errors are not rethrown
       }
     }
   }
@@ -927,7 +927,7 @@ export function createGenUiSandbox({
           try {
             onReady(validated);
           } catch {
-            // 忽略就绪回调异常
+            // Ignore ready-callback errors
           }
         }
       }

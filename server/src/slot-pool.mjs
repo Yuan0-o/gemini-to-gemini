@@ -111,9 +111,9 @@ export const DEFAULT_ULTRA_MODELS = Object.freeze([
 ]);
 
 export const DEFAULT_THINKING_LEVELS = Object.freeze([
-  { id: "fast", label: "快速", labelEn: "Fast", subtitle: "Fast and efficient" },
-  { id: "balanced", label: "均衡", labelEn: "Balanced", subtitle: "Balanced depth" },
-  { id: "deep", label: "深度思考", labelEn: "Deep", subtitle: "Extra thorough" },
+  { id: "fast", label: "Fast", labelEn: "Fast", subtitle: "Fast and efficient" },
+  { id: "balanced", label: "Balanced", labelEn: "Balanced", subtitle: "Balanced depth" },
+  { id: "deep", label: "Deep", labelEn: "Deep", subtitle: "Extra thorough" },
 ]);
 
 const COOKIE_SNAPSHOT_URLS = Object.freeze([
@@ -144,25 +144,25 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
 });
 
 const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
-  PROXY_10808_ERROR: "服务通道暂时不可用，请稍后重试",
-  SLOT_AUTH_EXPIRED: "当前绑定账号登录已失效，请联系管理员重新验证",
-  MEDIA_TOKEN_EXPIRED: "媒体链接已过期，正在为你重新拉取…",
-  UPSTREAM_TIMEOUT: "本次响应超时，点击即可原地重试",
-  UPSTREAM_BUSY: "上游服务暂时繁忙，请稍后再试",
-  UNSUPPORTED_FILE: "文件格式不支持或超出当前限制，请更换后重试",
-  FORBIDDEN: "当前账号无权执行该操作",
-  NOT_FOUND: "未找到请求的内容，可能已被删除",
+  PROXY_10808_ERROR: "The service channel is temporarily unavailable. Please try again later.",
+  SLOT_AUTH_EXPIRED: "The bound account's sign-in has expired. Please ask an administrator to verify it again.",
+  MEDIA_TOKEN_EXPIRED: "The media link has expired. Fetching it again…",
+  UPSTREAM_TIMEOUT: "This response timed out. Click to retry.",
+  UPSTREAM_BUSY: "The upstream service is busy. Please try again later.",
+  UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",
+  FORBIDDEN: "This account does not have permission to perform this action.",
+  NOT_FOUND: "The requested content was not found. It may have been deleted.",
 });
 
 const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
-  PROXY_10808_ERROR: "本机 10808 中转通道连接异常，请管理员检查代理服务",
-  SLOT_AUTH_EXPIRED: "当前绑定账号登录已失效，请联系管理员重新验证",
-  MEDIA_TOKEN_EXPIRED: "媒体链接已过期，正在为你重新拉取…",
-  UPSTREAM_TIMEOUT: "本次响应超时，点击即可原地重试",
-  UPSTREAM_BUSY: "上游服务暂时繁忙，请稍后再试",
-  UNSUPPORTED_FILE: "文件格式不支持或超出当前限制，请更换后重试",
-  FORBIDDEN: "当前账号无权执行该操作",
-  NOT_FOUND: "未找到请求的内容，可能已被删除",
+  PROXY_10808_ERROR: "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.",
+  SLOT_AUTH_EXPIRED: "The bound account's sign-in has expired. Please ask an administrator to verify it again.",
+  MEDIA_TOKEN_EXPIRED: "The media link has expired. Fetching it again…",
+  UPSTREAM_TIMEOUT: "This response timed out. Click to retry.",
+  UPSTREAM_BUSY: "The upstream service is busy. Please try again later.",
+  UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",
+  FORBIDDEN: "This account does not have permission to perform this action.",
+  NOT_FOUND: "The requested content was not found. It may have been deleted.",
 });
 
 function createAbortError(reason = "REQUEST_ABORTED") {
@@ -170,7 +170,7 @@ function createAbortError(reason = "REQUEST_ABORTED") {
     if (!Number.isInteger(reason.status)) reason.status = 499;
     return reason;
   }
-  const err = new Error(typeof reason === "string" && reason ? reason : "请求已取消");
+  const err = new Error(typeof reason === "string" && reason ? reason : "Request cancelled");
   err.name = "AbortError";
   err.code = "ABORT_ERR";
   err.status = 499;
@@ -413,6 +413,7 @@ export function classifySlotError(err, fallback = {}) {
     rawStatus === 410 ||
     lower.includes("media_token_expired") ||
     lower.includes("token expired") ||
+    lower.includes("media link has expired") ||
     rawMessage.includes("媒体链接已过期")
   ) {
     code = "MEDIA_TOKEN_EXPIRED";
@@ -423,6 +424,8 @@ export function classifySlotError(err, fallback = {}) {
     lower.includes("accounts.google.com") ||
     lower.includes("unauthorized") ||
     lower.includes("not signed in") ||
+    lower.includes("sign-in has expired") ||
+    lower.includes("session has expired") ||
     rawMessage.includes("登录已失效") ||
     rawMessage.includes("未登录")
   ) {
@@ -435,6 +438,10 @@ export function classifySlotError(err, fallback = {}) {
     lower.includes("unsupported_file") ||
     lower.includes("unsupported file") ||
     lower.includes("invalid mime") ||
+    lower.includes("file format is not supported") ||
+    lower.includes("exceeds the current limit") ||
+    (lower.includes("exceeds the") && lower.includes("limit")) ||
+    lower.includes("inlinefiles transfer has been removed") ||
     rawMessage.includes("文件格式不支持") ||
     rawMessage.includes("超出大小限制") ||
     rawMessage.includes("废除 inlineFiles")
@@ -448,6 +455,9 @@ export function classifySlotError(err, fallback = {}) {
     lower.includes("cross-slot") ||
     lower.includes("cross-user") ||
     lower.includes("allowlist") ||
+    lower.includes("does not have permission") ||
+    lower.includes("no permission") ||
+    lower.includes("not authorized") ||
     rawMessage.includes("无权") ||
     rawMessage.includes("越权") ||
     rawMessage.includes("白名单")
@@ -458,6 +468,7 @@ export function classifySlotError(err, fallback = {}) {
     rawStatus === 404 ||
     lower.includes("not_found") ||
     lower.includes("not found") ||
+    lower.includes("does not exist") ||
     rawMessage.includes("不存在") ||
     rawMessage.includes("未找到")
   ) {
@@ -479,7 +490,7 @@ export function classifySlotError(err, fallback = {}) {
     rawStatus === 503 ||
     rawStatus === 409 ||
     rawStatus === 423 ||
-    /google\.com\/sorry|captcha|too many requests|rate.?limit|busy|locked|takeover|队列繁忙|远程登录验证|接管/i.test(
+    /google\.com\/sorry|captcha|too many requests|rate.?limit|busy|locked|takeover|remote sign-in verification|queue is busy|队列繁忙|远程登录验证|接管/i.test(
       rawMessage
     )
   ) {
@@ -504,7 +515,7 @@ export function classifySlotError(err, fallback = {}) {
     status = fallbackStatus;
   }
 
-  // Keep safe domain-authored Chinese messages from known contract errors, never leaking raw stacks/secrets
+  // Keep safe domain-authored messages from known contract errors, never leaking raw stacks/secrets
   const isCleanDomainError =
     KNOWN_ERROR_CODES.has(rawCode) &&
     rawMessage.length > 0 &&
@@ -785,10 +796,10 @@ export class GeminiSlotRuntime {
       throw createAbortError(signal.reason || "USER_STOP");
     }
     if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or restarting");
     }
     if (this.isLoginLocked()) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
     }
     if (!this.context || !this.page || this._isPageClosed()) {
       await this.ensureReady();
@@ -910,13 +921,13 @@ export class GeminiSlotRuntime {
       return await this.enqueue(() => taskFn(this), opts);
     }
     if (typeof taskFn !== "function") {
-      throw createSlotError(400, "FORBIDDEN", "任务必须为可执行函数");
+      throw createSlotError(400, "FORBIDDEN", "Task must be an executable function");
     }
     if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or restarting");
     }
     if (this.isLoginLocked()) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
     }
     const signal = opts?.signal || null;
     if (signal?.aborted) {
@@ -958,7 +969,7 @@ export class GeminiSlotRuntime {
             new Promise((_, reject) => {
               timer = setTimeout(() => {
                 recycle = false;
-                reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
+                reject(createSlotError(504, "UPSTREAM_TIMEOUT", `Slot operation timed out (${Math.round(timeoutMs / 1000)}s)`));
               }, timeoutMs);
               timer.unref?.();
             })
@@ -1066,10 +1077,10 @@ export class GeminiSlotRuntime {
 
   async ensureReady() {
     if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or restarting");
     }
     if (this.isLoginLocked()) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
     }
     if (this.context && this.page && !this._isPageClosed()) {
       return { slotId: this.slotId, page: this.page, context: this.context, online: true };
@@ -1177,7 +1188,7 @@ export class GeminiSlotRuntime {
   signMediaToken(userId, meta = {}) {
     const uid = String(userId ?? "").trim();
     if (!uid) {
-      throw createSlotError(403, "FORBIDDEN", "签发媒体令牌缺少用户标识");
+      throw createSlotError(403, "FORBIDDEN", "Missing user identifier for issuing a media token");
     }
     const resolvedUrl = meta?.url ? this.resolveMediaRedirectUrl(meta.url) : meta?.url;
     return relaySignMediaToken({
@@ -1481,13 +1492,13 @@ export class GeminiSlotRuntime {
   enqueue(taskFn, opts = {}) {
     this.lastActivityAt = this.pool.nowFn();
     if (typeof taskFn !== "function") {
-      return Promise.reject(createSlotError(400, "FORBIDDEN", "队列任务必须为可执行函数"));
+      return Promise.reject(createSlotError(400, "FORBIDDEN", "Queued task must be an executable function"));
     }
     if (this.disposed) {
-      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启"));
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or restarting"));
     }
     if (this.isLoginLocked()) {
-      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试"));
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later."));
     }
 
     const signal = opts?.signal || null;
@@ -1496,7 +1507,7 @@ export class GeminiSlotRuntime {
     }
 
     if (this._queueWaiters.length >= this.pool.maxQueueSize) {
-      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "当前槽位并发队列繁忙，请稍候重试"));
+      return Promise.reject(createSlotError(503, "UPSTREAM_BUSY", "This slot's concurrency queue is busy. Please try again shortly."));
     }
 
     return new Promise((resolve, reject) => {
@@ -1571,12 +1582,12 @@ export class GeminiSlotRuntime {
 
       if (this.disposed) {
         next.settled = true;
-        next.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或正在重启"));
+        next.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or restarting"));
         continue;
       }
       if (this.isLoginLocked()) {
         next.settled = true;
-        next.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试"));
+        next.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later."));
         continue;
       }
       if (next.signal?.aborted) {
@@ -1655,7 +1666,7 @@ export class GeminiSlotRuntime {
           new Promise((_, reject) => {
             timer = setTimeout(() => {
               timedOut = true;
-              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `槽位操作超时 (${Math.round(timeoutMs / 1000)}s)`));
+              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `Slot operation timed out (${Math.round(timeoutMs / 1000)}s)`));
             }, timeoutMs);
             timer.unref?.();
           }),
@@ -1738,7 +1749,7 @@ export class GeminiSlotRuntime {
       waiter.settled = true;
       abortedCount += 1;
       try {
-        waiter.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在切换状态，请求已中止"));
+        waiter.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is switching state; the request was aborted"));
       } catch {}
     }
 
@@ -1806,19 +1817,19 @@ export class GeminiSlotRuntime {
 
   async _launch() {
     if (this.disposed) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或已销毁");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or has been destroyed");
     }
     if (this.isLoginLocked()) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
     }
 
     const proxyUrl = this.getProxyUrl();
     await this.pool.withLifecycleLock(this.slotId, async () => {
       if (this.disposed) {
-        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或已销毁");
+        throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or has been destroyed");
       }
       if (this.isLoginLocked()) {
-        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+        throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
       }
 
       await this._closeBrowserOnly({ reclaimLock: true });
@@ -1859,7 +1870,7 @@ export class GeminiSlotRuntime {
           const hasState = isValidStorageStateFile(statePath);
           ctx = await sharedBrowser.newContext({
             viewport: { width: 1440, height: 900 },
-            locale: "zh-CN",
+            locale: "en-US",
             timezoneId: "Asia/Shanghai",
             reducedMotion: "reduce",
             acceptDownloads: true,
@@ -1867,7 +1878,7 @@ export class GeminiSlotRuntime {
             ...(hasState ? { storageState: statePath } : {}),
           });
         } catch (err) {
-          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "共享浏览器上下文启动失败"), err);
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "Failed to start the shared browser context"), err);
         }
       } else if (canUseNativeX11) {
         try {
@@ -1947,7 +1958,7 @@ export class GeminiSlotRuntime {
             await new Promise((r) => setTimeout(r, 250));
           }
           if (!cdpReady) {
-            throw new Error("等待桌面 Chrome CDP 调试端口就绪超时");
+            throw new Error("Timed out waiting for the desktop Chrome CDP debug port to be ready");
           }
 
           launchedNativeBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${launchedNativePort}`);
@@ -1996,7 +2007,7 @@ export class GeminiSlotRuntime {
           if (this.profileDir) {
             await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
           }
-          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "桌面 Chrome 槽位启动失败"), err);
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "Failed to start the desktop Chrome slot"), err);
         }
       } else {
         const launchOptions = {
@@ -2006,7 +2017,7 @@ export class GeminiSlotRuntime {
           viewport: { width: 1440, height: 900 },
           userAgent:
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-          locale: "zh-CN",
+          locale: "en-US",
           timezoneId: "Asia/Shanghai",
           ignoreDefaultArgs: ["--enable-automation"],
           acceptDownloads: true,
@@ -2029,7 +2040,7 @@ export class GeminiSlotRuntime {
           if (this.profileDir) {
             await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
           }
-          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "后台槽位浏览器启动失败"), err);
+          throw createSlotError(502, "PROXY_10808_ERROR", sanitizeBrowserError(err, "Failed to start the background slot browser"), err);
         }
       }
       this._launchedProxyUrl = proxyUrl;
@@ -2045,7 +2056,7 @@ export class GeminiSlotRuntime {
             await this.pool.reclaimProfileLockFn(this.profileDir).catch(() => {});
           }
         }
-        throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位已停用或切换至远程登录");
+        throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is disabled or has switched to remote sign-in");
       }
 
       this.context = ctx;
@@ -2353,7 +2364,7 @@ export class GeminiSlotRuntime {
     this.lastHealth.proxyUrl = maskProxyUrl(proxyUrl);
     this.lastHealth.browserPid = await this._findBrowserPid();
     if (!gotoOk) {
-      this.lastHealth.error = "初始页面加载超时，将在下次请求自动恢复";
+      this.lastHealth.error = "Initial page load timed out; it will recover automatically on the next request";
     }
   }
 
@@ -2391,7 +2402,7 @@ export class GeminiSlotRuntime {
       if (!w || w.settled) continue;
       w.settled = true;
       try {
-        w.reject(createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在切换状态，请求已中止"));
+        w.reject(createSlotError(503, "UPSTREAM_BUSY", "This account slot is switching state; the request was aborted"));
       } catch {}
     }
     if (wasNativeX11) {
@@ -2447,7 +2458,7 @@ export class GeminiSlotRuntime {
         queueDepth: this.queueDepth,
         busy: this.busy,
         lastCheckedAt: new Date().toISOString(),
-        error: "当前账号槽位正在进行远程登录验证，请稍后再试",
+        error: "This account slot is undergoing remote sign-in verification. Please try again later.",
       };
     }
 
@@ -2507,7 +2518,7 @@ export class GeminiSlotRuntime {
     const proxyUrl = this.getProxyUrl();
     const proxyTest = await this.pool
       .testProxyUpstreamFn(proxyUrl, "https://www.google.com/generate_204")
-      .catch((err) => ({ ok: false, latencyMs: null, error: redactSensitiveErrorText(err?.message || "代理检测失败") }));
+      .catch((err) => ({ ok: false, latencyMs: null, error: redactSensitiveErrorText(err?.message || "Proxy check failed") }));
 
     try {
       await this.ensureReady();
@@ -2709,11 +2720,11 @@ export class GeminiSlotRuntime {
     }
 
     const nextError = captchaBlocked
-      ? "代理出口触发了人机验证，请在管理后台完成远程浏览器验证"
+      ? "The proxy exit triggered a human verification check. Please complete remote browser verification in the admin console."
       : !proxyTest?.ok
-        ? redactSensitiveErrorText(proxyTest?.error || "本机 10808 中转通道连接异常")
+        ? redactSensitiveErrorText(proxyTest?.error || "The local 10808 relay channel is not connected")
         : !signedIn
-          ? "当前绑定账号登录已失效，请联系管理员重新验证"
+          ? "The bound account's sign-in has expired. Please ask an administrator to verify it again."
           : null;
 
     this.lastError = nextError || "";
@@ -2883,8 +2894,8 @@ export class GeminiSlotRuntime {
     return p;
   }
 
-  markAuthExpired(reason = "当前绑定账号登录已失效，请联系管理员重新验证") {
-    const msg = redactSensitiveErrorText(reason) || "当前绑定账号登录已失效，请联系管理员重新验证";
+  markAuthExpired(reason = "The bound account's sign-in has expired. Please ask an administrator to verify it again.") {
+    const msg = redactSensitiveErrorText(reason) || "The bound account's sign-in has expired. Please ask an administrator to verify it again.";
     this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
     this.invalidateConvCache(null);
     this.lastError = msg;
@@ -3279,17 +3290,17 @@ export class SlotPoolManager extends EventEmitter {
   getSlotRuntime(slotId, { allowDuringLogin = false, createIfMissing = true } = {}) {
     const id = String(slotId ?? "").trim();
     if (!id) {
-      throw createSlotError(403, "FORBIDDEN", "缺少有效的槽位标识");
+      throw createSlotError(403, "FORBIDDEN", "Missing a valid slot identifier");
     }
     if (!allowDuringLogin && this.loginLocks.has(id)) {
-      throw createSlotError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+      throw createSlotError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
     }
     const row = this.getSlotRow(id);
     if (!row) {
-      throw createSlotError(404, "NOT_FOUND", "指定的账号槽位不存在");
+      throw createSlotError(404, "NOT_FOUND", "The specified account slot does not exist");
     }
     if (!row.enabled) {
-      throw createSlotError(403, "FORBIDDEN", "指定的账号槽位已停用");
+      throw createSlotError(403, "FORBIDDEN", "The specified account slot has been disabled");
     }
 
     let rt = this.runtimes.get(id);
@@ -3686,7 +3697,7 @@ export class SlotPoolManager extends EventEmitter {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!uid || !sid) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位");
+      throw createSlotError(403, "FORBIDDEN", "This account is not bound to an available slot");
     }
     if (!normCid) return;
 
@@ -3697,13 +3708,13 @@ export class SlotPoolManager extends EventEmitter {
     const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
     if (owner) {
       if (owner.slotId && owner.slotId !== sid) {
-        throw createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问该会话");
+        throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat across slots");
       }
       if (owner.userId && owner.userId !== uid) {
-        throw createSlotError(403, "FORBIDDEN", "当前账号无权访问其他用户的会话资源");
+        throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access another user's chat resources");
       }
       if (!owner.userId && this.strictCidIsolation && !owner.isTemp) {
-        throw createSlotError(403, "FORBIDDEN", "当前账号无权访问未绑定的会话资源");
+        throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access unbound chat resources");
       }
       return;
     }
@@ -3718,7 +3729,7 @@ export class SlotPoolManager extends EventEmitter {
     }
 
     if (this.strictCidIsolation) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号无权访问该会话，会话仅创建者本人可访问");
+      throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat; only its creator can access it");
     }
   }
 
@@ -3800,7 +3811,7 @@ export class SlotPoolManager extends EventEmitter {
   async suspendSlotForLogin(slotId) {
     const id = String(slotId ?? "").trim();
     if (!id) {
-      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+      throw createSlotError(400, "FORBIDDEN", "Missing a valid slot identifier");
     }
 
     // Step 1 (immediate, pre-lock): mark login-locked synchronously so concurrent enqueue calls fail fast
@@ -3848,7 +3859,7 @@ export class SlotPoolManager extends EventEmitter {
     });
   }
 
-  markSlotAuthExpired(slotId, reason = "当前绑定账号登录已失效，请联系管理员重新验证") {
+  markSlotAuthExpired(slotId, reason = "The bound account's sign-in has expired. Please ask an administrator to verify it again.") {
     const rt = this.runtimes.get(String(slotId ?? "").trim());
     if (rt && !rt.disposed) {
       return rt.markAuthExpired(reason);
@@ -3859,7 +3870,7 @@ export class SlotPoolManager extends EventEmitter {
   async resumeSlotAfterLogin(slotId, options = {}) {
     const id = String(slotId ?? "").trim();
     if (!id) {
-      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+      throw createSlotError(400, "FORBIDDEN", "Missing a valid slot identifier");
     }
 
     return await this.withLifecycleLock(id, async () => {
@@ -3960,7 +3971,7 @@ export class SlotPoolManager extends EventEmitter {
   async resetSlot(slotId) {
     const id = String(slotId ?? "").trim();
     if (!id) {
-      throw createSlotError(400, "FORBIDDEN", "缺少有效的槽位标识");
+      throw createSlotError(400, "FORBIDDEN", "Missing a valid slot identifier");
     }
 
     return await this.withLifecycleLock(id, async () => {

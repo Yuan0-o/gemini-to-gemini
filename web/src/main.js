@@ -61,32 +61,32 @@ function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
   return parts.length > 0 ? `#/remote-login/${cleanId}?${parts.join("&")}` : `#/remote-login/${cleanId}`;
 }
 
-// 登录页与工作台壳层词条（严格遵循 workflow_plan/ui_copy_lexicon.md 第一节）
+// Login page and workspace shell copy
 const AUTH_COPY = Object.freeze({
-  title: "登录 Gemini 工作台",
-  subtitle: "媒体纯流式中转 · 普通会话文本按需本地保存以支持跨槽迁移 · 临时对话不落盘",
-  username: "用户名",
-  password: "密码",
-  submit: "立即登录",
-  submitting: "正在登录…",
-  invalidCredentials: "用户名或密码错误，请重新输入",
-  sessionExpired: "登录状态已失效，请重新登录",
-  unauthorizedPage: "当前账号无权访问该页面",
-  invalidRemoteLoginRoute: "未找到对应的远程登录槽位，已返回工作台",
-  emptyFields: "请输入用户名和密码",
-  slotNeedLoginHint: "当前绑定账号登录已失效，请联系管理员重新验证",
-  slotNeedLoginAdminAction: "前往管理控制台",
-  loadingConversation: "正在加载对话内容…",
-  chatGreeting: "你好，从哪里开始？",
-  conversationNoAccess: "当前账号无权访问该对话",
-  clearGem: "取消助手",
-  usingGemPrefix: "当前助手：",
-  scrollToBottom: "滚动到底部",
+  title: "Sign in to Gemini Workspace",
+  subtitle: "Media streams through untouched · Regular chat text is saved locally as needed for cross-slot migration · Temporary chats are never stored",
+  username: "Username",
+  password: "Password",
+  submit: "Sign in",
+  submitting: "Signing in...",
+  invalidCredentials: "Incorrect username or password. Please try again.",
+  sessionExpired: "Your session has expired. Please sign in again.",
+  unauthorizedPage: "This account does not have access to that page.",
+  invalidRemoteLoginRoute: "No matching remote sign-in slot was found. Returned to the workspace.",
+  emptyFields: "Please enter your username and password.",
+  slotNeedLoginHint: "The linked account sign-in has expired. Please ask an administrator to verify it again.",
+  slotNeedLoginAdminAction: "Go to admin console",
+  loadingConversation: "Loading conversation...",
+  chatGreeting: "Hi, where should we start?",
+  conversationNoAccess: "This account does not have access to that chat.",
+  clearGem: "Clear Gem",
+  usingGemPrefix: "Current Gem: ",
+  scrollToBottom: "Scroll to bottom",
   quickPrompts: Object.freeze([
-    { label: "推导公式与代码", prompt: "请用数学公式和 Python 代码对比讲解快速傅里叶变换（FFT）的核心原理。" },
-    { label: "深度调研方案", prompt: "帮我制定一份结构化技术方案，对比常见流式传输架构的优缺点并生成表格。" },
-    { label: "交互式画布原型", prompt: "请用 Canvas 创建一个可交互的番茄钟与任务清单网页原型。" },
-    { label: "创意图像构思", prompt: "帮我构思一张赛博朋克风格雨夜咖啡馆的高质感画面提示词。" },
+    { label: "Derive formulas and code", prompt: "Explain the core principles of the Fast Fourier Transform (FFT) using math formulas and Python code, comparing the two." },
+    { label: "In-depth research plan", prompt: "Create a structured technical proposal comparing the pros and cons of common streaming architectures, with a table." },
+    { label: "Interactive canvas prototype", prompt: "Use Canvas to create an interactive Pomodoro timer and task list web prototype." },
+    { label: "Creative image concept", prompt: "Come up with a high-quality image prompt for a cyberpunk cafe on a rainy night." },
   ]),
 });
 
@@ -188,7 +188,7 @@ function setIconHtml(el, svg) {
 function createAppController() {
   const rootEl = document.getElementById("app");
   if (!rootEl) {
-    throw new Error("未找到 #app 挂载容器");
+    throw new Error("#app mount container not found");
   }
 
   let sharedLightbox = null;
@@ -379,7 +379,7 @@ function createAppController() {
           upsertSidebarOptimisticItem({
             cid: realCid,
             replaceCid: `__pending__${reqId}`,
-            title: entry.title || statusRes?.provisionalTitle || "新对话",
+            title: entry.title || statusRes?.provisionalTitle || "New chat",
             isGenerating: Boolean(statusRes?.isGenerating),
             activeRequestId: statusRes?.isGenerating ? reqId : "",
             moveToTop: false,
@@ -828,14 +828,14 @@ function createAppController() {
 
     const h1 = document.createElement("h1");
     h1.id = "gem-login-title";
-    h1.textContent = serverNodeType === "slave" ? "从节点后台管理端（SLAVE）" : AUTH_COPY.title;
+    h1.textContent = serverNodeType === "slave" ? "Slave node admin (SLAVE)" : AUTH_COPY.title;
     brand.appendChild(h1);
 
     const sub = document.createElement("p");
     sub.id = "gem-login-subtitle";
     sub.textContent =
       serverNodeType === "slave"
-        ? "多机集群从节点 · 仅开放管理员控制台与连接密钥管理"
+        ? "Cluster slave node · Admin console and connection secret management only"
         : AUTH_COPY.subtitle;
     brand.appendChild(sub);
 
@@ -1034,7 +1034,7 @@ function createAppController() {
               handleLogoutComplete();
               return;
             }
-            overlayManager.toast("退出登录未能送达服务器，当前会话可能仍然有效，请检查网络后重试", {
+            overlayManager.toast("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
               type: "error",
               durationMs: 4200,
             });
@@ -1096,7 +1096,7 @@ function createAppController() {
     destroyRemoteLoginMode({ stopRemote: false });
     const user = appStore.getState().user;
     if (!user || user.role !== "admin") {
-      overlayManager.toast("当前为从节点后台管理端，仅管理员可访问", { type: "error" });
+      overlayManager.toast("This is the slave node admin. Administrators only.", { type: "error" });
       await api.logout().catch(() => {});
       handleLogoutComplete();
       return;
@@ -1113,7 +1113,7 @@ function createAppController() {
     slaveShell.className = "gem-slave-admin-root";
     rootEl.appendChild(slaveShell);
 
-    document.title = "从节点后台管理端 · Gemini";
+    document.title = "Slave node admin · Gemini";
     updateHashSilently("#/admin");
     appStore.setView("admin");
     const ctrl = await ensureAdminConsole();
@@ -1214,8 +1214,8 @@ function createAppController() {
     const mobileConvMenuBtn = document.createElement("button");
     mobileConvMenuBtn.type = "button";
     mobileConvMenuBtn.className = "mobile-hdr-icon-btn";
-    mobileConvMenuBtn.title = "对话操作";
-    mobileConvMenuBtn.setAttribute("aria-label", "对话操作");
+    mobileConvMenuBtn.title = "Chat actions";
+    mobileConvMenuBtn.setAttribute("aria-label", "Chat actions");
     mobileConvMenuBtn.hidden = true;
     setIconHtml(mobileConvMenuBtn, Icons.dotsVertical);
     mobileConvMenuBtn.addEventListener("click", (ev) => {
@@ -1229,8 +1229,8 @@ function createAppController() {
     const mobileAvatarBtn = document.createElement("button");
     mobileAvatarBtn.type = "button";
     mobileAvatarBtn.className = "mobile-avatar-ring-btn";
-    mobileAvatarBtn.title = "设置与账号";
-    mobileAvatarBtn.setAttribute("aria-label", "设置与账号");
+    mobileAvatarBtn.title = "Settings and account";
+    mobileAvatarBtn.setAttribute("aria-label", "Settings and account");
     const mobileAvatarInner = document.createElement("span");
     mobileAvatarInner.className = "mobile-avatar-inner";
     mobileAvatarInner.textContent = "G";
@@ -1258,7 +1258,7 @@ function createAppController() {
     desktopRouteBadgeBtn.type = "button";
     desktopRouteBadgeBtn.className = "top-pill-btn gem-route-badge";
     desktopRouteBadgeBtn.setAttribute("data-route-badge", "true");
-    desktopRouteBadgeBtn.title = "点击查看当前槽位与完整跨槽位迁移链";
+    desktopRouteBadgeBtn.title = "Click to view the current slot and full cross-slot migration chain";
     desktopRouteBadgeBtn.hidden = true;
     desktopRouteBadgeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -1272,8 +1272,8 @@ function createAppController() {
     const desktopConvMenuBtn = document.createElement("button");
     desktopConvMenuBtn.type = "button";
     desktopConvMenuBtn.className = "top-icon-circle-btn";
-    desktopConvMenuBtn.title = "对话操作";
-    desktopConvMenuBtn.setAttribute("aria-label", "对话操作");
+    desktopConvMenuBtn.title = "Chat actions";
+    desktopConvMenuBtn.setAttribute("aria-label", "Chat actions");
     desktopConvMenuBtn.hidden = true;
     setIconHtml(desktopConvMenuBtn, Icons.dotsVertical);
     desktopConvMenuBtn.addEventListener("click", (ev) => {
@@ -1399,7 +1399,7 @@ function createAppController() {
 
     const disclaimerEl = document.createElement("p");
     disclaimerEl.className = "gem-chat-disclaimer";
-    disclaimerEl.textContent = "Gemini 是一款 AI 工具，可能会出错，请核实重要信息。";
+    disclaimerEl.textContent = "Gemini is an AI tool and can make mistakes. Please verify important information.";
     composerHostEl.appendChild(disclaimerEl);
 
     chatPaneEl.appendChild(zeroStateWrapEl);
@@ -1765,8 +1765,8 @@ function createAppController() {
 
     syncMobileAvatar(state);
 
-    // 1:1 复刻官网：零态（无论 Chat 还是 Task）绝不显示 [Computer] 与 [Getting started] 胶囊！
-    // 仅在已有对话或正在运行的 Task 轮次中按真实状态展示 [Computer] 与进度胶囊。
+    // 1:1 with the official site: the zero state (Chat or Task) never shows the [Computer] or [Getting started] pills.
+    // Only show the [Computer] and progress pills, per real state, in existing chats or running Task turns.
     const stepText = hasActiveThread ? String(activeConvTaskMeta?.planStatusText || "").trim() : "";
     const showTempShortcut = isChat && (!hasActiveThread || Boolean(state.isTemporary));
 
@@ -1799,7 +1799,7 @@ function createAppController() {
     if (dom.mobileRouteBadgeBtn) {
       const mobileShortLabel =
         routeBadgeLabel && activeConvRouteMeta
-          ? `${activeConvRouteMeta.activeSlotName || "槽位"} #${activeConvRouteMeta.upstreamConvId || activeConvRouteMeta.localConvId || ""}`
+          ? `${activeConvRouteMeta.activeSlotName || "Slot"} #${activeConvRouteMeta.upstreamConvId || activeConvRouteMeta.localConvId || ""}`
           : "";
       dom.mobileRouteBadgeBtn.textContent = mobileShortLabel;
       dom.mobileRouteBadgeBtn.hidden = hideMobileRightOnCleanViews || !mobileShortLabel;
@@ -1961,7 +1961,7 @@ function createAppController() {
             upsertSidebarOptimisticItem({
               cid: resolvedCid,
               replaceCid: cleanCid,
-              title: detachedMeta?.title || statusRes?.provisionalTitle || "新对话",
+              title: detachedMeta?.title || statusRes?.provisionalTitle || "New chat",
               isGenerating: Boolean(statusRes?.isGenerating),
               activeRequestId: statusRes?.isGenerating ? reqId : "",
               moveToTop: false,
@@ -2138,7 +2138,7 @@ function createAppController() {
       syncViewVisibility(appStore.getState());
       scrollChatToBottom({ force: true });
 
-      // 若该会话仍在服务端后台运行（例如发布后关闭/刷新浏览器再重新打开），自动重连只读 SSE 续收实时进度！
+      // If this session is still running on the server (e.g. browser closed/refreshed after publishing), auto-reconnect read-only SSE to keep receiving live progress.
       const resumeReqId = String(data?.activeRequestId || "").trim();
       if (resumeReqId && data?.isUpstreamGenerating && typeof api.resumeChatStream === "function") {
         if (resumeReqId.startsWith("watch_")) {
@@ -2243,7 +2243,7 @@ function createAppController() {
 
   function deriveOptimisticTitle(prompt = "") {
     const clean = String(prompt ?? "").replace(/\s+/g, " ").trim();
-    if (!clean) return "新对话";
+    if (!clean) return "New chat";
     return clean.length > 36 ? `${clean.slice(0, 36)}…` : clean;
   }
 
@@ -2268,7 +2268,7 @@ function createAppController() {
       pinned[pinnedIdx] = {
         ...prev,
         cid: targetCid,
-        title: title && (!prev.title || /^(untitled chat|未命名对话|新对话)$/i.test(prev.title)) ? title : prev.title,
+        title: title && (!prev.title || /^(untitled chat|new chat|未命名对话|新对话)$/i.test(prev.title)) ? title : prev.title,
         isGenerating: Boolean(isGenerating),
         activeRequestId: isGenerating ? activeRequestId || prev.activeRequestId || "" : "",
       };
@@ -2289,9 +2289,9 @@ function createAppController() {
       cid: targetCid,
       id: targetCid,
       title:
-        prev?.title && !/^(untitled chat|未命名对话|新对话)$/i.test(String(prev.title).trim())
+        prev?.title && !/^(untitled chat|new chat|未命名对话|新对话)$/i.test(String(prev.title).trim())
           ? prev.title
-          : title || prev?.title || "新对话",
+          : title || prev?.title || "New chat",
       pinned: false,
       updatedAt: moveToTop ? Date.now() : (prev?.updatedAt || Date.now()),
       isGenerating: Boolean(isGenerating),
@@ -2606,7 +2606,7 @@ function createAppController() {
           return;
         }
         if (ev === "error") {
-          handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "生成中断"));
+          handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "Generation interrupted"));
           return;
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
@@ -2745,7 +2745,7 @@ function createAppController() {
             return {
               mediaId: u.uploadId || "",
               kind: String(u.mimeType || "").startsWith("image/") ? "image" : "file",
-              name: u.name || "附件",
+              name: u.name || "Attachment",
               mimeType: u.mimeType || "application/octet-stream",
               size: Number(u.size) || null,
               streamUrl: "",
@@ -2840,7 +2840,7 @@ function createAppController() {
     const streamHandle = streamFn({
       validateEvent: (data) => {
           if (activeChatStream?.requestId !== requestId) return false;
-          // 首次新建会话返回服务端真实 cid 时，先执行原子认领再放行三元组校验
+          // When a new conversation first returns its real server cid, atomically claim it before allowing triplet validation
           if (!currentStreamCid && data?.cid) {
             const adopted = appStore.adoptActiveStreamCid(data.userId || userId, data.cid, data.requestId || requestId);
             if (adopted) {
@@ -2929,7 +2929,7 @@ function createAppController() {
             );
             const showDetailedTimeout =
               String(data?.code || "").toUpperCase() === "UPSTREAM_TIMEOUT" &&
-              rawServerMsg.includes("上游") &&
+              /upstream/i.test(rawServerMsg) &&
               rawServerMsg.length <= 160;
             handleChatStreamFailure(
               requestId,
@@ -3015,7 +3015,7 @@ function createAppController() {
           ) {
             return;
           }
-          // 严禁已切换离开的旧流错误污染当前正在浏览的新对话！
+          // A stale stream the user already switched away from must never pollute the chat now being viewed.
           if (activeChatStream?.requestId !== requestId) {
             return;
           }
@@ -3037,10 +3037,10 @@ function createAppController() {
           const translated = translateError(err, { role: appStore.getState().role });
           const showDetailedTimeout =
             errCodeUpper === "UPSTREAM_TIMEOUT" &&
-            rawErrMsg.includes("上游") &&
+            /upstream/i.test(rawErrMsg) &&
             rawErrMsg.length <= 160;
           const displayErrMsg = isMigrationTooLarge
-            ? rawErrMsg || "本轮消息超出跨槽迁移单次协议上限，未发送到上游，草稿已完整保留，请精简或拆分后再发。"
+            ? rawErrMsg || "This message exceeds the single cross-slot migration protocol limit and was not sent upstream. Your draft has been kept in full; please shorten or split it and send again."
             : showDetailedTimeout
               ? rawErrMsg
               : translated.message;
@@ -3144,10 +3144,10 @@ function createAppController() {
         const list = appStore.getState()?.conversations || [];
         const match = list.find((c) => c?.cid === cid);
         const t = String(match?.title || "").trim();
-        return !t || /^(untitled chat|未命名对话|新对话)$/i.test(t) || (provisionalTitle && t === provisionalTitle);
+        return !t || /^(untitled chat|new chat|未命名对话|新对话)$/i.test(t) || (provisionalTitle && t === provisionalTitle);
       };
       void sidebarCtrl?.loadConversations?.({ force: true, silent: true })?.then?.(() => {
-        // 新建对话刚结束时 Google 异步总结标题可能需要几秒，在 4.5s 和 12.5s 轻量回刷自动切换真实标题
+        // Right after a new chat finishes, Google's async title summary may take a few seconds; light-refresh at 4.5s and 12.5s to pick up the real title
         if (needsTitleRefresh()) {
           scheduleWorkspaceTimeout(() => {
             if (!appStore.getState()?.activeStream?.active && needsTitleRefresh()) {
@@ -3189,7 +3189,7 @@ function createAppController() {
       };
     }
 
-    // 完整保留已输出的半段内容（含未闭合公式代码平滑渲染与已完成图片），绝不自动重放写请求
+    // Keep all partial output (including smooth rendering of unclosed formulas/code and finished images); never auto-replay the write request
     turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
       const hasRealThinking = Boolean(prev.thinking?.text || prev.thinking?.steps?.length);
       return {
@@ -3306,7 +3306,7 @@ function createAppController() {
     } catch (err) {
       // Distinguish "local display stopped" vs "server stop failed": allow retrying with EXACT original requestId!
       const translated = translateError(err, { role: appStore.getState().role, context: "mutation" });
-      const errMsg = `本地已停止显示，但服务端停止请求失败（任务可能仍在后台运行）：${translated.message}`;
+      const errMsg = `Stopped locally, but the server stop request failed (the task may still be running in the background): ${translated.message}`;
       chatErrorState = {
         message: errMsg,
         canRetry: true,
@@ -3315,7 +3315,7 @@ function createAppController() {
         },
       };
       renderChatErrorBar();
-      overlayManager.toast("本地已停止显示，但服务端停止失败，可点击重试", { type: "error", durationMs: 3600 });
+      overlayManager.toast("Stopped locally, but stopping on the server failed. Click to retry.", { type: "error", durationMs: 3600 });
       return { ok: false, localStopped: true, serverStopped: false, requestId, cid, error: err };
     }
 
@@ -3341,8 +3341,8 @@ function createAppController() {
     } catch (err) {
       // Server rejected / timed out / offline: NEVER claim cancelled! Preserve original requestId for retry/reconciliation!
       const translated = translateError(err, { role: appStore.getState().role, context: "mutation" });
-      appStore.markQueueCancelError?.(requestId, translated.message || "服务端取消排队失败");
-      overlayManager.toast(`取消排队失败，服务端未确认取消：${translated.message}`, {
+      appStore.markQueueCancelError?.(requestId, translated.message || "Server failed to cancel the queue");
+      overlayManager.toast(`Queue cancellation failed; the server did not confirm: ${translated.message}`, {
         type: "error",
         durationMs: 3600,
       });
@@ -3587,12 +3587,12 @@ function createAppController() {
         },
       });
 
-      // 按需懒加载 canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl，加速首屏加载
+      // Lazy-load canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl on demand for faster first paint
       if (!appStore.getState().model) {
         appStore.setModel("auto");
       }
 
-      // 全量显式挂载核心工作台控制器至真实 DOM 宿主
+      // Explicitly mount all core workspace controllers into their real DOM hosts
       composerCtrl.mount(dom.composerMountEl, { ambientGlowEl: dom.ambientGlowEl });
       turnRenderer.mount(dom.turnsHostEl);
       await sidebarCtrl.mount(dom.sidebarHostEl, dom.tempBannerHostEl);
@@ -3603,7 +3603,7 @@ function createAppController() {
         syncViewVisibility(nextState);
       });
 
-      // 并行拉取初始状态、模型与会话列表（任何单项失败均温和降级，不阻塞工作台展示）
+      // Fetch initial state, models, and conversation list in parallel (any single failure degrades gracefully without blocking the workspace)
       const initTasks = [
         api.getGeminiStatus().then((st) => {
           if (st) appStore.setSlotStatus(st);
@@ -3751,7 +3751,7 @@ function createAppController() {
         const name = String(f.name || `shared_${i + 1}.${ext}`).trim();
         builtFiles.push(new File([bytes], name, { type: mime }));
       } catch {
-        // 忽略单个损坏分享项
+        // Ignore individual broken share items
       }
     }
     if (builtFiles.length > 0 && typeof composerCtrl.enqueueFiles === "function") {
@@ -3765,7 +3765,7 @@ function createAppController() {
     }
     dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
     if (builtFiles.length > 0) {
-      overlayManager.toast(`已导入 ${builtFiles.length} 个分享文件`, { type: "info" });
+      overlayManager.toast(`Imported ${builtFiles.length} shared file(s)`, { type: "info" });
     }
     return true;
   }
@@ -3860,7 +3860,7 @@ function createAppController() {
         .catch(() => {});
     });
 
-    // 非阻塞探测服务健康、节点角色（master / slave）与代理态
+    // Non-blocking probe of service health, node role (master / slave), and proxy state
     void api
       .getHealth()
       .then((h) => {
@@ -3870,8 +3870,8 @@ function createAppController() {
             if (currentMode === "login" && serverNodeType === "slave") {
               const tEl = document.getElementById("gem-login-title");
               const sEl = document.getElementById("gem-login-subtitle");
-              if (tEl) tEl.textContent = "从节点后台管理端（SLAVE）";
-              if (sEl) sEl.textContent = "多机集群从节点 · 仅开放管理员控制台与连接密钥管理";
+              if (tEl) tEl.textContent = "Slave node admin (SLAVE)";
+              if (sEl) sEl.textContent = "Cluster slave node · Admin console and connection secret management only";
             }
           }
           appStore.setRelayMeta({
@@ -3897,7 +3897,7 @@ function createAppController() {
         return;
       }
     } catch {
-      // 未登录或会话已过期
+      // Not signed in or session expired
     }
 
     pendingPostLoginHash = window.location.hash || "";

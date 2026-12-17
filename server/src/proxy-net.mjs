@@ -198,21 +198,21 @@ export async function reclaimProfileLock(profileDir) {
 /**
  * Converts huge Playwright Chromium CLI dump errors into clean, concise diagnostic messages for the UI.
  */
-export function sanitizeBrowserError(err, fallback = "浏览器启动失败，请重试") {
+export function sanitizeBrowserError(err, fallback = "The browser failed to start. Please try again.") {
   const raw = String(err?.message || err || "").trim();
   if (!raw) return fallback;
   const firstLine = raw.split(/\r?\n/)[0].replace(/\s*Browser logs:.*$/i, "").trim();
   if (/Target page, context or browser has been closed/i.test(raw)) {
     if (/SingletonLock|profile.*in use|ProcessSingleton/i.test(raw)) {
-      return "浏览器配置文件被旧进程占用，系统已自动清理锁，请点击重试。";
+      return "The browser profile was locked by an old process. The lock has been cleaned up automatically; please tap retry.";
     }
-    return "远程浏览器启动异常退出，系统已自动清理残留进程与锁文件，请点击「重新启动」重试。";
+    return "The remote browser exited unexpectedly while starting. Leftover processes and lock files have been cleaned up automatically; please tap \"Restart\" to try again.";
   }
   if (/Missing X server|cannot open display|DISPLAY/i.test(raw)) {
-    return "虚拟显示服务未就绪，已自动回退无头模式，请点击重试。";
+    return "The virtual display service was not ready, so it fell back to headless mode automatically. Please tap retry.";
   }
   if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|SOCKS/i.test(raw)) {
-    return "无法连接本地代理服务器，请确认代理服务正常运行后重试。";
+    return "Could not connect to the local proxy server. Make sure the proxy service is running, then try again.";
   }
   if (firstLine.length > 180) return `${firstLine.slice(0, 177)}...`;
   return firstLine || fallback;
@@ -310,17 +310,17 @@ export function buildProxyUrlFromFields({
     return DIRECT_PROXY_VALUE;
   }
   if (!["http", "https", "socks5h", "socks5"].includes(cleanMode)) {
-    throw new Error("仅支持 http、https、socks5h 或 direct 模式");
+    throw new Error("Only http, https, socks5h, or direct modes are supported");
   }
   const proto = cleanMode === "socks5" ? "socks5h" : cleanMode;
   const cleanHost = String(host ?? "").trim().replace(/^\[|\]$/g, "");
   if (!cleanHost || /[\r\n\s/\\@#?\x00-\x1f\x7f]/.test(cleanHost)) {
-    throw new Error("代理 IP / 主机地址无效");
+    throw new Error("Invalid proxy IP / host address");
   }
   const portStr = String(port ?? "").trim();
   const portNum = Number(portStr);
   if (!portStr || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-    throw new Error("代理端口必须是 1 到 65535 之间的整数");
+    throw new Error("Proxy port must be an integer between 1 and 65535");
   }
 
   const cleanUser = String(username ?? "").trim();
@@ -344,7 +344,7 @@ export function buildProxyUrlFromFields({
       ? `${encodeURIComponent(cleanUser)}:${encodeURIComponent(effectivePass)}@`
       : `${encodeURIComponent(cleanUser)}@`;
   } else if (effectivePass) {
-    throw new Error("填写代理密码时必须同时填写代理用户名");
+    throw new Error("A proxy username is required when a proxy password is provided");
   }
 
   return `${proto}://${authPart}${hostPart}:${portNum}`;

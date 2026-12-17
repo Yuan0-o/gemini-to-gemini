@@ -343,7 +343,7 @@ function buildRequestBaseUrl(req) {
 function parseTurnIndexParam(raw) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 0) {
-    throw createSlotError(400, "FORBIDDEN", "参数 turnIndex 必须为非负整数");
+    throw createSlotError(400, "FORBIDDEN", "Parameter turnIndex must be a non-negative integer");
   }
   return n;
 }
@@ -747,7 +747,7 @@ export function createWorkspaceRouter({
   ) {
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
-      const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+      const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "Your session has expired. Please sign in again.");
       siteErr.authScope = "site";
       throw siteErr;
     }
@@ -759,11 +759,11 @@ export function createWorkspaceRouter({
         const userRow = dbHandle.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(userId);
         if (userRow) {
           if (!userRow.enabled) {
-            throw createSlotError(403, "FORBIDDEN", "当前账号已被管理员停用");
+            throw createSlotError(403, "FORBIDDEN", "This account has been disabled by an administrator");
           }
           const dbSlotId = String(userRow.slot_id ?? "").trim();
           if (boundSlotId && dbSlotId && boundSlotId !== dbSlotId) {
-            throw createSlotError(403, "FORBIDDEN", "当前账号槽位绑定不匹配，拒绝跨槽位访问");
+            throw createSlotError(403, "FORBIDDEN", "This account's slot binding does not match; cross-slot access denied");
           }
           boundSlotId = dbSlotId || boundSlotId;
           req.user.slotId = boundSlotId;
@@ -778,7 +778,7 @@ export function createWorkspaceRouter({
       req.headers?.["x-slot-id"] || req.query?.slotId || req.body?.slotId || ""
     ).trim();
     if (requestedSlotId && requestedSlotId !== boundSlotId) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问其他槽位资源");
+      throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access resources in other slots");
     }
 
     const cleanCid = normalizeCid(cid);
@@ -803,22 +803,22 @@ export function createWorkspaceRouter({
     }
 
     if (!effectiveSlotId) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号未绑定可用槽位，请联系管理员配置");
+      throw createSlotError(403, "FORBIDDEN", "This account is not bound to an available slot. Please ask an administrator to configure one.");
     }
 
     if ((fromCluster || isSharedRead) && dbHandle) {
       const slotRow = dbHandle.prepare("SELECT id, enabled FROM gemini_slots WHERE id = ?").get(effectiveSlotId);
       if (!slotRow) {
-        throw createSlotError(404, "NOT_FOUND", "指定的 Gemini 槽位不存在");
+        throw createSlotError(404, "NOT_FOUND", "The specified Gemini slot does not exist");
       }
       if (!slotRow.enabled) {
-        throw createSlotError(403, "FORBIDDEN", "指定的 Gemini 槽位已被停用");
+        throw createSlotError(403, "FORBIDDEN", "The specified Gemini slot has been disabled");
       }
     }
 
     const logicalConv = cleanCid && migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
     if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !allowInternalSharedRead) {
-      throw createSlotError(403, "FORBIDDEN", "当前账号无权访问该对话");
+      throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat");
     }
     const isLogicalOwner = Boolean(logicalConv && logicalConv.ownerUserId === userId);
 
@@ -920,7 +920,7 @@ export function createWorkspaceRouter({
       throw createSlotError(
         409,
         "UPSTREAM_BUSY",
-        "该轮次属于跨槽位迁移前的历史记录，在当前上游槽位不可编辑或重新生成"
+        "This turn is history from before the cross-slot migration and cannot be edited or regenerated in the current upstream slot"
       );
     }
     return { upstreamTurnIndex: mapping.upstreamTurnIndex, mapping };
@@ -930,7 +930,7 @@ export function createWorkspaceRouter({
     try {
       const userId = String(req.user?.id ?? "").trim();
       if (!userId) {
-        const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "登录状态已失效，请重新登录");
+        const siteErr = createSlotError(401, "SLOT_AUTH_EXPIRED", "Your session has expired. Please sign in again.");
         siteErr.authScope = "site";
         sendWorkspaceError(req, res, siteErr);
         return;
@@ -940,13 +940,13 @@ export function createWorkspaceRouter({
         const userRow = dbHandle.prepare("SELECT enabled, slot_id FROM users WHERE id = ?").get(userId);
         if (userRow) {
           if (!userRow.enabled) {
-            sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "当前账号已被管理员停用"));
+            sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "This account has been disabled by an administrator"));
             return;
           }
           if (userRow.slot_id !== undefined && userRow.slot_id !== null) {
             const dbSlotId = String(userRow.slot_id).trim();
             if (req.user.slotId && dbSlotId && String(req.user.slotId).trim() !== dbSlotId) {
-              sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "当前账号槽位绑定不匹配"));
+              sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "This account's slot binding does not match"));
               return;
             }
             req.user.slotId = dbSlotId;
@@ -959,7 +959,7 @@ export function createWorkspaceRouter({
         sendWorkspaceError(
           req,
           res,
-          createSlotError(403, "FORBIDDEN", "当前账号无权跨槽位访问其他槽位资源")
+          createSlotError(403, "FORBIDDEN", "This account does not have permission to access resources in other slots")
         );
         return;
       }
@@ -1007,11 +1007,11 @@ export function createWorkspaceRouter({
   geminiSubRouter.use((err, req, res, next) => {
     if (!err) return next();
     if (err.type === "entity.parse.failed" || err instanceof SyntaxError) {
-      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "JSON 请求体格式无效"));
+      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Invalid JSON request body"));
       return;
     }
     if (err.type === "entity.too.large") {
-      sendWorkspaceError(req, res, createSlotError(413, "UNSUPPORTED_FILE", "请求体超出 2MB 限制，请使用流式上传接口"));
+      sendWorkspaceError(req, res, createSlotError(413, "UNSUPPORTED_FILE", "Request body exceeds the 2MB limit. Please use the streaming upload endpoint."));
       return;
     }
     next(err);
@@ -1044,7 +1044,7 @@ export function createWorkspaceRouter({
       const { userId } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const uid = String(userId || "").trim();
       if (!uid) {
-        sendWorkspaceError(req, res, createSlotError(401, "UNAUTHORIZED", "请先登录"));
+        sendWorkspaceError(req, res, createSlotError(401, "UNAUTHORIZED", "Please sign in first"));
         return;
       }
       res.status(200);
@@ -1279,7 +1279,7 @@ export function createWorkspaceRouter({
             done: Boolean(job.done),
             stopping: Boolean(job.stopping),
             isGenerating: !job.done && !job.stopping,
-            title: job.provisionalTitle || "新对话",
+            title: job.provisionalTitle || "New chat",
             mode: job.mode || "chat",
             model: job.model || "",
           });
@@ -1298,7 +1298,7 @@ export function createWorkspaceRouter({
               filteredItems.unshift({
                 cid: pendingId,
                 id: pendingId,
-                title: job.provisionalTitle || "新对话",
+                title: job.provisionalTitle || "New chat",
                 pinned: false,
                 updatedAt: job.startedAt || Date.now(),
                 url: "",
@@ -1336,7 +1336,7 @@ export function createWorkspaceRouter({
             filteredItems.unshift({
               cid: jobCid,
               id: jobCid,
-              title: job.provisionalTitle || "新对话",
+              title: job.provisionalTitle || "New chat",
               pinned: false,
               updatedAt: job.startedAt || Date.now(),
               url: `https://gemini.google.com/app/${jobCid}`,
@@ -1409,7 +1409,7 @@ export function createWorkspaceRouter({
             activeSlotName: lc.activeSlotName,
             migrationGen: lc.migrationGen,
             routeMeta: lc.routeMeta,
-            title: lc.title || "新对话",
+            title: lc.title || "New chat",
             pinned: Boolean(lc.pinned),
             updatedAt: lc.updatedAt || Date.now(),
             isTemp: false,
@@ -1496,7 +1496,7 @@ export function createWorkspaceRouter({
             cid: logicalConv.localConvId,
             id: logicalConv.localConvId,
             localConvId: logicalConv.localConvId,
-            title: logicalConv.title || "新对话",
+            title: logicalConv.title || "New chat",
             pinned: Boolean(logicalConv.pinned),
             mode: "chat",
             model: sanitizeRequestedModel(logicalConv.model),
@@ -1608,7 +1608,7 @@ export function createWorkspaceRouter({
                 migrationManager.ensureLogicalConversation({
                   localConvId: cid,
                   ownerUserId: userId,
-                  title: cachedConv.title || "新对话",
+                  title: cachedConv.title || "New chat",
                   activeSlotId: slotId,
                   upstreamConvId: upstreamCid,
                   mode: "chat",
@@ -1697,7 +1697,7 @@ export function createWorkspaceRouter({
           migrationManager.ensureLogicalConversation({
             localConvId: cid,
             ownerUserId: userId,
-            title: result.title || "新对话",
+            title: result.title || "New chat",
             activeSlotId: slotId,
             upstreamConvId: upstreamCid,
             mode: "chat",
@@ -1924,7 +1924,7 @@ export function createWorkspaceRouter({
       sendWorkspaceError(
         req,
         res,
-        createSlotError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道")
+        createSlotError(400, "UNSUPPORTED_FILE", "Inline inlineFiles transfer has been removed. Please use the streaming upload channel.")
       );
       return;
     }
@@ -1935,7 +1935,7 @@ export function createWorkspaceRouter({
       sendWorkspaceError(
         req,
         res,
-        createSlotError(400, "UNSUPPORTED_FILE", "消息内容不能为空")
+        createSlotError(400, "UNSUPPORTED_FILE", "Message content must not be empty")
       );
       return;
     }
@@ -2244,7 +2244,7 @@ export function createWorkspaceRouter({
               migrationManager.ensureLogicalConversation({
                 localConvId: resolvedLocalCid,
                 ownerUserId: ctx.userId,
-                title: provisionalTitle || "新对话",
+                title: provisionalTitle || "New chat",
                 activeSlotId: ctx.slotId,
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
                 mode: "chat",
@@ -2341,7 +2341,7 @@ export function createWorkspaceRouter({
         if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
           const safeMsg =
             String(err?.message || "").trim() ||
-            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+            "This message exceeds the single cross-slot migration protocol limit and was not sent upstream. Please shorten it or split it and try again.";
           broadcastEvent("error", {
             code: "MIGRATION_MESSAGE_TOO_LARGE",
             status: 413,
@@ -2394,11 +2394,11 @@ export function createWorkspaceRouter({
       const ctx = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const job = streamJobs.get(reqId);
       if (!job) {
-        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "流式会话已结束或不存在"));
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "The streaming session has ended or does not exist"));
         return;
       }
       if (job.userId && job.userId !== ctx.userId && !isAdminUser(req.user)) {
-        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "无权访问其他用户的流式任务"));
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "You do not have permission to access another user's streaming task"));
         return;
       }
       res.json({
@@ -2425,11 +2425,11 @@ export function createWorkspaceRouter({
       const ctx = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const job = streamJobs.get(reqId);
       if (!job) {
-        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "流式会话已结束或不存在"));
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "The streaming session has ended or does not exist"));
         return;
       }
       if (job.userId && job.userId !== ctx.userId) {
-        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "无权访问其他用户的流式任务"));
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "You do not have permission to access another user's streaming task"));
         return;
       }
       const afterSeq = Number(req.query?.afterSeq ?? req.headers["last-event-id"] ?? 0) || 0;
@@ -2454,7 +2454,7 @@ export function createWorkspaceRouter({
       if (requestId && typeof slotPool.getRequestOwner === "function") {
         const owner = slotPool.getRequestOwner(requestId);
         if (owner && owner.userId && owner.userId !== ctx.userId && !isAdminUser(req.user)) {
-          throw createSlotError(403, "FORBIDDEN", "无权停止其他用户的生成请求");
+          throw createSlotError(403, "FORBIDDEN", "You do not have permission to stop another user's generation request");
         }
       }
 
@@ -2527,7 +2527,7 @@ export function createWorkspaceRouter({
         throw createSlotError(
           409,
           "SLOT_MIGRATION_REQUIRED",
-          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再编辑历史轮次"
+          "This chat is on the old slot. Send a new message first to complete the seamless migration, then edit historical turns."
         );
       }
       ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
@@ -2608,7 +2608,7 @@ export function createWorkspaceRouter({
         throw createSlotError(
           409,
           "SLOT_MIGRATION_REQUIRED",
-          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再重新生成回复"
+          "This chat is on the old slot. Send a new message first to complete the seamless migration, then regenerate the reply."
         );
       }
       ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
@@ -2715,7 +2715,7 @@ export function createWorkspaceRouter({
         throw createSlotError(
           409,
           "SLOT_MIGRATION_REQUIRED",
-          "该对话位于旧槽位，请先发送一条新消息完成无感迁移后再调整回复风格"
+          "This chat is on the old slot. Send a new message first to complete the seamless migration, then adjust the reply style."
         );
       }
       ({ upstreamTurnIndex } = resolveMappedUpstreamTurnIndex(ctx, turnIndex));
@@ -2819,7 +2819,7 @@ export function createWorkspaceRouter({
       const filename = String(req.query?.filename || "").trim();
 
       if (typeof chatApi.downloadGeneratedFile !== "function") {
-        throw createSlotError(501, "UPSTREAM_BUSY", "生成文件下载接口未启用");
+        throw createSlotError(501, "UPSTREAM_BUSY", "The generated-file download endpoint is not enabled");
       }
 
       await chatApi.downloadGeneratedFile(ctx.runtime, {
@@ -3031,7 +3031,7 @@ export function createWorkspaceRouter({
     const elicitationAction = String(body.elicitationAction ?? "").trim().toLowerCase();
     const elicitationAnswers = Array.isArray(body.elicitationAnswers) ? body.elicitationAnswers : null;
     if (!actionLabel && actionIndex < 0 && !elicitationAction) {
-      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "缺少需要点击的交互按钮标识"));
+      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Missing the identifier of the interactive button to click."));
       return;
     }
 
@@ -3160,7 +3160,7 @@ export function createWorkspaceRouter({
         if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
           const safeMsg =
             String(err?.message || "").trim() ||
-            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+            "This message exceeds the single cross-slot migration protocol limit and was not sent upstream. Please shorten it or split it and try again.";
           broadcastEvent("error", {
             code: "MIGRATION_MESSAGE_TOO_LARGE",
             status: 413,
@@ -3326,7 +3326,7 @@ export function createWorkspaceRouter({
 
   // ================= M05 SECONDARY WORKSPACE FEATURES =================
 
-  // 1. Images Studio ("图像创作")
+  // 1. Images Studio
   geminiSubRouter.get("/nav/images", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -3380,7 +3380,7 @@ export function createWorkspaceRouter({
       sendWorkspaceError(
         req,
         res,
-        createSlotError(400, "UNSUPPORTED_FILE", "已废除 inlineFiles 内联传输，请改用流式上传通道")
+        createSlotError(400, "UNSUPPORTED_FILE", "Inline inlineFiles transfer has been removed. Please use the streaming upload channel.")
       );
       return;
     }
@@ -3576,7 +3576,7 @@ export function createWorkspaceRouter({
         if (String(err?.code || "").toUpperCase() === "MIGRATION_MESSAGE_TOO_LARGE") {
           const safeMsg =
             String(err?.message || "").trim() ||
-            "本轮消息超出跨槽迁移单次协议上限，未发送到上游，请精简或分段后重试。";
+            "This message exceeds the single cross-slot migration protocol limit and was not sent upstream. Please shorten it or split it and try again.";
           broadcastEvent("error", {
             code: "MIGRATION_MESSAGE_TOO_LARGE",
             status: 413,
@@ -3617,7 +3617,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 2. Daily Brief ("每日简报")
+  // 2. Daily Brief
   geminiSubRouter.get("/daily-brief", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -3652,7 +3652,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 3. Gems CRUD ("Gems 助手")
+  // 3. Gems CRUD
   geminiSubRouter.get("/gems", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -3722,7 +3722,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 4. Saved Info CRUD ("已保存的信息")
+  // 4. Saved Info CRUD
   geminiSubRouter.get("/saved-info", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -3792,7 +3792,7 @@ export function createWorkspaceRouter({
     }
   });
 
-  // 5. Extensions ("扩展应用")
+  // 5. Extensions
   geminiSubRouter.get("/extensions", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
@@ -4057,7 +4057,7 @@ export function createWorkspaceRouter({
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "未找到请求的工作区接口",
+      error: "The requested workspace endpoint was not found",
     });
   });
 
@@ -4069,21 +4069,21 @@ export function createWorkspaceRouter({
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "旧版中转上传初始化接口已废弃，请改用 /api/gemini/upload/stream",
+      error: "The legacy relay upload init endpoint is deprecated. Use /api/gemini/upload/stream instead.",
     });
   });
   legacyRelayRouter.post("/download/sign", (req, res) => {
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "旧版中转下载签发接口已废弃，请改用 /api/gemini/media/:token",
+      error: "The legacy relay download signing endpoint is deprecated. Use /api/gemini/media/:token instead.",
     });
   });
   legacyRelayRouter.use((req, res) => {
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "旧版中转接口已废弃",
+      error: "The legacy relay endpoint is deprecated",
     });
   });
 

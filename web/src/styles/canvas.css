@@ -52,7 +52,7 @@
   display: none;
 }
 
-/* 可拖拽分隔条 */
+/* Draggable divider */
 .gem-canvas-resizer {
   position: absolute;
   top: 0;
@@ -90,7 +90,7 @@
   box-shadow: inset 2px 0 0 var(--primary, #1f1f1f);
 }
 
-/* 拖拽期间屏蔽 iframe 指针穿透，防止失焦卡顿 */
+/* Block iframe pointer passthrough while dragging to prevent focus-loss jank */
 .gem-canvas-workbench.is-resizing .gem-sandbox-iframe {
   pointer-events: none;
 }
@@ -100,7 +100,7 @@
   -webkit-user-select: none;
 }
 
-/* 顶栏与双态切换器 */
+/* Top bar and two-state switcher */
 .gem-canvas-header {
   display: flex;
   align-items: center;
@@ -159,7 +159,7 @@
   flex-shrink: 0;
 }
 
-/* 实时预览 / 源代码 分段控件 */
+/* Live preview / source code segmented control */
 .gem-canvas-mode-tabs {
   display: inline-flex;
   align-items: center;
@@ -200,7 +200,7 @@
   outline-offset: 1px;
 }
 
-/* 工具按钮区 */
+/* Tool button area */
 .gem-canvas-toolbar {
   display: flex;
   align-items: center;
@@ -268,7 +268,7 @@ html.dark .gem-canvas-sync-btn {
   cursor: not-allowed;
 }
 
-/* 导出下拉浮层（z-index 85，匹配全局浮层阶梯） */
+/* Export dropdown overlay (z-index 85, matching the global overlay ladder) */
 .gem-canvas-export-wrap {
   position: relative;
   display: inline-flex;
@@ -321,7 +321,7 @@ html.dark .gem-canvas-sync-btn {
   outline-offset: -2px;
 }
 
-/* 暂存修改提示条 */
+/* Staged-changes notice bar */
 .gem-canvas-stash-bar {
   display: flex;
   align-items: center;
@@ -379,7 +379,7 @@ html.dark .gem-canvas-sync-btn {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
 }
 
-/* 同步状态与失败回滚提示条 */
+/* Sync status and failure-rollback notice bar */
 .gem-canvas-sync-bar {
   display: flex;
   align-items: center;
@@ -440,7 +440,7 @@ html.dark .gem-canvas-sync-btn {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
 }
 
-/* 主内容区 */
+/* Main content area */
 .gem-canvas-body {
   position: relative;
   flex: 1;
@@ -451,7 +451,7 @@ html.dark .gem-canvas-sync-btn {
   background: var(--surface-bright, #ffffff);
 }
 
-/* 强隔离 GenUI 沙箱容器与降级提示条 */
+/* Strongly isolated GenUI sandbox container and fallback notice bar */
 .gem-sandbox-stage {
   flex: 1;
   min-height: 0;
@@ -566,7 +566,7 @@ html.dark .gem-sandbox-switch-source-btn {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
 }
 
-/* 非交互文档预览 */
+/* Non-interactive document preview */
 .gem-canvas-doc-preview {
   flex: 1;
   min-height: 0;
@@ -603,7 +603,7 @@ html.dark .gem-sandbox-switch-source-btn {
   line-height: 1.65;
 }
 
-/* 源代码与文档行内编辑器 */
+/* Source-code and document inline editor */
 .gem-canvas-editor-wrap {
   flex: 1;
   min-height: 0;
@@ -644,7 +644,7 @@ html.dark .gem-canvas-editor:focus {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
 }
 
-/* 空态 */
+/* Empty state */
 .gem-canvas-empty {
   flex: 1;
   min-height: 0;
@@ -661,7 +661,7 @@ html.dark .gem-canvas-editor:focus {
   display: none !important;
 }
 
-/* 旋转加载图标 */
+/* Spinning loading icon */
 .gem-canvas-workbench .gem-spin-svg {
   animation: gemCanvasSpin 0.9s linear infinite;
 }
@@ -675,7 +675,7 @@ html.dark .gem-canvas-editor:focus {
   }
 }
 
-/* 移动端全屏抽屉适配（<= 959px） */
+/* Mobile full-screen drawer adaptation (<= 959px) */
 @media (max-width: 959px) {
   .gem-canvas-backdrop {
     display: block;

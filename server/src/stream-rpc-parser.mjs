@@ -162,7 +162,7 @@ export function buildStreamGenerateRequest({
   at = "",
   bl = "",
   sid = "",
-  hl = "zh-CN",
+  hl = "en",
   reqId = null,
   modelHeaderId = "",
   wireFormat = "compat",
@@ -187,7 +187,7 @@ export function buildStreamGenerateRequest({
     // Authentic Google BardFrontendService/StreamGenerate JSPB positional array (zero plain JS objects)
     const fileTuples = normUploads.map((f) => [[f.uploadPath, 1], f.name]);
     const promptTuple = [promptText, 0, null, fileTuples.length > 0 ? fileTuples : null];
-    innerPayload = [promptTuple, [String(hl || "zh-CN")], convTuple];
+    innerPayload = [promptTuple, [String(hl || "en")], convTuple];
     if (normGemId) {
       while (innerPayload.length < 19) innerPayload.push(null);
       innerPayload.push(normGemId);
@@ -244,7 +244,7 @@ export function buildStreamGenerateRequest({
   const qs = new URLSearchParams({
     bl: String(bl || DEFAULT_BUILD_LABEL),
     "f.sid": String(sid || ""),
-    hl: String(hl || "zh-CN"),
+    hl: String(hl || "en"),
     _reqid: resolvedReqId,
     rt: "c",
   });
@@ -315,7 +315,7 @@ export class StreamGenerateFrameDecoder {
   _checkBufferCap() {
     if (Buffer.byteLength(this._buffer, "utf8") > this._maxFrameBytes) {
       this._buffer = "";
-      throw createRelayError(502, "PROXY_10808_ERROR", `上游流式帧体积超过上限 (${this._maxFrameBytes} bytes)`);
+      throw createRelayError(502, "PROXY_10808_ERROR", `Upstream streaming frame exceeds the size limit (${this._maxFrameBytes} bytes)`);
     }
   }
 
@@ -386,20 +386,20 @@ export class StreamGenerateFrameDecoder {
           if (nlIdx < 0) {
             // Length header incomplete; guard against non-digit garbage
             if (!/^\d+\r?$/.test(this._buffer) || this._buffer.length > 16) {
-              throw createRelayError(502, "PROXY_10808_ERROR", "上游流式帧长度头格式无效");
+              throw createRelayError(502, "PROXY_10808_ERROR", "Invalid upstream streaming frame length header format");
             }
             if (isFinal) {
-              throw createRelayError(502, "PROXY_10808_ERROR", "上游流式响应在帧长度头处意外截断");
+              throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming response truncated unexpectedly at the frame length header");
             }
             break;
           }
           const headerLine = this._buffer.slice(0, nlIdx).trim();
           if (!/^\d+$/.test(headerLine)) {
-            throw createRelayError(502, "PROXY_10808_ERROR", "上游流式帧长度头包含非法字符");
+            throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming frame length header contains invalid characters");
           }
           const declared = Number(headerLine);
           if (!Number.isSafeInteger(declared) || declared > this._maxFrameBytes) {
-            throw createRelayError(502, "PROXY_10808_ERROR", `上游流式帧声明体积超过上限 (${declared} bytes)`);
+            throw createRelayError(502, "PROXY_10808_ERROR", `Declared upstream streaming frame size exceeds the limit (${declared} bytes)`);
           }
           this._declaredLen = declared;
           this._buffer = this._buffer.slice(nlIdx + 1);
@@ -412,7 +412,7 @@ export class StreamGenerateFrameDecoder {
             continue;
           }
           if (isFinal) {
-            throw createRelayError(502, "PROXY_10808_ERROR", "上游流式响应包含无法解析的帧内容");
+            throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming response contains unparsable frame content");
           }
           break;
         }
@@ -442,7 +442,7 @@ export class StreamGenerateFrameDecoder {
                 break;
               }
               if (this._depth < 0) {
-                throw createRelayError(502, "PROXY_10808_ERROR", "上游流式 JSON 括号不匹配");
+                throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming JSON brackets do not match");
               }
             }
           }
@@ -452,7 +452,7 @@ export class StreamGenerateFrameDecoder {
           this._scanIndex = this._buffer.length;
           this._checkBufferCap();
           if (isFinal) {
-            throw createRelayError(502, "PROXY_10808_ERROR", "上游流式 JSON 帧在传输中途截断");
+            throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming JSON frame truncated mid-transfer");
           }
           break;
         }
@@ -470,14 +470,14 @@ export class StreamGenerateFrameDecoder {
         try {
           parsed = JSON.parse(rawJson);
         } catch (err) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "上游流式帧 JSON 解析失败", err);
+          throw createRelayError(502, "PROXY_10808_ERROR", "Failed to parse upstream streaming frame JSON", err);
         }
         frames.push(parsed);
       }
     }
 
     if (isFinal && this._declaredLen !== null && this._declaredLen > 0) {
-      throw createRelayError(502, "PROXY_10808_ERROR", "上游流式帧在长度头后意外截断");
+      throw createRelayError(502, "PROXY_10808_ERROR", "Upstream streaming frame truncated unexpectedly after the length header");
     }
   }
 
@@ -491,7 +491,7 @@ export class StreamGenerateFrameDecoder {
     } else if (chunk instanceof ArrayBuffer) {
       text = this._decoder.decode(new Uint8Array(chunk), { stream: true });
     } else {
-      throw createRelayError(502, "PROXY_10808_ERROR", "不支持的流式分片数据类型");
+      throw createRelayError(502, "PROXY_10808_ERROR", "Unsupported streaming chunk data type");
     }
 
     if (!text) return [];
@@ -537,7 +537,7 @@ function mapUpstreamRpcError(rawErrorArr) {
     return {
       status: 401,
       code: "SLOT_AUTH_EXPIRED",
-      message: "当前绑定账号登录已失效，请联系管理员重新验证",
+      message: "The bound account's sign-in has expired. Please ask an administrator to verify it again.",
       raw: serialized.slice(0, 200),
     };
   }
@@ -552,7 +552,7 @@ function mapUpstreamRpcError(rawErrorArr) {
     return {
       status: 503,
       code: "UPSTREAM_BUSY",
-      message: "上游服务暂时繁忙，请稍后再试",
+      message: "The upstream service is busy. Please try again later.",
       raw: serialized.slice(0, 200),
     };
   }
@@ -560,14 +560,14 @@ function mapUpstreamRpcError(rawErrorArr) {
     return {
       status: 504,
       code: "UPSTREAM_TIMEOUT",
-      message: "本次响应超时，点击即可原地重试",
+      message: "This response timed out. Click to retry.",
       raw: serialized.slice(0, 200),
     };
   }
   return {
     status: 502,
     code: "PROXY_10808_ERROR",
-    message: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+    message: "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.",
     raw: serialized.slice(0, 200),
   };
 }
@@ -921,7 +921,7 @@ function extractResearchPlanFromCandidate(candidate) {
   const sourcesCount = Number.isFinite(Number(raw.sourcesCount)) ? Math.max(0, Math.trunc(Number(raw.sourcesCount))) : 0;
   return {
     status,
-    title: String(raw.title || "深度研究计划").trim(),
+    title: String(raw.title || "Deep research plan").trim(),
     steps,
     sourcesCount,
   };
@@ -1103,7 +1103,7 @@ export async function* parseStreamGenerateStream(stream, options = {}) {
     throw createAbortError(signal.reason);
   }
   if (!stream) {
-    throw createRelayError(502, "PROXY_10808_ERROR", "缺少可读的上游响应流");
+    throw createRelayError(502, "PROXY_10808_ERROR", "Missing a readable upstream response stream");
   }
 
   const decoder = new StreamGenerateFrameDecoder({ maxFrameBytes });
@@ -1185,7 +1185,7 @@ export async function* parseStreamGenerateStream(stream, options = {}) {
     return;
   }
 
-  throw createRelayError(502, "PROXY_10808_ERROR", "不支持的上游响应流类型");
+  throw createRelayError(502, "PROXY_10808_ERROR", "Unsupported upstream response stream type");
 }
 
 const RECOGNIZED_RELAY_ERROR_CODES = new Set([
@@ -1219,7 +1219,7 @@ export async function* executeStreamGenerateRpc({
     throw createAbortError(signal.reason);
   }
   if (!request || typeof request.url !== "string" || !isAllowedGoogleUrl(request.url)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：StreamGenerate 目标地址不在允许的 Google HTTPS 白名单内");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the StreamGenerate target is not on the allowed Google HTTPS allowlist");
   }
 
   const u = new URL(request.url);
@@ -1269,7 +1269,7 @@ export async function* executeStreamGenerateRpc({
     };
 
     timeoutHandle = setTimeout(() => {
-      const err = createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+      const err = createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
       if (req && !req.destroyed) req.destroy(err);
       finish(reject, err);
     }, effectiveTimeout);
@@ -1315,7 +1315,7 @@ export async function* executeStreamGenerateRpc({
       }
       finish(
         reject,
-        createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err)
+        createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.", err)
       );
     });
 
@@ -1329,32 +1329,32 @@ export async function* executeStreamGenerateRpc({
 
     if (status === 401 || status === 403) {
       incoming.destroy();
-      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
     if (status === 429 || status === 503) {
       incoming.destroy();
-      throw createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+      throw createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
     }
     if (status === 408 || status === 504) {
       incoming.destroy();
-      throw createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+      throw createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
     }
     if (status < 200 || status >= 300) {
       incoming.destroy();
-      throw createRelayError(502, "PROXY_10808_ERROR", `上游 StreamGenerate 返回异常状态码 HTTP ${status}`);
+      throw createRelayError(502, "PROXY_10808_ERROR", `Upstream StreamGenerate returned an unexpected status code: HTTP ${status}`);
     }
 
     const contentType = String(incoming.headers?.["content-type"] || "").toLowerCase();
     if (contentType.includes("text/html")) {
       incoming.destroy();
-      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+      throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
 
     const resetIdleTimer = () => {
       clearIdleTimer();
       idleTimer = setTimeout(() => {
         idleTimedOut = true;
-        const err = createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+        const err = createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
         if (incoming && !incoming.destroyed) incoming.destroy(err);
         if (req && !req.destroyed) req.destroy(err);
       }, effectiveIdleTimeout);
@@ -1375,7 +1375,7 @@ export async function* executeStreamGenerateRpc({
         try {
           for await (const chunk of incoming) {
             if (idleTimedOut) {
-              throw createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+              throw createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
             }
             resetIdleTimer();
             yield chunk;
@@ -1398,12 +1398,12 @@ export async function* executeStreamGenerateRpc({
     if (idleTimedOut || err?.code === "UPSTREAM_TIMEOUT") {
       throw err?.code === "UPSTREAM_TIMEOUT"
         ? err
-        : createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试", err);
+        : createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
     }
     if (err && typeof err.code === "string" && RECOGNIZED_RELAY_ERROR_CODES.has(err.code)) {
       throw err;
     }
-    throw createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err);
+    throw createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.", err);
   } finally {
     clearIdleTimer();
     if (timeoutHandle) {

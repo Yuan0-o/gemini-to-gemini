@@ -18,7 +18,7 @@ import {
 } from "./gemini-auth-state.mjs";
 
 const GOOGLE_LOGIN_URL =
-  "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https%3A%2F%2Fgemini.google.com%2Fapp&followup=https%3A%2F%2Fgemini.google.com%2Fapp&ec=GAZAkgU&hl=zh-CN";
+  "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https%3A%2F%2Fgemini.google.com%2Fapp&followup=https%3A%2F%2Fgemini.google.com%2Fapp&ec=GAZAkgU&hl=en";
 const DEFAULT_LOCAL_PROXY_URL = "direct";
 const MIN_FRAME_INTERVAL_MS = 140; // ~7 FPS cap prevents tunnel congestion
 const MODIFIER_ONLY_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock"]);
@@ -44,7 +44,7 @@ export const LOGIN_ERROR_CODES = Object.freeze([
 export const reclaimStaleProfileLocks = reclaimProfileLock;
 
 export function createLoginError(status, code, message, cause = null) {
-  const err = new Error(String(message || "远程登录操作失败"));
+  const err = new Error(String(message || "Remote sign-in operation failed"));
   err.status = Number.isInteger(status) ? status : 500;
   err.code = LOGIN_ERROR_CODES.includes(code) ? code : "UPSTREAM_BUSY";
   if (cause !== null && cause !== undefined) {
@@ -414,7 +414,7 @@ export async function startPrivateXvfb({
 
 export async function inspectLoginPage(page, context) {
   if (!page || page.isClosed?.()) {
-    return { state: "closed", heading: "登录会话已关闭", hint: "" };
+    return { state: "closed", heading: "Sign-in session closed", hint: "" };
   }
 
   let cookies = [];
@@ -672,7 +672,7 @@ export async function inspectLoginPage(page, context) {
   });
 }
 
-function classifyLoginError(err, fallback = "远程登录浏览器启动失败，请重试") {
+function classifyLoginError(err, fallback = "Failed to start the remote sign-in browser. Please try again.") {
   if (err && Number.isInteger(err.status) && LOGIN_ERROR_CODES.includes(err.code)) {
     return err;
   }
@@ -681,15 +681,15 @@ function classifyLoginError(err, fallback = "远程登录浏览器启动失败�
     return createLoginError(
       502,
       "PROXY_10808_ERROR",
-      sanitizeBrowserError(err, "本机 10808 中转通道连接异常，请管理员检查代理服务"),
+      sanitizeBrowserError(err, "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service."),
       err
     );
   }
   if (/ETIMEDOUT|timeout|timed out/i.test(raw)) {
-    return createLoginError(504, "UPSTREAM_TIMEOUT", sanitizeBrowserError(err, "远程登录浏览器启动超时，请重试"), err);
+    return createLoginError(504, "UPSTREAM_TIMEOUT", sanitizeBrowserError(err, "The remote sign-in browser timed out while starting. Please try again."), err);
   }
-  if (/登录会话已取消|cancelled|aborted/i.test(raw)) {
-    return createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消", err);
+  if (/登录会话已取消|sign-in session cancelled|cancelled|aborted/i.test(raw)) {
+    return createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled", err);
   }
   return createLoginError(Number.isInteger(err?.status) ? err.status : 500, "UPSTREAM_BUSY", sanitizeBrowserError(err, fallback), err);
 }
@@ -845,14 +845,14 @@ export class SlotLoginManager {
   _getSlotRow(slotId) {
     const id = String(slotId || "").trim();
     if (!id) {
-      throw createLoginError(404, "NOT_FOUND", "槽位不存在");
+      throw createLoginError(404, "NOT_FOUND", "Slot does not exist");
     }
     if (!this.db) {
-      throw createLoginError(500, "UPSTREAM_BUSY", "登录管理器缺少数据库连接");
+      throw createLoginError(500, "UPSTREAM_BUSY", "The sign-in manager is missing a database connection");
     }
     const row = this.db.prepare("SELECT * FROM gemini_slots WHERE id = ?").get(id);
     if (!row) {
-      throw createLoginError(404, "NOT_FOUND", "槽位不存在");
+      throw createLoginError(404, "NOT_FOUND", "Slot does not exist");
     }
     const rawProxy = this.getProxyUrl
       ? this.getProxyUrl(id, row)
@@ -1096,7 +1096,7 @@ export class SlotLoginManager {
 
     const assertNotCancelled = () => {
       if (session?.closed || signal?.aborted) {
-        throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+        throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
       }
     };
 
@@ -1125,14 +1125,14 @@ export class SlotLoginManager {
         if (session?.closed || signal?.aborted) {
           if (xvfb) await xvfb.stop().catch(() => {});
           if (session && session.xvfb === xvfb) session.xvfb = null;
-          throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+          throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
         }
       }
       const useXvfb = Boolean(xvfb);
 
       const env = {
         ...process.env,
-        LANG: "zh_CN.UTF-8",
+        LANG: "en_US.UTF-8",
         NO_PROXY: "localhost,127.0.0.1,::1",
         no_proxy: "localhost,127.0.0.1,::1",
       };
@@ -1170,7 +1170,7 @@ export class SlotLoginManager {
           ignoreDefaultArgs: ["--enable-automation"],
           env,
           viewport: { width: LOGIN_VIEWPORT.width, height: LOGIN_VIEWPORT.height },
-          locale: "zh-CN",
+          locale: "en-US",
           timezoneId: "Asia/Shanghai",
           acceptDownloads: false,
         });
@@ -1194,7 +1194,7 @@ export class SlotLoginManager {
 
       if (session?.closed || signal?.aborted) {
         await this._closeContextOnly(session, profileDir).catch(() => {});
-        throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+        throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
       }
 
       if (typeof context.addInitScript === "function") {
@@ -1369,7 +1369,7 @@ export class SlotLoginManager {
 
   async _enterRemoteBrowserMode(session, reason = "", signal = null) {
     if (session.closed || session.completing || signal?.aborted) {
-      throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+      throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
     }
     session.remoteMode = true;
     session.escalationReason = reason;
@@ -1384,7 +1384,7 @@ export class SlotLoginManager {
       });
       if (session.closed || session.completing || signal?.aborted) {
         await this._closeContextOnly(session);
-        throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+        throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
       }
       session.context = launched.context;
       session.page = launched.page;
@@ -1408,14 +1408,14 @@ export class SlotLoginManager {
       }
       if (session.closed || session.completing || signal?.aborted) {
         await this._closeContextOnly(session);
-        throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+        throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
       }
       if (this.postNavigateWaitMs > 0 && typeof launched.page.waitForTimeout === "function") {
         await launched.page.waitForTimeout(this.postNavigateWaitMs).catch(() => {});
       }
       if (session.closed || session.completing || signal?.aborted) {
         await this._closeContextOnly(session);
-        throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+        throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
       }
       if (hasExistingPsid) {
         const preCheck = await this.inspectLoginPageFn(launched.page, launched.context).catch(() => null);
@@ -1444,7 +1444,7 @@ export class SlotLoginManager {
 
     if (session.closed || session.completing || signal?.aborted) {
       await this._closeContextOnly(session);
-      throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+      throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
     }
 
     await this._attachScreencast(session, session.page);
@@ -1459,10 +1459,10 @@ export class SlotLoginManager {
       viewport: { width: LOGIN_VIEWPORT.width, height: LOGIN_VIEWPORT.height },
       reason,
       url: typeof session.page?.url === "function" ? session.page.url() : "",
-      heading: "远程交互登录浏览器已就绪",
+      heading: "Remote interactive sign-in browser is ready",
       hint: reason
-        ? `检测到 ${reason}，已在当前网页调出独立远程登录浏览器。请直接在下方画面中完成验证与登录，进入 Gemini 后将自动回写保存。`
-        : "请直接在下方远程浏览器画面中完成 Google 登录与验证，进入 Gemini 后将自动回写保存。",
+        ? `Detected ${reason}. A separate remote sign-in browser has been opened on this page. Complete verification and sign-in directly in the view below; once you reach Gemini it will be saved automatically.`
+        : "Complete Google sign-in and verification directly in the remote browser view below; once you reach Gemini it will be saved automatically.",
     };
   }
 
@@ -1524,7 +1524,7 @@ export class SlotLoginManager {
 
     this._emitEvent(session, {
       type: "signed_in_saving",
-      heading: "检测到 Google 登录成功，正在持久化并恢复槽位...",
+      heading: "Google sign-in succeeded. Persisting and restoring the slot...",
     });
 
     const storageRequired = Boolean(
@@ -1586,9 +1586,9 @@ export class SlotLoginManager {
         sessionId: session.sessionId,
         remoteMode: false,
         url: verifiedUrl,
-        heading: "登录态保存失败",
-        hint: "无法写入槽位认证状态文件（storage-state.json），请检查磁盘权限后重试。",
-        error: "登录态持久化失败，请重试",
+        heading: "Failed to save the sign-in state",
+        hint: "Could not write the slot auth state file (storage-state.json). Check disk permissions and try again.",
+        error: "Failed to persist the sign-in state. Please try again.",
       };
       session._donePayload = failPayload;
       this._endAllStreams(session, "closed", {
@@ -1623,8 +1623,8 @@ export class SlotLoginManager {
       remoteMode: false,
       url: verifiedUrl,
       googleAccount,
-      heading: "Google 登录成功并已自动回写",
-      hint: `登录态已写入槽位隔离认证目录并恢复后台运行（${googleAccount}）`,
+      heading: "Google sign-in succeeded and was saved automatically",
+      hint: `The sign-in state was written to the slot's isolated auth directory and background operation has resumed (${googleAccount})`,
       health,
     };
 
@@ -1675,8 +1675,8 @@ export class SlotLoginManager {
         active: !session.closed,
         state: verified?.state || "waiting",
         reason: verified?.reason || "",
-        heading: verified?.heading || "正在等待 Google 页面响应...",
-        hint: verified?.hint || "请完成 Google 登录并进入 Gemini 主页。",
+        heading: verified?.heading || "Waiting for the Google page to respond...",
+        hint: verified?.hint || "Please complete Google sign-in and open the Gemini home page.",
         url: verified?.url || (typeof session.page?.url === "function" ? session.page.url() : ""),
         sessionId: session.sessionId,
         remoteMode: Boolean(session.remoteMode),
@@ -1716,7 +1716,7 @@ export class SlotLoginManager {
       if (openRemoteBrowser) {
         return await inFlight;
       }
-      throw createLoginError(409, "UPSTREAM_BUSY", "该槽位正在启动登录浏览器，请稍候再试");
+      throw createLoginError(409, "UPSTREAM_BUSY", "This slot is starting the sign-in browser. Please try again shortly.");
     }
 
     const existing = this.sessions.get(id);
@@ -1743,8 +1743,8 @@ export class SlotLoginManager {
         engine: existing.engine,
         viewport: { width: LOGIN_VIEWPORT.width, height: LOGIN_VIEWPORT.height },
         url: typeof existing.page.url === "function" ? existing.page.url() : "",
-        heading: "已重新连接到进行中的远程登录浏览器",
-        hint: "请继续完成 Google 登录与验证，进入 Gemini 后会自动回写登录态。",
+        heading: "Reconnected to the in-progress remote sign-in browser",
+        hint: "Continue completing Google sign-in and verification; once you reach Gemini the sign-in state will be saved automatically.",
       };
     }
 
@@ -1761,7 +1761,7 @@ export class SlotLoginManager {
 
           try {
             if (abortController.signal.aborted) {
-              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+              throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
             }
 
             const prev = this.sessions.get(id);
@@ -1782,7 +1782,7 @@ export class SlotLoginManager {
             // Step 1: Drain & suspend regular chat traffic and acquire slot login lock
             await this._suspendSlotOnce(id);
             if (abortController.signal.aborted) {
-              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+              throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
             }
 
             session = {
@@ -1841,7 +1841,7 @@ export class SlotLoginManager {
               signal: abortController.signal,
             });
             if (session.closed || abortController.signal.aborted) {
-              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+              throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
             }
             session.context = launched.context;
             session.page = launched.page;
@@ -1859,12 +1859,12 @@ export class SlotLoginManager {
               await launched.page.waitForTimeout(this.postNavigateWaitMs).catch(() => {});
             }
             if (session.closed || session.stopped || abortController.signal.aborted) {
-              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+              throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
             }
 
             const inspected = await this.inspectLoginPageFn(launched.page, launched.context);
             if (session.closed || session.stopped || abortController.signal.aborted) {
-              throw createLoginError(409, "UPSTREAM_BUSY", "登录会话已取消");
+              throw createLoginError(409, "UPSTREAM_BUSY", "Sign-in session cancelled");
             }
             if (inspected?.state === "signed_in") {
               const p = this._finalizeVerifiedLoginUnlocked(session, inspected);
@@ -2229,7 +2229,7 @@ export class SlotLoginManager {
     const id = String(slotId || "").trim();
     const session = this.sessions.get(id);
     if (!session || session.closed || session.completing || !session.page || session.page.isClosed?.()) {
-      throw createLoginError(404, "NOT_FOUND", "当前没有进行中的远程登录浏览器会话");
+      throw createLoginError(404, "NOT_FOUND", "There is no in-progress remote sign-in browser session");
     }
     this._touch(session);
 
@@ -2299,10 +2299,10 @@ export class SlotLoginManager {
       } else if (cmd === "login_home") {
         await page.goto?.(GOOGLE_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 30000 }).catch?.(() => {});
       } else {
-        throw createLoginError(400, "FORBIDDEN", "不支持的远程导航指令");
+        throw createLoginError(400, "FORBIDDEN", "Unsupported remote navigation command");
       }
     } else {
-      throw createLoginError(400, "FORBIDDEN", "不支持的远程输入类型");
+      throw createLoginError(400, "FORBIDDEN", "Unsupported remote input type");
     }
 
     if (session.fallbackSnapTimer) clearTimeout(session.fallbackSnapTimer);
@@ -2397,10 +2397,10 @@ export class SlotLoginManager {
         engine: session.engine,
         viewport: { width: LOGIN_VIEWPORT.width, height: LOGIN_VIEWPORT.height },
         reason: inspected?.reason || session.escalationReason,
-        heading: inspected?.heading || "远程交互登录浏览器运行中",
+        heading: inspected?.heading || "Remote interactive sign-in browser is running",
         hint:
           inspected?.hint ||
-          `当前页面：${inspected?.heading || inspected?.url || "accounts.google.com"}。登录进入 Gemini 后将自动回写保存。`,
+          `Current page: ${inspected?.heading || inspected?.url || "accounts.google.com"}. Once you sign in to Gemini it will be saved automatically.`,
         url: inspected?.url || "",
         adminUserId: session.adminUserId,
         startedAt: session.startedAt,
@@ -2470,7 +2470,7 @@ export class SlotLoginManager {
     const id = String(slotId || "").trim();
     const session = this.sessions.get(id);
     if (!session || session.closed || session.completing || !session.page || session.page.isClosed?.()) {
-      throw createLoginError(404, "NOT_FOUND", "当前槽位没有进行中的登录会话，请重新开始");
+      throw createLoginError(404, "NOT_FOUND", "This slot has no in-progress sign-in session. Please start again.");
     }
     this._touch(session);
 
@@ -2481,7 +2481,7 @@ export class SlotLoginManager {
     const page = session.page;
     if (action === "email") {
       const emailStr = String(value || "").trim();
-      if (!emailStr) throw createLoginError(400, "FORBIDDEN", "请输入 Google 邮箱或手机号");
+      if (!emailStr) throw createLoginError(400, "FORBIDDEN", "Enter your Google email or phone number");
       session.email = emailStr;
       const input = page.locator('input[type="email"], input#identifierId').first();
       await input.waitFor({ state: "visible", timeout: 10000 });
@@ -2492,7 +2492,7 @@ export class SlotLoginManager {
       await page.waitForTimeout(2600);
     } else if (action === "password") {
       const pwStr = String(value || "");
-      if (!pwStr) throw createLoginError(400, "FORBIDDEN", "请输入密码");
+      if (!pwStr) throw createLoginError(400, "FORBIDDEN", "Enter your password");
       const input = page.locator('input[type="password"]').first();
       await input.waitFor({ state: "visible", timeout: 10000 });
       await input.fill(pwStr);
@@ -2502,7 +2502,7 @@ export class SlotLoginManager {
       await page.waitForTimeout(3000);
     } else if (action === "code") {
       const codeStr = String(value || "").trim();
-      if (!codeStr) throw createLoginError(400, "FORBIDDEN", "请输入验证码");
+      if (!codeStr) throw createLoginError(400, "FORBIDDEN", "Enter the verification code");
       const input = page
         .locator(
           'input[name="totpPin"], input[name="idvPin"], input[name="Pin"], input[autocomplete="one-time-code"], input[type="tel"]'

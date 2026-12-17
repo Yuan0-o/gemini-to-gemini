@@ -1,8 +1,8 @@
 /**
- * 全局唯一浮层栈管理器与内置中文二次确认器（M07 Frontend-Core）。
- * - 唯一注册全局 Escape 键盘与遮罩点击监听，避免主视图与子模块重复绑定冲突。
- * - 严格按最内层优先 LIFO 逐级收起：二次确认框(500) -> 灯箱(400) -> 弹出菜单(300) -> 模态框(200) -> 分屏/侧边抽屉(100)。
- * - 内置中文二次确认弹窗 confirmAction 与轻提示 toast，彻底替代浏览器原生对话框。
+ * Global overlay stack manager with a built-in confirmation dialog (M07 Frontend-Core).
+ * - Registers the single global Escape-key and backdrop-click listener, avoiding duplicate bindings.
+ * - Closes strictly innermost-first (LIFO): confirm dialog (500) -> lightbox (400) -> popup menu (300) -> modal (200) -> split panel/side drawer (100).
+ * - Built-in confirmAction dialog and toast notifications replace native browser dialogs.
  */
 
 import { UI_COPY, getHighRiskConfirmSpec } from "./ui-copy.js";
@@ -97,7 +97,7 @@ export function createOverlayManager({
   } = {}) {
     const normalizedType = String(type ?? "").trim();
     if (!VALID_TYPES.has(normalizedType)) {
-      throw new RangeError(`不支持的浮层类型: ${normalizedType}`);
+      throw new RangeError(`Unsupported overlay type: ${normalizedType}`);
     }
     const resolvedId = String(id || "").trim() || nextId(`ov_${normalizedType}`);
     const defaultCloseOnBackdrop =
@@ -127,7 +127,7 @@ export function createOverlayManager({
     const key = String(id ?? "");
     const entry = entries.get(key);
     if (!entry) return false;
-    // 先移出栈再触发回调，避免回调内重入造成重复关闭
+    // Remove from the stack before firing callbacks, so re-entrant closes cannot double-fire
     entries.delete(key);
     if (typeof entry.onClose === "function") {
       await entry.onClose({
@@ -395,7 +395,7 @@ export function createOverlayManager({
     backdrop.appendChild(dialog);
     doc.body.appendChild(backdrop);
 
-    // 默认聚焦安全的取消按钮，避免误敲回车触发不可逆删除
+    // Focus the safe Cancel button by default, so Enter cannot trigger an irreversible delete
     cancelBtn.focus?.();
 
     return { backdrop };
@@ -425,7 +425,7 @@ export function createOverlayManager({
     }
 
     if (!resolvedMessage) {
-      throw new TypeError("confirmAction 需要提供确认提示文案或有效的 actionKey");
+      throw new TypeError("confirmAction requires a confirmation message or a valid actionKey");
     }
 
     const id = nextId("ov_confirm");
@@ -448,7 +448,7 @@ export function createOverlayManager({
           try {
             previousFocus.focus();
           } catch {
-            // 忽略不可聚焦节点
+            // Ignore non-focusable nodes
           }
         }
         resolve(Boolean(result));
@@ -554,7 +554,7 @@ export function createOverlayManager({
           try {
             onAction();
           } catch {
-            // 轻提示回调异常不向上抛
+            // Toast callback errors do not propagate
           }
         });
         el.appendChild(btn);

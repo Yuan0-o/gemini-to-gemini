@@ -1,6 +1,6 @@
-/* Luminous (lr26) 浅色/深色富文本公式、代码块、表格、引用溯源、富卡片与轮次交互样式（M09） */
+/* Luminous (lr26) light/dark rich-text formula, code-block, table, citation, rich-card and turn-interaction styles (M09) */
 
-/* ==================== 轮次容器布局 ==================== */
+/* ==================== Turn container layout ==================== */
 .gem-turns-list {
   display: flex;
   flex-direction: column;
@@ -15,7 +15,7 @@
   min-width: 0;
 }
 
-/* ==================== 用户轮次 ==================== */
+/* ==================== User turn ==================== */
 .gem-turn-user {
   align-items: flex-end;
   gap: 8px;
@@ -227,7 +227,7 @@ html.dark .gem-user-photo-thumb {
   filter: brightness(0.94);
 }
 
-/* ==================== 模型回复轮次（Luminous 官网左齐无头像列） ==================== */
+/* ==================== Model reply turn (Luminous official left-aligned, no avatar column) ==================== */
 .gem-turn-model {
   display: flex;
   flex-direction: row;
@@ -247,7 +247,7 @@ html.dark .gem-user-photo-thumb {
   min-width: 0;
 }
 
-/* ==================== 可折叠思考过程与步骤行（官网无边框行内标题 + 右箭头） ==================== */
+/* ==================== Collapsible thinking process and step rows (official borderless inline title + right arrow) ==================== */
 .gem-think-box {
   display: flex;
   flex-direction: column;
@@ -287,7 +287,7 @@ html.dark .gem-user-photo-thumb {
   background: transparent;
 }
 
-/* ==================== 官网 1:1 三点思考等待动效（T+0.5s & Task Thinking） ==================== */
+/* ==================== Official 1:1 three-dot thinking wait animation (T+0.5s & Task Thinking) ==================== */
 .gem-streaming-dots-row {
   display: inline-flex;
   align-items: center;
@@ -465,7 +465,7 @@ html.dark .gem-step-icon--complete {
   display: none;
 }
 
-/* ==================== 官网内联文档预览卡片（inline-preview 1:1） ==================== */
+/* ==================== Official inline document preview card (inline-preview 1:1) ==================== */
 .gem-inline-preview {
   display: flex;
   flex-direction: column;
@@ -569,7 +569,7 @@ html.dark .gem-step-icon--complete {
   padding: 6px 28px 24px;
 }
 
-/* ==================== 官网生成文件下载卡片（generated-file 1:1） ==================== */
+/* ==================== Official generated-file download card (generated-file 1:1) ==================== */
 .gem-generated-file-list {
   display: flex;
   flex-wrap: wrap;
@@ -648,7 +648,7 @@ html.dark .gem-step-icon--complete {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
 }
 
-/* ==================== 官网任务完成徽标（remy-goal-status-footer 1:1） ==================== */
+/* ==================== Official task-complete badge (remy-goal-status-footer 1:1) ==================== */
 .gem-goal-status-footer {
   display: flex;
   align-items: center;
@@ -672,7 +672,7 @@ html.dark .gem-step-icon--complete {
   color: var(--on-surface, #000000);
 }
 
-/* ==================== 官网行内免责声明（紧随最后回复操作栏下方） ==================== */
+/* ==================== Official inline disclaimer (directly below the last reply's action bar) ==================== */
 .gem-inline-turn-disclaimer {
   margin: -10px 0 28px 4px;
   font-size: 12.5px;
@@ -704,7 +704,7 @@ html.dark .gem-step-icon--complete {
   }
 }
 
-/* ==================== Markdown 与 GFM 富文本排版（Luminous LR26 1:1） ==================== */
+/* ==================== Markdown and GFM rich-text typography (Luminous LR26 1:1) ==================== */
 .gem-turn-markdown {
   color: var(--on-surface, #000000);
   font-size: 16px;
@@ -831,7 +831,7 @@ html.dark .gem-step-icon--complete {
   margin-bottom: 8px;
 }
 
-/* ==================== 行内代码与公式（Luminous LR26 1:1 胶囊） ==================== */
+/* ==================== Inline code and formulas (Luminous LR26 1:1 pills) ==================== */
 .gem-turn-markdown .gem-inline-code,
 .gem-turn-markdown :not(pre) > code {
   display: inline-block;
@@ -897,7 +897,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   font-size: 0.9em;
 }
 
-/* ==================== Luminous 代码块卡片与自动换行（1:1 官网圆角 20px 深黑卡片） ==================== */
+/* ==================== Luminous code-block card and word wrap (1:1 official 20px-radius near-black card) ==================== */
 .gem-code-block {
   margin: 14px 0;
   border-radius: 20px;
@@ -1001,7 +1001,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   overflow-wrap: anywhere;
 }
 
-/* highlight.js Luminous 深底配色 */
+/* highlight.js Luminous dark-background color scheme */
 .gem-code-block .hljs-comment,
 .gem-code-block .hljs-quote { color: #8e918f; font-style: italic; }
 .gem-code-block .hljs-keyword,
@@ -1022,7 +1022,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
 .gem-code-block .hljs-attr,
 .gem-code-block .hljs-attribute { color: #f28b82; }
 
-/* ==================== 列对齐表格与导出条 ==================== */
+/* ==================== Column-aligned tables and export bar ==================== */
 .gem-table-block {
   margin: 14px 0;
   border-radius: 14px;
@@ -1127,7 +1127,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   text-align: right;
 }
 
-/* ==================== 内联引用角标与“引用来源（N）”抽屉 ==================== */
+/* ==================== Inline citation badges and "Sources (N)" drawer ==================== */
 .gem-citation-badge {
   display: inline-flex;
   align-items: center;
@@ -1297,7 +1297,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   overflow: hidden;
 }
 
-/* ==================== 四类富卡片（YouTube / Maps / Workspace / Web） ==================== */
+/* ==================== Four rich-card types (YouTube / Maps / Workspace / Web) ==================== */
 .gem-rc-strip {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
@@ -1452,7 +1452,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   overflow: hidden;
 }
 
-/* ==================== 深度研究交互式计划审批卡 ==================== */
+/* ==================== Deep Research interactive plan-approval card ==================== */
 .gem-research-card {
   display: flex;
   flex-direction: column;
@@ -1584,7 +1584,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   color: var(--green, #188038);
 }
 
-/* ==================== 安全命令执行确认卡（remy-confirmation-card-v2 1:1） ==================== */
+/* ==================== Safe command-execution confirmation card (remy-confirmation-card-v2 1:1) ==================== */
 .gem-confirm-card {
   display: flex;
   flex-direction: column;
@@ -1735,7 +1735,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   font-weight: 500;
 }
 
-/* ==================== Canvas 芯片卡片（Luminous 中性灰白卡片） ==================== */
+/* ==================== Canvas chip card (Luminous neutral gray-white card) ==================== */
 .gem-canvas-chip-list {
   display: flex;
   flex-direction: column;
@@ -1816,7 +1816,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   background: #e5e2e2;
 }
 
-/* ==================== 停止保留提示与底部操作条 ==================== */
+/* ==================== Stopped-retained notice and bottom action bar ==================== */
 .gem-stopped-banner {
   display: inline-flex;
   align-items: center;
@@ -1916,7 +1916,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   font-weight: 500;
 }
 
-/* ==================== 五档回复风格弹出菜单（z-index: 80） ==================== */
+/* ==================== Five-level reply-style popover menu (z-index: 80) ==================== */
 .gem-modify-backdrop {
   position: fixed;
   inset: 0;
@@ -1962,7 +1962,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   background: var(--surface-hover, rgba(0, 0, 0, 0.06));
 }
 
-/* ==================== 分享范围选择弹窗（z-index: 120） ==================== */
+/* ==================== Share-scope picker dialog (z-index: 120) ==================== */
 .gem-share-backdrop {
   position: fixed;
   inset: 0;
@@ -2086,7 +2086,7 @@ html.dark .gem-turn-markdown :not(pre) > code {
   display: none;
 }
 
-/* ==================== 深色模式适配（html.dark） ==================== */
+/* ==================== Dark-mode adaptation (html.dark) ==================== */
 html.dark .gem-user-bubble {
   background: var(--surface-dim, #282a2c);
 }
@@ -2139,7 +2139,7 @@ html.dark .gem-citation-card.is-highlighted {
   box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.2);
 }
 
-/* ==================== 动画与响应式断点 ==================== */
+/* ==================== Animation and responsive breakpoints ==================== */
 @keyframes gem-think-beat {
   0%, 100% { opacity: 0.45; transform: scale(0.88); }
   50% { opacity: 1; transform: scale(1.1); }
@@ -2208,7 +2208,7 @@ html.dark .gem-citation-card.is-highlighted {
   }
 }
 
-/* ==================== 通用交互确认 / 扩展授权透传卡片（贴合官网卡片风格） ==================== */
+/* ==================== Generic interactive confirmation / extension authorization passthrough card (matching the official card style) ==================== */
 .gem-interactive-cards-list {
   display: flex;
   flex-direction: column;
@@ -2412,7 +2412,7 @@ html.dark .gem-goal-status-icon.is-waiting {
   color: #e3e3e3;
 }
 
-/* ==================== 官网交互式澄清选择卡（remy-elicitation-card 1:1） ==================== */
+/* ==================== Official interactive clarification selection card (remy-elicitation-card 1:1) ==================== */
 .gem-elicit-card {
   width: 100%;
   max-width: 660px;
@@ -2769,7 +2769,7 @@ html.dark .gem-elicit-answered-note {
   background: #282a2c;
 }
 
-/* ==================== 官网定时任务完成徽章（remy-scheduled-task-chip 1:1） ==================== */
+/* ==================== Official scheduled-task completion badge (remy-scheduled-task-chip 1:1) ==================== */
 .gem-scheduled-task-chip {
   display: inline-flex;
   align-items: center;
@@ -2831,7 +2831,7 @@ html.dark .gem-scheduled-task-freq {
   color: #e3e3e3;
 }
 
-/* ==================== 官网继续追问建议卡（<elicitations> / <follow-up> 1:1） ==================== */
+/* ==================== Official follow-up suggestion card (<elicitations> / <follow-up> 1:1) ==================== */
 .gem-followup-card {
   width: 100%;
   margin: 8px 0 4px;
@@ -2921,7 +2921,7 @@ html.dark .gem-followup-btn-icon {
   color: #c4c7c5;
 }
 
-/* ==================== CSV/表格生成文件内联预览（generated-file-senna-preview） ==================== */
+/* ==================== CSV/table generated-file inline preview (generated-file-senna-preview) ==================== */
 .gem-generated-file-table-preview {
   width: 100%;
   overflow-x: auto;

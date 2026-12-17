@@ -105,41 +105,41 @@ export function classifyMediaUpstreamError(err) {
     return {
       status: Number.isInteger(err.status) ? err.status : ERROR_DEFAULT_STATUS[err.code] || 502,
       code: err.code,
-      message: err.message || "媒体加载失败",
+      message: err.message || "Failed to load media",
     };
   }
   if (err?.code === "ERR_REDIRECT_BLOCKED") {
     return {
       status: 403,
       code: "FORBIDDEN",
-      message: "安全策略拦截：上游跳转目标不在允许的 Google HTTPS 白名单内",
+      message: "Blocked by security policy: the upstream redirect target is not on the allowed Google HTTPS allowlist",
     };
   }
   if (err?.code === "ERR_TOO_MANY_REDIRECTS") {
     return {
       status: 502,
       code: "PROXY_10808_ERROR",
-      message: "上游媒体重定向次数过多",
+      message: "Too many upstream media redirects",
     };
   }
   if (err?.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(err?.message || ""))) {
     return {
       status: 504,
       code: "UPSTREAM_TIMEOUT",
-      message: "本次响应超时，点击即可原地重试",
+      message: "This response timed out. Tap to retry in place.",
     };
   }
   if (isAbortLikeError(err)) {
     return {
       status: 499,
       code: "UPSTREAM_TIMEOUT",
-      message: "请求已取消",
+      message: "Request cancelled",
     };
   }
   return {
     status: 502,
     code: "PROXY_10808_ERROR",
-    message: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+    message: "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.",
   };
 }
 
@@ -190,29 +190,29 @@ export function createMediaStreamRelay({
 
     const method = String(req.method || "GET").toUpperCase();
     if (method !== "GET" && method !== "HEAD") {
-      sendJsonError(req, res, 405, "FORBIDDEN", "仅支持 GET 与 HEAD 媒体流式请求");
+      sendJsonError(req, res, 405, "FORBIDDEN", "Only GET and HEAD media streaming requests are supported");
       return;
     }
 
     const reqUserId = String(req.user?.id ?? "").trim();
     if (!reqUserId || reqUserId !== String(payload?.u ?? "").trim()) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "无权访问其他用户的媒体资源");
+      sendJsonError(req, res, 403, "FORBIDDEN", "Cross-user media access is not allowed");
       return;
     }
 
     const payloadSlotId = String(payload?.s ?? "").trim();
     if (!payloadSlotId) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "媒体令牌缺少有效的槽位绑定");
+      sendJsonError(req, res, 403, "FORBIDDEN", "The media token has no valid slot binding");
       return;
     }
     if (req.user?.role !== "admin" && req.user?.slotId && String(req.user.slotId).trim() !== payloadSlotId) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "无权跨槽位访问媒体资源");
+      sendJsonError(req, res, 403, "FORBIDDEN", "Cross-slot media access is not allowed");
       return;
     }
 
     const targetUrl = String(payload?.url ?? "").trim();
     if (!isAllowedGoogleUrl(targetUrl)) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "安全策略拦截：媒体地址不在受信任 Google HTTPS 白名单内");
+      sendJsonError(req, res, 403, "FORBIDDEN", "Blocked by security policy: the media URL is not on the trusted Google HTTPS allowlist");
       return;
     }
 
@@ -260,7 +260,7 @@ export function createMediaStreamRelay({
       // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
       slotCtx = await getSlotContext(payloadSlotId, req);
       if (!slotCtx) {
-        sendJsonError(req, res, 404, "NOT_FOUND", "未找到对应的账号槽位");
+        sendJsonError(req, res, 404, "NOT_FOUND", "The corresponding account slot was not found");
         return;
       }
       if (clientClosed || res.destroyed || res.writableEnded) return;
@@ -315,9 +315,9 @@ export function createMediaStreamRelay({
       if (upStatus === 401 || (upStatus === 200 && upContentType.includes("text/html"))) {
         upstream.abort();
         try {
-          slotCtx?.markAuthExpired?.("当前绑定账号登录已失效，请联系管理员重新验证");
+          slotCtx?.markAuthExpired?.("The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
         } catch {}
-        sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+        sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
         return;
       }
       const isEphemeralGoogleMediaUrl = /googleusercontent\.com\/(?:rd-gg(?:-dl)?|gg(?:-dl)?|rd-gg-film)\//i.test(
@@ -326,34 +326,34 @@ export function createMediaStreamRelay({
       if (upStatus === 403) {
         upstream.abort();
         if (isEphemeralGoogleMediaUrl) {
-          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "Media token expired. Fetching it again…");
         } else {
-          sendJsonError(req, res, 403, "FORBIDDEN", "上游拒绝访问该媒体资源");
+          sendJsonError(req, res, 403, "FORBIDDEN", "The upstream service refused access to this media resource");
         }
         return;
       }
       if (upStatus === 404) {
         upstream.abort();
         if (isEphemeralGoogleMediaUrl) {
-          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+          sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "Media token expired. Fetching it again…");
         } else {
-          sendJsonError(req, res, 404, "NOT_FOUND", "媒体资源不存在或已被移除");
+          sendJsonError(req, res, 404, "NOT_FOUND", "This media resource does not exist or has been removed");
         }
         return;
       }
       if (upStatus === 410) {
         upstream.abort();
-        sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…");
+        sendJsonError(req, res, 410, "MEDIA_TOKEN_EXPIRED", "Media token expired. Fetching it again…");
         return;
       }
       if (upStatus === 429 || upStatus === 503) {
         upstream.abort();
-        sendJsonError(req, res, 503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+        sendJsonError(req, res, 503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
         return;
       }
       if (!STREAMABLE_UPSTREAM_STATUSES.has(upStatus)) {
         upstream.abort();
-        sendJsonError(req, res, 502, "PROXY_10808_ERROR", `上游媒体返回异常状态 (HTTP ${upStatus})`);
+        sendJsonError(req, res, 502, "PROXY_10808_ERROR", `Upstream media returned an unexpected status (HTTP ${upStatus})`);
         return;
       }
 
@@ -401,7 +401,7 @@ export function createMediaStreamRelay({
       const mapped = classifyMediaUpstreamError(err);
       if (mapped.code === "SLOT_AUTH_EXPIRED") {
         try {
-          slotCtx?.markAuthExpired?.(mapped.message || "当前绑定账号登录已失效，请联系管理员重新验证");
+          slotCtx?.markAuthExpired?.(mapped.message || "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
         } catch {}
       }
       if (!res.headersSent) {
@@ -420,7 +420,7 @@ export function createMediaStreamRelay({
     setSecurityHeaders(res);
     const token = String(req.params?.token ?? "").trim();
     if (!token) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "缺少媒体访问令牌");
+      sendJsonError(req, res, 403, "FORBIDDEN", "Missing media access token");
       return;
     }
 
@@ -440,13 +440,13 @@ export function createMediaStreamRelay({
     setSecurityHeaders(res);
     const reqUserId = String(req.user?.id ?? "").trim();
     if (!reqUserId) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "未鉴权的媒体访问请求");
+      sendJsonError(req, res, 403, "FORBIDDEN", "Unauthenticated media access request");
       return;
     }
 
     const imgId = String(req.params?.imgId ?? "").trim();
     if (!imgId) {
-      sendJsonError(req, res, 404, "NOT_FOUND", "无效的图片标识");
+      sendJsonError(req, res, 404, "NOT_FOUND", "Invalid image identifier");
       return;
     }
 
@@ -463,10 +463,10 @@ export function createMediaStreamRelay({
             const ownerUserId = String(resolved.u ?? resolved.userId ?? reqUserId).trim();
             const ownerSlotId = String(resolved.s ?? resolved.slotId ?? req.user?.slotId ?? "").trim();
             if (!ownerSlotId) {
-              throw createRelayError(403, "FORBIDDEN", "图片资源缺少有效的槽位绑定");
+              throw createRelayError(403, "FORBIDDEN", "The image resource has no valid slot binding");
             }
             if (!isAllowedGoogleUrl(resolved.url)) {
-              throw createRelayError(403, "FORBIDDEN", "安全策略拦截：图片地址不在受信任 Google HTTPS 白名单内");
+              throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the image URL is not on the trusted Google HTTPS allowlist");
             }
             payload = {
               u: ownerUserId,
@@ -498,7 +498,7 @@ export function createMediaStreamRelay({
     }
 
     if (!payload) {
-      sendJsonError(req, res, 404, "NOT_FOUND", "未找到对应的图片资源，请刷新对话后重试");
+      sendJsonError(req, res, 404, "NOT_FOUND", "The corresponding image was not found. Refresh the conversation and try again.");
       return;
     }
 

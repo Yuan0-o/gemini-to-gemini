@@ -181,7 +181,7 @@ export function ensureMigrationSchema(targetDb) {
     CREATE TABLE IF NOT EXISTS logical_conversations (
       local_conv_id TEXT PRIMARY KEY,
       owner_user_id TEXT NOT NULL,
-      title TEXT NOT NULL DEFAULT '新对话',
+      title TEXT NOT NULL DEFAULT 'New chat',
       active_slot_id TEXT NOT NULL DEFAULT '',
       active_slot_name TEXT NOT NULL DEFAULT '',
       upstream_conv_id TEXT NOT NULL DEFAULT '',
@@ -345,7 +345,7 @@ function seedDefaults() {
         .prepare(
           "INSERT OR IGNORE INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, ?, 1, '', ?, ?, ?)"
         )
-        .run(slotId, "Gemini-Slot-1", "默认 Gemini 浏览器会话槽位 #1", profileDir, now, now);
+        .run(slotId, "Gemini-Slot-1", "Default Gemini browser session slot #1", profileDir, now, now);
       if (slotInfo.changes > 0) {
         db.prepare("UPDATE users SET slot_id = ? WHERE role = 'admin' AND slot_id IS NULL").run(slotId);
       }
@@ -360,7 +360,7 @@ function seedDefaults() {
         const prefix = envSlaveKey.length > 12 ? `${envSlaveKey.slice(0, 10)}...` : `${envSlaveKey.slice(0, 4)}...`;
         db.prepare(
           "INSERT OR IGNORE INTO cluster_keys(id, name, key_hash, key_prefix, enabled, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, '')"
-        ).run("ck-" + crypto.randomBytes(4).toString("hex"), "环境变量初始化密钥", keyHash, prefix, now);
+        ).run("ck-" + crypto.randomBytes(4).toString("hex"), "Environment-initialized key", keyHash, prefix, now);
         console.log(`[DB Bootstrap] Seeded initial Slave cluster connection key from SLAVE_INIT_KEY (${prefix}).`);
       }
     }

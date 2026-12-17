@@ -1,15 +1,15 @@
 /**
- * 完整用户轮次与模型回复轮次渲染器及真实上游交互控制器（M09 Frontend-Render）。
+ * Full user-turn and model-reply-turn renderer plus the real upstream interaction controller (M09 Frontend-Render).
  *
- * - 用户轮次：历史上传图片经 M08 createUserImageThumbnails 渲染、非图文件胶囊、就地编辑提问展开框
- *   （“取消”免拦零请求，“保存并重新生成”分支截断重算绝不追加重复轮次）。
- * - 模型轮次：可折叠思考过程与秒表计时、四阶段防互伤 Markdown/KaTeX 正文、引用角标与“引用来源（N）”抽屉、
- *   四类富卡片、深度研究计划审批卡、M08 自适应媒体画廊、通过构造回调 onOpenCanvas 唤起的 Canvas 芯片卡片
- *   （严禁直接 import M10），以及完整底部操作栏（复制、Web Speech TTS 朗读与停止、重新生成、草稿切换器、
- *   经 M07 overlayManager 托管的五档回复风格调整菜单、点赞/点踩真实上游同步与再次点击撤销回 none、
- *   经 M07 overlayManager 托管的分享弹窗明确区分“站内登录成员可见”与“公开链接任何人可查看”）。
- * - 全部真实上游写动作发起前保存快照，失败自动原子回滚并轻提示“操作未完成，已恢复先前状态，请重试”。
- * - 严禁直接 import M10（canvas-drawer/genui-sandbox）、严禁注册全局 Escape 监听、严禁调用原生弹窗。
+ * - User turns: historical uploaded images rendered via M08 createUserImageThumbnails, non-image file pills, and an inline edit box
+ *   ("Cancel" needs no request; "Save and regenerate" truncates the branch and recomputes, never appending a duplicate turn).
+ * - Model turns: collapsible thinking process with stopwatch, four-stage interference-proof Markdown/KaTeX body, citation badges and "Sources (N)" drawer,
+ *   four rich-card types, Deep Research plan-approval card, M08 adaptive media gallery, Canvas chip cards raised via the constructor callback onOpenCanvas
+ *   (never import M10 directly), and a full bottom action bar (copy, Web Speech TTS read-aloud and stop, regenerate, draft switcher,
+ *   the five-level reply-style menu hosted by the M07 overlayManager, like/dislike synced to the real upstream with a second click reverting to none,
+ *   and the share dialog hosted by the M07 overlayManager, clearly distinguishing "Visible to signed-in members" from "Anyone with the public link can view").
+ * - Every real upstream write snapshots state first; on failure it rolls back atomically and toasts "That didn't go through; the previous state was restored. Please try again".
+ * - Never import M10 (canvas-drawer/genui-sandbox) directly, never register a global Escape listener, never call native dialogs.
  */
 
 import {
@@ -244,7 +244,7 @@ function normalizeGoalStatusObj(rawStatus) {
   const isWaiting =
     rawState === "waiting" ||
     rawState === "paused" ||
-    /waiting for your input|waiting for input|waiting for user|needs? your (?:input|permission|confirmation)|等待.*输入|等待.*确认|需要.*确认|已暂停/i.test(
+    /waiting for your input|waiting for input|waiting for user|waiting for (?:your )?(?:answer|selection|decision|approval)|needs? your (?:input|permission|confirmation|answer|selection|decision|approval)|等待.*输入|等待.*确认|需要.*确认|已暂停/i.test(
       label,
     );
   return {
@@ -254,7 +254,7 @@ function normalizeGoalStatusObj(rawStatus) {
 }
 
 /**
- * 深度克隆单条 Turn DTO 快照，用于上游写动作失败时的无损原子回滚。
+ * Deep-clone a single Turn DTO snapshot for lossless atomic rollback when an upstream write fails.
  */
 export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
   const src = turn && typeof turn === "object" ? turn : {};
@@ -327,7 +327,7 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
 }
 
 /**
- * 深度克隆轮次列表快照。
+ * Deep-clone a turn-list snapshot.
  */
 export function cloneTurnsSnapshot(turns = []) {
   if (!Array.isArray(turns)) return [];
@@ -382,24 +382,24 @@ function stripInlineMathDelimitersForSpeech(input) {
 }
 
 /**
- * 从 Markdown/LaTeX 文本中提取适合浏览器 Web Speech API 自然朗读的纯文本。
+ * Extract plain text suitable for natural browser Web Speech API read-aloud from Markdown/LaTeX text.
  */
 export function extractSpeakableText(markdown = "") {
   let text = String(markdown ?? "");
   if (!text.trim()) return "";
-  // 去除围栏代码标记保留简要描述，去除行内反引号
+  // Strip fenced-code markers keeping a brief description; strip inline backticks
   text = text.replace(/```[^\n]*\n[\s\S]*?```/g, " ");
   text = text.replace(/~~~[^\n]*\n[\s\S]*?~~~/g, " ");
   text = text.replace(/`([^`]+)`/g, "$1");
-  // 图片与链接保留可读文本
+  // Keep readable text for images and links
   text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
-  // 移除 LaTeX 定界符（行内 $...$ 遵循货币预拒判，避免破坏 $19.99 等金额）
+  // Remove LaTeX delimiters (inline $...$ follows the currency pre-rejection so amounts like $19.99 are not broken)
   text = text.replace(/\$\$([\s\S]*?)\$\$/g, "$1");
   text = text.replace(/\\\[([\s\S]*?)\\\]/g, "$1");
   text = text.replace(/\\\(([\s\S]*?)\\\)/g, "$1");
   text = stripInlineMathDelimitersForSpeech(text);
-  // 移除 HTML 标签与 Markdown 装饰符
+  // Remove HTML tags and Markdown decorations
   text = text.replace(/<[^>]+>/g, " ");
   text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
   text = text.replace(/^[ \t]*>[ \t]?/gm, "");
@@ -410,7 +410,7 @@ export function extractSpeakableText(markdown = "") {
 }
 
 /**
- * 将用户附件精确拆分为图片附件（交由 M08 createUserImageThumbnails 渲染）与其他文件胶囊附件。
+ * Split user attachments precisely into image attachments (rendered by M08 createUserImageThumbnails) and other file-pill attachments.
  */
 export function partitionUserAttachments(userAttachments = []) {
   const imageAttachments = [];
@@ -435,7 +435,7 @@ export function partitionUserAttachments(userAttachments = []) {
     } else if (isImageKind && hasLocalPreview) {
       localImageAttachments.push({
         mediaId: String(raw.mediaId ?? "").trim(),
-        name: String(raw.name ?? raw.filename ?? "图片").trim() || "图片",
+        name: String(raw.name ?? raw.filename ?? "Image").trim() || "Image",
         mimeType: String(raw.mimeType ?? "").trim(),
         previewUrl,
       });
@@ -445,7 +445,7 @@ export function partitionUserAttachments(userAttachments = []) {
       fileAttachments.push({
         mediaId: String(raw.mediaId ?? "").trim(),
         kind: kind || "file",
-        name: String(raw.name ?? raw.filename ?? "未命名文件").trim() || "未命名文件",
+        name: String(raw.name ?? raw.filename ?? "Untitled file").trim() || "Untitled file",
         mimeType: String(raw.mimeType ?? "").trim(),
         size: Number.isFinite(Number(raw.size)) ? Math.max(0, Number(raw.size)) : 0,
         streamUrl: hasSafeStream ? streamUrl : "",
@@ -457,7 +457,7 @@ export function partitionUserAttachments(userAttachments = []) {
 }
 
 /**
- * 将 M02 TurnDeltaTracker 发出的 SSE 事件纯函数合入单条 Turn DTO。
+ * Merge an SSE event from the M02 TurnDeltaTracker into a single Turn DTO as a pure function.
  */
 export function applyTurnSseDelta(turn, eventName, data = {}) {
   const next = cloneTurnSnapshot(turn);
@@ -495,8 +495,8 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       next.goalStatus = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
     }
     const statusMsg = String(payload.message || payload.statusText || "").trim();
-    if (payload.stage === "retrying" || statusMsg.includes("重新发送")) {
-      next.thinking.title = statusMsg || "上游模型通道暂无响应，正在自动重新发送…";
+    if (payload.stage === "retrying" || /retrying|resending/i.test(statusMsg)) {
+      next.thinking.title = statusMsg || "The upstream model channel is not responding; resending automatically…";
       next.thinking.isThinking = true;
     } else if (payload.thinkingTitle && !next.thinking.title) {
       next.thinking.title = String(payload.thinkingTitle).trim();
@@ -620,7 +620,7 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
 }
 
 /**
- * 浏览器 Web Speech API 单路互斥朗读控制器。
+ * Browser Web Speech API single-channel mutually exclusive read-aloud controller.
  */
 export function createTtsController({
   speechSynthesisImpl = globalThis.speechSynthesis ?? null,
@@ -643,7 +643,7 @@ export function createTtsController({
     try {
       onStateChange?.({ activeTurnKey });
     } catch {
-      // 忽略外部监听异常
+      // Ignore external listener errors
     }
   }
 
@@ -655,7 +655,7 @@ export function createTtsController({
       try {
         speechSynthesisImpl.cancel();
       } catch {
-        // 忽略取消异常
+        // Ignore cancel errors
       }
     }
     if (hadActive) {
@@ -663,7 +663,7 @@ export function createTtsController({
     }
   }
 
-  function speak(turnKey, markdown, { lang = "zh-CN" } = {}) {
+  function speak(turnKey, markdown, { lang = "en-US" } = {}) {
     if (!isSupported()) {
       return { ok: false, unsupported: true };
     }
@@ -673,13 +673,13 @@ export function createTtsController({
       return { ok: false, empty: true };
     }
 
-    // 单路互斥：先取消任何在途朗读
+    // Single-channel mutual exclusion: cancel any in-flight read-aloud first
     sessionToken += 1;
     const currentToken = sessionToken;
     try {
       speechSynthesisImpl.cancel();
     } catch {
-      // 忽略取消异常
+      // Ignore cancel errors
     }
 
     const utterance = new SpeechSynthesisUtteranceCtor(text);
@@ -747,7 +747,7 @@ function buildMediaSignature(items = []) {
 }
 
 /**
- * 完整对话轮次渲染与交互控制器工厂。
+ * Factory for the full conversation-turn rendering and interaction controller.
  */
 export function createTurnRenderer(options = {}) {
   const {
@@ -780,7 +780,7 @@ export function createTurnRenderer(options = {}) {
   let turns = cloneTurnsSnapshot(initialTurns);
   let destroyed = false;
 
-  // 代际防串台与并发单飞锁
+  // Generation anti-crosstalk and concurrent single-flight lock
   let conversationEpoch = 0;
   let editingTurnIndex = null;
   let editDraftValue = "";
@@ -789,16 +789,16 @@ export function createTurnRenderer(options = {}) {
   const draftInFlightByTurn = new Set();
   let shareInFlight = false;
 
-  // 思考过程展开状态与秒表定时器
+  // Thinking-process expanded state and stopwatch timer
   const thinkingExpandedByTurn = new Map();
   const thinkingTimers = new Map(); // turnIndex -> { intervalId, startedAtMs, baseSec }
   const citationsExpandedByTurn = new Map();
 
-  // 子组件资源追踪（切换会话与 destroy 时全量释放）
+  // Sub-component resource tracking (fully released on conversation switch and destroy)
   const turnDomRecords = new Map(); // turnIndex -> record
   const childMediaControllers = new Set();
 
-  // 浮层实例状态（严格交由 M07 overlayManager 托管）
+  // Overlay instance state (strictly hosted by the M07 overlayManager)
   let modifyPopoverState = null; // { turnIndex, backdropEl, popoverEl }
   let moreActionsPopoverState = null; // { turnIndex, backdropEl, popoverEl }
   let shareModalState = null; // { turnIndex, backdropEl, modalEl, lastUrl, lastMode, resultEl, buttons }
@@ -849,12 +849,12 @@ export function createTurnRenderer(options = {}) {
     try {
       store?.setActiveTurns?.(cloned);
     } catch {
-      // 忽略 store 更新异常
+      // Ignore store-update errors
     }
     try {
       onTurnsChange?.(cloned, { cid: currentCid, reason });
     } catch {
-      // 忽略外部回调异常
+      // Ignore external-callback errors
     }
   }
 
@@ -910,7 +910,7 @@ export function createTurnRenderer(options = {}) {
     try {
       record.markdownCleanup?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     if (Array.isArray(record.inlinePreviewCleanups)) {
       for (const fn of record.inlinePreviewCleanups) {
@@ -923,7 +923,7 @@ export function createTurnRenderer(options = {}) {
       try {
         record.mediaGallery.destroy?.();
       } catch {
-        // 忽略清理异常
+        // Ignore cleanup errors
       }
       childMediaControllers.delete(record.mediaGallery);
     }
@@ -931,39 +931,39 @@ export function createTurnRenderer(options = {}) {
       try {
         record.userThumbs.destroy?.();
       } catch {
-        // 忽略清理异常
+        // Ignore cleanup errors
       }
       childMediaControllers.delete(record.userThumbs);
     }
     try {
       record.citationsDrawer?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     try {
       record.richCardsStrip?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     try {
       record.researchPlanCard?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     try {
       record.actionConfirmationCard?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     try {
       record.interactiveCardsStrip?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
     try {
       record.actionConfirmationCard?.destroy?.();
     } catch {
-      // 忽略清理异常
+      // Ignore cleanup errors
     }
   }
 
@@ -976,7 +976,7 @@ export function createTurnRenderer(options = {}) {
       try {
         ctrl.destroy?.();
       } catch {
-        // 忽略清理异常
+        // Ignore cleanup errors
       }
     }
     childMediaControllers.clear();
@@ -989,12 +989,12 @@ export function createTurnRenderer(options = {}) {
     try {
       prev.handle?.abort?.("CONVERSATION_SWITCH_OR_DESTROY");
     } catch {
-      // 忽略中止异常
+      // Ignore abort errors
     }
     try {
       store?.endStream?.(prev.requestId);
     } catch {
-      // 忽略结束流异常
+      // Ignore end-of-stream errors
     }
   }
 
@@ -1048,7 +1048,7 @@ export function createTurnRenderer(options = {}) {
     const inner = doc.createElement("div");
     inner.className = "gem-user-turn-inner";
 
-    // 用户历史上传图片缩略图（M08 createUserImageThumbnails）、当轮本地上传照片预览与非图文件胶囊
+    // User historical uploaded-image thumbnails (M08 createUserImageThumbnails), current-turn local upload previews and non-image file pills
     const { imageAttachments, localImageAttachments, fileAttachments } = partitionUserAttachments(
       turn.userAttachments,
     );
@@ -1079,7 +1079,7 @@ export function createTurnRenderer(options = {}) {
         const img = doc.createElement("img");
         img.className = "gem-user-photo-thumb";
         img.src = photo.previewUrl;
-        img.alt = photo.name || "上传的图片";
+        img.alt = photo.name || "Uploaded image";
         img.loading = "eager";
         localPhotosWrap.appendChild(img);
       }
@@ -1273,7 +1273,7 @@ export function createTurnRenderer(options = {}) {
     statusBtns.className = "gem-inline-preview-status-icons";
     const savedIcon = doc.createElement("span");
     savedIcon.className = "gem-inline-preview-icon-muted";
-    savedIcon.setAttribute("title", "已保存");
+    savedIcon.setAttribute("title", "Saved");
     savedIcon.innerHTML = Icons.cloudDone;
     statusBtns.appendChild(savedIcon);
     titleWrap.appendChild(statusBtns);
@@ -1284,7 +1284,7 @@ export function createTurnRenderer(options = {}) {
     const exportBtn = doc.createElement("button");
     exportBtn.type = "button";
     exportBtn.className = "gem-inline-preview-export-btn";
-    exportBtn.innerHTML = `${Icons.docExport}<span>导出</span>${Icons.chevronDown}`;
+    exportBtn.innerHTML = `${Icons.docExport}<span>Export</span>${Icons.chevronDown}`;
     exportBtn.addEventListener("click", () => {
       openCanvasChip(turnIdx, canvas.canvasId);
     });
@@ -1376,8 +1376,8 @@ export function createTurnRenderer(options = {}) {
 
       const dlBtn = doc.createElement("span");
       dlBtn.className = "gem-generated-file-dl";
-      dlBtn.setAttribute("aria-label", `下载 ${file.filename}`);
-      dlBtn.setAttribute("title", `下载 ${file.filename}`);
+      dlBtn.setAttribute("aria-label", `Download ${file.filename}`);
+      dlBtn.setAttribute("title", `Download ${file.filename}`);
       dlBtn.innerHTML = Icons.download;
       card.appendChild(dlBtn);
 
@@ -1390,7 +1390,7 @@ export function createTurnRenderer(options = {}) {
           card.classList.add("is-downloading");
           card.setAttribute("aria-busy", "true");
           dlBtn.innerHTML = Icons.spinnerRing;
-          overlays?.toast?.(`正在准备下载 ${file.filename}…`, { type: "info", duration: 2400 });
+          overlays?.toast?.(`Preparing download of ${file.filename}…`, { type: "info", duration: 2400 });
           try {
             const fetchImpl = typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
             const res = await fetchImpl(file.downloadUrl, {
@@ -1398,7 +1398,7 @@ export function createTurnRenderer(options = {}) {
               credentials: "same-origin",
             });
             if (!res.ok) {
-              let errMsg = `文件下载失败（HTTP ${res.status}）`;
+              let errMsg = `File download failed (HTTP ${res.status})`;
               try {
                 const errJson = await res.json();
                 if (errJson?.error || errJson?.message) {
@@ -1425,7 +1425,7 @@ export function createTurnRenderer(options = {}) {
               }, 8000);
             }
           } catch (err) {
-            overlays?.toast?.(String(err?.message || "文件下载失败，请重试"), { type: "error" });
+            overlays?.toast?.(String(err?.message || "File download failed. Please try again"), { type: "error" });
           } finally {
             downloading = false;
             card.classList.remove("is-downloading");
@@ -1535,7 +1535,7 @@ export function createTurnRenderer(options = {}) {
     const bodyCol = doc.createElement("div");
     bodyCol.className = "gem-model-body";
 
-    // 0. T+0.5s 官方三点流式等待动效（1:1 复刻官网无文字三黑点加载态）
+    // 0. T+0.5s official three-dot streaming wait animation (1:1 replica of the official text-free three-black-dot loading state)
     if (showStreamingDots) {
       const dotsRow = doc.createElement("div");
       dotsRow.className = "gem-streaming-dots-row";
@@ -1545,7 +1545,7 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(dotsRow);
     }
 
-    // 1. 可折叠思考过程与步骤时间线（1:1 复刻官网 spark-thinking-steps）
+    // 1. Collapsible thinking process and step timeline (1:1 replica of the official spark-thinking-steps)
     if (hasThinking) {
       const hasSteps = Array.isArray(turn.thinking.steps) && turn.thinking.steps.length > 0;
       const expanded = thinkingExpandedByTurn.has(turnIdx)
@@ -1620,7 +1620,7 @@ export function createTurnRenderer(options = {}) {
       clearThinkingTimer(turnIdx);
     }
 
-    // 2. 深度研究交互式计划审批卡
+    // 2. Deep Research interactive plan-approval card
     if (turn.deepResearchPlan) {
       const planCard = createResearchPlanCard({
         plan: turn.deepResearchPlan,
@@ -1636,7 +1636,7 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
-    // 3. 引用来源抽屉（先实例化以便 Markdown 正文内联引用角标点击直接定位展开）
+    // 3. Sources drawer (instantiated first so inline citation badges in the Markdown body can expand it directly)
     if (turn.citations.length > 0) {
       const drawer = createCitationsDrawer({
         citations: turn.citations,
@@ -1654,17 +1654,17 @@ export function createTurnRenderer(options = {}) {
     );
     const chipCanvases = (turn.canvases || []).filter((c) => !inlinePreviewCanvases.includes(c));
 
-    // 3.5 内联文档预览卡片（1:1 复刻官网 inline-preview）
+    // 3.5 Inline document preview card (1:1 replica of the official inline-preview)
     for (const inlineCanvas of inlinePreviewCanvases) {
       bodyCol.appendChild(buildInlinePreviewCard(inlineCanvas, turnIdx, record));
     }
 
-    // 3.8 可下载生成文件卡片（1:1 复刻官网 generated-file 压缩包下载卡，如 ZAgent-Windows-x64-Exe ZIP）
+    // 3.8 Downloadable generated-file card (1:1 replica of the official generated-file archive download card, e.g. a ZAgent-Windows-x64-Exe ZIP)
     if (Array.isArray(turn.generatedFiles) && turn.generatedFiles.length > 0) {
       bodyCol.appendChild(buildGeneratedFilesStrip(turn.generatedFiles));
     }
 
-    // 4. Markdown / KaTeX 四阶段安全渲染正文（停止生成态保留未闭合代码/公式平滑渲染，正常终态为 false）
+    // 4. Markdown / KaTeX four-stage safe-rendered body (unclosed code/formulas render smoothly while stopped; false in the normal final state)
     const mdContainer = doc.createElement("div");
     mdContainer.className = "gem-turn-markdown";
     const rendered = renderMarkdownPipeline(turn.markdown, {
@@ -1686,7 +1686,7 @@ export function createTurnRenderer(options = {}) {
     });
     bodyCol.appendChild(mdContainer);
 
-    // 4.5 安全命令执行确认卡（remy-confirmation-card-v2，紧跟提示文本下方）
+    // 4.5 Safe command-execution confirmation card (remy-confirmation-card-v2, directly below the prompt text)
     if (turn.actionConfirmation) {
       const confirmCard = createActionConfirmationCard({
         confirmation: turn.actionConfirmation,
@@ -1702,7 +1702,7 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
-    // 4.6 通用交互确认 / 扩展授权（如 Google Drive Connect / No thanks）/ 对话框透传卡片
+    // 4.6 Generic interactive confirmation / extension authorization (e.g. Google Drive Connect / No thanks) / dialog passthrough card
     const extraInteractiveCards = (Array.isArray(turn.interactiveCards) ? turn.interactiveCards : []).filter(
       (c) => !(turn.actionConfirmation && c?.isRemyConfirm),
     );
@@ -1721,7 +1721,7 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
-    // 5. M08 自适应多媒体画廊（图片/视频/音频）
+    // 5. M08 adaptive multimedia gallery (images/videos/audio)
     if (turn.media.length > 0) {
       const gallery = createMediaGallery({
         items: turn.media,
@@ -1744,7 +1744,7 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
-    // 6. 四类富卡片条带（YouTube / Maps / Workspace / Web）
+    // 6. Four rich-card types strip (YouTube / Maps / Workspace / Web)
     if (turn.richCards.length > 0) {
       const strip = createRichCardsStrip({
         cards: turn.richCards,
@@ -1756,7 +1756,7 @@ export function createTurnRenderer(options = {}) {
       }
     }
 
-    // 7. 折叠态 Canvas 芯片卡片（严格通过构造回调 onOpenCanvas 唤起，零直接 import M10）
+    // 7. Collapsed Canvas chip card (raised strictly via the constructor-injected onOpenCanvas callback; never import M10)
     if (chipCanvases.length > 0) {
       const chipList = doc.createElement("div");
       chipList.className = "gem-canvas-chip-list";
@@ -1783,7 +1783,7 @@ export function createTurnRenderer(options = {}) {
         const canvasSubLabel =
           canvas.subtitle ||
           (canvas.language && canvas.language !== "chip" ? canvas.language : "") ||
-          (canvas.kind === "code" ? "代码" : "文档");
+          (canvas.kind === "code" ? "Code" : "Document");
         if (canvasSubLabel) {
           const langEl = doc.createElement("div");
           langEl.className = "gem-canvas-chip-lang";
@@ -1811,12 +1811,12 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(chipList);
     }
 
-    // 8. 挂载“引用来源（N）”抽屉
+    // 8. Mount the "Sources (N)" drawer
     if (record.citationsDrawer?.element) {
       bodyCol.appendChild(record.citationsDrawer.element);
     }
 
-    // 8.5 任务完成/等待输入态徽标（1:1 复刻官网 remy-goal-status-footer：[🔵✓] Complete / [🔵⏸] Waiting for your input）
+    // 8.5 Task-complete/waiting-for-input status badge (1:1 replica of the official remy-goal-status-footer: [🔵✓] Complete / [🔵⏸] Waiting for your input)
     const suppressStaleWaitingFooter = Boolean(
       turn.isStreaming &&
         turn.thinking?.isThinking &&
@@ -1845,7 +1845,7 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(goalEl);
     }
 
-    // 9. 停止生成保留提示条 / 空回复恢复提示条（杜绝官网思考中断导致空白区悬空操作栏）
+    // 9. Stopped-generation retained notice bar / empty-reply recovery notice bar (never leave a blank area with a floating action bar after interrupted thinking)
     const hasVisibleModelContent = Boolean(
       String(turn.markdown || "").trim() ||
         turn.media.length > 0 ||
@@ -1873,7 +1873,7 @@ export function createTurnRenderer(options = {}) {
     if (isAnsweredClarificationTurn) {
       const noteEl = doc.createElement("div");
       noteEl.className = "gem-elicit-answered-note";
-      noteEl.textContent = "已发起澄清选择";
+      noteEl.textContent = "Clarification options sent";
       bodyCol.appendChild(noteEl);
     }
 
@@ -1883,7 +1883,7 @@ export function createTurnRenderer(options = {}) {
       const msgSpan = doc.createElement("span");
       msgSpan.textContent = turn.stopped
         ? UI_COPY.streaming.stoppedRetained
-        : "本次回复在思考阶段中断，未生成正文内容";
+        : "This reply was interrupted during thinking and produced no body text";
       stoppedBanner.appendChild(msgSpan);
 
       const retryBtn = doc.createElement("button");
@@ -1902,7 +1902,7 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(stoppedBanner);
     }
 
-    // 10. 模型回复完整底部操作栏（1:1 对齐官网 4 图标序列：👍 👎 ⧉ ⋯ + 溢出菜单）
+    // 10. Full model-reply bottom action bar (1:1 with the official 4-icon sequence: 👍 👎 ⧉ ⋯ + overflow menu)
     const actionsBar = doc.createElement("div");
     actionsBar.className = "gem-turn-actions";
     actionsBar.setAttribute("role", "toolbar");
@@ -1910,7 +1910,7 @@ export function createTurnRenderer(options = {}) {
     const isMutating = Boolean(activeTurnMutation);
     const feedbackBusy = feedbackInFlightByTurn.has(turnIdx);
 
-    // 10.1 点赞 / 点踩（真实上游同步 + 再次点击撤销回 none）
+    // 10.1 Like / dislike (real upstream sync; clicking the current state again reverts to none)
     const upBtn = doc.createElement("button");
     upBtn.type = "button";
     upBtn.className = `gem-turn-action-btn${turn.feedbackState === "up" ? " is-active" : ""}`;
@@ -1947,7 +1947,7 @@ export function createTurnRenderer(options = {}) {
     record.thumbDownBtn = downBtn;
     actionsBar.appendChild(downBtn);
 
-    // 10.2 复制
+    // 10.2 Copy
     const copyBtn = doc.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "gem-turn-action-btn";
@@ -1962,7 +1962,7 @@ export function createTurnRenderer(options = {}) {
     });
     actionsBar.appendChild(copyBtn);
 
-    // 10.3 更多操作触发器（⋯ 收纳朗读、重新生成、调整回复、分享对话，受 M07 overlayManager 托管）
+    // 10.3 More-actions trigger (⋯ holds read aloud, regenerate, adjust reply, share conversation; hosted by the M07 overlayManager)
     const hasOverflowActions =
       turn.turnActions?.canListen !== false ||
       turn.turnActions?.canRedo !== false ||
@@ -1974,8 +1974,8 @@ export function createTurnRenderer(options = {}) {
       moreBtn.className = "gem-turn-action-btn";
       moreBtn.setAttribute("data-turn-action", "more");
       moreBtn.setAttribute("aria-haspopup", "menu");
-      moreBtn.setAttribute("aria-label", "更多操作");
-      moreBtn.setAttribute("title", "更多操作");
+      moreBtn.setAttribute("aria-label", "More actions");
+      moreBtn.setAttribute("title", "More actions");
       const moreIcon = doc.createElement("span");
       moreIcon.innerHTML = Icons.more;
       moreBtn.appendChild(moreIcon);
@@ -1985,7 +1985,7 @@ export function createTurnRenderer(options = {}) {
       actionsBar.appendChild(moreBtn);
     }
 
-    // 10.4 Web Speech TTS / 重新生成 / 风格调整 / 分享（保留语义节点并由 ⋯ 菜单统一唤起）
+    // 10.4 Web Speech TTS / regenerate / style adjustment / share (semantic nodes kept and raised uniformly by the ⋯ menu)
     if (turn.turnActions?.canListen !== false) {
       const speaking = tts.isSpeaking(makeTtsTurnKey(turnIdx));
       const ttsLabel = speaking ? UI_COPY.streaming.stopReading : UI_COPY.streaming.readAloud;
@@ -2062,7 +2062,7 @@ export function createTurnRenderer(options = {}) {
       actionsBar.appendChild(shareBtn);
     }
 
-    // 10.7 多草稿切换器
+    // 10.7 Multi-draft switcher
     if (turn.drafts && turn.drafts.totalCount > 1 && turn.drafts.canSwitch !== false) {
       const draftBusy = draftInFlightByTurn.has(turnIdx);
       const switcher = doc.createElement("div");
@@ -2104,7 +2104,7 @@ export function createTurnRenderer(options = {}) {
       actionsBar.appendChild(switcher);
     }
 
-    // 1:1 复刻官网：流式生成期间及空中断/空报错回合严禁渲染空置的底部操作栏，仅在有实际回复内容后展示 👍 👎 ⧉ ⋯
+    // 1:1 replica of the official UI: never render an empty bottom action bar during streaming or for empty interrupted/error turns; show 👍 👎 ⧉ ⋯ only once there is actual reply content
     if (!turn.isStreaming && !isEmptyCompletedTurn && !(turn.error && !hasVisibleModelContent)) {
       bodyCol.appendChild(actionsBar);
     }
@@ -2149,8 +2149,8 @@ export function createTurnRenderer(options = {}) {
     );
     const nextDraftSig = `${turn.drafts.activeIndex}/${turn.drafts.totalCount}/${Boolean(turn.drafts.canSwitch)}`;
 
-    // 流式增量原地刷新（仍严格走四阶段 renderMarkdownPipeline 与净化，绝不绕过任何阶段）：
-    // 仅当全部结构维度均未变化时原地更新，避免媒体节点闪烁；任一结构变化或流式终态（done）一律执行完整节点重建。
+    // Streaming incremental in-place refresh (still strictly through the four-stage renderMarkdownPipeline and sanitization, never bypassing any stage):
+    // Update in place only when no structural dimension changed, avoiding media-node flicker; any structural change or streaming final state (done) always rebuilds nodes fully.
     if (
       oldRec &&
       oldRec.role === "model" &&
@@ -2570,8 +2570,8 @@ export function createTurnRenderer(options = {}) {
         const desc = doc.createElement("div");
         desc.className = "gem-share-scope-desc";
         desc.textContent = isPublic
-          ? `${RENDER_EXTENDED_COPY.sharePublicScope}（由 Gemini 上游生成公开页面）`
-          : `${RENDER_EXTENDED_COPY.shareInternalScope}（仅限本站已登录成员访问）`;
+          ? `${RENDER_EXTENDED_COPY.sharePublicScope} (public page generated by Gemini upstream)`
+          : `${RENDER_EXTENDED_COPY.shareInternalScope} (only signed-in members of this site can access it)`;
         meta.appendChild(desc);
         card.appendChild(meta);
 
@@ -2683,7 +2683,7 @@ export function createTurnRenderer(options = {}) {
 
   function applyStreamEvent(turnIndex, eventName, data = {}) {
     if (destroyed) return false;
-    // 严格校验 { userId, cid, requestId } 三元组防串台
+    // Strictly validate the { userId, cid, requestId } triple to prevent crosstalk
     const valid = store?.isActiveStreamValid?.(data?.userId, data?.cid, data?.requestId);
     if (!valid) {
       return false;
@@ -2711,7 +2711,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 取消就地编辑：免拦立即还原原消息，严格零网络请求。
+   * Cancel inline editing: restore the original message immediately with no interception and strictly zero network requests.
    */
   function cancelUserEdit(turnIndex = undefined) {
     if (destroyed) return false;
@@ -2724,11 +2724,11 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 通用变更型轮次 SSE 动作执行器：
-   * - 发起前保存全量快照
-   * - 单飞互斥 + appStore.beginStream 三元组防串台
-   * - 严禁自动重放写请求
-   * - 任意 HTTP/SSE/断流失败原子回滚至操作前快照并轻提示 actionRollback
+   * Generic mutating-turn SSE action executor:
+   * - Snapshot everything before starting
+   * - Single-flight mutual exclusion + appStore.beginStream triple anti-crosstalk
+   * - Never auto-replay write requests
+   * - On any HTTP/SSE/disconnect failure, roll back atomically to the pre-action snapshot and toast actionRollback
    */
   async function runTurnSseMutation({
     kind,
@@ -2842,7 +2842,7 @@ export function createTurnRenderer(options = {}) {
         try {
           store?.endStream?.(requestId);
         } catch {
-          // 忽略结束流异常
+          // Ignore end-of-stream errors
         }
       }
     }
@@ -2861,7 +2861,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 保存并重新生成用户轮次：分支截断旧后续回复并在原位重算，绝不追加重复轮次；失败原子回滚。
+   * Save and regenerate a user turn: truncate the old follow-up replies at the branch and recompute in place, never appending a duplicate turn; roll back atomically on failure.
    */
   async function submitUserEdit(turnIndex, newPrompt) {
     if (destroyed || activeTurnMutation) {
@@ -2902,7 +2902,7 @@ export function createTurnRenderer(options = {}) {
           },
           branchModelTurnIndex,
         );
-        // 分支截断重算：替换编辑后的用户轮次与紧随的新模型回复，彻底截断旧分支后续轮次
+        // Branch-truncation recompute: replace the edited user turn and the new model reply right after it, fully truncating the old branch's follow-ups
         turns = [...prefix, editedUser, freshModel];
       },
       invokeApi: (requestId, streamOpts) =>
@@ -2911,7 +2911,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 复制模型回复原文。
+   * Copy the original model reply text.
    */
   async function copyTurnMarkdown(turnIndex) {
     const arrIdx = resolveTurnArrayIndex(turnIndex);
@@ -2927,7 +2927,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 切换浏览器 Web Speech TTS 朗读 / 停止朗读。
+   * Toggle browser Web Speech TTS read-aloud / stop.
    */
   function toggleReadAloud(turnIndex) {
     if (destroyed) return { ok: false, speaking: false };
@@ -2947,7 +2947,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 重新生成模型回复：发起前保存快照，失败原子回滚。
+   * Regenerate the model reply: snapshot before starting, roll back atomically on failure.
    */
   async function regenerateTurn(turnIndex) {
     if (destroyed || activeTurnMutation) {
@@ -2988,7 +2988,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 切换模型多草稿版本：发起前保存快照，失败原子回滚。
+   * Switch the model's multi-draft version: snapshot before starting, roll back atomically on failure.
    */
   async function switchDraft(turnIndex, draftIndex) {
     if (destroyed || activeTurnMutation) {
@@ -3058,13 +3058,13 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 五档回复风格调整（shorter / longer / simpler / casual / professional）：失败原子回滚。
+   * Five-level reply-style adjustment (shorter / longer / simpler / casual / professional): roll back atomically on failure.
    */
   async function modifyTurn(turnIndex, style) {
     closeModifyMenu();
     const normalizedStyle = String(style ?? "").trim().toLowerCase();
     if (!VALID_MODIFY_STYLES.includes(normalizedStyle)) {
-      return { ok: false, rolledBack: false, error: new RangeError(`无效风格: ${style}`) };
+      return { ok: false, rolledBack: false, error: new RangeError(`Invalid style: ${style}`) };
     }
     if (destroyed || activeTurnMutation) {
       return { ok: false, rolledBack: false, error: new Error("TURN_MUTATION_BUSY") };
@@ -3100,7 +3100,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 点赞 / 点踩真实上游同步，再次点击当前已选状态撤销回 "none"；失败原子回滚。
+   * Like / dislike with real upstream sync; clicking the currently selected state again reverts to "none"; roll back atomically on failure.
    */
   async function toggleFeedback(turnIndex, targetRating) {
     const requested = String(targetRating ?? "").trim().toLowerCase();
@@ -3109,7 +3109,7 @@ export function createTurnRenderer(options = {}) {
         ok: false,
         rating: "none",
         rolledBack: false,
-        error: new RangeError(`无效反馈类型: ${targetRating}`),
+        error: new RangeError(`Invalid feedback type: ${targetRating}`),
       };
     }
     if (destroyed) {
@@ -3173,7 +3173,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 执行对话分享（internal_link / upstream_public），复制链接并提示“链接已复制”；失败回滚弹窗态。
+   * Share the conversation (internal_link / upstream_public), copy the link and toast "Link copied"; roll back the dialog state on failure.
    */
   async function executeShare(mode) {
     const normalizedMode = String(mode ?? "").trim().toLowerCase();
@@ -3184,7 +3184,7 @@ export function createTurnRenderer(options = {}) {
         mode: normalizedMode,
         copied: false,
         rolledBack: false,
-        error: new RangeError(`无效分享模式: ${mode}`),
+        error: new RangeError(`Invalid share mode: ${mode}`),
       };
     }
     if (destroyed || isTemporary) {
@@ -3245,7 +3245,7 @@ export function createTurnRenderer(options = {}) {
       if (copied) {
         overlays?.toast?.(UI_COPY.streaming.linkCopied, { type: "success" });
       } else {
-        overlays?.toast?.("分享链接已生成，自动复制失败，请在弹窗中手动复制", { type: "warning" });
+        overlays?.toast?.("Share link created, but automatic copying failed. Please copy it manually in the dialog", { type: "warning" });
       }
       return { ok: true, url, mode: normalizedMode, copied, rolledBack: false };
     } catch (err) {
@@ -3264,7 +3264,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 深度研究计划审批（start / edit / cancel）：实时同步上游，失败原子回滚至审批前快照。
+   * Deep Research plan approval (start / edit / cancel): sync to upstream in real time, roll back atomically to the pre-approval snapshot on failure.
    */
   async function approveResearch(turnIndex, { action = "start", editedPlan = undefined } = {}) {
     const normalizedAction = String(action ?? "").trim().toLowerCase();
@@ -3272,7 +3272,7 @@ export function createTurnRenderer(options = {}) {
       return {
         ok: false,
         rolledBack: false,
-        error: new RangeError(`无效研究审批动作: ${action}`),
+        error: new RangeError(`Invalid research approval action: ${action}`),
       };
     }
     if (destroyed || activeTurnMutation) {
@@ -3325,7 +3325,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 安全命令执行确认（allow / deny）：同步上游确认卡片动作，支持原地刷新或追加新模型轮次，失败原子回滚。
+   * Safe command-execution confirmation (allow / deny): sync the upstream confirmation-card action, supporting in-place refresh or appending a new model turn; roll back atomically on failure.
    */
   async function confirmAction(turnIndex, decision = "allow") {
     const normalizedDecision = String(decision ?? "").trim().toLowerCase();
@@ -3333,7 +3333,7 @@ export function createTurnRenderer(options = {}) {
       return {
         ok: false,
         rolledBack: false,
-        error: new RangeError(`无效命令确认动作: ${decision}`),
+        error: new RangeError(`Invalid command confirmation action: ${decision}`),
       };
     }
     if (destroyed || activeTurnMutation || typeof api?.confirmTurnAction !== "function") {
@@ -3410,7 +3410,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 通用交互确认 / 扩展授权 / 对话框按钮透传点击（如 Google Drive「Connect」/「No thanks」、澄清选项、权限审批等）。
+   * Generic interactive confirmation / extension authorization / dialog button passthrough click (e.g. Google Drive "Connect" / "No thanks", clarification options, permission approvals).
    */
   async function triggerInteractiveAction(turnIndex, actionPayload = {}) {
     if (destroyed || activeTurnMutation || typeof api?.triggerInteractiveCardAction !== "function") {
@@ -3457,8 +3457,8 @@ export function createTurnRenderer(options = {}) {
           }
           const optUserSummary =
             elicitationAction === "submit" && Array.isArray(elicitationAnswers)
-              ? actionLabel || "已提交选择"
-              : actionLabel || "继续";
+              ? actionLabel || "Selection submitted"
+              : actionLabel || "Continue";
           turns.push(
             cloneTurnSnapshot(
               {
@@ -3477,7 +3477,7 @@ export function createTurnRenderer(options = {}) {
                 role: "model",
                 markdown: "",
                 thinking: {
-                  title: cardKind === "follow_up" ? "正在思考…" : "正在继续执行任务…",
+                  title: cardKind === "follow_up" ? "Thinking…" : "Continuing the task…",
                   text: "",
                   steps: [],
                   durationSec: 0,
@@ -3505,7 +3505,7 @@ export function createTurnRenderer(options = {}) {
             if (Array.isArray(turns[curIdx].interactiveCards)) {
               turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
                 (!cardId || c.cardId === cardId)
-                  ? { ...c, status: "resolved", selectedLabel: "已关闭" }
+                  ? { ...c, status: "resolved", selectedLabel: "Dismissed" }
                   : c,
               );
             }
@@ -3523,7 +3523,7 @@ export function createTurnRenderer(options = {}) {
             if (Array.isArray(turns[curIdx].interactiveCards)) {
               turns[curIdx].interactiveCards = turns[curIdx].interactiveCards.map((c) =>
                 (!cardId || c.cardId === cardId)
-                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData?.actionLabel || "已提交" }
+                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData?.actionLabel || "Submitted" }
                   : c,
               );
             }
@@ -3574,7 +3574,7 @@ export function createTurnRenderer(options = {}) {
             if (Array.isArray(origSnap.interactiveCards)) {
               origSnap.interactiveCards = origSnap.interactiveCards.map((c) =>
                 (!cardId || c.cardId === cardId)
-                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData.actionLabel || "已提交" }
+                  ? { ...c, status: "resolved", selectedLabel: actionLabel || doneData.actionLabel || "Submitted" }
                   : c,
               );
             }
@@ -3639,7 +3639,7 @@ export function createTurnRenderer(options = {}) {
   }
 
   /**
-   * 唤起 Canvas 芯片：严格仅经由构造注入回调 onOpenCanvas 解耦触发，严禁直接 import M10。
+   * Raise a Canvas chip: triggered strictly through the constructor-injected onOpenCanvas callback; never import M10 directly.
    */
   function openCanvasChip(turnIndex, canvasId) {
     if (destroyed) return false;

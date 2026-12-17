@@ -252,7 +252,7 @@ export function createServerRuntime({
         ok: false,
         code: "SLOT_AUTH_EXPIRED",
         authScope: "site",
-        error: "未登录",
+        error: "Not signed in",
       });
     }
     let row = null;
@@ -268,7 +268,7 @@ export function createServerRuntime({
       return res.status(503).json({
         ok: false,
         code: "UPSTREAM_BUSY",
-        error: "服务通道暂时不可用，请稍后重试",
+        error: "The service channel is temporarily unavailable. Please try again later.",
       });
     }
     if (!row || row.expires_at < Date.now()) {
@@ -276,14 +276,14 @@ export function createServerRuntime({
         ok: false,
         code: "SLOT_AUTH_EXPIRED",
         authScope: "site",
-        error: "登录状态已失效，请重新登录",
+        error: "Session expired. Please sign in again.",
       });
     }
     if (!row.enabled) {
       return res.status(403).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "该账号已被管理员停用",
+        error: "This account has been disabled by an administrator.",
       });
     }
     req.user = {
@@ -304,7 +304,7 @@ export function createServerRuntime({
       return res.status(403).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "当前账号无权执行该操作",
+        error: "This account is not allowed to perform this action.",
       });
     }
     next();
@@ -316,7 +316,7 @@ export function createServerRuntime({
       return res.status(401).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "缺少从节点连接密钥（X-Cluster-Key）",
+        error: "Missing slave node connection key (X-Cluster-Key)",
       });
     }
     const verified = clusterManager.verifyKey(rawKey);
@@ -324,7 +324,7 @@ export function createServerRuntime({
       return res.status(401).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "从节点连接密钥无效或已被停用",
+        error: "The slave node connection key is invalid or has been disabled.",
       });
     }
     req.clusterKey = verified;
@@ -338,7 +338,7 @@ export function createServerRuntime({
         return res.status(403).json({
           ok: false,
           code: "FORBIDDEN",
-          error: "当前节点运行在从节点（SLAVE）后台管理模式，不直接对外提供对话服务，请通过主节点访问",
+          error: "This node runs in slave (SLAVE) admin mode and does not serve chats directly. Please access it through the master node.",
         });
       }
       const verified = clusterManager.verifyKey(rawKey);
@@ -346,7 +346,7 @@ export function createServerRuntime({
         return res.status(401).json({
           ok: false,
           code: "FORBIDDEN",
-          error: "从节点连接密钥无效或已被停用",
+          error: "The slave node connection key is invalid or has been disabled.",
         });
       }
       const clusterUserId = String(req.headers[CLUSTER_USER_ID_HEADER] || "").trim();
@@ -356,7 +356,7 @@ export function createServerRuntime({
         return res.status(400).json({
           ok: false,
           code: "FORBIDDEN",
-          error: "缺少集群转发用户或槽位上下文",
+          error: "Missing cluster-forwarded user or slot context",
         });
       }
       req.user = {
@@ -386,7 +386,7 @@ export function createServerRuntime({
         return res.status(503).json({
           ok: false,
           code: "UPSTREAM_BUSY",
-          error: "当前账号绑定的从节点已被停用或删除，请联系管理员重新分配槽位",
+          error: "The slave node linked to this account has been disabled or deleted. Ask an administrator to assign a new slot.",
         });
       }
       clusterManager.proxyHttpRequestToSlave(req, res, {
@@ -551,7 +551,7 @@ export function createServerRuntime({
         ok: false,
         ready: false,
         code: "X11_DISPLAY_UNAVAILABLE",
-        error: `原生 X11 显示服务不可用 (${x11?.display || "unknown"}: ${x11?.reason || "unavailable"})`,
+        error: `Native X11 display service unavailable (${x11?.display || "unknown"}: ${x11?.reason || "unavailable"})`,
         x11,
       });
       return;
@@ -621,7 +621,7 @@ export function createServerRuntime({
         res.status(500).json({
           ok: false,
           code: "UPSTREAM_BUSY",
-          error: err?.message || "读取从节点槽位状态失败",
+          error: err?.message || "Failed to read slave node slot status",
         });
       }
     });
@@ -662,7 +662,7 @@ export function createServerRuntime({
   app.post("/api/auth/login", (req, res) => {
     const { username, password } = req.body || {};
     if (!username || !password) {
-      return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "请输入账号和密码" });
+      return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "Please enter your username and password." });
     }
     const uname = String(username).trim();
     const clientIp = getClientIp(req);
@@ -673,7 +673,7 @@ export function createServerRuntime({
       return res.status(429).json({
         ok: false,
         code: "UPSTREAM_BUSY",
-        error: "登录尝试过于频繁，请 15 分钟后再试",
+        error: "Too many sign-in attempts. Please try again in 15 minutes.",
       });
     }
 
@@ -684,7 +684,7 @@ export function createServerRuntime({
       return res.status(401).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "用户名或密码错误，请重新输入",
+        error: "Incorrect username or password. Please try again.",
       });
     }
     loginFailures.delete(rlKey);
@@ -692,14 +692,14 @@ export function createServerRuntime({
       return res.status(403).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "该账号已被管理员停用",
+        error: "This account has been disabled by an administrator.",
       });
     }
     if (resolvedNodeType === "slave" && user.role !== "admin") {
       return res.status(403).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "当前服务器为从节点（SLAVE）后台管理模式，仅允许管理员登录",
+        error: "This server runs in slave (SLAVE) admin mode. Only administrators may sign in.",
       });
     }
     const token = crypto.randomBytes(32).toString("hex");
@@ -809,7 +809,7 @@ export function createServerRuntime({
     res.status(404).json({
       ok: false,
       code: "NOT_FOUND",
-      error: "未找到请求的接口",
+      error: "The requested endpoint was not found.",
     });
   });
 
@@ -877,7 +877,7 @@ export function createServerRuntime({
     );
     app.get("*", (req, res) => {
       if (req.path.startsWith("/api/")) {
-        return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "未找到请求的接口" });
+        return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "The requested endpoint was not found." });
       }
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(resolvedWebDistDir, "index.html"));
@@ -892,14 +892,14 @@ export function createServerRuntime({
       return res.status(413).json({
         ok: false,
         code: "UNSUPPORTED_FILE",
-        error: "请求体超出 2MB 限制，大文件请使用流式上传接口 /api/gemini/upload/stream",
+        error: "Request body exceeds the 2MB limit. For large files, use the streaming upload endpoint /api/gemini/upload/stream.",
       });
     }
     if (err.type === "entity.parse.failed" || (err instanceof SyntaxError && err.status === 400)) {
       return res.status(400).json({
         ok: false,
         code: "FORBIDDEN",
-        error: "JSON 请求体格式无效",
+        error: "Invalid JSON request body",
       });
     }
     const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
@@ -907,7 +907,7 @@ export function createServerRuntime({
     res.status(status).json({
       ok: false,
       code,
-      error: status >= 500 ? "服务通道暂时不可用，请稍后重试" : String(err.message || "请求处理失败"),
+      error: status >= 500 ? "The service channel is temporarily unavailable. Please try again later." : String(err.message || "Request failed"),
     });
   });
 

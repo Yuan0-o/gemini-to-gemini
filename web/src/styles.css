@@ -3361,12 +3361,12 @@ table.m3-table th {
     font-weight: 500;
     flex-shrink: 0;
   }
-  table.m3-table td[data-label="操作"] {
+  table.m3-table td[data-label="Actions"] {
     padding-top: 6px;
     border-top: 1px solid var(--outline-low);
     justify-content: flex-end;
   }
-  table.m3-table td[data-label="操作"]::before { display: none; }
+  table.m3-table td[data-label="Actions"]::before { display: none; }
 }
 /* =========================================================================
    MODULAR INTEGRATION SHELL (M07-M13 ASSEMBLY OVER LUMINOUS LR26 BASELINE)

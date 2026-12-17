@@ -1,9 +1,9 @@
 /**
- * 全站四大官网个性化工作区视图与 12 类空态复用组件（M12 Frontend-Workspace）。
- * - Gems 助手：内置助手与自定义助手独立分区，支持自定义新建/编辑模态框、内置只读保护、高危删除二次确认与“使用此助手对话”。
- * - 已保存的信息（承接“个性化定制”直达）：偏好条目增删改与“已启用/已停用”开关及失败原子回滚。
- * - 扩展应用：Workspace/YouTube/Maps 等实时开关、单项单飞与失败原子回滚。
- * - 全部 12 类空态严格复用 M07 ui-copy.js 中文引导语与直接行动入口。
+ * The four upstream personalization workspace views and 12 reusable empty-state components (M12 Frontend-Workspace).
+ * - Gems: built-in and custom assistants in separate sections, with custom create/edit modal, built-in read-only protection, high-risk delete confirmation, and 'Chat with this Gem'.
+ * - Saved info (reached from 'Personalization'): preference entries with add/edit/delete, an 'Enabled/Disabled' toggle, and atomic rollback on failure.
+ * - Extensions: live toggles for Workspace/YouTube/Maps etc., per-item single-flight, and atomic rollback on failure.
+ * - All 12 empty states strictly reuse the M07 ui-copy.js guidance copy and direct action entry points.
  */
 
 import { Icons } from "../icons.js";
@@ -29,11 +29,11 @@ export const GEM_MODAL_OVERLAY_ID = "gem-personalization-gem-modal";
 export const SAVED_INFO_MODAL_OVERLAY_ID = "gem-personalization-saved-info-modal";
 
 export const PERSONALIZATION_EXTENDED_COPY = Object.freeze({
-  builtInSection: "内置助手",
-  customSection: "自定义助手",
-  useGemChat: "使用此助手对话",
-  editGem: "编辑 Gem 助手",
-  editSavedInfo: "编辑偏好信息",
+  builtInSection: "Built-in Gems",
+  customSection: "Custom Gems",
+  useGemChat: "Chat with this Gem",
+  editGem: "Edit Gem",
+  editSavedInfo: "Edit saved info",
 });
 
 export const WORKSPACE_EMPTY_STATE_SPECS = Object.freeze({
@@ -131,7 +131,7 @@ function normalizeGemItem(raw, builtInFallback = false) {
     ...raw,
     id,
     gemId,
-    name: normalizeText(raw.name ?? raw.title) || "未命名助手",
+    name: normalizeText(raw.name ?? raw.title) || "Untitled Gem",
     description: normalizeText(raw.description ?? raw.subtitle),
     instructions: normalizeText(raw.instructions ?? raw.systemPrompt),
     isBuiltIn,
@@ -319,7 +319,7 @@ export function createPersonalizationViews(options = {}) {
       try {
         onStateChange(getState());
       } catch {
-        // 忽略状态监听异常
+        // Ignore state-listener errors
       }
     }
   }
@@ -355,7 +355,7 @@ export function createPersonalizationViews(options = {}) {
     return copy;
   }
 
-  // ===== 1. Gems 助手 =====
+  // ===== 1. Gems =====
   async function loadGems({ force = false } = {}) {
     if (destroyed) return { ok: false, builtIn: [], custom: [] };
     if (gemsState.loaded && !force && !gemsState.error) {
@@ -396,7 +396,7 @@ export function createPersonalizationViews(options = {}) {
       const translated = translateLocalError(err, "gems");
       gemsState.loading = false;
       gemsState.error = translated;
-      // 保留既有 Gems 列表
+      // Keep the existing Gems list
       render();
       emitStateChange();
       return {
@@ -453,7 +453,7 @@ export function createPersonalizationViews(options = {}) {
       nameInput.name = "name";
       nameInput.className = "gem-ws-input";
       nameInput.value = editing?.name || "";
-      nameInput.setAttribute("placeholder", "输入助手名称");
+      nameInput.setAttribute("placeholder", "Enter a name for this Gem");
       nameInput.setAttribute("data-gem-name-input", "true");
 
       const descInput = doc.createElement("input");
@@ -461,14 +461,14 @@ export function createPersonalizationViews(options = {}) {
       descInput.name = "description";
       descInput.className = "gem-ws-input";
       descInput.value = editing?.description || "";
-      descInput.setAttribute("placeholder", "一句话说明助手用途（可选）");
+      descInput.setAttribute("placeholder", "Describe what this Gem does in one line (optional)");
 
       const instrTextarea = doc.createElement("textarea");
       instrTextarea.name = "instructions";
       instrTextarea.className = "gem-ws-textarea";
       instrTextarea.value = editing?.instructions || "";
       instrTextarea.setAttribute("rows", "5");
-      instrTextarea.setAttribute("placeholder", "输入系统指令、角色设定与回复要求");
+      instrTextarea.setAttribute("placeholder", "Enter system instructions, persona, and reply requirements");
       instrTextarea.setAttribute("data-gem-instructions-input", "true");
 
       const footer = doc.createElement("div");
@@ -539,7 +539,7 @@ export function createPersonalizationViews(options = {}) {
     const description = normalizeText(formData.description);
     const instructions = normalizeText(formData.instructions);
     if (!name || !instructions) {
-      return { ok: false, error: { message: "请填写助手名称与系统指令" } };
+      return { ok: false, error: { message: "Please enter a Gem name and system instructions" } };
     }
 
     const targetId = normalizeText(id);
@@ -629,7 +629,7 @@ export function createPersonalizationViews(options = {}) {
       emitStateChange();
       return { ok: true, gem: saved };
     } catch (err) {
-      // 条目级原子回滚：仅还原当前 Gem，保留并发写成功项
+      // Per-item atomic rollback: restore only this Gem, keep concurrent successful writes
       if (resolvedEditId) {
         if (prevItem) {
           const existsNow = gemsState.custom.some(
@@ -740,13 +740,13 @@ export function createPersonalizationViews(options = {}) {
     try {
       onStartGemChat?.({ gemId: resolvedGemId, gem });
     } catch {
-      // 忽略外部回调异常
+      // Ignore external callback errors
     }
     emitStateChange();
     return { ok: true, gemId: resolvedGemId };
   }
 
-  // ===== 2. 已保存的信息 =====
+  // ===== 2. Saved info =====
   async function loadSavedInfo({ force = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
     if (savedInfoState.loaded && !force && !savedInfoState.error) {
@@ -828,7 +828,7 @@ export function createPersonalizationViews(options = {}) {
       textarea.className = "gem-ws-textarea";
       textarea.value = editing?.content || "";
       textarea.setAttribute("rows", "4");
-      textarea.setAttribute("placeholder", "例如：默认使用简体中文回复，代码示例优先使用 TypeScript");
+      textarea.setAttribute("placeholder", "e.g. Reply in English by default; prefer TypeScript in code examples");
       textarea.setAttribute("data-saved-info-input", "true");
 
       const footer = doc.createElement("div");
@@ -890,7 +890,7 @@ export function createPersonalizationViews(options = {}) {
   async function submitSavedInfo(formData = {}, { id = null } = {}) {
     const content = normalizeText(formData.content);
     if (!content) {
-      return { ok: false, error: { message: "请输入偏好信息内容" } };
+      return { ok: false, error: { message: "Please enter the saved info" } };
     }
     const targetId = normalizeText(id);
     const lockKey = targetId || "__create_saved_info__";
@@ -1013,7 +1013,7 @@ export function createPersonalizationViews(options = {}) {
     if (prevIndex < 0) return { ok: false };
     const prevItem = { ...savedInfoState.items[prevIndex] };
 
-    // 严格遵守全站 6 类高危清单：删除偏好条目不弹高危确认弹窗，写失败原子回滚
+    // Follow the site-wide high-risk list: deleting a preference entry shows no high-risk confirmation; write failures roll back atomically
     pendingSavedInfoIds.add(targetId);
     savedInfoState.items = savedInfoState.items.filter((it) => it.id !== targetId);
     render();
@@ -1038,7 +1038,7 @@ export function createPersonalizationViews(options = {}) {
     }
   }
 
-  // ===== 3. 扩展应用 =====
+  // ===== 3. Extensions =====
   async function loadExtensions({ force = false } = {}) {
     if (destroyed) return { ok: false, items: [] };
     if (extensionsState.loaded && !force && !extensionsState.error) {
@@ -1162,7 +1162,7 @@ export function createPersonalizationViews(options = {}) {
     return Icons.hubNodes;
   }
 
-  // ===== 视图渲染 =====
+  // ===== View rendering =====
   function createHeader(titleText, actionBtnSpec = null, subtitleText = "") {
     const header = doc.createElement("header");
     header.className = "gem-ws-view-header";
@@ -1253,14 +1253,14 @@ export function createPersonalizationViews(options = {}) {
           attr: "data-gems-create",
           onClick: () => openGemModal(null),
         },
-        "定制专属 AI 专家指令与知识背景，让重复性任务一键进入角色。",
+        "Create custom AI expert instructions and background knowledge so repetitive tasks start in character with one click.",
       ),
     );
 
     const errStrip = createErrorStrip(gemsState.error, () => void loadGems({ force: true }));
     if (errStrip) shell.appendChild(errStrip);
 
-    // 内置助手分区（仅当存在内置助手时渲染，避免空白网格；严格使用纯 SVG 零 img）
+    // Built-in Gems section (rendered only when built-in Gems exist, avoiding an empty grid; pure SVG, zero img)
     if (gemsState.builtIn.length > 0) {
       const builtInSec = doc.createElement("section");
       builtInSec.className = "gem-ws-section";
@@ -1313,7 +1313,7 @@ export function createPersonalizationViews(options = {}) {
       shell.appendChild(builtInSec);
     }
 
-    // 自定义助手分区
+    // Custom Gems section
     const customSec = doc.createElement("section");
     customSec.className = "gem-ws-section";
     customSec.setAttribute("data-gems-section", "custom");
@@ -1377,7 +1377,7 @@ export function createPersonalizationViews(options = {}) {
         delBtn.type = "button";
         delBtn.className = "gem-ws-btn gem-ws-btn--danger";
         delBtn.setAttribute("data-gem-delete", gem.id);
-        delBtn.setAttribute("aria-label", `删除 ${gem.name}`);
+        delBtn.setAttribute("aria-label", `Delete ${gem.name}`);
         delBtn.disabled = pendingGemIds.has(gem.id);
         setIconHtml(delBtn, Icons.trash);
         delBtn.addEventListener("click", (ev) => {
@@ -1410,7 +1410,7 @@ export function createPersonalizationViews(options = {}) {
           attr: "data-saved-info-add",
           onClick: () => openSavedInfoModal(null),
         },
-        "分享关于你的工作背景与回复偏好，让 Gemini 在每次对话中提供更契合的回答。",
+        "Share your work background and reply preferences so Gemini gives better-fitting answers in every chat.",
       ),
     );
 
@@ -1477,7 +1477,7 @@ export function createPersonalizationViews(options = {}) {
       delBtn.type = "button";
       delBtn.className = "gem-ws-btn gem-ws-btn--ghost";
       delBtn.setAttribute("data-saved-info-delete", item.id);
-      delBtn.setAttribute("aria-label", "移除偏好信息");
+      delBtn.setAttribute("aria-label", "Remove saved info");
       delBtn.disabled = pendingSavedInfoIds.has(item.id);
       setIconHtml(delBtn, Icons.trash);
       delBtn.addEventListener("click", (ev) => {
@@ -1507,7 +1507,7 @@ export function createPersonalizationViews(options = {}) {
           variant: "tonal",
           onClick: () => void loadExtensions({ force: true }),
         },
-        "连接你常用的 Google 应用与效率工具，让 Gemini 调取实时信息并协同完成任务。",
+        "Connect the Google apps and productivity tools you use so Gemini can pull live information and help get things done.",
       ),
     );
 
@@ -1525,7 +1525,7 @@ export function createPersonalizationViews(options = {}) {
 
       const msgEl = doc.createElement("p");
       msgEl.className = "gem-ws-empty-message";
-      msgEl.textContent = "暂无可配置的扩展应用，点击立即刷新获取列表";
+      msgEl.textContent = "No extensions available to configure yet; refresh now to load the list";
 
       const actionBtn = doc.createElement("button");
       actionBtn.type = "button";

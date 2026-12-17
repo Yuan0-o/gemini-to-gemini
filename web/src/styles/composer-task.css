@@ -1,9 +1,9 @@
 /* ==========================================================================
-   M11 Frontend-Composer: 流式上传输入栏、氛围光效、工具/模型弹窗、排队提示条与 Task 远程操控面板
-   严格基于 Luminous (lr26) 浅色/深色 CSS 令牌，服从既有 z-index 阶梯
+   M11 Frontend-Composer: streaming upload composer, ambient glow, tool/model popovers, queue notice bar and Task remote-control panel
+   Strictly based on the Luminous (lr26) light/dark CSS tokens, following the existing z-index ladder
    ========================================================================== */
 
-/* ---------- 1. @property 氛围光效（Chat <-> Task 原地 60fps 平滑过渡） ---------- */
+/* ---------- 1. @property ambient glow (Chat <-> Task in-place 60fps smooth transition) ---------- */
 @property --lm-glow-base {
   syntax: "<color>";
   inherits: true;
@@ -96,7 +96,7 @@ html.dark .lm-glow {
   }
 }
 
-/* ---------- 2. 排队提示条 ---------- */
+/* ---------- 2. Queue notice bar ---------- */
 .gem-queue-banner {
   width: min(660px, 100%);
   margin: 0 auto 10px;
@@ -136,7 +136,7 @@ html.dark .lm-glow {
   background: var(--surface-hover, rgba(0, 0, 0, 0.055));
 }
 
-/* ---------- 3. 输入栏胶囊、双模式滑块与三行图像创作模式 ---------- */
+/* ---------- 3. Composer pill, dual-mode slider and three-row image-creation mode ---------- */
 .gem-composer-dock {
   position: relative;
   z-index: 6;
@@ -460,9 +460,9 @@ html.dark .gem-composer-action-btn.send-ready {
   color: var(--surface, #faf9f9);
 }
 
-/* 对话 / 任务双模式滑块（1:1 复刻官网 .gem-segmented-button-row 300ms 滑动胶囊过渡） */
+/* Chat / Task dual-mode slider (1:1 replica of the official .gem-segmented-button-row 300ms sliding-pill transition) */
 
-/* ---------- 4. 流式上传进度与失败重试胶囊 ---------- */
+/* ---------- 4. Streaming upload progress and failure-retry pill ---------- */
 .gem-attach-list {
   display: flex;
   flex-wrap: wrap;
@@ -620,7 +620,7 @@ html.dark .gem-attach-progress-track {
   transition: width 120ms linear;
 }
 
-/* ---------- 5. + 文件工具弹窗与模型/思考深度弹窗 ---------- */
+/* ---------- 5. + file-tool popover and model/thinking-depth popover ---------- */
 .gem-composer-popover-backdrop {
   position: fixed;
   inset: 0;
@@ -678,7 +678,7 @@ html.dark .gem-attach-progress-track {
   color: var(--on-surface, #1f1f1f);
 }
 
-/* 1:1 复刻官网模型下拉菜单（无标题、无蓝底高亮、左侧对勾、灰色 New 胶囊、可折叠 Thinking level 子项） */
+/* 1:1 replica of the official model dropdown menu (no title, no blue highlight, left checkmark, gray New pill, collapsible Thinking level sub-items) */
 .gem-composer-popover.gem-model-popover-official {
   min-width: 248px;
   max-width: min(304px, calc(100vw - 24px));
@@ -874,9 +874,9 @@ html.dark .gem-popover-thinking-btn.is-active {
   color: #131314;
 }
 
-/* ---------- 6. Task 可交互远程浏览器操控面板 ---------- */
+/* ---------- 6. Task interactive remote-browser control panel ---------- */
 
-/* ---------- 7. 移动端（<= 959px）适配 ---------- */
+/* ---------- 7. Mobile (<= 959px) adaptation ---------- */
 @media (max-width: 959px) {
   .gem-composer-pill {
     width: 100%;
@@ -901,7 +901,7 @@ html.dark .gem-popover-thinking-btn.is-active {
   
 }
 
-/* ---------- 8. 手机端（<= 768px）输入胶囊与顶置 Chat|Task 双模式（1:1 复刻官网手机端） ---------- */
+/* ---------- 8. Phone (<= 768px) composer pill and top Chat|Task dual mode (1:1 replica of the official phone UI) ---------- */
 @media (max-width: 768px) {
   .lm-glow::before {
     left: 58%;

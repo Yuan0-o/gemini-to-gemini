@@ -69,7 +69,7 @@ export function formatCompositeSlotTarget({ slotId = null, remoteNodeId = "", re
 }
 
 function createClusterError(status, code, message) {
-  const err = new Error(String(message || "集群请求失败"));
+  const err = new Error(String(message || "Cluster request failed"));
   err.status = status;
   err.code = code;
   return err;
@@ -80,44 +80,44 @@ export function normalizeSlaveEndpoint({ protocol = "", host = "", port = "", ba
   let parsedUrl;
   if (rawBase) {
     if (/[\r\n\s]/.test(rawBase)) {
-      throw createClusterError(400, "FORBIDDEN", "从节点地址包含非法空白字符");
+      throw createClusterError(400, "FORBIDDEN", "Slave node address contains invalid whitespace");
     }
     const withScheme = /^https?:\/\//i.test(rawBase) ? rawBase : `http://${rawBase}`;
     try {
       parsedUrl = new URL(withScheme);
     } catch {
-      throw createClusterError(400, "FORBIDDEN", "从节点地址格式无效，请输入有效的 IP / 域名与端口");
+      throw createClusterError(400, "FORBIDDEN", "Invalid slave node address format. Enter a valid IP address / domain and port.");
     }
   } else {
     const cleanHost = String(host ?? "").trim();
     if (!cleanHost || /[\r\n\s/?#@]/.test(cleanHost)) {
-      throw createClusterError(400, "FORBIDDEN", "请填写有效的从节点 IP 或域名");
+      throw createClusterError(400, "FORBIDDEN", "Enter a valid slave node IP address or domain");
     }
     const cleanProto = String(protocol || "http").trim().toLowerCase() === "https" ? "https" : "http";
     const portNum = port === "" || port === null || port === undefined
       ? cleanProto === "https" ? 443 : 18848
       : Number(port);
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      throw createClusterError(400, "FORBIDDEN", "从节点端口必须在 1–65535 之间");
+      throw createClusterError(400, "FORBIDDEN", "Slave node port must be between 1 and 65535");
     }
     const hostFormatted = cleanHost.includes(":") && !cleanHost.startsWith("[") ? `[${cleanHost}]` : cleanHost;
     try {
       parsedUrl = new URL(`${cleanProto}://${hostFormatted}:${portNum}`);
     } catch {
-      throw createClusterError(400, "FORBIDDEN", "从节点地址格式无效");
+      throw createClusterError(400, "FORBIDDEN", "Invalid slave node address format");
     }
   }
 
   const proto = parsedUrl.protocol === "https:" ? "https" : parsedUrl.protocol === "http:" ? "http" : "";
   if (!proto) {
-    throw createClusterError(400, "FORBIDDEN", "仅支持 http:// 或 https:// 协议连接从节点");
+    throw createClusterError(400, "FORBIDDEN", "Only http:// or https:// can be used to connect to a slave node");
   }
   if (parsedUrl.username || parsedUrl.password) {
-    throw createClusterError(400, "FORBIDDEN", "请勿在地址中嵌入凭据，连接密钥请填写在密钥输入框");
+    throw createClusterError(400, "FORBIDDEN", "Do not embed credentials in the address. Enter the connection key in the key field.");
   }
   const resolvedHost = parsedUrl.hostname;
   if (!resolvedHost) {
-    throw createClusterError(400, "FORBIDDEN", "缺少从节点主机名或 IP");
+    throw createClusterError(400, "FORBIDDEN", "Missing slave node hostname or IP address");
   }
   const resolvedPort = parsedUrl.port
     ? Number(parsedUrl.port)
@@ -125,7 +125,7 @@ export function normalizeSlaveEndpoint({ protocol = "", host = "", port = "", ba
       ? 443
       : 80;
   if (!Number.isInteger(resolvedPort) || resolvedPort < 1 || resolvedPort > 65535) {
-    throw createClusterError(400, "FORBIDDEN", "从节点端口无效");
+    throw createClusterError(400, "FORBIDDEN", "Invalid slave node port");
   }
   const defaultPort = (proto === "http" && resolvedPort === 80) || (proto === "https" && resolvedPort === 443);
   const hostPart = resolvedHost.includes(":") && !resolvedHost.startsWith("[") ? `[${resolvedHost}]` : resolvedHost;
@@ -264,7 +264,7 @@ export function createClusterManager({
   }
 
   function createKey({ name = "" } = {}) {
-    const cleanName = String(name ?? "").trim().slice(0, 64) || `主节点密钥-${new Date().toISOString().slice(0, 10)}`;
+    const cleanName = String(name ?? "").trim().slice(0, 64) || `Master key-${new Date().toISOString().slice(0, 10)}`;
     const rawKey = generateClusterKey();
     const keyHash = hashClusterKey(rawKey);
     const keyPrefix = `${rawKey.slice(0, 12)}...`;
@@ -288,7 +288,7 @@ export function createClusterManager({
     const cleanId = String(id ?? "").trim();
     const existing = db.prepare("SELECT * FROM cluster_keys WHERE id = ?").get(cleanId);
     if (!existing) {
-      throw createClusterError(404, "NOT_FOUND", "连接密钥不存在");
+      throw createClusterError(404, "NOT_FOUND", "Connection key not found");
     }
     const nextName = name !== undefined ? String(name).trim().slice(0, 64) || existing.name : existing.name;
     const nextEnabled = enabled !== undefined ? (enabled ? 1 : 0) : existing.enabled;
@@ -307,7 +307,7 @@ export function createClusterManager({
     const cleanId = String(id ?? "").trim();
     const res = db.prepare("DELETE FROM cluster_keys WHERE id = ?").run(cleanId);
     if (!res.changes) {
-      throw createClusterError(404, "NOT_FOUND", "连接密钥不存在");
+      throw createClusterError(404, "NOT_FOUND", "Connection key not found");
     }
     return { ok: true, id: cleanId };
   }
@@ -350,16 +350,16 @@ export function createClusterManager({
   function createNode({ name = "", protocol = "http", host = "", port = 18848, baseUrl = "", apiKey = "", enabled = true } = {}) {
     const cleanName = String(name ?? "").trim().slice(0, 64);
     if (!cleanName) {
-      throw createClusterError(400, "FORBIDDEN", "请填写从节点名称");
+      throw createClusterError(400, "FORBIDDEN", "Enter a slave node name");
     }
     const cleanKey = String(apiKey ?? "").trim();
     if (!cleanKey || cleanKey.length < 8) {
-      throw createClusterError(400, "FORBIDDEN", "请填写有效的从节点连接密钥");
+      throw createClusterError(400, "FORBIDDEN", "Enter a valid slave node connection key");
     }
     const endpoint = normalizeSlaveEndpoint({ protocol, host, port, baseUrl });
     const dup = db.prepare("SELECT id FROM cluster_nodes WHERE name = ?").get(cleanName);
     if (dup) {
-      throw createClusterError(409, "FORBIDDEN", `从节点名称「${cleanName}」已存在`);
+      throw createClusterError(409, "FORBIDDEN", `Slave node name "${cleanName}" already exists`);
     }
     const id = `node-${crypto.randomBytes(4).toString("hex")}`;
     const now = new Date().toISOString();
@@ -374,15 +374,15 @@ export function createClusterManager({
     const cleanId = String(id ?? "").trim();
     const existing = db.prepare("SELECT * FROM cluster_nodes WHERE id = ?").get(cleanId);
     if (!existing) {
-      throw createClusterError(404, "NOT_FOUND", "从节点不存在");
+      throw createClusterError(404, "NOT_FOUND", "Slave node not found");
     }
     const nextName = patch.name !== undefined ? String(patch.name).trim().slice(0, 64) : existing.name;
     if (!nextName) {
-      throw createClusterError(400, "FORBIDDEN", "从节点名称不能为空");
+      throw createClusterError(400, "FORBIDDEN", "Slave node name must not be empty");
     }
     if (nextName !== existing.name) {
       const dup = db.prepare("SELECT id FROM cluster_nodes WHERE name = ? AND id <> ?").get(nextName, cleanId);
-      if (dup) throw createClusterError(409, "FORBIDDEN", `从节点名称「${nextName}」已存在`);
+      if (dup) throw createClusterError(409, "FORBIDDEN", `Slave node name "${nextName}" already exists`);
     }
     const hasEndpointUpdate =
       patch.baseUrl !== undefined || patch.host !== undefined || patch.port !== undefined || patch.protocol !== undefined;
@@ -417,7 +417,7 @@ export function createClusterManager({
     const cleanId = String(id ?? "").trim();
     const existing = db.prepare("SELECT id FROM cluster_nodes WHERE id = ?").get(cleanId);
     if (!existing) {
-      throw createClusterError(404, "NOT_FOUND", "从节点不存在");
+      throw createClusterError(404, "NOT_FOUND", "Slave node not found");
     }
     try {
       db.prepare("UPDATE users SET remote_node_id = '', remote_slot_id = '' WHERE remote_node_id = ?").run(cleanId);
@@ -473,7 +473,7 @@ export function createClusterManager({
         }
       );
       req.on("timeout", () => {
-        req.destroy(new Error(`连接从节点超时 (${timeoutMs}ms)`));
+        req.destroy(new Error(`Timed out connecting to the slave node (${timeoutMs}ms)`));
       });
       req.on("error", (err) => reject(err));
       if (payload) req.write(payload);
@@ -484,7 +484,7 @@ export function createClusterManager({
   async function testSlaveConnection({ protocol = "http", host = "", port = 18848, baseUrl = "", apiKey = "" } = {}) {
     const cleanKey = String(apiKey ?? "").trim();
     if (!cleanKey) {
-      throw createClusterError(400, "FORBIDDEN", "请填写从节点连接密钥");
+      throw createClusterError(400, "FORBIDDEN", "Enter the slave node connection key");
     }
     const endpoint = normalizeSlaveEndpoint({ protocol, host, port, baseUrl });
     try {
@@ -498,7 +498,7 @@ export function createClusterManager({
           ok: false,
           baseUrl: endpoint.baseUrl,
           latencyMs: res.latencyMs,
-          error: res.json?.error || "连接密钥无效或已被从节点停用",
+          error: res.json?.error || "The connection key is invalid or has been disabled by the slave node",
         };
       }
       if (!res.ok || !res.json?.ok) {
@@ -506,7 +506,7 @@ export function createClusterManager({
           ok: false,
           baseUrl: endpoint.baseUrl,
           latencyMs: res.latencyMs,
-          error: res.json?.error || `从节点返回异常状态 HTTP ${res.status}`,
+          error: res.json?.error || `Slave node returned an unexpected status, HTTP ${res.status}`,
         };
       }
       return {
@@ -523,7 +523,7 @@ export function createClusterManager({
         ok: false,
         baseUrl: endpoint.baseUrl,
         latencyMs: null,
-        error: err?.message || "无法连接到从节点，请检查 IP、端口和防火墙",
+        error: err?.message || "Could not connect to the slave node. Check the IP address, port, and firewall.",
       };
     }
   }
@@ -531,7 +531,7 @@ export function createClusterManager({
   async function syncNode(id) {
     const node = getNodeById(id, { includeSecret: true });
     if (!node) {
-      throw createClusterError(404, "NOT_FOUND", "从节点不存在");
+      throw createClusterError(404, "NOT_FOUND", "Slave node not found");
     }
     const probe = await testSlaveConnection({ baseUrl: node.baseUrl, apiKey: node.apiKey });
     const now = new Date().toISOString();
@@ -559,7 +559,7 @@ export function createClusterManager({
         `UPDATE cluster_nodes
          SET status = 'offline', latency_ms = ?, last_error = ?, updated_at = ?
          WHERE id = ?`
-      ).run(probe.latencyMs, String(probe.error || "从节点离线").slice(0, 300), now, node.id);
+      ).run(probe.latencyMs, String(probe.error || "Slave node offline").slice(0, 300), now, node.id);
     }
     return {
       ok: probe.ok,
@@ -573,7 +573,7 @@ export function createClusterManager({
     const nodes = listNodes().filter((n) => n.enabled);
     if (nodes.length === 0) return [];
     return await Promise.all(
-      nodes.map((n) => syncNode(n.id).catch((err) => ({ ok: false, node: n, error: err?.message || "同步失败" })))
+      nodes.map((n) => syncNode(n.id).catch((err) => ({ ok: false, node: n, error: err?.message || "Sync failed" })))
     );
   }
 
@@ -615,7 +615,7 @@ export function createClusterManager({
         res.status(503).json({
           ok: false,
           code: "UPSTREAM_BUSY",
-          error: "从节点配置缺失或不可用，请联系管理员检查多机集群配置",
+          error: "Slave node configuration is missing or unavailable. Ask an administrator to check the multi-node cluster configuration.",
         });
       }
       return;
@@ -627,7 +627,7 @@ export function createClusterManager({
       destUrl = new URL(pathWithQuery, node.baseUrl);
     } catch {
       if (!res.headersSent) {
-        res.status(502).json({ ok: false, code: "UPSTREAM_BUSY", error: "无效的从节点目标地址" });
+        res.status(502).json({ ok: false, code: "UPSTREAM_BUSY", error: "Invalid slave node target address" });
       }
       return;
     }
@@ -811,7 +811,7 @@ export function createClusterManager({
         res.status(502).json({
           ok: false,
           code: "UPSTREAM_BUSY",
-          error: `从节点「${node.name}」连接失败，请管理员检查从节点在线状态（${err?.code || err?.message || "NETWORK_ERROR"}）`,
+          error: `Slave node "${node.name}" connection failed. Ask an administrator to check whether the slave node is online (${err?.code || err?.message || "NETWORK_ERROR"})`,
         });
       } else if (!res.destroyed && !res.writableEnded) {
         res.end();

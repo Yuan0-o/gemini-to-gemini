@@ -55,7 +55,7 @@ const slotStates = new WeakMap();
 
 function getSlotState(runtime) {
   if (!runtime || typeof runtime !== "object") {
-    throw createRelayError(500, "PROXY_10808_ERROR", "无效的槽位运行上下文");
+    throw createRelayError(500, "PROXY_10808_ERROR", "Invalid slot runtime context");
   }
   let state = slotStates.get(runtime);
   if (!state) {
@@ -127,7 +127,7 @@ function raceWithSignal(promise, signal) {
   });
 }
 
-function normalizeError(err, fallbackCode = "PROXY_10808_ERROR", fallbackMessage = "上游会话操作失败") {
+function normalizeError(err, fallbackCode = "PROXY_10808_ERROR", fallbackMessage = "The upstream chat operation failed") {
   if (isAbortLikeError(err)) {
     return err;
   }
@@ -137,16 +137,16 @@ function normalizeError(err, fallbackCode = "PROXY_10808_ERROR", fallbackMessage
   }
   const msg = String(err?.message || "");
   if (/timeout|timed?\s*out/i.test(msg) || err?.name === "TimeoutError" || err?.code === "ETIMEDOUT") {
-    return createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试", err);
+    return createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
   }
   if (/401|403|accounts\.google\.com|unauthorized|unauthenticated|auth.?expired|sign.?in/i.test(msg)) {
-    return createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证", err);
+    return createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.", err);
   }
   if (/429|\/sorry\/|captcha|rate.?limit|busy/i.test(msg)) {
-    return createRelayError(429, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试", err);
+    return createRelayError(429, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.", err);
   }
   if (/not\s*found|未找到/i.test(msg)) {
-    return createRelayError(404, "NOT_FOUND", msg || "未找到目标会话", err);
+    return createRelayError(404, "NOT_FOUND", msg || "The target chat was not found", err);
   }
   return createRelayError(502, fallbackCode, msg || fallbackMessage, err);
 }
@@ -161,36 +161,36 @@ export function normalizeCid(rawCid) {
 function assertValidCid(rawCid) {
   const cid = normalizeCid(rawCid);
   if (!cid || !VALID_CID_RE.test(cid)) {
-    throw createRelayError(400, "NOT_FOUND", "无效的会话标识");
+    throw createRelayError(400, "NOT_FOUND", "Invalid chat identifier");
   }
   return cid;
 }
 
 function assertSlotNotLoginLocked(runtime) {
   if (typeof runtime?.isLoginLocked === "function" && runtime.isLoginLocked()) {
-    throw createRelayError(503, "UPSTREAM_BUSY", "当前槽位正在进行远程登录验证，请稍后再试");
+    throw createRelayError(503, "UPSTREAM_BUSY", "This slot is undergoing remote sign-in verification. Please try again later.");
   }
 }
 
 async function assertUserAuthorizedForRuntime(runtime, userId, cid = "", { allowInternalSharedRead = false } = {}) {
   const normUserId = String(userId ?? "").trim();
   if (!normUserId) {
-    throw createRelayError(403, "FORBIDDEN", "请求缺少有效的用户标识");
+    throw createRelayError(403, "FORBIDDEN", "The request is missing a valid user identifier");
   }
   if (typeof runtime?.isUserAuthorized === "function") {
     const allowed = await runtime.isUserAuthorized(normUserId, cid, { allowInternalSharedRead });
     if (!allowed) {
-      throw createRelayError(403, "FORBIDDEN", "当前用户无权访问此槽位会话资源");
+      throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
     }
   }
   if (typeof runtime?.userId === "string" && runtime.userId.trim() && runtime.userId.trim() !== normUserId) {
-    throw createRelayError(403, "FORBIDDEN", "无权跨用户访问槽位会话资源");
+    throw createRelayError(403, "FORBIDDEN", "You do not have permission to access slot chat resources across users");
   }
   if (runtime?.allowedUserIds instanceof Set && !runtime.allowedUserIds.has(normUserId)) {
-    throw createRelayError(403, "FORBIDDEN", "当前用户无权访问此槽位会话资源");
+    throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
   }
   if (Array.isArray(runtime?.allowedUserIds) && !runtime.allowedUserIds.map(String).includes(normUserId)) {
-    throw createRelayError(403, "FORBIDDEN", "当前用户无权访问此槽位会话资源");
+    throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
   }
   return normUserId;
 }
@@ -694,10 +694,10 @@ function purgeMediaRegistryForCid(map, cid) {
 function inspectPageUrlForErrors(pageUrl) {
   const url = String(pageUrl || "");
   if (url.includes("/sorry/")) {
-    throw createRelayError(429, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+    throw createRelayError(429, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
   }
   if (isGoogleAuthUrl(url)) {
-    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
 }
 
@@ -712,21 +712,21 @@ function mapBatchRpcErrorCode(rawErrorBlock) {
   };
   collect(rawErrorBlock);
   if (nums.includes(16) || nums.includes(401)) {
-    return createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    return createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
   if (nums.includes(7) || nums.includes(403)) {
-    return createRelayError(403, "FORBIDDEN", "上游拒绝执行该会话操作");
+    return createRelayError(403, "FORBIDDEN", "The upstream refused to perform this chat operation");
   }
   if (nums.includes(5) || nums.includes(404)) {
-    return createRelayError(404, "NOT_FOUND", "上游未找到目标会话");
+    return createRelayError(404, "NOT_FOUND", "The upstream could not find the target chat");
   }
   if (nums.includes(8) || nums.includes(429) || nums.includes(14)) {
-    return createRelayError(429, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+    return createRelayError(429, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
   }
   if (nums.includes(4) || nums.includes(504)) {
-    return createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试");
+    return createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
   }
-  return createRelayError(502, "PROXY_10808_ERROR", "上游会话 RPC 执行失败");
+  return createRelayError(502, "PROXY_10808_ERROR", "The upstream chat RPC failed");
 }
 
 function extractWrbResultFromFrames(frames, rpcId) {
@@ -763,7 +763,7 @@ async function executeBatchRpc(
 ) {
   throwIfAborted(signal);
   if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-    throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+    throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
   }
 
   const raw = await raceWithSignal(
@@ -782,7 +782,7 @@ async function executeBatchRpc(
             "source-path": "/app",
             bl: w.cfb2h || "boq_gemini-web-uiserver_20261125.05_p0",
             "f.sid": w.FdrFJe || "",
-            hl: "zh-CN",
+            hl: "en",
             _reqid: String(Math.floor(100000 + Math.random() * 899999)),
             rt: "c",
           });
@@ -887,31 +887,31 @@ async function executeBatchRpc(
     if (raw?.reason === "auth_expired") {
       return {
         ok: false,
-        fatalError: createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证"),
+        fatalError: createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again."),
       };
     }
     if (raw?.reason === "captcha" || raw?.reason === "rate_limited") {
       return {
         ok: false,
-        fatalError: createRelayError(429, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试"),
+        fatalError: createRelayError(429, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later."),
       };
     }
     if (raw?.reason === "timeout") {
       return {
         ok: false,
-        fatalError: createRelayError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试"),
+        fatalError: createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry."),
       };
     }
     if (raw?.reason === "response_too_large") {
       return {
         ok: false,
-        fatalError: createRelayError(502, "PROXY_10808_ERROR", "上游会话 RPC 响应体积超过安全上限"),
+        fatalError: createRelayError(502, "PROXY_10808_ERROR", "The upstream chat RPC response exceeds the safety size limit"),
       };
     }
     if (raw?.reason === "http_error" && raw?.status >= 500) {
       return {
         ok: false,
-        fatalError: createRelayError(502, "PROXY_10808_ERROR", `上游会话接口返回 HTTP ${raw.status}`),
+        fatalError: createRelayError(502, "PROXY_10808_ERROR", `The upstream chat endpoint returned HTTP ${raw.status}`),
       };
     }
     return { ok: false, reason: raw?.reason || "rpc_unavailable", status: raw?.status || 0 };
@@ -1617,7 +1617,7 @@ async function extractRawConversationFromUpstream(
 
       const page = rt.page;
       if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-        throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+        throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
       }
 
       inspectPageUrlForErrors(page.url?.());
@@ -2012,7 +2012,7 @@ async function extractRawConversationFromUpstream(
           cidMismatch = checkPageCidMismatch(extracted);
         }
         if (cidMismatch) {
-          throw createRelayError(503, "UPSTREAM_BUSY", "上游会话页面尚未切换至目标对话，请重试");
+          throw createRelayError(503, "UPSTREAM_BUSY", "The upstream chat page has not switched to the target chat yet. Please try again.");
         }
 
         const rawTurns = Array.isArray(extracted?.rawTurns) ? extracted.rawTurns : [];
@@ -2108,7 +2108,7 @@ export async function getConversation(
   throwIfAborted(signal);
 
   if (state.disposedTempIds.has(normCid)) {
-    throw createRelayError(404, "NOT_FOUND", "该临时对话已清除");
+    throw createRelayError(404, "NOT_FOUND", "This temporary chat has been cleared");
   }
 
   const isTemp = isTempCid(runtime, state, normCid);
@@ -2186,7 +2186,7 @@ export async function getConversation(
       });
     }
   } catch (err) {
-    throw normalizeError(err, "PROXY_10808_ERROR", "读取会话详情失败");
+    throw normalizeError(err, "PROXY_10808_ERROR", "Failed to read chat details");
   }
 
   const effectiveIsTemp = isTemp || isTempCid(runtime, state, normCid);
@@ -2273,7 +2273,7 @@ async function locateSidebarItemAndOpenMenu(page, cid) {
   }
 
   if ((await item.count()) === 0) {
-    throw createRelayError(404, "NOT_FOUND", "上游未找到该会话（可能已被删除或尚未加载）");
+    throw createRelayError(404, "NOT_FOUND", "The upstream could not find this chat (it may have been deleted or not loaded yet)");
   }
 
   await item.hover().catch(() => {});
@@ -2295,7 +2295,7 @@ async function locateSidebarItemAndOpenMenu(page, cid) {
 
   const btn = (await moreBtn.count()) > 0 ? moreBtn : fallbackMore;
   if ((await btn.count()) === 0) {
-    throw createRelayError(502, "PROXY_10808_ERROR", "未找到该会话的上游操作菜单按钮");
+    throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the upstream actions menu button for this chat");
   }
   await btn.click();
   if (typeof page.waitForTimeout === "function") {
@@ -2308,10 +2308,10 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
   const state = getSlotState(runtime);
   const normCid = assertValidCid(cid);
   if (typeof pinned !== "boolean") {
-    throw createRelayError(400, "FORBIDDEN", "置顶操作缺少布尔参数 pinned");
+    throw createRelayError(400, "FORBIDDEN", "The pin operation is missing the boolean parameter pinned");
   }
   if (isTempCid(runtime, state, normCid)) {
-    throw createRelayError(400, "FORBIDDEN", "临时对话不支持置顶操作");
+    throw createRelayError(400, "FORBIDDEN", "Temporary chats do not support pinning");
   }
   assertSlotNotLoginLocked(runtime);
   throwIfAborted(signal);
@@ -2324,7 +2324,7 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
         await rt.ensureReady?.();
         const page = rt.page;
         if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
         }
         inspectPageUrlForErrors(page.url?.());
 
@@ -2366,7 +2366,7 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
               upstreamConfirmed = true;
             } else {
               await page.keyboard?.press?.("Escape").catch(() => {});
-              throw createRelayError(502, "PROXY_10808_ERROR", "上游菜单未找到置顶选项");
+              throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the Pin option in the upstream menu");
             }
           } else {
             if ((await unpinMenu.count()) > 0) {
@@ -2378,13 +2378,13 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
               upstreamConfirmed = true;
             } else {
               await page.keyboard?.press?.("Escape").catch(() => {});
-              throw createRelayError(502, "PROXY_10808_ERROR", "上游菜单未找到取消置顶选项");
+              throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the Unpin option in the upstream menu");
             }
           }
         }
 
         if (!upstreamConfirmed) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "上游置顶操作未获确认");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The upstream pin operation was not confirmed");
         }
 
         // Only mutate local metadata & invalidate cache AFTER upstream confirmation
@@ -2418,7 +2418,7 @@ export async function pinConversation(runtime, { cid, pinned, signal = null } = 
 
         return { ok: true, cid: normCid, pinned };
       } catch (err) {
-        throw normalizeError(err, "PROXY_10808_ERROR", "操作未完成，已恢复先前状态，请重试");
+        throw normalizeError(err, "PROXY_10808_ERROR", "The action did not complete. The previous state has been restored; please try again.");
       }
     },
     { signal, timeoutMs: 35_000 }
@@ -2429,7 +2429,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
   const state = getSlotState(runtime);
   const normCid = assertValidCid(cid);
   if (isTempCid(runtime, state, normCid)) {
-    throw createRelayError(400, "FORBIDDEN", "临时对话不支持重命名操作");
+    throw createRelayError(400, "FORBIDDEN", "Temporary chats do not support renaming");
   }
 
   const cleanTitle = String(title ?? "")
@@ -2437,7 +2437,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
     .replace(/\s+/g, " ")
     .trim();
   if (!cleanTitle || cleanTitle.length > MAX_TITLE_LENGTH) {
-    throw createRelayError(400, "FORBIDDEN", "会话标题不能为空且不能超过 200 个字符");
+    throw createRelayError(400, "FORBIDDEN", "The chat title must not be empty and must not exceed 200 characters");
   }
 
   assertSlotNotLoginLocked(runtime);
@@ -2451,7 +2451,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
         await rt.ensureReady?.();
         const page = rt.page;
         if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
         }
         inspectPageUrlForErrors(page.url?.());
 
@@ -2478,7 +2478,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
             .first();
           if ((await renameItem.count()) === 0) {
             await page.keyboard?.press?.("Escape").catch(() => {});
-            throw createRelayError(502, "PROXY_10808_ERROR", "当前上游菜单未找到重命名选项");
+            throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the Rename option in the current upstream menu");
           }
           await renameItem.click();
           if (typeof page.waitForTimeout === "function") await page.waitForTimeout(200);
@@ -2502,7 +2502,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
         }
 
         if (!upstreamConfirmed) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "上游重命名操作未获确认");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The upstream rename operation was not confirmed");
         }
 
         // Only update RAM metadata & invalidate cache AFTER upstream confirmation
@@ -2516,7 +2516,7 @@ export async function renameConversation(runtime, { cid, title, signal = null } 
 
         return { ok: true, cid: normCid, title: cleanTitle };
       } catch (err) {
-        throw normalizeError(err, "PROXY_10808_ERROR", "操作未完成，已恢复先前状态，请重试");
+        throw normalizeError(err, "PROXY_10808_ERROR", "The action did not complete. The previous state has been restored; please try again.");
       }
     },
     { signal, timeoutMs: 35_000 }
@@ -2537,7 +2537,7 @@ export async function deleteConversation(runtime, { cid, signal = null } = {}) {
         await rt.ensureReady?.();
         const page = rt.page;
         if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
         }
         inspectPageUrlForErrors(page.url?.());
 
@@ -2564,7 +2564,7 @@ export async function deleteConversation(runtime, { cid, signal = null } = {}) {
             .first();
           if ((await delItem.count()) === 0) {
             await page.keyboard?.press?.("Escape").catch(() => {});
-            throw createRelayError(502, "PROXY_10808_ERROR", "当前上游菜单未找到删除选项");
+            throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the Delete option in the current upstream menu");
           }
           await delItem.click();
           if (typeof page.waitForTimeout === "function") await page.waitForTimeout(250);
@@ -2582,7 +2582,7 @@ export async function deleteConversation(runtime, { cid, signal = null } = {}) {
         }
 
         if (!upstreamConfirmed) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "上游删除操作未获确认");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The upstream delete operation was not confirmed");
         }
 
         // Only purge metadata & invalidate cache AFTER upstream confirmation
@@ -2601,7 +2601,7 @@ export async function deleteConversation(runtime, { cid, signal = null } = {}) {
 
         return { ok: true, cid: normCid, deleted: true };
       } catch (err) {
-        throw normalizeError(err, "PROXY_10808_ERROR", "操作未完成，已恢复先前状态，请重试");
+        throw normalizeError(err, "PROXY_10808_ERROR", "The action did not complete. The previous state has been restored; please try again.");
       }
     },
     { signal, timeoutMs: 35_000 }
@@ -2630,7 +2630,7 @@ export async function enterTempChat(runtime, { tempId = "", userId = "", signal 
 
         const page = rt.page;
         if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-          throw createRelayError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+          throw createRelayError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
         }
         inspectPageUrlForErrors(page.url?.());
 
@@ -2694,7 +2694,7 @@ export async function enterTempChat(runtime, { tempId = "", userId = "", signal 
           active: true,
         };
       } catch (err) {
-        throw normalizeError(err, "PROXY_10808_ERROR", "进入临时对话失败");
+        throw normalizeError(err, "PROXY_10808_ERROR", "Failed to enter the temporary chat");
       }
     },
     { signal, timeoutMs: 35_000 }
@@ -2814,13 +2814,13 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
   const kind = String(meta?.kind ?? "image").trim().toLowerCase();
 
   if (!resolvedUserId || !resolvedSlotId) {
-    throw createRelayError(403, "FORBIDDEN", "签发媒体令牌缺少用户或槽位标识");
+    throw createRelayError(403, "FORBIDDEN", "Missing user or slot identifier for issuing a media token");
   }
   if (!isAllowedGoogleUrl(upstreamUrl)) {
-    throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
+    throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
   }
   if (kind !== "image" && kind !== "video" && kind !== "audio") {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "不支持的媒体类型");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Unsupported media type");
   }
 
   const filename = sanitizeMediaFilename(
@@ -2860,7 +2860,7 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
       String(signed.payload.u || "").trim() !== resolvedUserId ||
       String(signed.payload.s || "").trim() !== resolvedSlotId
     ) {
-      throw createRelayError(403, "FORBIDDEN", "安全策略拦截：签发的媒体令牌与当前用户或槽位不匹配");
+      throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the issued media token does not match the current user or slot");
     }
   }
 
@@ -2880,7 +2880,7 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
   }
 
   if (!streamUrl) {
-    throw createRelayError(500, "FORBIDDEN", "媒体令牌签发失败");
+    throw createRelayError(500, "FORBIDDEN", "Failed to issue the media token");
   }
 
   return { streamUrl, expiresAt, filename, mimeType };
@@ -2998,7 +2998,7 @@ export async function refreshMediaTokens(
   const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead });
   const normActor = String(actorUserId ?? "").trim();
   if (normActor && normActor !== normUserId) {
-    throw createRelayError(403, "FORBIDDEN", "禁止跨用户代签媒体令牌");
+    throw createRelayError(403, "FORBIDDEN", "Issuing media tokens on behalf of another user is not allowed");
   }
 
   const normCid = assertValidCid(cid);
@@ -3006,7 +3006,7 @@ export async function refreshMediaTokens(
   throwIfAborted(signal);
 
   if (state.disposedTempIds.has(normCid)) {
-    throw createRelayError(404, "NOT_FOUND", "该临时对话已清除，无法续签媒体令牌");
+    throw createRelayError(404, "NOT_FOUND", "This temporary chat has been cleared; its media token cannot be renewed");
   }
 
   const isTemp = isTempCid(runtime, state, normCid);
@@ -3024,10 +3024,10 @@ export async function refreshMediaTokens(
       const existing = state.mediaRegistry.get(reqId) || state.tempMediaRegistry.get(reqId);
       if (existing) {
         if (existing.cid !== normCid) {
-          throw createRelayError(403, "FORBIDDEN", "无权跨会话续签媒体令牌");
+          throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew a media token across chats");
         }
         if (existing.authorizedUsers.size > 0 && !existing.authorizedUsers.has(normUserId)) {
-          throw createRelayError(403, "FORBIDDEN", "无权跨用户续签其他用户的媒体令牌");
+          throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew another user's media token");
         }
       }
     }
@@ -3041,7 +3041,7 @@ export async function refreshMediaTokens(
       if (entry.authorizedUsers.has(normUserId)) userAuthorizedCount += 1;
     }
     if (cidRegisteredCount > 0 && userAuthorizedCount === 0) {
-      throw createRelayError(403, "FORBIDDEN", "无权跨用户续签其他用户的媒体令牌");
+      throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew another user's media token");
     }
   }
 
@@ -3060,7 +3060,7 @@ export async function refreshMediaTokens(
       signal,
     });
   } catch (err) {
-    throw normalizeError(err, "PROXY_10808_ERROR", "重新采集上游媒体地址失败");
+    throw normalizeError(err, "PROXY_10808_ERROR", "Failed to re-collect the upstream media URL");
   }
 
   const { byId: freshById, list: freshList, disallowedBySlot } = collectFreshCandidatesFromRawTurns(
@@ -3090,7 +3090,7 @@ export async function refreshMediaTokens(
       if (!candidate && prevEntry.turnIndex >= 0 && prevEntry.itemIndex >= 0) {
         const slotKey = `${prevEntry.turnIndex}|${prevEntry.slotKind}|${prevEntry.itemIndex}`;
         if (disallowedBySlot.has(slotKey)) {
-          throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
+          throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
         }
         candidate =
           freshList.find(
@@ -3112,7 +3112,7 @@ export async function refreshMediaTokens(
 
     if (!candidate) {
       if (freshList.length === 0 && disallowedBySlot.size > 0) {
-        throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
+        throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
       }
       missingIds.push(reqId);
       continue;
@@ -3120,7 +3120,7 @@ export async function refreshMediaTokens(
     usedFreshCandidates.add(candidate);
 
     if (!isAllowedGoogleUrl(candidate.upstreamUrl)) {
-      throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
+      throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
     }
 
     const signedMain = invokeStrictRuntimeMediaSigner(runtime, normUserId, {
@@ -3177,9 +3177,9 @@ export async function refreshMediaTokens(
 
   if (items.length === 0) {
     if (disallowedBySlot.size > 0) {
-      throw createRelayError(403, "FORBIDDEN", "安全策略拦截：上游媒体地址不在受信任 Google HTTPS 白名单内");
+      throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
     }
-    throw createRelayError(404, "NOT_FOUND", "目标会话中未找到可续签的媒体资源");
+    throw createRelayError(404, "NOT_FOUND", "No renewable media resource was found in the target chat");
   }
 
   return {

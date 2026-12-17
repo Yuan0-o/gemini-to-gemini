@@ -178,7 +178,7 @@ function sanitizeUserVisibleMessage(rawMessage, fallback) {
 export function createWorkspaceError(status, code, message, cause = null) {
   const safeCode = RECOGNIZED_ERROR_CODE_SET.has(code) ? code : "PROXY_10808_ERROR";
   const safeStatus = Number.isInteger(status) ? status : ERROR_DEFAULT_STATUS[safeCode] || 500;
-  return createRelayError(safeStatus, safeCode, sanitizeUserVisibleMessage(message, "操作未完成，请重试"), cause);
+  return createRelayError(safeStatus, safeCode, sanitizeUserVisibleMessage(message, "The action did not complete. Please try again."), cause);
 }
 
 function isAbortLikeError(err) {
@@ -191,7 +191,7 @@ function isAbortLikeError(err) {
   );
 }
 
-export function classifyWorkspaceError(err, fallbackMessage = "操作未完成，已恢复先前状态，请重试") {
+export function classifyWorkspaceError(err, fallbackMessage = "The action did not complete. The previous state has been restored; please try again.") {
   if (err && typeof err.code === "string" && RECOGNIZED_ERROR_CODE_SET.has(err.code)) {
     const safeStatus = Number.isInteger(err.status) ? err.status : ERROR_DEFAULT_STATUS[err.code] || 500;
     return createWorkspaceError(safeStatus, err.code, err.message || fallbackMessage, err.cause ?? null);
@@ -201,23 +201,23 @@ export function classifyWorkspaceError(err, fallbackMessage = "操作未完成�
   const status = Number(err?.status || err?.statusCode || 0);
 
   if (status === 401 || /accounts\.google\.com|sign[\s-]*in|auth.*expired|login\s*required|not\s*signed\s*in/i.test(msg)) {
-    return createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证", err);
+    return createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.", err);
   }
   if (status === 410 || /media_token_expired/i.test(msg)) {
-    return createWorkspaceError(410, "MEDIA_TOKEN_EXPIRED", "媒体链接已过期，正在为你重新拉取…", err);
+    return createWorkspaceError(410, "MEDIA_TOKEN_EXPIRED", "The media link has expired. Fetching it again…", err);
   }
   if (status === 403 || /forbidden|access denied|unauthorized/i.test(msg)) {
-    return createWorkspaceError(403, "FORBIDDEN", "当前操作无权执行", err);
+    return createWorkspaceError(403, "FORBIDDEN", "You do not have permission to perform this action", err);
   }
   if (status === 404 || /not\s*found/i.test(msg)) {
-    return createWorkspaceError(404, "NOT_FOUND", "目标记录不存在或已被移除", err);
+    return createWorkspaceError(404, "NOT_FOUND", "The target record does not exist or has been removed", err);
   }
   if (
     err?.name === "TimeoutError" ||
     err?.code === "ETIMEDOUT" ||
     /timed?\s*out|timeout/i.test(msg)
   ) {
-    return createWorkspaceError(504, "UPSTREAM_TIMEOUT", "本次响应超时，点击即可原地重试", err);
+    return createWorkspaceError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
   }
   if (
     status === 429 ||
@@ -225,7 +225,7 @@ export function classifyWorkspaceError(err, fallbackMessage = "操作未完成�
     status === 409 ||
     /google\.com\/sorry|too many requests|rate.?limit|busy|locked|takeover/i.test(msg)
   ) {
-    return createWorkspaceError(status === 409 ? 409 : 503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试", err);
+    return createWorkspaceError(status === 409 ? 409 : 503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.", err);
   }
   if (
     err?.code === "ECONNREFUSED" ||
@@ -234,10 +234,10 @@ export function classifyWorkspaceError(err, fallbackMessage = "操作未完成�
     err?.code === "EHOSTUNREACH" ||
     /socks|10808|proxy|net::ERR_/i.test(msg)
   ) {
-    return createWorkspaceError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err);
+    return createWorkspaceError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.", err);
   }
   if (isAbortLikeError(err)) {
-    return createWorkspaceError(504, "UPSTREAM_TIMEOUT", "请求已取消或超时，请重试", err);
+    return createWorkspaceError(504, "UPSTREAM_TIMEOUT", "The request was cancelled or timed out. Please try again.", err);
   }
 
   return createWorkspaceError(503, "UPSTREAM_BUSY", fallbackMessage, err);
@@ -245,7 +245,7 @@ export function classifyWorkspaceError(err, fallbackMessage = "操作未完成�
 
 function assertRuntimeContext(runtime) {
   if (!runtime || typeof runtime !== "object" || typeof runtime.enqueue !== "function") {
-    throw createWorkspaceError(502, "PROXY_10808_ERROR", "账号槽位运行上下文不可用");
+    throw createWorkspaceError(502, "PROXY_10808_ERROR", "The account slot runtime context is unavailable");
   }
   return runtime;
 }
@@ -253,7 +253,7 @@ function assertRuntimeContext(runtime) {
 function requireUserId(userId) {
   const uid = String(userId ?? "").trim();
   if (!uid) {
-    throw createWorkspaceError(403, "FORBIDDEN", "缺少有效的用户身份标识");
+    throw createWorkspaceError(403, "FORBIDDEN", "Missing a valid user identity");
   }
   return uid;
 }
@@ -261,7 +261,7 @@ function requireUserId(userId) {
 export function assertWorkspaceNavigationAllowed(runtime, { userId = "" } = {}) {
   assertRuntimeContext(runtime);
   if (typeof runtime.isLoginLocked === "function" && runtime.isLoginLocked()) {
-    throw createWorkspaceError(503, "UPSTREAM_BUSY", "当前账号槽位正在进行远程登录验证，请稍后再试");
+    throw createWorkspaceError(503, "UPSTREAM_BUSY", "This account slot is undergoing remote sign-in verification. Please try again later.");
   }
 }
 
@@ -330,7 +330,7 @@ function decodeMediaPathToken(rawUrl) {
   try {
     return decodeURIComponent(match[1]);
   } catch {
-    throw createWorkspaceError(403, "FORBIDDEN", "无效的媒体访问令牌");
+    throw createWorkspaceError(403, "FORBIDDEN", "Invalid media access token");
   }
 }
 
@@ -340,7 +340,7 @@ function verifyBoundMediaToken(
 ) {
   const resolvedUserId = String(userId ?? "").trim();
   if (!resolvedUserId) {
-    throw createWorkspaceError(403, "FORBIDDEN", "缺少有效的用户身份标识，无法校验媒体令牌");
+    throw createWorkspaceError(403, "FORBIDDEN", "Missing a valid user identity; cannot verify the media token");
   }
   const resolvedSlotId = String(slotId || runtime?.slotId || "").trim();
   const verifyFn = resolveVerifyMediaTokenFn({ runtime, verifyMediaTokenFn });
@@ -351,22 +351,22 @@ function verifyBoundMediaToken(
     payload = verifyFn(token, verifyOpts);
   } catch (err) {
     if (err && (err.code === "MEDIA_TOKEN_EXPIRED" || err.status === 410)) {
-      throw createWorkspaceError(410, "MEDIA_TOKEN_EXPIRED", err.message || "媒体链接已过期，正在为你重新拉取…", err);
+      throw createWorkspaceError(410, "MEDIA_TOKEN_EXPIRED", err.message || "The media link has expired. Fetching it again…", err);
     }
-    throw createWorkspaceError(403, "FORBIDDEN", err?.code === "FORBIDDEN" ? err.message : "媒体访问令牌校验失败", err);
+    throw createWorkspaceError(403, "FORBIDDEN", err?.code === "FORBIDDEN" ? err.message : "Media access token verification failed", err);
   }
 
   if (!payload || typeof payload !== "object") {
-    throw createWorkspaceError(403, "FORBIDDEN", "无效的媒体访问令牌载荷");
+    throw createWorkspaceError(403, "FORBIDDEN", "Invalid media access token payload");
   }
   if (String(payload.u || "") !== resolvedUserId) {
-    throw createWorkspaceError(403, "FORBIDDEN", "无权引用其他用户的媒体令牌");
+    throw createWorkspaceError(403, "FORBIDDEN", "You do not have permission to reference another user's media token");
   }
   if (resolvedSlotId && String(payload.s || "") !== resolvedSlotId) {
-    throw createWorkspaceError(403, "FORBIDDEN", "参考媒体令牌与当前账号槽位不匹配");
+    throw createWorkspaceError(403, "FORBIDDEN", "The reference media token does not match the current account slot");
   }
   if (!isAllowedGoogleUrl(payload.url)) {
-    throw createWorkspaceError(403, "FORBIDDEN", "参考媒体地址不在允许的 Google HTTPS 白名单内");
+    throw createWorkspaceError(403, "FORBIDDEN", "The reference media URL is not on the allowed Google HTTPS allowlist");
   }
   return payload;
 }
@@ -444,14 +444,14 @@ async function navigateFeaturePage(
 ) {
   assertWorkspaceNavigationAllowed(runtime);
   if (signal?.aborted) {
-    throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "请求已取消");
+    throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Request cancelled");
   }
   if (typeof runtime.ensureReady === "function") {
     await runtime.ensureReady();
   }
   const page = runtime.page;
   if (!page || typeof page.goto !== "function") {
-    throw createWorkspaceError(502, "PROXY_10808_ERROR", "槽位浏览器页面未就绪");
+    throw createWorkspaceError(502, "PROXY_10808_ERROR", "The slot browser page is not ready yet.");
   }
 
   const currentUrl = typeof page.url === "function" ? String(page.url() || "") : "";
@@ -475,10 +475,10 @@ async function navigateFeaturePage(
 
   const landedUrl = typeof page.url === "function" ? String(page.url() || "") : url;
   if (isGoogleAuthUrl(landedUrl)) {
-    throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
   if (/google\.com\/sorry/i.test(landedUrl)) {
-    throw createWorkspaceError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试");
+    throw createWorkspaceError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
   }
   return page;
 }
@@ -614,7 +614,7 @@ export function normalizeLibraryItem(
     itemId,
     mediaId,
     kind,
-    title: title || (kind === "image" ? "生成图像" : kind === "video" ? "生成视频" : kind === "audio" ? "生成音频" : "未命名内容"),
+    title: title || (kind === "image" ? "Generated image" : kind === "video" ? "Generated video" : kind === "audio" ? "Generated audio" : "Untitled content"),
     subtitle,
     cid,
     streamUrl,
@@ -672,23 +672,23 @@ export function normalizeStudioImageParams(
   } = {}
 ) {
   if (!params || typeof params !== "object") {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少生图参数");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing image generation parameters");
   }
 
   // Explicitly reject legacy base64 inline upload payloads
   const legacyList = params[LEGACY_INLINE_UPLOAD_FIELD];
   if (Array.isArray(legacyList) && legacyList.length > 0) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "已废除旧版 base64 内联上传，请使用流式上传接口");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Legacy base64 inline upload has been removed. Please use the streaming upload endpoint.");
   }
 
   const resolvedUserId = String(userId || params.userId || "").trim();
   const resolvedSlotId = String(slotId || runtime?.slotId || "").trim();
   const prompt = String(params.prompt ?? "").trim();
   if (!prompt) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请输入图像描述提示词");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Please enter an image description prompt");
   }
   if (prompt.length > MAX_STUDIO_PROMPT_CHARS) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", `提示词长度不能超过 ${MAX_STUDIO_PROMPT_CHARS} 个字符`);
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", `Prompt length must not exceed ${MAX_STUDIO_PROMPT_CHARS} characters`);
   }
 
   const rawRatio = String(params.aspectRatio ?? "1:1").trim() || "1:1";
@@ -696,7 +696,7 @@ export function normalizeStudioImageParams(
     throw createWorkspaceError(
       400,
       "UNSUPPORTED_FILE",
-      `不支持的画幅比例，可选值：${STUDIO_ASPECT_RATIOS.join("、")}`
+      `Unsupported aspect ratio. Valid values: ${STUDIO_ASPECT_RATIOS.join(", ")}`
     );
   }
 
@@ -706,7 +706,7 @@ export function normalizeStudioImageParams(
     throw createWorkspaceError(
       400,
       "UNSUPPORTED_FILE",
-      `不支持的画面风格，可选值：${STUDIO_IMAGE_STYLES.join("、")}`
+      `Unsupported image style. Valid values: ${STUDIO_IMAGE_STYLES.join(", ")}`
     );
   }
 
@@ -715,7 +715,7 @@ export function normalizeStudioImageParams(
     throw createWorkspaceError(
       400,
       "UNSUPPORTED_FILE",
-      `不支持的输出格式，可选值：${STUDIO_OUTPUT_FORMATS.join("、")}`
+      `Unsupported output format. Valid values: ${STUDIO_OUTPUT_FORMATS.join(", ")}`
     );
   }
 
@@ -726,7 +726,7 @@ export function normalizeStudioImageParams(
   ];
 
   if (rawRefs.length > MAX_STUDIO_REFERENCES) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", `最多仅支持 ${MAX_STUDIO_REFERENCES} 张参考图或流式附件`);
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", `At most ${MAX_STUDIO_REFERENCES} reference images or streaming attachments are supported`);
   }
 
   const tokenReferences = [];
@@ -734,7 +734,7 @@ export function normalizeStudioImageParams(
 
   for (const ref of rawRefs) {
     if (hasForbiddenInlinePayload(ref)) {
-      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "不支持 base64 或 data URL 参考图，请使用流式媒体令牌或流式上传附件");
+      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Base64 or data URL reference images are not supported. Please use a streaming media token or streaming upload attachment.");
     }
 
     const token = extractMediaTokenFromReference(ref);
@@ -763,7 +763,7 @@ export function normalizeStudioImageParams(
       const uploadPath = String(ref.uploadPath ?? ref.remoteFileId ?? "").trim();
       if (uploadPath) {
         if (/^(data:|javascript:|http:\/\/)/i.test(uploadPath)) {
-          throw createWorkspaceError(400, "UNSUPPORTED_FILE", "无效的流式上传引用路径");
+          throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Invalid streaming upload reference path");
         }
         uploadedReferences.push({
           uploadId: String(ref.uploadId || "").trim(),
@@ -776,7 +776,7 @@ export function normalizeStudioImageParams(
       }
     }
 
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "参考图缺少有效的流式媒体令牌或流式上传路径");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "The reference image is missing a valid streaming media token or streaming upload path");
   }
 
   const cid = normalizeCid(params.cid || "");
@@ -863,7 +863,7 @@ export function normalizeDailyBriefDto(
 
       return {
         id: String(sec.id || "").trim() || createStableId("brief", `${idx}|${secTitle}`),
-        title: secTitle || `简报要点 ${idx + 1}`,
+        title: secTitle || `Briefing highlight ${idx + 1}`,
         summary: secSummary,
         markdown: secMarkdown,
         category: String(sec.category || "").trim().slice(0, 80),
@@ -887,7 +887,7 @@ export function normalizeDailyBriefDto(
       }
       return {
         index: Number.isInteger(Number(c?.index)) && Number(c.index) > 0 ? Number(c.index) : idx + 1,
-        title: String(c?.title || domain || "来源").trim().slice(0, 180),
+        title: String(c?.title || domain || "Source").trim().slice(0, 180),
         url: safeUrl,
         domain,
         snippet: String(c?.snippet || "").trim().slice(0, 400),
@@ -895,7 +895,7 @@ export function normalizeDailyBriefDto(
     })
     .filter(Boolean);
 
-  const title = String(src.title || "每日简报").trim().slice(0, 160);
+  const title = String(src.title || "Daily Brief").trim().slice(0, 160);
   const summary = String(src.summary || "").trim().slice(0, 4000);
   const isEmpty = sections.length === 0 && !summary;
 
@@ -929,7 +929,7 @@ export function normalizeGemDto(raw = {}) {
   return {
     id,
     gemId,
-    name: name || "未命名助手",
+    name: name || "Unnamed assistant",
     description,
     instructions,
     icon: String(raw.icon || "").trim().slice(0, 64),
@@ -1191,7 +1191,7 @@ export async function getImagesStudio(
             ).trim();
             out.push({
               kind: "image",
-              title: prompt || "生成图像",
+              title: prompt || "Generated image",
               prompt,
               upstreamUrl: src,
               width: img.naturalWidth || img.width || 0,
@@ -1224,7 +1224,7 @@ export async function getImagesStudio(
                 convCachedRaw.push({
                   kind: "image",
                   mediaId: m.mediaId || "",
-                  title: m.prompt || m.alt || cachedConv?.title || "生成图像",
+                  title: m.prompt || m.alt || cachedConv?.title || "Generated image",
                   prompt: m.prompt || m.alt || "",
                   streamUrl: m.streamUrl || "",
                   upstreamUrl: m.upstreamUrl || "",
@@ -1330,7 +1330,7 @@ export async function getImagesStudio(
           syncedAt: Date.now(),
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "加载图像创作作品集失败，请重试");
+        throw classifyWorkspaceError(err, "Failed to load the image studio gallery. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -1379,24 +1379,24 @@ function resolveUpstreamContentLength(headers, maxUploadBytes = DEFAULT_MAX_UPLO
     // allow zero-buffer forwarding only when an exact full Content-Range bytes 0-(N-1)/N header is provided.
     const rangeTotal = parseFullContentRangeLength(rawContentRange);
     if (rangeTotal === null) {
-      throw createWorkspaceError(502, "PROXY_10808_ERROR", "参考图像为分块响应且缺少有效总长度，无法零缓冲流式转发");
+      throw createWorkspaceError(502, "PROXY_10808_ERROR", "The reference image response is chunked and missing a valid total length; cannot stream it without buffering");
     }
     if (rangeTotal > effectiveMax) {
-      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "参考图像超出单文件 2 GiB 上传大小限制");
+      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "The reference image exceeds the 2 GiB single-file upload size limit");
     }
     return rangeTotal;
   }
 
   if (rawContentLength !== "") {
     if (!/^\d+$/.test(rawContentLength)) {
-      throw createWorkspaceError(502, "PROXY_10808_ERROR", "参考图像响应缺少有效字节长度，无法流式转发");
+      throw createWorkspaceError(502, "PROXY_10808_ERROR", "The reference image response is missing a valid byte length; cannot stream it");
     }
     const contentLength = Number(rawContentLength);
     if (!Number.isSafeInteger(contentLength) || contentLength <= 0) {
-      throw createWorkspaceError(502, "PROXY_10808_ERROR", "参考图像响应字节长度无效，无法流式转发");
+      throw createWorkspaceError(502, "PROXY_10808_ERROR", "The reference image response byte length is invalid; cannot stream it");
     }
     if (contentLength > effectiveMax) {
-      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "参考图像超出单文件 2 GiB 上传大小限制");
+      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "The reference image exceeds the 2 GiB single-file upload size limit");
     }
     return contentLength;
   }
@@ -1404,12 +1404,12 @@ function resolveUpstreamContentLength(headers, maxUploadBytes = DEFAULT_MAX_UPLO
   const rangeTotal = parseFullContentRangeLength(rawContentRange);
   if (rangeTotal !== null) {
     if (rangeTotal > effectiveMax) {
-      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "参考图像超出单文件 2 GiB 上传大小限制");
+      throw createWorkspaceError(413, "UNSUPPORTED_FILE", "The reference image exceeds the 2 GiB single-file upload size limit");
     }
     return rangeTotal;
   }
 
-  throw createWorkspaceError(502, "PROXY_10808_ERROR", "参考图像响应缺少有效字节长度，无法流式转发");
+  throw createWorkspaceError(502, "PROXY_10808_ERROR", "The reference image response is missing a valid byte length; cannot stream it");
 }
 
 async function relayTokenReferenceToGoogleUpload(
@@ -1474,18 +1474,18 @@ async function relayTokenReferenceToGoogleUpload(
   let transferCompleted = false;
   try {
     if (signal?.aborted) {
-      throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "请求已取消");
+      throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Request cancelled");
     }
 
     const status = Number(upstream?.status || 0);
     if (status === 401 || status === 403) {
-      throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+      throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
     if (status === 404) {
-      throw createWorkspaceError(404, "NOT_FOUND", "参考原图已不可用，请重新选择参考图");
+      throw createWorkspaceError(404, "NOT_FOUND", "The original reference image is no longer available. Please select a reference image again.");
     }
     if (status < 200 || status >= 300 || !upstream?.stream) {
-      throw createWorkspaceError(502, "PROXY_10808_ERROR", `拉取参考图像流失败 (HTTP ${status || 0})`);
+      throw createWorkspaceError(502, "PROXY_10808_ERROR", `Failed to fetch the reference image stream (HTTP ${status || 0})`);
     }
 
     const contentLength = resolveUpstreamContentLength(upstream.headers, maxUploadBytes);
@@ -1515,7 +1515,7 @@ async function relayTokenReferenceToGoogleUpload(
     });
 
     if (signal?.aborted) {
-      throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "请求已取消");
+      throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Request cancelled");
     }
 
     const putResult = await pipeStreamToGoogleResumablePutFn({
@@ -1623,15 +1623,15 @@ async function fetchTokenRefToMemoryBuffer(
   const status = Number(upstream?.status || 0);
   if (status === 401 || status === 403) {
     upstream?.abort?.();
-    throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+    throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
   if (status === 404) {
     upstream?.abort?.();
-    throw createWorkspaceError(404, "NOT_FOUND", "参考原图已不可用，请重新选择参考图");
+    throw createWorkspaceError(404, "NOT_FOUND", "The original reference image is no longer available. Please select a reference image again.");
   }
   if (status < 200 || status >= 300 || !upstream?.stream) {
     upstream?.abort?.();
-    throw createWorkspaceError(502, "PROXY_10808_ERROR", `拉取参考图像流失败 (HTTP ${status || 0})`);
+    throw createWorkspaceError(502, "PROXY_10808_ERROR", `Failed to fetch the reference image stream (HTTP ${status || 0})`);
   }
   const rawCt = getHeaderCaseInsensitive(upstream.headers, "content-type");
   const mimeType = sanitizeMimeType(rawCt.split(";")[0] || ref.mimeType, ref.mimeType || "image/png");
@@ -1640,12 +1640,12 @@ async function fetchTokenRefToMemoryBuffer(
   try {
     for await (const chunk of upstream.stream) {
       if (signal?.aborted) {
-        throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "请求已取消");
+        throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Request cancelled");
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
-        throw createWorkspaceError(413, "UNSUPPORTED_FILE", "参考图像超过 25 MB 限制");
+        throw createWorkspaceError(413, "UNSUPPORTED_FILE", "The reference image exceeds the 25 MB limit");
       }
       chunks.push(buf);
     }
@@ -1752,7 +1752,7 @@ async function attachStudioFilesOnPage(page, filePayloads = [], signal = null) {
   }
 
   if (!attached) {
-    throw createWorkspaceError(502, "UPSTREAM_BUSY", "未能附加参考图像至上游生图面板，请稍后重试");
+    throw createWorkspaceError(502, "UPSTREAM_BUSY", "Could not attach the reference image to the upstream image panel. Please try again later.");
   }
 
   const deadline = Date.now() + 18_000;
@@ -2077,7 +2077,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
           safeEmit("status", {
             ...triplet(),
             phase: "generating_image",
-            message: "正在连接 Nano Banana 图像引擎…",
+            message: "Connecting to the Nano Banana image engine…",
             aspectRatio: normalized.aspectRatio,
             style: normalized.style,
             outputFormat: normalized.outputFormat,
@@ -2148,7 +2148,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   throw createWorkspaceError(
                     frame.error.status || 503,
                     frame.error.code || "UPSTREAM_BUSY",
-                    frame.error.message || "图像生成失败，请重试"
+                    frame.error.message || "Image generation failed. Please try again."
                   );
                 }
                 const normalizedFrameMedia = Array.isArray(frame?.media)
@@ -2275,7 +2275,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                 throw createWorkspaceError(
                   domResult?.status || 503,
                   domResult?.code || "UPSTREAM_BUSY",
-                  domResult?.message || "上游图像创作面板暂不可用，请稍后重试"
+                  domResult?.message || "The upstream image studio panel is temporarily unavailable. Please try again later."
                 );
               }
               return;
@@ -2286,7 +2286,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
               safeEmit("status", {
                 ...triplet(),
                 phase: "preparing_references",
-                message: "正在加载参考图像…",
+                message: "Loading reference images…",
               });
               for (const ref of normalized.tokenReferences) {
                 if (controller.signal.aborted) {
@@ -2322,7 +2322,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                 safeEmit("status", {
                   ...triplet(),
                   phase: "retrying",
-                  message: "上游生图通道响应较慢，正在自动重试…",
+                  message: "The upstream image channel is responding slowly; retrying automatically…",
                 });
                 const retryStudioUrl = resolvedCid
                   ? `https://gemini.google.com/app/${encodeURIComponent(resolvedCid)}`
@@ -2348,7 +2348,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                 safeEmit("status", {
                   ...triplet(),
                   phase: "uploading_references",
-                  message: "正在上传参考图像至 Gemini…",
+                  message: "Uploading reference images to Gemini…",
                 });
                 if (nativeX11Display) {
                   await x11AttachFilesOnPage(page, memoryRefFiles, {
@@ -2368,7 +2368,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
               safeEmit("status", {
                 ...triplet(),
                 phase: "generating_image",
-                message: "正在生成图像，请稍候…",
+                message: "Generating image, please wait…",
                 aspectRatio: normalized.aspectRatio,
                 style: normalized.style,
                 outputFormat: normalized.outputFormat,
@@ -2387,7 +2387,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   signal: controller.signal,
                 });
                 if (!subRes?.ok) {
-                  throw createWorkspaceError(503, "UPSTREAM_BUSY", "未能向图像创作引擎提交提示词，请重试");
+                  throw createWorkspaceError(503, "UPSTREAM_BUSY", "Could not submit the prompt to the image studio engine. Please try again.");
                 }
               } else {
                 // Non-X11 Playwright fallback
@@ -2420,7 +2420,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
 
                 const snap = await readStudioTurnSnapshot(page, { beforeModelCount }).catch(() => null);
                 if (snap?.signInGate) {
-                  throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证");
+                  throw createWorkspaceError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
                 }
 
                 if (snap?.cid && !resolvedCid) {
@@ -2431,7 +2431,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   safeEmit("status", {
                     ...triplet(),
                     phase: "generating_image",
-                    message: "正在绘制图像，请稍候…",
+                    message: "Drawing the image, please wait…",
                   });
                 }
 
@@ -2441,7 +2441,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
                   safeEmit("status", {
                     ...triplet(),
                     phase: "generating_image",
-                    message: "Nano Banana 正在渲染图像…",
+                    message: "Nano Banana is rendering the image…",
                   });
                 }
 
@@ -2530,10 +2530,10 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
 
               if (stopped || completedAttempt) break;
               if (!stalled && Date.now() >= attemptDeadline) {
-                throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "图像生成耗时超时，请稍后重试");
+                throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "Image generation timed out. Please try again later.");
               }
               if (stalled && attempt >= maxAttempts) {
-                throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "上游图像引擎暂未响应，请点击重试或切换模型");
+                throw createWorkspaceError(504, "UPSTREAM_TIMEOUT", "The upstream image engine is not responding yet. Click retry or switch models.");
               }
             }
           }
@@ -2594,7 +2594,7 @@ export async function generateStudioImage(runtime, params = {}, emit = null, dep
       };
     }
 
-    const classified = classifyWorkspaceError(err, "图像生成失败，请重试");
+    const classified = classifyWorkspaceError(err, "Image generation failed. Please try again.");
     safeEmit("error", {
       ...triplet(),
       code: classified.code,
@@ -2623,7 +2623,7 @@ async function readDailyBriefFromPage(page) {
       return globalThis.__geminiDailyBriefBridge.read();
     }
     const root = document.querySelector("main") || document.body;
-    const heading = (root.querySelector("h1, h2")?.textContent || "每日简报").trim();
+    const heading = (root.querySelector("h1, h2")?.textContent || "Daily Brief").trim();
     const cards = root.querySelectorAll('[data-test-id*="brief"], mat-card, article, section');
     const sections = [];
     const seen = new Set();
@@ -2713,7 +2713,7 @@ export async function getDailyBrief(
           ...dto,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "加载每日简报失败，请重试");
+        throw classifyWorkspaceError(err, "Failed to load the Daily Brief. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -2738,7 +2738,7 @@ export async function refreshDailyBrief(
             'button[data-test-id*="refresh"], button[aria-label*="Refresh"], button[aria-label*="刷新"], button[aria-label*="Update"]'
           );
           if (!btn) {
-            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "上游每日简报刷新按钮当前不可用" };
+            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "The upstream Daily Brief refresh button is currently unavailable" };
           }
           btn.click();
           return { ok: true };
@@ -2748,7 +2748,7 @@ export async function refreshDailyBrief(
           throw createWorkspaceError(
             trigger?.status || 503,
             trigger?.code || "UPSTREAM_BUSY",
-            trigger?.message || "刷新每日简报失败，已保留当前简报，请重试"
+            trigger?.message || "Failed to refresh the Daily Brief; the current brief was kept. Please try again."
           );
         }
 
@@ -2768,7 +2768,7 @@ export async function refreshDailyBrief(
           ...dto,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "刷新每日简报失败，已保留当前简报，请重试");
+        throw classifyWorkspaceError(err, "Failed to refresh the Daily Brief; the current brief was kept. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -2834,8 +2834,8 @@ async function readGemsFromPage(page) {
         {
           id: "chess-champ",
           gemId: "chess-champ",
-          name: "国际象棋大师",
-          description: "在对话中与国际象棋大师对弈，边下棋边交流开局与战术思路。",
+          name: "Chess Master",
+          description: "Play chess against a chess master in chat, discussing openings and tactics as you go.",
           isBuiltIn: true,
           icon: "chess",
           color: "blue",
@@ -2843,8 +2843,8 @@ async function readGemsFromPage(page) {
         {
           id: "storybook",
           gemId: "storybook",
-          name: "绘本故事家",
-          description: "只需描述任意创意与画风，即可定制专属图文绘本故事。",
+          name: "Storybook Creator",
+          description: "Describe any idea and art style to create your own illustrated storybook.",
           isBuiltIn: true,
           icon: "book",
           color: "amber",
@@ -2852,8 +2852,8 @@ async function readGemsFromPage(page) {
         {
           id: "brainstormer",
           gemId: "brainstormer",
-          name: "头脑风暴伙伴",
-          description: "轻松激发灵感，提供活动策划、创意选题与多维拓展建议。",
+          name: "Brainstorming Partner",
+          description: "Spark inspiration with event planning, creative topics, and multi-angle ideas.",
           isBuiltIn: true,
           icon: "bulb",
           color: "pink",
@@ -2861,8 +2861,8 @@ async function readGemsFromPage(page) {
         {
           id: "career-guide",
           gemId: "career-guide",
-          name: "职业发展顾问",
-          description: "解锁职业潜能，制定技能进阶路线、面试准备与成长规划。",
+          name: "Career Development Advisor",
+          description: "Unlock your career potential with skill-building paths, interview preparation, and growth plans.",
           isBuiltIn: true,
           icon: "compass",
           color: "rose",
@@ -2899,7 +2899,7 @@ export async function listGems(runtime, { userId = "", signal = null } = {}) {
           total: items.length,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "加载 Gems 助手列表失败，请重试");
+        throw classifyWorkspaceError(err, "Failed to load the Gems list. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -2915,10 +2915,10 @@ export async function createGem(
   const cleanInstructions = String(instructions ?? "").trim();
 
   if (!cleanName || cleanName.length > 120) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请输入 1 至 120 字以内的 Gem 助手名称");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Please enter a Gem name of 1 to 120 characters");
   }
   if (!cleanInstructions || cleanInstructions.length > 20000) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请输入有效的 Gem 助手指令内容（不超过 20000 字）");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Please enter valid Gem instructions (at most 20000 characters)");
   }
 
   assertWorkspaceNavigationAllowed(runtime);
@@ -2935,7 +2935,7 @@ export async function createGem(
             const nameInput = document.querySelector('input[name="name"], input[aria-label*="Name"], input[placeholder*="Name"]');
             const instrInput = document.querySelector('textarea[name="instructions"], textarea[aria-label*="Instructions"], textarea');
             if (!nameInput || !instrInput) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "上游 Gem 创建表单未加载就绪" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "The upstream Gem creation form has not finished loading" };
             }
             nameInput.value = payload.name;
             nameInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2943,7 +2943,7 @@ export async function createGem(
             instrInput.dispatchEvent(new Event("input", { bubbles: true }));
             const saveBtn = document.querySelector('button[type="submit"], button[aria-label*="Save"], button[aria-label*="保存"]');
             if (!saveBtn) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 保存按钮" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem Save button" };
             }
             saveBtn.click();
             return { ok: true, gem: { ...payload, isBuiltIn: false } };
@@ -2960,7 +2960,7 @@ export async function createGem(
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "创建 Gem 助手失败，已恢复先前状态，请重试"
+            result?.message || "Failed to create the Gem; the previous state has been restored. Please try again."
           );
         }
 
@@ -2972,7 +2972,7 @@ export async function createGem(
           gem,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "创建 Gem 助手失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to create the Gem; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -2982,16 +2982,16 @@ export async function createGem(
 export async function updateGem(runtime, { userId = "", id, patch = {}, signal = null } = {}) {
   const gemId = String(id ?? "").trim();
   if (!gemId) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少 Gem 助手标识");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the Gem identifier");
   }
   if (!patch || typeof patch !== "object" || Object.keys(patch).length === 0) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少需要更新的 Gem 字段");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the Gem fields to update");
   }
 
   const normalizedPatch = {};
   if (patch.name !== undefined) {
     const n = String(patch.name ?? "").trim();
-    if (!n || n.length > 120) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Gem 名称无效");
+    if (!n || n.length > 120) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Invalid Gem name");
     normalizedPatch.name = n;
   }
   if (patch.description !== undefined) {
@@ -2999,7 +2999,7 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
   }
   if (patch.instructions !== undefined) {
     const ins = String(patch.instructions ?? "").trim();
-    if (!ins || ins.length > 20000) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Gem 指令无效");
+    if (!ins || ins.length > 20000) throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Invalid Gem instructions");
     normalizedPatch.instructions = ins;
   }
 
@@ -3012,10 +3012,10 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
         const existing = await readGemsFromPage(page);
         const target = existing.find((g) => g.id === gemId || g.gemId === gemId);
         if (!target) {
-          throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的 Gem 助手");
+          throw createWorkspaceError(404, "NOT_FOUND", "The specified Gem was not found");
         }
         if (target.isBuiltIn) {
-          throw createWorkspaceError(403, "FORBIDDEN", "内置 Gem 助手不允许编辑");
+          throw createWorkspaceError(403, "FORBIDDEN", "Built-in Gems cannot be edited");
         }
 
         const result = await page.evaluate(
@@ -3031,11 +3031,11 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
               }
             }
             if (!card) {
-              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到指定的 Gem 助手" };
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "The specified Gem was not found" };
             }
             const editBtn = card.querySelector('button[data-action="edit"], button[aria-label*="Edit"], button[aria-label*="编辑"]');
             if (!editBtn) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 编辑入口" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem edit entry" };
             }
             editBtn.click();
             const scope = document.querySelector('[role="dialog"]') || document;
@@ -3049,7 +3049,7 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
             if (updatePatch.name !== undefined) {
               const nameInput = scope.querySelector('input[name="name"], input[data-field="name"], input[aria-label*="Name"]');
               if (!setControl(nameInput, updatePatch.name)) {
-                return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 名称输入框" };
+                return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem name input" };
               }
             }
             if (updatePatch.description !== undefined) {
@@ -3063,14 +3063,14 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
                 'textarea[name="instructions"], textarea[data-field="instructions"], textarea[aria-label*="Instructions"], textarea'
               );
               if (!setControl(instrInput, updatePatch.instructions)) {
-                return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 指令输入框" };
+                return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem instructions input" };
               }
             }
             const saveBtn = scope.querySelector(
               'button[type="submit"], button[aria-label*="Save"], button[aria-label*="保存"]'
             );
             if (!saveBtn) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 保存按钮" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem Save button" };
             }
             saveBtn.click();
             return { ok: true, gem: { id: targetId, ...updatePatch, isBuiltIn: false } };
@@ -3082,7 +3082,7 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "更新 Gem 助手失败，已恢复先前状态，请重试"
+            result?.message || "Failed to update the Gem; the previous state has been restored. Please try again."
           );
         }
 
@@ -3094,7 +3094,7 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
           gem,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "更新 Gem 助手失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to update the Gem; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3104,7 +3104,7 @@ export async function updateGem(runtime, { userId = "", id, patch = {}, signal =
 export async function deleteGem(runtime, { userId = "", id, signal = null } = {}) {
   const gemId = String(id ?? "").trim();
   if (!gemId) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少 Gem 助手标识");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the Gem identifier");
   }
   assertWorkspaceNavigationAllowed(runtime);
 
@@ -3115,10 +3115,10 @@ export async function deleteGem(runtime, { userId = "", id, signal = null } = {}
         const existing = await readGemsFromPage(page);
         const target = existing.find((g) => g.id === gemId || g.gemId === gemId);
         if (!target) {
-          throw createWorkspaceError(404, "NOT_FOUND", "未找到指定的 Gem 助手");
+          throw createWorkspaceError(404, "NOT_FOUND", "The specified Gem was not found");
         }
         if (target.isBuiltIn) {
-          throw createWorkspaceError(403, "FORBIDDEN", "内置 Gem 助手不允许删除");
+          throw createWorkspaceError(403, "FORBIDDEN", "Built-in Gems cannot be deleted");
         }
 
         const result = await page.evaluate((targetId) => {
@@ -3133,11 +3133,11 @@ export async function deleteGem(runtime, { userId = "", id, signal = null } = {}
             }
           }
           if (!card) {
-            return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到指定的 Gem 助手" };
+            return { ok: false, status: 404, code: "NOT_FOUND", message: "The specified Gem was not found" };
           }
           const delBtn = card.querySelector('button[data-action="delete"], button[aria-label*="Delete"], button[aria-label*="删除"]');
           if (!delBtn) {
-            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到 Gem 删除入口" };
+            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the Gem delete entry" };
           }
           delBtn.click();
           const confirmBtn = document.querySelector(
@@ -3151,7 +3151,7 @@ export async function deleteGem(runtime, { userId = "", id, signal = null } = {}
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "删除 Gem 助手失败，已恢复先前状态，请重试"
+            result?.message || "Failed to delete the Gem; the previous state has been restored. Please try again."
           );
         }
 
@@ -3163,7 +3163,7 @@ export async function deleteGem(runtime, { userId = "", id, signal = null } = {}
           deleted: true,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "删除 Gem 助手失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to delete the Gem; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3232,7 +3232,7 @@ export async function listSavedInfo(runtime, { userId = "", signal = null } = {}
           total: items.length,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "加载已保存信息失败，请重试");
+        throw classifyWorkspaceError(err, "Failed to load saved info. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3250,17 +3250,17 @@ export async function upsertSavedInfo(
 
   if (!isUpdate) {
     if (!cleanContent || cleanContent.length > 4000) {
-      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请输入 1 至 4000 字以内的偏好信息内容");
+      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Please enter preference info of 1 to 4000 characters");
     }
   } else {
     if (!cleanContent && enabled === undefined) {
-      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "请提供要修改的偏好内容或启用状态");
+      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Please provide the preference content or enabled state to change");
     }
     if (cleanContent.length > 4000) {
-      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "偏好信息长度不能超过 4000 字");
+      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Preference info must not exceed 4000 characters");
     }
     if (enabled !== undefined && typeof enabled !== "boolean") {
-      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "偏好信息启用状态必须为布尔值");
+      throw createWorkspaceError(400, "UNSUPPORTED_FILE", "The preference enabled state must be a boolean");
     }
   }
 
@@ -3284,12 +3284,12 @@ export async function upsertSavedInfo(
                 }
               }
               if (!row) {
-                return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到指定的已保存信息" };
+                return { ok: false, status: 404, code: "NOT_FOUND", message: "The specified saved info was not found" };
               }
               if (typeof payload.enabled === "boolean") {
                 const sw = row.querySelector('input[type="checkbox"], [role="switch"], button[aria-pressed]');
                 if (!sw) {
-                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息启停开关" };
+                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info on/off toggle" };
                 }
                 const readState = () =>
                   sw.type === "checkbox"
@@ -3299,19 +3299,19 @@ export async function upsertSavedInfo(
                   sw.click();
                 }
                 if (readState() !== payload.enabled) {
-                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "已保存信息开关状态未生效，请重试" };
+                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "The saved info toggle did not take effect. Please try again." };
                 }
               }
               if (payload.content) {
                 const editBtn = row.querySelector('button[data-action="edit"], button[aria-label*="Edit"], button[aria-label*="编辑"]');
                 if (!editBtn) {
-                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息编辑入口" };
+                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info edit entry" };
                 }
                 editBtn.click();
                 const scope = document.querySelector('[role="dialog"]') || document;
                 const input = scope.querySelector('textarea, input[data-field="content"], input[type="text"]');
                 if (!input) {
-                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息编辑输入框" };
+                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info edit input" };
                 }
                 input.value = payload.content;
                 input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -3320,7 +3320,7 @@ export async function upsertSavedInfo(
                   'button[type="submit"], button[aria-label*="Save"], button[aria-label*="保存"]'
                 );
                 if (!saveBtn) {
-                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息保存按钮" };
+                  return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info Save button" };
                 }
                 saveBtn.click();
               }
@@ -3339,19 +3339,19 @@ export async function upsertSavedInfo(
               'button[data-test-id*="add-saved-info"], button[aria-label*="Add"], button[aria-label*="新增"]'
             );
             if (!addBtn) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "上游已保存信息新增入口当前不可用" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "The upstream add saved info entry is currently unavailable" };
             }
             addBtn.click();
             const input = document.querySelector('[role="dialog"] textarea, [role="dialog"] input, main textarea');
             if (!input) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息输入框" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info input" };
             }
             input.value = payload.content;
             input.dispatchEvent(new Event("input", { bubbles: true }));
             input.dispatchEvent(new Event("change", { bubbles: true }));
             const saveBtn = document.querySelector('[role="dialog"] button[type="submit"], button[aria-label*="Save"], button[aria-label*="保存"]');
             if (!saveBtn) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息保存按钮" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info Save button" };
             }
             saveBtn.click();
             return {
@@ -3376,7 +3376,7 @@ export async function upsertSavedInfo(
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "保存偏好信息失败，已恢复先前状态，请重试"
+            result?.message || "Failed to save preference info; the previous state has been restored. Please try again."
           );
         }
 
@@ -3389,7 +3389,7 @@ export async function upsertSavedInfo(
           item,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "保存偏好信息失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to save preference info; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3403,7 +3403,7 @@ export async function createSavedInfo(runtime, params = {}) {
 export async function updateSavedInfo(runtime, { userId = "", id, patch = {}, signal = null } = {}) {
   const itemId = String(id ?? "").trim();
   if (!itemId) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少已保存信息标识");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the saved info identifier");
   }
   return upsertSavedInfo(runtime, {
     userId,
@@ -3419,7 +3419,7 @@ export async function updateSavedInfo(runtime, { userId = "", id, patch = {}, si
 export async function deleteSavedInfo(runtime, { userId = "", id, signal = null } = {}) {
   const itemId = String(id ?? "").trim();
   if (!itemId) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少已保存信息标识");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the saved info identifier");
   }
   assertWorkspaceNavigationAllowed(runtime);
 
@@ -3439,11 +3439,11 @@ export async function deleteSavedInfo(runtime, { userId = "", id, signal = null 
             }
           }
           if (!row) {
-            return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到指定的已保存信息" };
+            return { ok: false, status: 404, code: "NOT_FOUND", message: "The specified saved info was not found" };
           }
           const delBtn = row.querySelector('button[data-action="delete"], button[aria-label*="Delete"], button[aria-label*="删除"]');
           if (!delBtn) {
-            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到已保存信息删除按钮" };
+            return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the saved info delete button" };
           }
           delBtn.click();
           const confirmBtn = document.querySelector(
@@ -3457,7 +3457,7 @@ export async function deleteSavedInfo(runtime, { userId = "", id, signal = null 
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "删除已保存信息失败，已恢复先前状态，请重试"
+            result?.message || "Failed to delete saved info; the previous state has been restored. Please try again."
           );
         }
 
@@ -3469,7 +3469,7 @@ export async function deleteSavedInfo(runtime, { userId = "", id, signal = null 
           deleted: true,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "删除已保存信息失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to delete saved info; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3562,7 +3562,7 @@ export async function listExtensions(
           total: items.length,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "加载扩展应用列表失败，请重试");
+        throw classifyWorkspaceError(err, "Failed to load the extensions list. Please try again.");
       }
     },
     { signal, mutatesPage: true }
@@ -3575,10 +3575,10 @@ export async function toggleExtension(
 ) {
   const extId = String(id ?? "").trim();
   if (!extId) {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "缺少扩展应用标识");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "Missing the extension identifier");
   }
   if (typeof enabled !== "boolean") {
-    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "扩展应用开关参数必须为布尔值");
+    throw createWorkspaceError(400, "UNSUPPORTED_FILE", "The extension toggle parameter must be a boolean");
   }
   assertWorkspaceNavigationAllowed(runtime, { userId });
 
@@ -3603,11 +3603,11 @@ export async function toggleExtension(
               }
             }
             if (!card) {
-              return { ok: false, status: 404, code: "NOT_FOUND", message: "未找到指定的扩展应用" };
+              return { ok: false, status: 404, code: "NOT_FOUND", message: "The specified extension was not found" };
             }
             const sw = card.querySelector('input[type="checkbox"], [role="switch"], button[aria-pressed]');
             if (!sw) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "未找到扩展应用开关控件" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "Could not find the extension toggle control" };
             }
             const readState = () =>
               sw.type === "checkbox"
@@ -3618,7 +3618,7 @@ export async function toggleExtension(
             }
             const after = readState();
             if (after !== desired) {
-              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "扩展开关状态未生效，请重试" };
+              return { ok: false, status: 503, code: "UPSTREAM_BUSY", message: "The extension toggle did not take effect. Please try again." };
             }
             const iconImg = card.querySelector("img");
             return {
@@ -3639,7 +3639,7 @@ export async function toggleExtension(
           throw createWorkspaceError(
             result?.status || 503,
             result?.code || "UPSTREAM_BUSY",
-            result?.message || "切换扩展应用状态失败，已恢复先前状态，请重试"
+            result?.message || "Failed to toggle the extension; the previous state has been restored. Please try again."
           );
         }
 
@@ -3648,7 +3648,7 @@ export async function toggleExtension(
           { runtime, userId, verifyMediaTokenFn, secretHex, store, nowMs }
         );
         if (extension.enabled !== enabled) {
-          throw createWorkspaceError(503, "UPSTREAM_BUSY", "扩展开关状态复核不一致，已恢复先前状态，请重试");
+          throw createWorkspaceError(503, "UPSTREAM_BUSY", "Extension toggle verification was inconsistent; the previous state has been restored. Please try again.");
         }
 
         return {
@@ -3658,7 +3658,7 @@ export async function toggleExtension(
           extension,
         };
       } catch (err) {
-        throw classifyWorkspaceError(err, "切换扩展应用状态失败，已恢复先前状态，请重试");
+        throw classifyWorkspaceError(err, "Failed to toggle the extension; the previous state has been restored. Please try again.");
       }
     },
     { signal, mutatesPage: true }

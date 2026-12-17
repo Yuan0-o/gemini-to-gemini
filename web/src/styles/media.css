@@ -1,6 +1,6 @@
 /* ==========================================================================
-   M08 Frontend-Media: Luminous (lr26) 多图比例画廊、流式音视频卡片与全屏灯箱样式
-   复用 web/src/styles.css 的 :root 与 html.dark 主题令牌与 z-index 阶梯
+   M08 Frontend-Media: Luminous (lr26) multi-image aspect gallery, streaming audio/video cards and full-screen lightbox styles
+   Reuses the :root and html.dark theme tokens and z-index ladder from web/src/styles.css
    ========================================================================== */
 
 @keyframes gem-mg-shimmer {
@@ -12,7 +12,7 @@
   }
 }
 
-/* ==================== 画廊根容器与多图比例网格 ==================== */
+/* ==================== Gallery root container and multi-image aspect grid ==================== */
 .gem-mg-root {
   display: flex;
   flex-direction: column;
@@ -99,7 +99,7 @@ html.dark .gem-mg-tile-frame {
   display: none;
 }
 
-/* ==================== 骨架屏、续签态与失败重试态 ==================== */
+/* ==================== Skeleton screens, renewal state and failure-retry state ==================== */
 .gem-mg-skeleton {
   position: absolute;
   inset: 0;
@@ -222,7 +222,7 @@ html.dark .gem-mg-retry-btn:hover {
   color: var(--primary, #e3e3e3);
 }
 
-/* ==================== 图片右上角 3 枚半透明毛玻璃圆形按钮（1:1 复刻官网 generated-image-controls） ==================== */
+/* ==================== Three translucent frosted-glass round buttons at the image top-right (1:1 replica of the official generated-image-controls) ==================== */
 .gem-mg-actions {
   position: absolute;
   top: 12px;
@@ -305,7 +305,7 @@ html.dark .gem-mg-action-btn:hover {
   flex-shrink: 0;
 }
 
-/* ==================== 原生流式视频与音频播放卡片 ==================== */
+/* ==================== Native streaming video and audio playback cards ==================== */
 .gem-mg-video-list,
 .gem-mg-audio-list {
   display: flex;
@@ -485,7 +485,7 @@ html.dark .gem-mg-audio-card {
   border-radius: 9999px;
 }
 
-/* ==================== 历史用户上传图片缩略图条 ==================== */
+/* ==================== Historical user-uploaded image thumbnail strip ==================== */
 .gem-user-media-strip {
   display: flex;
   flex-wrap: wrap;
@@ -584,7 +584,7 @@ html.dark .gem-user-media-retry {
   display: none;
 }
 
-/* ==================== 全屏媒体灯箱（z-index: 150-152，低于确认框 200 与轻提示 220） ==================== */
+/* ==================== Full-screen media lightbox (z-index: 150-152, below confirmation dialog 200 and toast 220) ==================== */
 .gem-lb-backdrop {
   position: fixed;
   inset: 0;
@@ -911,7 +911,7 @@ html.dark .gem-user-media-retry {
   color: #e3e3e3;
 }
 
-/* ==================== 灯箱提示词与元信息面板 ==================== */
+/* ==================== Lightbox prompt and metadata panel ==================== */
 .gem-lb-info-panel {
   position: relative;
   z-index: 152;
@@ -1049,7 +1049,7 @@ html.dark .gem-lb-info-prompt {
   word-break: break-all;
 }
 
-/* ==================== 多图底部缩略条 ==================== */
+/* ==================== Multi-image bottom thumbnail strip ==================== */
 .gem-lb-filmstrip {
   position: relative;
   z-index: 152;
@@ -1107,7 +1107,7 @@ html.dark .gem-lb-info-prompt {
   color: #e3e3e3;
 }
 
-/* ==================== 触屏与响应式断点（<= 959px / <= 768px / <= 480px） ==================== */
+/* ==================== Touch and responsive breakpoints (<= 959px / <= 768px / <= 480px) ==================== */
 @media (hover: none), (max-width: 959px) {
   .gem-mg-actions {
     opacity: 1;

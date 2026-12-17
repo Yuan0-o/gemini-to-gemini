@@ -34,7 +34,7 @@ function ensureDownloadResultRouter(win) {
         }
       }
       if (!parsed || typeof parsed !== "object") {
-        entry.reject(new Error("Android 导出返回无效结果"));
+        entry.reject(new Error("Android export returned an invalid result"));
         return true;
       }
       if (parsed.ok === true) {
@@ -45,7 +45,7 @@ function ensureDownloadResultRouter(win) {
           bytesWritten: Number(parsed.bytesWritten || 0),
         });
       } else {
-        const err = new Error(String(parsed.error || "保存文件失败"));
+        const err = new Error(String(parsed.error || "Failed to save file"));
         err.code = parsed.cancelled ? "EXPORT_CANCELLED" : "EXPORT_FAILED";
         err.cancelled = Boolean(parsed.cancelled);
         entry.reject(err);
@@ -71,13 +71,13 @@ export async function saveBase64ViaAndroidBridge(
   } = {},
 ) {
   if (!androidBridge) {
-    throw new Error("Android 下载桥接不可用");
+    throw new Error("Android download bridge is unavailable");
   }
   const safeFilename = String(filename || "export.bin");
   const safeMime = String(mimeType || "application/octet-stream");
   const safeB64 = String(base64 || "");
   if (!safeB64) {
-    throw new Error("导出文件内容为空");
+    throw new Error("Exported file is empty");
   }
 
   // Preferred verified async contract: native calls window.__geminiAndroidDownloadResult(requestId, result)
@@ -88,7 +88,7 @@ export async function saveBase64ViaAndroidBridge(
     return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(requestId);
-        const err = new Error("等待系统保存文件超时，请检查存储权限后重试");
+        const err = new Error("Timed out waiting for the system to save the file. Check storage permission and try again.");
         err.code = "EXPORT_TIMEOUT";
         reject(err);
       }, Math.max(1000, Number(timeoutMs) || 30000));
@@ -106,12 +106,12 @@ export async function saveBase64ViaAndroidBridge(
         if (accepted === false) {
           clearTimeout(timer);
           pending.delete(requestId);
-          reject(new Error("原生导出请求被拒绝"));
+          reject(new Error("Native export request was rejected"));
         }
       } catch (err) {
         clearTimeout(timer);
         pending.delete(requestId);
-        reject(err instanceof Error ? err : new Error(String(err || "调用原生保存失败")));
+        reject(err instanceof Error ? err : new Error(String(err || "Failed to invoke native save")));
       }
     });
   }
@@ -120,12 +120,12 @@ export async function saveBase64ViaAndroidBridge(
   if (typeof androidBridge.saveBase64File === "function") {
     const ok = androidBridge.saveBase64File(safeFilename, safeMime, safeB64);
     if (ok === false) {
-      throw new Error("保存文件失败");
+      throw new Error("Failed to save file");
     }
     return { ok: true, savedName: safeFilename, legacy: true };
   }
 
-  throw new Error("Android 下载桥接缺少保存方法");
+  throw new Error("Android download bridge is missing its save method");
 }
 
 /**

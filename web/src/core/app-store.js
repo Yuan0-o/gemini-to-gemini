@@ -1,7 +1,7 @@
 /**
- * 前端核心状态机（M07 Frontend-Core）。
- * 集中管理认证与角色、三态主题（light/dark/system）、路由视图、防串台流式三元组守卫、
- * 排队态、模型/思考深度/工具开关、画布展开态及会话列表。
+ * Frontend core state machine (M07 Frontend-Core).
+ * Centrally manages auth and roles, three-state theme (light/dark/system), route views, streaming cross-talk guards,
+ * queue state, model/thinking-depth/tool toggles, canvas expansion, and the conversation list.
  */
 
 export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
@@ -146,7 +146,7 @@ function safeWriteThemeStorage(storage, value) {
   try {
     storage.setItem(THEME_STORAGE_KEY, value);
   } catch {
-    // 隐私模式或存储配额异常静默忽略
+    // Silently ignore private-mode or storage-quota errors
   }
 }
 
@@ -191,7 +191,7 @@ function safeWriteOwnedCidsStorage(storage, userId, cids) {
       JSON.stringify({ v: 1, cids: sanitized }),
     );
   } catch {
-    // 存储配额或隐私模式异常静默忽略
+    // Silently ignore storage-quota or private-mode errors
   }
 }
 
@@ -377,7 +377,7 @@ export function createAppStore(options = {}) {
           sub.listener(state, prevState);
         }
       } catch {
-        // 单个订阅者异常不影响状态广播完整性
+        // One subscriber failing must not break state broadcasts
       }
     }
   }
@@ -455,7 +455,7 @@ export function createAppStore(options = {}) {
       try {
         hook(payload);
       } catch {
-        // 生命周期钩子异常不阻断面板切换或锁释放
+        // Lifecycle hook errors must not block panel switches or lock release
       }
     }
   }
@@ -466,7 +466,7 @@ export function createAppStore(options = {}) {
 
   function subscribe(listener, selector = null) {
     if (typeof listener !== "function") {
-      throw new TypeError("subscribe 需要提供函数监听器");
+      throw new TypeError("subscribe requires a function listener");
     }
     const entry = {
       listener,
@@ -642,7 +642,7 @@ export function createAppStore(options = {}) {
 
   function setThemeMode(mode) {
     if (!THEME_MODES.includes(mode)) {
-      throw new RangeError(`不支持的主题模式: ${String(mode)}`);
+      throw new RangeError(`Unsupported theme mode: ${String(mode)}`);
     }
     safeWriteThemeStorage(themeStorage, mode);
     const resolved = resolveTheme(mode);
@@ -656,7 +656,7 @@ export function createAppStore(options = {}) {
 
   function setView(view, params = {}) {
     if (!WORKSPACE_VIEWS.includes(view)) {
-      throw new RangeError(`不支持的工作区视图: ${String(view)}`);
+      throw new RangeError(`Unsupported workspace view: ${String(view)}`);
     }
     if (view !== "chat") {
       closeCanvasPanel({ reason: "route_change" });
@@ -931,7 +931,7 @@ export function createAppStore(options = {}) {
   function setMode(mode) {
     mode = sanitizeChatMode(mode);
     if (!CHAT_MODES.includes(mode)) {
-      throw new RangeError(`不支持的输入模式: ${String(mode)}`);
+      throw new RangeError(`Unsupported input mode: ${String(mode)}`);
     }
     const prefs = readComposerPrefs();
     writeComposerPrefs({ ...prefs, mode });
@@ -968,7 +968,7 @@ export function createAppStore(options = {}) {
   function toggleTool(toolId) {
     const normalized = String(toolId ?? "").trim();
     if (!SUPPORTED_TOOLS.includes(normalized)) {
-      throw new RangeError(`不支持的工具开关: ${normalized}`);
+      throw new RangeError(`Unsupported tool toggle: ${normalized}`);
     }
     const exists = state.tools.includes(normalized);
     const nextTools = exists

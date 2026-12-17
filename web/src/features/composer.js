@@ -1,11 +1,11 @@
 /**
- * 流式上传输入栏、双模式切换、三行图像创作模式与工具/模型菜单（M11 Frontend-Composer）。
- * - 严格纯流式二进制上传（经 M07 apiClient.uploadFileStream -> POST /api/gemini/upload/stream），
- *   彻底去除内存转码与外部中转依赖。
- * - 单文件取消上传立即调用 DELETE /api/gemini/upload/:uploadId 断流并仅移除该附件，
- *   完整保留输入框已写正文与其他已完成附件；单文件失败独立重试（分配全新 uploadId）。
- * - 与 M07 draft-store 双向同步（临时对话免写持久化），提交后仅清空输入草稿并保留未同步画布编辑。
- * - 全部弹出菜单交由 M07 overlay-manager 唯一管理，严禁注册全局键盘/离开拦截监听或原生对话框。
+ * Streaming-upload composer, dual-mode switching, three-row image creation mode, and tool/model menus (M11 Frontend-Composer).
+ * - Strictly pure streaming binary upload (via M07 apiClient.uploadFileStream -> POST /api/gemini/upload/stream),
+ *   with no in-memory transcoding or external relay dependency.
+ * - Cancelling a single upload immediately calls DELETE /api/gemini/upload/:uploadId and removes only that attachment,
+ *   fully preserving the typed text and other finished attachments; single-file failures retry independently (fresh uploadId).
+ * - Two-way sync with the M07 draft-store (temporary chats are never persisted); submitting clears only the input draft and keeps unsynced canvas edits.
+ * - All popup menus are managed solely by the M07 overlay-manager; no global keyboard/leave interception or native dialogs.
  */
 
 import { UI_COPY, formatQueueWaiting, formatUploadProgress } from "../core/ui-copy.js";
@@ -99,8 +99,8 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
 export const IMAGE_ASPECT_RATIOS = Object.freeze(["1:1", "9:16", "3:4", "4:3", "16:9"]);
 
 export const IMAGE_OUTPUT_FORMATS = Object.freeze([
-  Object.freeze({ id: "image", label: "静态图像" }),
-  Object.freeze({ id: "gif", label: "动态图（GIF）" }),
+  Object.freeze({ id: "image", label: "Still image" }),
+  Object.freeze({ id: "gif", label: "Animated (GIF)" }),
 ]);
 
 export const DEFAULT_IGNORED_FOLDER_SEGMENTS = Object.freeze([
@@ -366,7 +366,7 @@ export async function extractDroppedFilesFromDataTransfer(dataTransfer) {
           entryItems.push(fsEntry);
         }
       } catch {
-        // 忽略无效条目
+        // Ignore invalid entries
       }
     }
   }
@@ -472,7 +472,7 @@ function tryRevokePreviewUrl(url, win) {
   try {
     urlApi.revokeObjectURL(url);
   } catch {
-    // 忽略对象 URL 释放异常
+    // Ignore object URL revocation errors
   }
 }
 
@@ -683,7 +683,7 @@ export function createComposer(options = {}) {
     try {
       onStateChange(computeSnapshot());
     } catch {
-      // 外部监听器异常不中断组件内部状态
+      // External listener errors must not interrupt internal component state
     }
   }
 
@@ -792,7 +792,7 @@ export function createComposer(options = {}) {
             itemId: nextItemId(),
             uploadId: String(meta.uploadId || generateUploadId()),
             uploadPath: String(meta.uploadPath).trim(),
-            name: String(meta.name || "附件"),
+            name: String(meta.name || "Attachment"),
             relativePath: String(meta.name || ""),
             mimeType: String(meta.mimeType || "application/octet-stream"),
             size: Number(meta.size) || 0,
@@ -959,7 +959,7 @@ export function createComposer(options = {}) {
     for (const entry of entries) {
       if (!entry || !entry.file) continue;
       const file = entry.file;
-      const displayName = String(entry.displayName || file.name || "未命名文件").trim() || "未命名文件";
+      const displayName = String(entry.displayName || file.name || "Untitled file").trim() || "Untitled file";
       const relativePath = String(entry.relativePath || displayName);
       const mimeType = inferMimeType(displayName, entry.mimeType || file.type);
       const size = Number.isFinite(Number(entry.size)) ? Math.floor(Number(entry.size)) : inferBinaryFileSize(file);
@@ -1045,7 +1045,7 @@ export function createComposer(options = {}) {
       const isWrapped = raw && typeof raw === "object" && raw.file && typeof raw.file === "object";
       const file = isWrapped ? raw.file : raw;
       const rel = isWrapped ? raw.relativePath : (file.webkitRelativePath || file.relativePath || file.name);
-      const displayName = sanitizeRelativePath(rel || file.name || "未命名文件", file.name || "未命名文件");
+      const displayName = sanitizeRelativePath(rel || file.name || "Untitled file", file.name || "Untitled file");
       normalized.push({
         file,
         displayName,
@@ -1063,7 +1063,7 @@ export function createComposer(options = {}) {
       ignoredSegments: DEFAULT_IGNORED_FOLDER_SEGMENTS,
     });
     if (truncatedCount > 0) {
-      overlays.toast(`文件夹内文件较多，已按顺序导入前 ${files.length} 个源码文件`, {
+      overlays.toast(`That folder has many files; imported the first ${files.length} source files in order`, {
         type: "info",
         durationMs: 3200,
       });
@@ -1109,7 +1109,7 @@ export function createComposer(options = {}) {
         await api.cancelFileUpload(item.uploadId);
       }
     } catch {
-      // 后端若已中止该上传句柄，忽略幂等清理异常
+      // If the backend already aborted this upload handle, ignore idempotent cleanup errors
     }
 
     if (typeof item._resolveSettled === "function") {
@@ -1137,7 +1137,7 @@ export function createComposer(options = {}) {
     }
 
     cancelledItemIds.delete(item.itemId);
-    // 必须重新签发全新 uploadId，避免后端 409 UPSTREAM_BUSY 冲突
+    // Must issue a fresh uploadId to avoid a backend 409 UPSTREAM_BUSY conflict
     item.uploadId = generateUploadId();
     item.status = ATTACHMENT_STATUS.QUEUED;
     item.progress = 0;
@@ -1374,7 +1374,7 @@ export function createComposer(options = {}) {
         moreBtn.className = "gem-popover-item gem-popover-more-trigger";
         moreBtn.setAttribute("aria-expanded", "false");
         moreBtn.appendChild(createIconSpan(doc, "gem-popover-ico", Icons.more));
-        moreBtn.appendChild(createTextSpan(doc, "gem-popover-label", "更多工具"));
+        moreBtn.appendChild(createTextSpan(doc, "gem-popover-label", "More tools"));
         const moreChev = createIconSpan(doc, "gem-popover-check", Icons.chevronRight || Icons.chevronDown);
         moreBtn.appendChild(moreChev);
 
@@ -1419,7 +1419,7 @@ export function createComposer(options = {}) {
       const activeModel = getEffectiveModel(st);
       const activeThinking = normalizeThinkingLevel(st.thinkingLevel);
 
-      // 1:1 复刻官网模型下拉（无“选择模型”标题、无蓝色选中背景、左侧对勾对齐、Deeper analysis 带 New 胶囊）
+      // 1:1 replica of the official model dropdown (no 'Select model' heading, no blue selected background, left checkmarks aligned, Deeper analysis with a New pill)
       for (const m of models) {
         const isSelected = activeModel?.id === m.id;
         const btn = doc.createElement("button");
@@ -1525,7 +1525,7 @@ export function createComposer(options = {}) {
     mountPopoverContainer(COMPOSER_IMAGE_OPT_OVERLAY_ID, resolvedAnchor, (pop) => {
       const title = doc.createElement("div");
       title.className = "gem-popover-section-title";
-      title.textContent = normalizedKind === "aspect" ? "画幅比例" : "输出格式";
+      title.textContent = normalizedKind === "aspect" ? "Aspect ratio" : "Output format";
       pop.appendChild(title);
 
       if (normalizedKind === "aspect") {
@@ -1620,7 +1620,7 @@ export function createComposer(options = {}) {
   function setMode(mode) {
     if (mode === "task") mode = "chat";
     if (!CHAT_MODES.includes(mode)) {
-      throw new RangeError(`不支持的输入模式: ${String(mode)}`);
+      throw new RangeError(`Unsupported input mode: ${String(mode)}`);
     }
     const prevMode = store.getState().mode;
     store.setMode(mode);
@@ -1633,7 +1633,7 @@ export function createComposer(options = {}) {
       try {
         onModeChange(mode, prevMode);
       } catch {
-        // 忽略模式回调异常
+        // Ignore mode callback errors
       }
     }
   }
@@ -1658,7 +1658,7 @@ export function createComposer(options = {}) {
   function toggleTool(toolId) {
     const normalized = String(toolId ?? "").trim();
     if (!SUPPORTED_TOOLS.includes(normalized)) {
-      throw new RangeError(`不支持的工具开关: ${normalized}`);
+      throw new RangeError(`Unsupported tool toggle: ${normalized}`);
     }
     const nextTools = store.toggleTool(normalized);
     if (!nextTools.includes("image_gen") && (openMenu === "aspect" || openMenu === "format")) {
@@ -1794,7 +1794,7 @@ export function createComposer(options = {}) {
         }
       }
 
-      // 提交成功：清空当前输入文本与附件，保留 blob previewUrl 供用户气泡缩略图渲染，并完整保留同会话 canvasEdits
+      // On successful submit: clear input text and attachments, keep blob previewUrls for user-bubble thumbnails, and fully preserve same-session canvasEdits
       clearDraftTimer();
       text = "";
       attachments = [];
@@ -1804,7 +1804,7 @@ export function createComposer(options = {}) {
       if (!isCurrentTemporary()) {
         drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
       }
-      // 移动端发完生图消息后自动收起为官网单行紧凑胶囊（桌面端保留紧凑三行生图卡，1:1 对齐双端官网）
+      // After sending an image message on mobile, auto-collapse to the official single-line compact pill (desktop keeps the compact three-row image card; 1:1 with both official clients)
       if (
         st.tools.includes("image_gen") &&
         typeof win !== "undefined" &&
@@ -1946,7 +1946,7 @@ export function createComposer(options = {}) {
     // Server rejected / timed out / offline: NEVER falsely claim cancelled; preserve original requestId for retry!
     const errMsg =
       (cancelError && typeof cancelError === "object" && cancelError.message) ||
-      String(cancelError || "服务端取消失败，请重试");
+      String(cancelError || "Server cancellation failed. Please try again.");
     store.markQueueCancelError?.(requestId, errMsg);
     render();
     notifyStateChange();
@@ -1976,7 +1976,7 @@ export function createComposer(options = {}) {
 
     if (!changed) return;
 
-    // 切换离开前先冲刷原非临时会话草稿并中止未完成的在途上传
+    // Before switching away, flush the previous non-temporary draft and abort unfinished in-flight uploads
     if (!isCurrentTemporary()) {
       persistDraftImmediate({ cid: currentCid, isTemp: false });
     }
@@ -2207,7 +2207,7 @@ export function createComposer(options = {}) {
     dock.className = `gem-composer-dock${hasMessages ? " has-messages" : ""}`;
     dock.setAttribute("data-mode", snap.mode);
 
-    // 1. 多用户共享槽位排队提示条
+    // 1. Multi-user shared-slot queue banner
     if (snap.queueState) {
       const queueBanner = doc.createElement("div");
       queueBanner.className = "gem-queue-banner";
@@ -2215,7 +2215,7 @@ export function createComposer(options = {}) {
       queueBanner.setAttribute("aria-live", "polite");
 
       const queueText = snap.queueState.cancelError
-        ? `${formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0)} · 服务端取消失败，请重试`
+        ? `${formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0)} · Server cancellation failed. Please try again.`
         : formatQueueWaiting(snap.queueState.aheadCount ?? snap.queueState.position ?? 0);
       queueBanner.appendChild(createTextSpan(doc, "gem-queue-text", queueText));
 
@@ -2224,7 +2224,7 @@ export function createComposer(options = {}) {
       cancelQueueBtn.className = "gem-queue-cancel-btn";
       cancelQueueBtn.setAttribute("data-composer-action", "cancel-queue");
       cancelQueueBtn.textContent = snap.queueState.cancelError
-        ? "重试取消"
+        ? "Retry cancel"
         : UI_COPY.feedback.cancelQueue;
       cancelQueueBtn.addEventListener("click", () => {
         void cancelQueue();
@@ -2233,7 +2233,7 @@ export function createComposer(options = {}) {
       dock.appendChild(queueBanner);
     }
 
-    // 2. 主输入胶囊（标准模式 / 任务模式 / 三行图像创作模式）
+    // 2. Main input pill (standard mode / task mode / three-row image creation mode)
     const pill = doc.createElement("div");
     pill.className = [
       "gem-composer-pill",
@@ -2267,7 +2267,7 @@ export function createComposer(options = {}) {
       void handleDropEvent(ev);
     });
 
-    // 非图像模式下顶部渲染激活的工具标签（图像模式中工具胶囊在第二行呈现）
+    // In non-image modes, active tool chips render on top (in image mode the tool pill is on the second row)
     const nonImageTools = snap.isImageMode
       ? snap.tools.filter((t) => t !== "image_gen")
       : snap.tools;
@@ -2283,7 +2283,7 @@ export function createComposer(options = {}) {
 
         const closeBtn = doc.createElement("button");
         closeBtn.type = "button";
-        closeBtn.setAttribute("aria-label", `关闭${getToolLabel(toolId)}`);
+        closeBtn.setAttribute("aria-label", `Close ${getToolLabel(toolId)}`);
         closeBtn.innerHTML = Icons.close;
         closeBtn.addEventListener("click", () => {
           toggleTool(toolId);
@@ -2294,7 +2294,7 @@ export function createComposer(options = {}) {
       pill.appendChild(toolRow);
     }
 
-    // 附件流式上传胶囊区
+    // Attachment streaming-upload pill area
     if (attachments.length > 0) {
       const attachList = doc.createElement("div");
       attachList.className = "gem-attach-list";
@@ -2304,7 +2304,7 @@ export function createComposer(options = {}) {
       pill.appendChild(attachList);
     }
 
-    // 构建可复用控件：+ 按钮、Textarea、模型与思考深度触发器、发送/停止按钮
+    // Build reusable controls: + button, textarea, model and thinking-depth triggers, send/stop button
     const plusBtn = doc.createElement("button");
     plusBtn.type = "button";
     plusBtn.className = `gem-plus-btn${openMenu === "plus" ? " is-open" : ""}`;
@@ -2329,9 +2329,9 @@ export function createComposer(options = {}) {
     ta.rows = 1;
     ta.value = text;
     ta.placeholder = snap.isImageMode
-      ? "描述你想生成的画面…"
+      ? "Describe the image you want to create..."
       : hasMessages
-        ? "继续追问…"
+        ? "Ask a follow-up..."
         : UI_COPY.composer.askGemini;
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
     ta.addEventListener("input", () => {
@@ -2340,7 +2340,7 @@ export function createComposer(options = {}) {
     ta.addEventListener("paste", (ev) => {
       handlePasteEvent(ev);
     });
-    // 仅绑定于输入框局部回车提交；Escape 不拦截，交由全局唯一 overlay-manager 调度
+    // Enter-to-submit is bound locally to the input only; Escape is not intercepted and is handled by the global overlay-manager
     ta.addEventListener("keydown", (ev) => {
       if (!ev || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter" && !ev.shiftKey) {
@@ -2374,19 +2374,19 @@ export function createComposer(options = {}) {
     micBtn.type = "button";
     micBtn.className = "gem-composer-mic-btn";
     micBtn.setAttribute("data-composer-action", "dictate");
-    micBtn.setAttribute("aria-label", "语音输入");
-    micBtn.setAttribute("title", "语音输入");
+    micBtn.setAttribute("aria-label", "Voice input");
+    micBtn.setAttribute("title", "Voice input");
     micBtn.innerHTML = Icons.mic;
     micBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
       const SpeechRec = win?.SpeechRecognition || win?.webkitSpeechRecognition;
       if (typeof SpeechRec !== "function") {
-        overlays.toast("当前浏览器暂不支持语音听写", { type: "info" });
+        overlays.toast("Voice dictation is not supported in this browser", { type: "info" });
         return;
       }
       try {
         const rec = new SpeechRec();
-        rec.lang = "zh-CN";
+        rec.lang = "en-US";
         rec.interimResults = false;
         micBtn.classList.add("is-listening");
         rec.onresult = (resEv) => {
@@ -2434,7 +2434,7 @@ export function createComposer(options = {}) {
     });
 
     if (snap.isImageMode) {
-      // 1:1 复刻官网图像创作输入卡（三行紧凑结构）：输入行 -> [+ 生成图像× ... 模型 🎤] -> 双等宽圆角画幅/格式按钮
+      // 1:1 replica of the official image creation card (compact three rows): input row -> [+ Create image x ... model mic] -> two equal-width rounded aspect/format buttons
       const row1 = doc.createElement("div");
       row1.className = "gem-images-row-input";
       row1.appendChild(ta);
@@ -2477,7 +2477,7 @@ export function createComposer(options = {}) {
       aspectBtn.className = `gem-images-opt-btn${openMenu === "aspect" ? " is-open" : ""}`;
       aspectBtn.setAttribute("data-composer-action", "open-image-aspect");
       aspectBtn.appendChild(createIconSpan(doc, "gem-opt-ico", Icons.aspectRatio));
-      aspectBtn.appendChild(createTextSpan(doc, "gem-opt-label", `画幅 ${imageOptions.aspectRatio}`));
+      aspectBtn.appendChild(createTextSpan(doc, "gem-opt-label", `Aspect ${imageOptions.aspectRatio}`));
       aspectBtn.appendChild(createIconSpan(doc, "gem-opt-caret", Icons.chevronDown));
       aspectBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -2529,7 +2529,7 @@ export function createComposer(options = {}) {
           ta.setSelectionRange(selStart, selEnd);
         }
       } catch {
-        // 忽略聚焦异常
+        // Ignore focus errors
       }
     }
   }
@@ -2543,7 +2543,7 @@ export function createComposer(options = {}) {
     render();
   }
 
-  // 初始化时恢复当前非临时会话草稿
+  // Restore the current non-temporary session draft on init
   restoreFromDraftStore();
 
   const unsubscribeStore = store.subscribe((nextState, prevState) => {
@@ -2554,7 +2554,7 @@ export function createComposer(options = {}) {
       (nextState.tempId || null) !== currentTempId;
 
     if (convChanged) {
-      // 新对话流式首包分配正式 cid 时自动迁移输入草稿，避免清空用户续写内容
+      // When a new chat's first stream packet assigns the real cid, migrate the input draft automatically so follow-up text is not cleared
       if (
         currentCid === "" &&
         nextState.cid !== "" &&

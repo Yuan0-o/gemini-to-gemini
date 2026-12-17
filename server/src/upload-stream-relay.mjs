@@ -54,7 +54,7 @@ function createAbortError(reason) {
   if (reason instanceof Error && (reason.name === "AbortError" || reason.code === "ABORT_ERR")) {
     return reason;
   }
-  const err = new Error(typeof reason === "string" && reason ? reason : "上传已取消");
+  const err = new Error(typeof reason === "string" && reason ? reason : "Upload cancelled");
   err.name = "AbortError";
   err.code = "ABORT_ERR";
   return err;
@@ -101,20 +101,20 @@ function classifyUploadError(err) {
     return {
       status: Number.isInteger(err.status) ? err.status : ERROR_DEFAULT_STATUS[err.code] || 502,
       code: err.code,
-      message: err.message || "流式上传失败",
+      message: err.message || "Streaming upload failed",
     };
   }
   if (err?.code === "ETIMEDOUT" || /timed?\s*out/i.test(String(err?.message || ""))) {
     return {
       status: 504,
       code: "UPSTREAM_TIMEOUT",
-      message: "本次响应超时，点击即可原地重试",
+      message: "This response timed out. Tap to retry in place.",
     };
   }
   return {
     status: 502,
     code: "PROXY_10808_ERROR",
-    message: "本机 10808 中转通道连接异常，请管理员检查代理服务",
+    message: "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.",
   };
 }
 
@@ -123,7 +123,7 @@ export function parseUploadRequestMeta(req, { maxUploadBytes = DEFAULT_MAX_UPLOA
   let uploadId;
   if (rawUploadId) {
     if (!VALID_UPLOAD_ID_RE.test(rawUploadId)) {
-      throw createRelayError(400, "UNSUPPORTED_FILE", "无效的上传任务标识");
+      throw createRelayError(400, "UNSUPPORTED_FILE", "Invalid upload task identifier");
     }
     uploadId = rawUploadId;
   } else {
@@ -136,7 +136,7 @@ export function parseUploadRequestMeta(req, { maxUploadBytes = DEFAULT_MAX_UPLOA
     try {
       decodedName = decodeURIComponent(rawFileNameHeader);
     } catch {
-      throw createRelayError(400, "UNSUPPORTED_FILE", "文件名编码格式无效");
+      throw createRelayError(400, "UNSUPPORTED_FILE", "Invalid filename encoding");
     }
   }
   const filename = sanitizeMediaFilename(decodedName, "upload.bin");
@@ -145,7 +145,7 @@ export function parseUploadRequestMeta(req, { maxUploadBytes = DEFAULT_MAX_UPLOA
   let mimeType = "application/octet-stream";
   if (rawMimeHeader) {
     if (/[\r\n\x00-\x1f\x7f]/.test(rawMimeHeader) || !MIME_HEADER_RE.test(rawMimeHeader)) {
-      throw createRelayError(400, "UNSUPPORTED_FILE", "文件 MIME 类型无效");
+      throw createRelayError(400, "UNSUPPORTED_FILE", "Invalid file MIME type");
     }
     mimeType = sanitizeMimeType(rawMimeHeader, "application/octet-stream");
   } else {
@@ -157,14 +157,14 @@ export function parseUploadRequestMeta(req, { maxUploadBytes = DEFAULT_MAX_UPLOA
 
   const rawSizeHeader = (readHeader(req, "x-file-size") || readHeader(req, "content-length")).trim();
   if (!rawSizeHeader || !/^\d+$/.test(rawSizeHeader)) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "缺少有效的文件大小请求头");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Missing a valid file size header");
   }
   const size = Number(rawSizeHeader);
   if (!Number.isSafeInteger(size) || size < 0) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "文件大小数值无效");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "Invalid file size value");
   }
   if (size > maxUploadBytes) {
-    throw createRelayError(413, "UNSUPPORTED_FILE", "文件格式不支持或超出当前限制，请更换后重试");
+    throw createRelayError(413, "UNSUPPORTED_FILE", "Unsupported file format or size over the current limit. Please try a different file.");
   }
 
   return { uploadId, filename, mimeType, size };
@@ -215,18 +215,18 @@ export function pipeStreamToGoogleResumablePut({
 
     const targetUrl = String(uploadUrl ?? "").trim();
     if (!isAllowedGoogleUrl(targetUrl)) {
-      reject(createRelayError(403, "FORBIDDEN", "安全策略拦截：上传目标地址不在受信任 Google HTTPS 白名单内"));
+      reject(createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upload target URL is not on the trusted Google HTTPS allowlist"));
       return;
     }
 
     const expectedSize = Number(size);
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
-      reject(createRelayError(400, "UNSUPPORTED_FILE", "无效的上传字节长度"));
+      reject(createRelayError(400, "UNSUPPORTED_FILE", "Invalid upload byte length"));
       return;
     }
 
     if (!inputStream || typeof inputStream.pipe !== "function") {
-      reject(createRelayError(400, "UNSUPPORTED_FILE", "无效的上传输入流"));
+      reject(createRelayError(400, "UNSUPPORTED_FILE", "Invalid upload input stream"));
       return;
     }
 
@@ -299,7 +299,7 @@ export function pipeStreamToGoogleResumablePut({
       if (idleTimer) clearTimeout(idleTimer);
       if (Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0) {
         idleTimer = setTimeout(() => {
-          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "流式上传空闲超时，请重试"));
+          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "Streaming upload idle timeout. Please try again."));
         }, idleTimeoutMs);
       }
     };
@@ -312,7 +312,7 @@ export function pipeStreamToGoogleResumablePut({
       if (finalizeTimer) clearTimeout(finalizeTimer);
       if (Number.isFinite(finalizeTimeoutMs) && finalizeTimeoutMs > 0) {
         finalizeTimer = setTimeout(() => {
-          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "等待上游完成上传确认超时，请重试"));
+          fail(createRelayError(504, "UPSTREAM_TIMEOUT", "Timed out waiting for the upstream service to confirm the upload. Please try again."));
         }, finalizeTimeoutMs);
       }
     };
@@ -335,7 +335,7 @@ export function pipeStreamToGoogleResumablePut({
     };
 
     const onInputError = (err) => {
-      fail(isAbortLikeError(err) ? createAbortError(err) : createRelayError(400, "UNSUPPORTED_FILE", "读取上传流中断", err));
+      fail(isAbortLikeError(err) ? createAbortError(err) : createRelayError(400, "UNSUPPORTED_FILE", "Reading the upload stream was interrupted", err));
     };
 
     if (signal) {
@@ -391,7 +391,7 @@ export function pipeStreamToGoogleResumablePut({
             fail(createAbortError(signal.reason));
             return;
           }
-          fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+          fail(createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.", err));
         });
 
         res.on("end", () => {
@@ -401,25 +401,25 @@ export function pipeStreamToGoogleResumablePut({
 
           if (status === 401 || status === 403) {
             try {
-              slotCtx?.markAuthExpired?.("当前绑定账号登录已失效，请联系管理员重新验证");
+              slotCtx?.markAuthExpired?.("The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
             } catch {}
-            fail(createRelayError(401, "SLOT_AUTH_EXPIRED", "当前绑定账号登录已失效，请联系管理员重新验证"));
+            fail(createRelayError(401, "SLOT_AUTH_EXPIRED", "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again."));
             return;
           }
           if (status === 429 || status === 503) {
-            fail(createRelayError(503, "UPSTREAM_BUSY", "上游服务暂时繁忙，请稍后再试"));
+            fail(createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later."));
             return;
           }
           if (status < 200 || status >= 300) {
             const code = status >= 500 ? "UPSTREAM_BUSY" : "PROXY_10808_ERROR";
             const mappedStatus = status >= 500 ? 503 : 502;
-            fail(createRelayError(mappedStatus, code, `上游流式上传失败 (HTTP ${status})`));
+            fail(createRelayError(mappedStatus, code, `Upstream streaming upload failed (HTTP ${status})`));
             return;
           }
 
           const uploadPath = extractUploadPathFromResponse(rawText);
           if (!uploadPath) {
-            fail(createRelayError(502, "PROXY_10808_ERROR", "上游未返回有效的文件引用路径"));
+            fail(createRelayError(502, "PROXY_10808_ERROR", "The upstream service did not return a valid file reference path"));
             return;
           }
 
@@ -441,10 +441,10 @@ export function pipeStreamToGoogleResumablePut({
         return;
       }
       if (err?.code === "ETIMEDOUT") {
-        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "流式上传连接超时，请重试", err));
+        fail(createRelayError(504, "UPSTREAM_TIMEOUT", "Streaming upload connection timed out. Please try again.", err));
         return;
       }
-      fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", err));
+      fail(createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.", err));
     });
 
     if (expectedSize === 0) {
@@ -464,7 +464,7 @@ export function pipeStreamToGoogleResumablePut({
         bytesTransferred += chunk.length;
         resetIdleTimer();
         if (bytesTransferred > expectedSize) {
-          callback(createRelayError(413, "UNSUPPORTED_FILE", "实际上传字节数超出声明大小"));
+          callback(createRelayError(413, "UNSUPPORTED_FILE", "Actual uploaded bytes exceed the declared size"));
           return;
         }
         if (typeof onChunk === "function") {
@@ -476,7 +476,7 @@ export function pipeStreamToGoogleResumablePut({
       },
       flush(callback) {
         if (bytesTransferred !== expectedSize) {
-          callback(createRelayError(400, "UNSUPPORTED_FILE", "上传流提前结束，字节数与声明大小不符"));
+          callback(createRelayError(400, "UNSUPPORTED_FILE", "Upload stream ended early; byte count does not match the declared size"));
           return;
         }
         callback();
@@ -502,7 +502,7 @@ export function pipeStreamToGoogleResumablePut({
           fail(pipeErr);
           return;
         }
-        fail(createRelayError(502, "PROXY_10808_ERROR", "本机 10808 中转通道连接异常，请管理员检查代理服务", pipeErr));
+        fail(createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connecting. Ask an administrator to check the proxy service.", pipeErr));
       });
   });
 }
@@ -605,11 +605,11 @@ export function createUploadStreamRelay({
     const id = String(uploadId ?? "").trim();
     deleteStagedFile(userId, id, { role });
     if (!id || !activeUploads.has(id)) {
-      throw createRelayError(404, "NOT_FOUND", "未找到进行中的上传任务");
+      throw createRelayError(404, "NOT_FOUND", "No in-progress upload task was found");
     }
     const entry = activeUploads.get(id);
     if (userId !== null && role !== "admin" && entry.userId !== String(userId).trim()) {
-      throw createRelayError(403, "FORBIDDEN", "无权取消其他用户的上传任务");
+      throw createRelayError(403, "FORBIDDEN", "Cross-user upload cancellation is not allowed");
     }
     activeUploads.delete(id);
     entry.abort(reason);
@@ -642,13 +642,13 @@ export function createUploadStreamRelay({
 
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
-      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "未鉴权的上传请求" });
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "Unauthenticated upload request" });
       return;
     }
 
     const slotId = String(req.user?.slotId ?? "").trim();
     if (!slotId) {
-      sendJson(res, 409, { ok: false, code: "FORBIDDEN", error: "当前账号未绑定可用槽位，请联系管理员配置" });
+      sendJson(res, 409, { ok: false, code: "FORBIDDEN", error: "This account is not linked to an available slot. Ask an administrator to configure one." });
       return;
     }
 
@@ -664,12 +664,12 @@ export function createUploadStreamRelay({
     const { uploadId, filename, mimeType, size } = meta;
 
     if (activeUploads.has(uploadId)) {
-      sendJson(res, 409, { ok: false, code: "UPSTREAM_BUSY", error: "相同上传标识的任务正在进行中" });
+      sendJson(res, 409, { ok: false, code: "UPSTREAM_BUSY", error: "A task with the same upload identifier is already in progress" });
       return;
     }
 
     if (size > 0 && req.readableEnded) {
-      sendJson(res, 400, { ok: false, code: "UNSUPPORTED_FILE", error: "上传请求流已被提前消费或为空" });
+      sendJson(res, 400, { ok: false, code: "UNSUPPORTED_FILE", error: "The upload request stream was already consumed or is empty" });
       return;
     }
 
@@ -714,7 +714,7 @@ export function createUploadStreamRelay({
       // Strictly concurrent read-only slot lookup: NEVER call slotCtx.enqueue().
       slotCtx = await getSlotContext(slotId, req);
       if (!slotCtx) {
-        sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: "未找到绑定的账号槽位" });
+        sendJson(res, 404, { ok: false, code: "NOT_FOUND", error: "The linked account slot was not found" });
         return;
       }
 
@@ -767,7 +767,7 @@ export function createUploadStreamRelay({
             received += buf.length;
             if (received > MAX_STAGED_FILE_BYTES) {
               cleanup();
-              reject(createRelayError(400, "UNSUPPORTED_FILE", "上传文件体积超出限制"));
+              reject(createRelayError(400, "UNSUPPORTED_FILE", "Uploaded file exceeds the size limit"));
               return;
             }
             chunks.push(buf);
@@ -790,7 +790,7 @@ export function createUploadStreamRelay({
         }
         const finalBuf = Buffer.concat(chunks, received);
         if (finalBuf.length === 0) {
-          throw createRelayError(400, "UNSUPPORTED_FILE", "上传文件内容为空");
+          throw createRelayError(400, "UNSUPPORTED_FILE", "Uploaded file is empty");
         }
         storeStagedFile({
           uploadId,
@@ -883,7 +883,7 @@ export function createUploadStreamRelay({
             code: "UPSTREAM_TIMEOUT",
             cancelled: true,
             uploadId,
-            error: "操作已取消",
+            error: "Operation cancelled",
           });
         }
         return;
@@ -891,7 +891,7 @@ export function createUploadStreamRelay({
       const mapped = classifyUploadError(err);
       if (mapped.code === "SLOT_AUTH_EXPIRED") {
         try {
-          slotCtx?.markAuthExpired?.(mapped.message || "当前绑定账号登录已失效，请联系管理员重新验证");
+          slotCtx?.markAuthExpired?.(mapped.message || "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
         } catch {}
       }
       if (!res.headersSent) {
@@ -916,7 +916,7 @@ export function createUploadStreamRelay({
     setSecurityHeaders(res);
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
-      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "未鉴权的取消请求" });
+      sendJson(res, 403, { ok: false, code: "FORBIDDEN", error: "Unauthenticated cancellation request" });
       return;
     }
 

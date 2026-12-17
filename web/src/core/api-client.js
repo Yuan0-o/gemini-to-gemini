@@ -1,13 +1,13 @@
 /**
- * 纯流式前端 API 与 SSE 客户端（M07 Frontend-Core）。
- * - 统一封装全站 REST 请求与 SSE 流式读取器（带 AbortController 与空闲超时守卫）。
- * - 不可绕过安全约束：变更型非 GET SSE（chat/stream、edit、regenerate、modify、canvas/sync、
- *   research/approve、images/generate）严禁自动重放写请求；仅只读 GET SSE（login/stream、chat/stream resume）
- *   允许瞬断指数退避重连并提示温和中文文案。
- * - 纯二进制流式上传（POST /api/gemini/upload/stream 与 DELETE /api/gemini/upload/:uploadId），
- *   带真实上传进度与 2 GiB 上限守卫，彻底废除内联 base64 与外部 Worker 上传。
- * - 媒体 410 MEDIA_TOKEN_EXPIRED 无感续签恢复器，并发请求合流且单轮严格最多重试 1 次防死循环。
- * - 8 枚举错误码按角色（普通用户 / 管理员）分级翻译并脱敏敏感凭据。
+ * Streaming frontend API and SSE client (M07 Frontend-Core).
+ * - Wraps all REST requests and the SSE stream reader (with AbortController and idle-timeout guards).
+ * - Hard safety constraint: mutating non-GET SSE (chat/stream, edit, regenerate, modify, canvas/sync,
+ *   research/approve, images/generate) must never auto-replay write requests; only read-only GET SSE (login/stream, chat/stream resume)
+ *   may reconnect with exponential backoff after transient drops, with a gentle user-facing message.
+ * - Pure binary streaming upload (POST /api/gemini/upload/stream and DELETE /api/gemini/upload/:uploadId),
+ *   with real upload progress and a 2 GiB cap; no inline base64 or external Worker uploads.
+ * - Media 410 MEDIA_TOKEN_EXPIRED silent-refresh recovery; concurrent requests coalesce and each round retries at most once.
+ * - The 8 enumerated error codes are translated per role (user / admin) with credentials redacted.
  */
 
 import { ERROR_CODES, UI_COPY, formatUploadProgress } from "./ui-copy.js";
@@ -168,22 +168,21 @@ export function translateError(error, { role = "user", context = "" } = {}) {
   } else if (context === "auth_login") {
     const cleanAuthMsg = redactDiagnosticText(rawMessage);
     if (status === 401) {
-      message = "用户名或密码错误，请重新输入";
+      message = "Incorrect username or password. Please try again.";
       showRetry = false;
     } else if (
       (status === 400 || status === 403 || status === 429) &&
       cleanAuthMsg &&
       cleanAuthMsg.length <= 140 &&
-      /[\u4e00-\u9fa5]/.test(cleanAuthMsg) &&
-      !/\[REDACTED|stack|syntaxerror|typeerror/i.test(cleanAuthMsg)
+      !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(cleanAuthMsg)
     ) {
       message = cleanAuthMsg;
       showRetry = false;
     } else if (status === 429) {
-      message = "登录尝试过于频繁，请 15 分钟后再试";
+      message = "Too many sign-in attempts. Please try again in 15 minutes.";
       showRetry = false;
     } else if (status === 403) {
-      message = "该账号已被管理员停用或无权登录";
+      message = "This account has been disabled by an administrator or is not allowed to sign in.";
       showRetry = false;
     } else {
       message = UI_COPY.feedback.serviceUnavailable;
@@ -420,7 +419,7 @@ export class SseStreamParser {
 function defaultAbortableSleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      const err = new Error("已取消");
+      const err = new Error("Cancelled");
       err.name = "AbortError";
       reject(err);
       return;
@@ -434,7 +433,7 @@ function defaultAbortableSleep(ms, signal) {
     const onAbort = () => {
       clearTimeout(timer);
       cleanup();
-      const err = new Error("已取消");
+      const err = new Error("Cancelled");
       err.name = "AbortError";
       reject(err);
     };
@@ -509,7 +508,7 @@ function assertEnumValue(value, allowedList, label) {
       status: 400,
       code: "FORBIDDEN",
       userMessage: UI_COPY.feedback.actionRollback,
-      adminDetail: `非法的 ${label} 枚举值: ${str}`,
+      adminDetail: `Invalid ${label} enum value: ${str}`,
       retriable: false,
     });
   }
@@ -587,7 +586,7 @@ export function createApiClient({
         status: 0,
         code: "PROXY_10808_ERROR",
         userMessage: UI_COPY.feedback.serviceUnavailable,
-        adminDetail: "当前运行环境缺少 fetch 实现",
+        adminDetail: "No fetch implementation in this environment",
       });
     }
     return fn;
@@ -611,13 +610,13 @@ export function createApiClient({
       payload && typeof payload === "object"
         ? String(payload.error ?? payload.message ?? rawText ?? "")
         : String(rawText ?? "");
-    if (/^(?:未登录|登录状态已失效|登录已过期)/.test(rawMsg.trim())) {
+    if (/^(?:not signed in|not logged in|unauthorized|session expired|your session has expired|未登录|登录状态已失效|登录已过期)/i.test(rawMsg.trim())) {
       return "site";
     }
     if (
       String(payload?.code ?? "").toUpperCase() === "SLOT_AUTH_EXPIRED" ||
       (cleanPath.includes("/api/gemini/") &&
-        /绑定账号|槽位|管理员重新验证|google|gemini|upstream|re-?login/i.test(rawMsg))
+        /linked account|slot|administrator to verify|绑定账号|槽位|管理员重新验证|google|gemini|upstream|re-?login/i.test(rawMsg))
     ) {
       return "upstream_slot";
     }
@@ -739,7 +738,7 @@ export function createApiClient({
           try {
             onUnauthorized(err);
           } catch {
-            // 忽略未登录回调异常
+            // Ignore signed-out callback errors
           }
         } else if (
           response.status === 401 &&
@@ -749,7 +748,7 @@ export function createApiClient({
           try {
             onUpstreamSlotExpired(err);
           } catch {
-            // 忽略槽位失效回调异常
+            // Ignore slot-expired callback errors
           }
         }
         throw err;
@@ -822,7 +821,7 @@ export function createApiClient({
     } = {},
   ) {
     const upperMethod = String(method || "GET").toUpperCase();
-    // 不可绕过安全约束：非 GET 变更型 SSE 绝对禁止自动重放写请求（仅允许在收到服务端 seq 后切换只读 GET 续流）
+    // Hard safety constraint: mutating non-GET SSE must never auto-replay write requests (only switch to read-only GET resume after a server seq)
     const isReadOnlyGet = upperMethod === "GET";
     const canAutoReconnect = isReadOnlyGet && allowReconnect !== false;
     const canResumeReadOnly = typeof resumeGetUrlBuilder === "function";
@@ -928,7 +927,7 @@ export function createApiClient({
                 try {
                   onUnauthorized(err);
                 } catch {
-                  // 忽略
+                  // Ignore
                 }
               } else if (
                 response.status === 401 &&
@@ -938,7 +937,7 @@ export function createApiClient({
                 try {
                   onUpstreamSlotExpired(err);
                 } catch {
-                  // 忽略
+                  // Ignore
                 }
               }
               const nonRetryableHttp =
@@ -958,7 +957,7 @@ export function createApiClient({
               throw new ApiError(UI_COPY.feedback.serviceUnavailable, {
                 status: 502,
                 code: "PROXY_10808_ERROR",
-                adminDetail: "SSE 响应缺少可读流 body",
+                adminDetail: "SSE response has no readable stream body",
               });
             }
 
@@ -1020,7 +1019,7 @@ export function createApiClient({
               return;
             }
 
-            // 服务端/CDN 提前关闭连接但未发 done：若已收到服务端 seq 则自动切换只读 GET 续流（严禁重放 POST！）
+            // Server/CDN closed early without done: if a server seq was received, switch to read-only GET resume (never replay the POST)
             if (!canAutoReconnect) {
               if (canResumeReadOnly && lastSeq > 0 && resumeCount < 20) {
                 resumeCount += 1;
@@ -1034,7 +1033,7 @@ export function createApiClient({
                 status: 504,
                 code: "UPSTREAM_TIMEOUT",
                 userMessage: UI_COPY.feedback.responseTimeout,
-                adminDetail: "SSE 流在收到 done 前提前结束",
+                adminDetail: "SSE stream ended before done",
                 retriable: true,
               });
               const translated = translateError(interruptedErr, { role });
@@ -1047,7 +1046,7 @@ export function createApiClient({
             throw new ApiError(UI_COPY.feedback.reconnecting, {
               status: 0,
               code: "UPSTREAM_TIMEOUT",
-              adminDetail: "只读 SSE 连接意外中断",
+              adminDetail: "Read-only SSE connection dropped unexpectedly",
             });
           } catch (err) {
             clearIdleTimer();
@@ -1055,7 +1054,7 @@ export function createApiClient({
               try {
                 await reader.cancel();
               } catch {
-                // 忽略流取消异常
+                // Ignore stream-cancel errors
               }
             }
 
@@ -1063,7 +1062,7 @@ export function createApiClient({
               return;
             }
 
-            // CDN（如 EdgeOne）在约 30s 断开长流时，绝不重放 POST，而是无缝切换只读 GET /chat/stream/:requestId?afterSeq=N 续收
+            // When a CDN (e.g. EdgeOne) cuts long streams at ~30s, never replay the POST; seamlessly switch to read-only GET /chat/stream/:requestId?afterSeq=N
             if (canResumeReadOnly && lastSeq > 0 && resumeCount < 20 && !idleTimedOut) {
               resumeCount += 1;
               activeMethod = "GET";
@@ -1193,7 +1192,7 @@ export function createApiClient({
           label: formatUploadProgress(percent),
         });
       } catch {
-        // 进度回调异常不中断流式上传
+        // Progress callback errors must not interrupt the streaming upload
       }
     };
 
@@ -1210,7 +1209,7 @@ export function createApiClient({
         if (!Number.isSafeInteger(resolvedSize) || resolvedSize < 0) {
           throw buildApiErrorFromPayload({
             status: 400,
-            payload: { code: "UNSUPPORTED_FILE", error: "缺少有效的文件大小信息" },
+            payload: { code: "UNSUPPORTED_FILE", error: "Missing valid file size" },
             role,
             context: "upload",
           });
@@ -1239,7 +1238,7 @@ export function createApiClient({
               try {
                 xhr.abort();
               } catch {
-                // 忽略
+                // Ignore
               }
             };
             controller.signal.addEventListener("abort", onAbortSignal, { once: true });
@@ -1306,7 +1305,7 @@ export function createApiClient({
               reject(
                 buildApiErrorFromPayload({
                   status: 0,
-                  payload: { code: "PROXY_10808_ERROR", error: "流式上传网络连接中断" },
+                  payload: { code: "PROXY_10808_ERROR", error: "Streaming upload connection dropped" },
                   role,
                   context: "upload",
                 }),
@@ -1331,7 +1330,7 @@ export function createApiClient({
           });
         }
 
-        // Fetch 原始二进制流上传通道（用于 ReadableStream 或无 XHR 环境）
+        // Fetch raw-binary streaming upload channel (for ReadableStream or no-XHR environments)
         const fetchFn = resolveFetch();
         emitProgress(0, resolvedSize);
 
@@ -1465,7 +1464,7 @@ export function createApiClient({
         try {
           activeXhr.abort();
         } catch {
-          // 忽略
+          // Ignore
         }
       }
       if (!controller.signal.aborted) {
@@ -1474,7 +1473,7 @@ export function createApiClient({
       try {
         await cancelFileUpload(resolvedUploadId);
       } catch {
-        // 取消流式上传后后端若已结束则忽略清理异常
+        // After cancelling a streaming upload, ignore cleanup errors if the backend already finished
       }
     }
 
@@ -1528,11 +1527,11 @@ export function createApiClient({
     }
     if (!signal) return inFlight;
     if (signal.aborted) {
-      throw new ApiError("请求已取消", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false });
+      throw new ApiError("Request cancelled", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false });
     }
     return await new Promise((resolve, reject) => {
       const onAbort = () => {
-        reject(new ApiError("请求已取消", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false }));
+        reject(new ApiError("Request cancelled", { status: 0, code: "ABORT_ERR", cancelled: true, retriable: false }));
       };
       signal.addEventListener("abort", onAbort, { once: true });
       inFlight.then(
@@ -1602,7 +1601,7 @@ export function createApiClient({
       });
     }
 
-    // 首次续签提示，单轮严格只续签并重试 1 次
+    // First refresh notice; each round refreshes and retries exactly once
     onRefreshing?.({
       cid: String(cid ?? "").trim(),
       mediaId: String(mediaId ?? "").trim(),
@@ -1630,7 +1629,7 @@ export function createApiClient({
         status: 410,
         code: "MEDIA_TOKEN_EXPIRED",
         userMessage: UI_COPY.feedback.mediaLoadFailed,
-        adminDetail: "媒体令牌续签响应未返回新的 streamUrl",
+        adminDetail: "Media token refresh response returned no new streamUrl",
         retriable: true,
       });
     }
@@ -1646,7 +1645,7 @@ export function createApiClient({
     }
 
     const { json: secondJson, text: secondText } = await parseResponseBody(secondRes);
-    // 单轮最多重试 1 次：二次仍失败立即止步，绝对防死循环
+    // At most one retry per round: stop immediately on a second failure (no loops)
     throw buildApiErrorFromPayload({
       status: secondRes.status,
       payload: secondJson,
@@ -1666,7 +1665,7 @@ export function createApiClient({
     onRefreshing = onMediaRefreshing,
     role = getRole(),
   } = {}) {
-    // 单轮硬限 1 次续签防死循环
+    // Hard limit of one refresh per round (no loops)
     if (Number(attemptedCount) >= 1) {
       return {
         ok: false,
@@ -1676,7 +1675,7 @@ export function createApiClient({
           status: 410,
           code: "MEDIA_TOKEN_EXPIRED",
           userMessage: UI_COPY.feedback.mediaLoadFailed,
-          adminDetail: "媒体单轮续签次数已达上限（1 次）",
+          adminDetail: "Media refresh limit for this round reached (1)",
           retriable: true,
         }),
       };
@@ -1708,7 +1707,7 @@ export function createApiClient({
           };
         }
       } catch {
-        // HEAD 探测失败后继续尝试一次令牌续签
+        // If the HEAD probe fails, still try one token refresh
       }
     }
 
@@ -1775,7 +1774,7 @@ export function createApiClient({
     return null;
   }
 
-  // ===== 健康检查与认证 =====
+  // ===== Health check and auth =====
   const getHealth = () => requestJson("/api/health");
   const login = ({ username, password }) =>
     requestJson("/api/auth/login", { method: "POST", body: { username, password }, context: "auth_login" });
@@ -1784,7 +1783,7 @@ export function createApiClient({
   const getGeminiStatus = () => requestJson("/api/gemini/status");
   const getModels = () => requestJson("/api/gemini/models");
 
-  // ===== 会话与临时对话 =====
+  // ===== Conversations and temporary chats =====
   const listConversations = ({ cursor = "", limit = 40, q = "", force = false } = {}) =>
     requestJson(`/api/gemini/conversations${buildQuery({ cursor, limit, q, ...(force ? { force: "1" } : {}) })}`);
   const getConversation = (cid, { signal = null, force = false } = {}) =>
@@ -1819,7 +1818,7 @@ export function createApiClient({
     });
   };
 
-  // ===== 流式对话与轮次操控（变更型 POST SSE 严禁自动重放；仅允许只读 GET 续流） =====
+  // ===== Streaming chat and turn controls (mutating POST SSE never auto-replays; read-only GET resume only) =====
   const streamChat = (
     {
       cid = "",
@@ -1864,7 +1863,7 @@ export function createApiClient({
   const resumeChatStream = (requestId, { afterSeq = 0, ...streamOpts } = {}) => {
     const resolvedReqId = String(requestId ?? "").trim();
     if (!resolvedReqId) {
-      throw new ApiError("缺少续流任务编号", { status: 400, code: "FORBIDDEN" });
+      throw new ApiError("Missing resume task id", { status: 400, code: "FORBIDDEN" });
     }
     return openSseStream(
       `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
@@ -1881,7 +1880,7 @@ export function createApiClient({
   const getChatStreamStatus = (requestId, { signal = null, timeoutMs = 8000 } = {}) => {
     const resolvedReqId = String(requestId ?? "").trim();
     if (!resolvedReqId) {
-      throw new ApiError("缺少流式任务编号", { status: 400, code: "FORBIDDEN" });
+      throw new ApiError("Missing stream task id", { status: 400, code: "FORBIDDEN" });
     }
     return requestJson(`/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}/status`, {
       method: "GET",
@@ -2045,7 +2044,7 @@ export function createApiClient({
     );
   };
 
-  // ===== 画布接口 =====
+  // ===== Canvas API =====
   const openCanvas = (cid, payload = {}, { signal = null } = {}) =>
     requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/open`, {
       method: "POST",
@@ -2070,7 +2069,7 @@ export function createApiClient({
       context: "mutation",
     });
 
-  // ===== 二级工作区功能接口 =====
+  // ===== Secondary workspace feature API =====
   const getImagesStudio = () => requestJson("/api/gemini/nav/images");
   const generateStudioImage = (payload = {}, streamOpts = {}) => {
     const resolvedReqId = String(payload?.requestId || generateRequestId());
@@ -2129,7 +2128,7 @@ export function createApiClient({
       context: "mutation",
     });
 
-  // ===== 管理控制台接口（零明文写密钥，彻底移除旧部署命令接口） =====
+  // ===== Admin console API (no plaintext secret writes; legacy deploy-command API removed) =====
   const getAdminOverview = () => requestJson("/api/admin/overview");
   const testAdminProxy = (payload = {}) =>
     requestJson("/api/admin/proxy/test", { method: "POST", body: payload });
@@ -2226,7 +2225,7 @@ export function createApiClient({
     });
   };
 
-  // ===== 多机集群管理接口（Master 从节点管理 + Slave 连接密钥管理） =====
+  // ===== Multi-node cluster API (master slave-node management + slave connection secrets) =====
   const listClusterKeys = () => requestJson("/api/admin/cluster/keys");
   const createClusterKey = (payload = {}) =>
     requestJson("/api/admin/cluster/keys", { method: "POST", body: payload, context: "mutation" });
@@ -2295,7 +2294,7 @@ export function createApiClient({
               status: 403,
               code: "FORBIDDEN",
               userMessage: UI_COPY.admin.secretMaskedNotice,
-              adminDetail: `安全策略禁止明文写入敏感字段: ${key}`,
+              adminDetail: `Security policy forbids plaintext writes to sensitive field: ${key}`,
               retriable: false,
             }),
           );

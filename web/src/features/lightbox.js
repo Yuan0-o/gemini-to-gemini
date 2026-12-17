@@ -1,9 +1,9 @@
 /**
- * 全屏媒体灯箱（M08 Frontend-Media）。
- * - 严格接入 M07 overlay-manager（OVERLAY_TYPES.LIGHTBOX，优先级 400），
- *   严禁在 window/document 重复注册全局 keydown 监听；按 Esc 与点击遮罩按 LIFO 立即收起。
- * - 支持缩放/平移、多图左右切换、底部缩略条、提示词与元信息查看、原图下载（?download=1）、
- *   客户端转 PNG 剪贴板复制、以此图为参考继续创作及 410/403 单次续签防死循环。
+ * Full-screen media lightbox (M08 Frontend-Media).
+ * - Strictly integrates with the M07 overlay-manager (OVERLAY_TYPES.LIGHTBOX, priority 400),
+ *   never registering duplicate global keydown listeners on window/document; Esc and backdrop clicks close immediately in LIFO order.
+ * - Supports zoom/pan, prev/next across images, a bottom thumbnail strip, prompt and metadata viewing, original download (?download=1),
+ *   client-side PNG clipboard copy, continue creating from this image as a reference, and single 410/403 renewal without loops.
  */
 
 import { Icons } from "../icons.js";
@@ -146,7 +146,7 @@ export function createLightbox({
         domRefs.activeMediaEl.removeAttribute?.("src");
         domRefs.activeMediaEl.load?.();
       } catch {
-        // 忽略媒体释放异常
+        // Ignore media release errors
       }
     }
   }
@@ -324,7 +324,7 @@ export function createLightbox({
       promptHeader.className = "gem-lb-info-section-head";
       const promptTitle = doc.createElement("span");
       promptTitle.className = "gem-lb-info-label";
-      promptTitle.textContent = "提示词";
+      promptTitle.textContent = "Prompt";
 
       const copyPromptBtn = doc.createElement("button");
       copyPromptBtn.type = "button";
@@ -360,18 +360,18 @@ export function createLightbox({
     metaList.className = "gem-lb-info-meta";
 
     const rows = [];
-    if (active.filename) rows.push(["文件名", active.filename]);
+    if (active.filename) rows.push(["File name", active.filename]);
     if (active.width > 0 && active.height > 0) {
-      rows.push(["分辨率", `${Math.round(active.width)} × ${Math.round(active.height)}`]);
+      rows.push(["Resolution", `${Math.round(active.width)} × ${Math.round(active.height)}`]);
     }
-    if (active.aspectRatio) rows.push(["宽高比", active.aspectRatio]);
-    if (active.mimeType) rows.push(["文件类型", active.mimeType]);
+    if (active.aspectRatio) rows.push(["Aspect ratio", active.aspectRatio]);
+    if (active.mimeType) rows.push(["File type", active.mimeType]);
     const dur = formatMediaDuration(active.durationSec);
-    if (dur) rows.push(["时长", dur]);
+    if (dur) rows.push(["Duration", dur]);
     const sz = formatByteSize(active.size);
-    if (sz) rows.push(["文件大小", sz]);
+    if (sz) rows.push(["File size", sz]);
     if (rows.length === 0) {
-      rows.push(["媒体类型", active.kind === MEDIA_KINDS.VIDEO ? "视频" : active.kind === MEDIA_KINDS.AUDIO ? "音频" : "图像"]);
+      rows.push(["Media type", active.kind === MEDIA_KINDS.VIDEO ? "Video" : active.kind === MEDIA_KINDS.AUDIO ? "Audio" : "Image"]);
     }
 
     for (const [k, v] of rows) {
@@ -404,7 +404,7 @@ export function createLightbox({
         index === activeIndex
           ? "gem-lb-filmstrip-item is-active"
           : "gem-lb-filmstrip-item";
-      thumbBtn.setAttribute("aria-label", `切换到第 ${index + 1} 项`);
+      thumbBtn.setAttribute("aria-label", `Go to item ${index + 1}`);
       thumbBtn.setAttribute("aria-current", index === activeIndex ? "true" : "false");
       thumbBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -557,7 +557,7 @@ export function createLightbox({
     rootEl.setAttribute("data-overlay-backdrop", resolvedOverlayId);
     rootEl.setAttribute("data-overlay-id", resolvedOverlayId);
 
-    // 仅在灯箱容器节点绑定局部快捷键；Escape 放行冒泡至 M07 overlay-manager 唯一全局监听按 LIFO 收起
+    // Bind local shortcuts only on the lightbox container; Escape bubbles to the M07 overlay-manager's single global listener to close in LIFO order
     rootEl.addEventListener("keydown", (ev) => {
       if (!ev || !isOpened || ev.isComposing) return;
       if (ev.key === "Escape") return;
@@ -649,7 +649,7 @@ export function createLightbox({
     const infoBtnEl = makeToolButton({
       className: "gem-lb-tool-btn",
       iconSvg: LIGHTBOX_ICONS.info,
-      label: "查看提示词与元信息",
+      label: "View prompt and details",
       showLabel: false,
       onClick: () => toggleInfo(),
     });
@@ -676,7 +676,7 @@ export function createLightbox({
 
     const stageEl = doc.createElement("div");
     stageEl.className = "gem-lb-stage";
-    // 点击空白舞台区域同样命中 M07 非穿透遮罩判定
+    // Clicking empty stage area also hits the M07 non-passthrough backdrop handling
     stageEl.setAttribute("data-overlay-backdrop", resolvedOverlayId);
 
     const skeletonEl = doc.createElement("div");
@@ -686,7 +686,7 @@ export function createLightbox({
     const mediaWrapEl = doc.createElement("div");
     mediaWrapEl.className = "gem-lb-media-wrap";
 
-    // 组件局部滚轮缩放与指针拖拽平移（零 window 全局监听）
+    // Component-local wheel zoom and pointer-drag pan (zero window global listeners)
     stageEl.addEventListener("wheel", (ev) => {
       const active = getActiveItem();
       if (!active || active.kind !== MEDIA_KINDS.IMAGE) return;
@@ -721,7 +721,7 @@ export function createLightbox({
       try {
         mediaWrapEl.releasePointerCapture?.(activeDrag.pointerId);
       } catch {
-        // 忽略指针释放异常
+        // Ignore pointer release errors
       }
       activeDrag = null;
       mediaWrapEl.removeAttribute?.("data-dragging");
@@ -762,14 +762,14 @@ export function createLightbox({
     const prevBtnEl = makeToolButton({
       className: "gem-lb-nav-btn gem-lb-nav-btn--prev",
       iconSvg: LIGHTBOX_ICONS.chevronLeft,
-      label: "上一张",
+      label: "Previous",
       onClick: () => prev(),
     });
 
     const nextBtnEl = makeToolButton({
       className: "gem-lb-nav-btn gem-lb-nav-btn--next",
       iconSvg: LIGHTBOX_ICONS.chevronRight,
-      label: "下一张",
+      label: "Next",
       onClick: () => next(),
     });
 
@@ -778,7 +778,7 @@ export function createLightbox({
     const zoomOutBtn = makeToolButton({
       className: "gem-lb-zoom-btn",
       iconSvg: LIGHTBOX_ICONS.zoomOut,
-      label: "缩小",
+      label: "Zoom out",
       onClick: () => zoomOut(),
     });
     const zoomValueEl = doc.createElement("span");
@@ -787,13 +787,13 @@ export function createLightbox({
     const zoomInBtn = makeToolButton({
       className: "gem-lb-zoom-btn",
       iconSvg: LIGHTBOX_ICONS.zoomIn,
-      label: "放大",
+      label: "Zoom in",
       onClick: () => zoomIn(),
     });
     const zoomResetBtn = makeToolButton({
       className: "gem-lb-zoom-btn",
       iconSvg: LIGHTBOX_ICONS.zoomReset,
-      label: "重置缩放",
+      label: "Reset zoom",
       onClick: () => resetZoom(),
     });
     zoomBarEl.appendChild(zoomOutBtn);
@@ -815,7 +815,7 @@ export function createLightbox({
     const infoHeader = doc.createElement("div");
     infoHeader.className = "gem-lb-info-header";
     const infoTitle = doc.createElement("span");
-    infoTitle.textContent = "媒体详情";
+    infoTitle.textContent = "Media details";
     const infoCloseBtn = makeToolButton({
       className: "gem-lb-info-close",
       iconSvg: Icons.close,
@@ -889,7 +889,7 @@ export function createLightbox({
       try {
         activeCopyController.abort();
       } catch {
-        // 忽略中止异常
+        // Ignore abort errors
       }
     }
     activeCopyController = null;
@@ -912,7 +912,7 @@ export function createLightbox({
       try {
         focusTarget.focus();
       } catch {
-        // 忽略不可聚焦元素
+        // Ignore non-focusable elements
       }
     }
 
@@ -977,7 +977,7 @@ export function createLightbox({
     createRecoveryForSession(cid, items);
     const backdropEl = buildDom();
 
-    // 原地更新时不产生重复浮层栈条目；首次打开注册为 LIGHTBOX（优先级 400）
+    // In-place updates create no duplicate overlay-stack entries; first open registers as LIGHTBOX (priority 400)
     if (!wasAlreadyOpen || !overlayManager.has(resolvedOverlayId)) {
       overlayManager.register({
         id: resolvedOverlayId,
@@ -1001,7 +1001,7 @@ export function createLightbox({
       try {
         rootEl.focus();
       } catch {
-        // 忽略聚焦异常
+        // Ignore focus errors
       }
     }
 
@@ -1155,7 +1155,7 @@ export function createLightbox({
     const remixCb = callbacks.onRemixImage;
     const itemSnapshot = { ...active };
 
-    // 先免拦收起灯箱，再直达图像创作台/输入框参考附件
+    // Close the lightbox first, then go straight to the image studio / composer reference attachment
     await close("remix");
 
     if (typeof remixCb === "function") {
@@ -1181,7 +1181,7 @@ export function createLightbox({
         else list.push(payload);
         draftStore.saveAttachments(targetCid, list);
       } catch {
-        // 忽略存储回退异常
+        // Ignore storage fallback errors
       }
     }
 
@@ -1194,7 +1194,7 @@ export function createLightbox({
           sourceCid: payload.sourceCid || "",
         });
       } catch {
-        // 忽略视图切换异常
+        // Ignore view-switch errors
       }
     }
     return true;
