@@ -3,6 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
+import {
+  READ_ATTACHMENT_STATE_FN,
+  isAttachmentSettleReady,
+  attachmentSeenUpstream,
+  attachmentSettleTimeoutMs,
+} from "./attachment-settle.mjs";
 
 function runExecFile(bin, args, { env = process.env, timeout = 5000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -352,42 +358,16 @@ export async function x11AttachFilesOnPage(
   }
 
   const readUploadState = () =>
-    page
-      .evaluate(() => {
-        const area =
-          document.querySelector("input-area-v2, .input-area-container, form") ||
-          document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
-          document;
-        const previews = area.querySelectorAll(
-          'uploader-file-preview, xap-deferred-image-loader, .file-preview, .file-preview-container, [data-test-id*="file-preview"], button[aria-label*="Remove file" i], button[aria-label*="Remove image" i], button[aria-label*="移除"]'
-        ).length;
-        const previewImgs = Array.from(
-          area.querySelectorAll(
-            'uploader-file-preview img, .file-preview img, .file-preview-container img, [data-test-id*="file-preview"] img, input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"], input-area-v2 img[src^="https://"]'
-          )
-        );
-        const readyImgs = previewImgs.filter((im) => im.complete && (im.naturalWidth || 0) > 0).length;
-        const spinners = Array.from(
-          area.querySelectorAll(
-            'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .uploading'
-          )
-        ).filter((el) => {
-          const st = window.getComputedStyle(el);
-          const r = el.getBoundingClientRect();
-          return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
-        }).length;
-        return {
-          previewCount: previews + previewImgs.length,
-          readyImgs,
-          spinners,
-        };
-      })
-      .catch(() => ({ previewCount: 0, readyImgs: 0, spinners: 0 }));
+    page.evaluate(READ_ATTACHMENT_STATE_FN).catch(() => ({
+      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0, errorChips: 0,
+    }));
 
-  const waitForAttachmentSettle = async (beforeCount, expectImg = false) => {
-    // Allow Gemini Angular UI time to mount upload spinner before checking spinners === 0
+  // Upstream-confirmed readiness: every expected chip present, no upload
+  // progress/cancel affordance, image previews loaded, stable across
+  // consecutive polls. Deadline scales with payload size.
+  const waitForAttachmentSettle = async (before, expected, totalBytes = 0) => {
     await sleep(900, signal);
-    const deadline = Date.now() + 28_000;
+    const deadline = Date.now() + attachmentSettleTimeoutMs(totalBytes);
     let seenPreview = false;
     let stableTicks = 0;
     while (Date.now() < deadline) {
@@ -397,13 +377,11 @@ export async function x11AttachFilesOnPage(
         throw err;
       }
       const st = await readUploadState();
-      if (st.previewCount > beforeCount) {
-        seenPreview = true;
-      }
-      const imgOk = !expectImg || st.readyImgs > 0;
-      if (seenPreview && st.spinners === 0 && imgOk) {
+      if (attachmentSeenUpstream(st, before)) seenPreview = true;
+      if (st.errorChips > 0) return { settled: false, seenPreview: true, upstreamError: true };
+      if (isAttachmentSettleReady(st, before, expected)) {
         stableTicks += 1;
-        if (stableTicks >= 3) {
+        if (stableTicks >= 4) {
           await sleep(400, signal);
           return { settled: true, seenPreview: true };
         }
@@ -412,9 +390,6 @@ export async function x11AttachFilesOnPage(
       }
       await sleep(250, signal);
     }
-    // Distinguish "never appeared" (safe to try another attach route) from
-    // "appeared but never settled" (submitting now would send without a
-    // finished attachment; re-attaching would duplicate it).
     return { settled: false, seenPreview };
   };
 
@@ -450,7 +425,7 @@ export async function x11AttachFilesOnPage(
       await sleep(150, signal);
     });
 
-    const settle = await waitForAttachmentSettle(before.previewCount, true);
+    const settle = await waitForAttachmentSettle(before, { files: 1, images: 1 }, img.buffer.length);
     if (!settle.settled) {
       if (settle.seenPreview) {
         throw new Error(
@@ -524,8 +499,9 @@ export async function x11AttachFilesOnPage(
     });
 
     const settle = await waitForAttachmentSettle(
-      before.previewCount,
-      otherFiles.some((f) => /^image\//i.test(f.mimeType))
+      before,
+      { files: otherFiles.length, images: otherFiles.filter((f) => /^image\//i.test(f.mimeType)).length },
+      otherFiles.reduce((n, f) => n + f.buffer.length, 0)
     );
     if (!settle.settled) {
       throw new Error(

@@ -1122,6 +1122,45 @@ export function createWorkspaceRouter({
     return out;
   };
 
+  // Heal turns whose attachments were lost (upstream extraction missed the
+  // chips / older cache snapshots): persisted attachmentsMeta from the
+  // clean timeline is the durable record of what the user uploaded.
+  const mergeAttachmentsMetaIntoTurns = (cid, turns) => {
+    if (!migrationManager || !Array.isArray(turns) || turns.length === 0) return turns;
+    let timeline = [];
+    try { timeline = migrationManager.getCleanTimeline(cid) || []; } catch { return turns; }
+    const metaUserTurns = timeline.filter(
+      (t) => t?.role === "user" && Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0,
+    );
+    if (metaUserTurns.length === 0) return turns;
+    let userOrdinal = -1;
+    return turns.map((t) => {
+      if (t?.role !== "user") return t;
+      userOrdinal += 1;
+      if (Array.isArray(t.userAttachments) && t.userAttachments.length > 0) return t;
+      const prompt = String(t.markdown || "").trim();
+      const allUser = timeline.filter((x) => x?.role === "user");
+      const byOrdinal = allUser[userOrdinal];
+      const candidate =
+        byOrdinal && Array.isArray(byOrdinal.attachmentsMeta) && byOrdinal.attachmentsMeta.length > 0 &&
+        (!prompt || String(byOrdinal.markdown || "").trim() === prompt)
+          ? byOrdinal
+          : metaUserTurns.find((e) => prompt && String(e.markdown || "").trim() === prompt);
+      if (!candidate) return t;
+      return {
+        ...t,
+        userAttachments: candidate.attachmentsMeta.map((a, i) => ({
+          mediaId: "",
+          kind: String(a.kind || "file"),
+          name: String(a.name || "attachment"),
+          mimeType: String(a.mimeType || "application/octet-stream"),
+          size: Number(a.size) || null,
+          streamUrl: "",
+        })),
+      };
+    });
+  };
+
   const resolveMappedUpstreamTurnIndex = (ctx, displayTurnIndex) => {
     if (!migrationManager || !ctx?.cid || typeof migrationManager.resolveTurnUpstreamMapping !== "function") {
       return { upstreamTurnIndex: displayTurnIndex, mapping: null };
@@ -1810,6 +1849,7 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
+              turns: mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns),
               mode: "chat",
               model: sanitizeRequestedModel(cachedConv.model),
               cid,
@@ -1835,6 +1875,9 @@ export function createWorkspaceRouter({
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
       });
+      if (result && Array.isArray(result.turns)) {
+        result.turns = mergeAttachmentsMetaIntoTurns(cid, result.turns);
+      }
       const lastResTurn =
         Array.isArray(result?.turns) && result.turns.length > 0
           ? result.turns[result.turns.length - 1]
@@ -2306,6 +2349,7 @@ export function createWorkspaceRouter({
                 prompt: body.prompt,
                 mode: "chat",
                 model: requestedModel || "",
+                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
               });
             }
             emitUserWorkspaceEvent(ctx.userId, {
@@ -2595,6 +2639,7 @@ export function createWorkspaceRouter({
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
             mediaUrlMap,
+            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
           });
           scheduleSmartTitleSync(activeSlotIdAfterSend, ownerRegisterCid, provisionalTitle);
         } else if (result?.stopped) {
@@ -3864,6 +3909,7 @@ export function createWorkspaceRouter({
               prompt: body.prompt,
               mode: "chat",
               model: requestedModel || "",
+              userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
             });
           }
         }
@@ -3962,6 +4008,7 @@ export function createWorkspaceRouter({
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid),
             mediaUrlMap,
+            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
           });
           scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
         } else if (result?.stopped) {

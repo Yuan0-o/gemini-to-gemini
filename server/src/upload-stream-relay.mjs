@@ -887,6 +887,9 @@ export function createUploadStreamRelay({
         });
         sendJson(res, 200, {
           ok: true,
+          // Bytes are staged on our server only; Google receives the file
+          // at send time. Clients must not present this as upstream success.
+          stage: "staged",
           uploadId,
           uploadPath: `staged://${uploadId}`,
           name: filename,
@@ -951,6 +954,7 @@ export function createUploadStreamRelay({
 
       sendJson(res, 200, {
         ok: true,
+        stage: "google",
         uploadId,
         uploadPath: putResult.uploadPath,
         name: filename,

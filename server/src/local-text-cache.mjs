@@ -55,6 +55,38 @@ function normalizeModeId(raw, hasComputerUse = false) {
   return hasComputerUse ? "chat" : "";
 }
 
+
+/**
+ * Attachment persistence guard: an incoming turn snapshot whose user turn
+ * lost its attachments (upstream DOM extraction missed the chips, or a
+ * locally-built turn never carried them) must not erase attachments that a
+ * previous snapshot already recorded. Match by user-turn ordinal + prompt.
+ */
+export function mergePreserveUserAttachments(incomingTurns = [], existingTurns = []) {
+  if (!Array.isArray(incomingTurns) || !Array.isArray(existingTurns)) return incomingTurns;
+  const existingUserTurns = existingTurns.filter((t) => t?.role === "user");
+  if (existingUserTurns.length === 0) return incomingTurns;
+  let userOrdinal = -1;
+  return incomingTurns.map((t) => {
+    if (t?.role !== "user") return t;
+    userOrdinal += 1;
+    const hasAtts = Array.isArray(t.userAttachments) && t.userAttachments.length > 0;
+    if (hasAtts) return t;
+    const byOrdinal = existingUserTurns[userOrdinal];
+    const prompt = String(t.markdown || "").trim();
+    const candidate =
+      byOrdinal && Array.isArray(byOrdinal.userAttachments) && byOrdinal.userAttachments.length > 0 &&
+      (!prompt || String(byOrdinal.markdown || "").trim() === prompt)
+        ? byOrdinal
+        : existingUserTurns.find(
+            (e) => Array.isArray(e.userAttachments) && e.userAttachments.length > 0 &&
+              prompt && String(e.markdown || "").trim() === prompt,
+          );
+    if (!candidate) return t;
+    return { ...t, userAttachments: candidate.userAttachments.map((a) => ({ ...a })) };
+  });
+}
+
 export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
   if (!Array.isArray(turns)) return { turns: [], hasMedia: false };
   let hasMedia = false;
@@ -204,9 +236,9 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
         const signed = runtime.signMediaToken(userId, {
           slotId: slotId || runtime.slotId || "",
           url: upstream,
-          kind: publicItem.kind === "video" || publicItem.kind === "audio" ? publicItem.kind : "image",
+          kind: ["image", "video", "audio", "file"].includes(publicItem.kind) ? publicItem.kind : "image",
           filename: publicItem.name || "media",
-          mimeType: publicItem.mimeType || "image/png",
+          mimeType: publicItem.mimeType || "application/octet-stream",
         });
         const streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
         if (streamUrl) {
@@ -430,7 +462,7 @@ export class LocalTextCacheStore {
     }
   }
 
-  upsertPendingConversation(slotId, cid, { userId = "", prompt = "", title = "", mode = "chat", model = "" } = {}) {
+  upsertPendingConversation(slotId, cid, { userId = "", prompt = "", title = "", mode = "chat", model = "", userAttachments = [] } = {}) {
     if (!this.enabled) return false;
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
@@ -479,7 +511,7 @@ export class LocalTextCacheStore {
           media: [],
           generatedFiles: [],
           canvases: [],
-          userAttachments: [],
+          userAttachments: Array.isArray(userAttachments) ? userAttachments : [],
           drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
           feedbackState: "none",
           deepResearchPlan: null,
@@ -564,7 +596,10 @@ export class LocalTextCacheStore {
     if (!sid || !normCid) return false;
     try {
       const existingRec = this.getRawConversationRecord(sid, normCid);
-      const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(turns, mediaUrlMap);
+      const mergedTurns = existingRec?.turns?.length
+        ? mergePreserveUserAttachments(turns, existingRec.turns)
+        : turns;
+      const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(mergedTurns, mediaUrlMap);
       const turnsJson = JSON.stringify(safeTurns);
       if (Buffer.byteLength(turnsJson, "utf8") > MAX_CACHED_TEXT_BYTES) {
         return false;
@@ -665,6 +700,7 @@ export class LocalTextCacheStore {
       stopped = false,
       isContinuation = false,
       mediaUrlMap = null,
+      userAttachments = [],
     } = {}
   ) {
     if (!this.enabled) return false;
@@ -680,7 +716,9 @@ export class LocalTextCacheStore {
       let prevTurns = Array.isArray(existing?.turns) ? [...existing.turns] : [];
       // If upsertPendingConversation already saved the pending user prompt turn at the tail, avoid duplicating it
       const lastPrev = prevTurns.length > 0 ? prevTurns[prevTurns.length - 1] : null;
+      let inheritedAttachments = [];
       if (lastPrev && lastPrev.role === "user" && String(lastPrev.markdown || "").trim() === String(prompt ?? "").trim()) {
+        inheritedAttachments = Array.isArray(lastPrev.userAttachments) ? lastPrev.userAttachments : [];
         prevTurns.pop();
       }
       const nextUserIdx = prevTurns.length;
@@ -694,7 +732,9 @@ export class LocalTextCacheStore {
         media: [],
         generatedFiles: [],
         canvases: [],
-        userAttachments: [],
+        userAttachments: Array.isArray(userAttachments) && userAttachments.length > 0
+          ? userAttachments
+          : inheritedAttachments,
         drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
         feedbackState: "none",
         deepResearchPlan: null,

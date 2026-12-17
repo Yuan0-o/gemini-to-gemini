@@ -4575,7 +4575,7 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
       typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
 
     let streamUrl = "";
-    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && (kind === "image" || kind === "video" || kind === "audio")) {
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
       streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind, filename: name, mimeType }, options);
     } else if (existingStreamUrl) {
       streamUrl = existingStreamUrl;

@@ -1066,6 +1066,7 @@ describe("M01 end-to-end streaming media & upload relay via local SOCKS5h proxy 
     assert.equal(uploadResp.status, 200);
     assert.deepEqual(uploadResp.body, {
       ok: true,
+      stage: "google",
       uploadId,
       uploadPath: `/contrib_service/ttl_1d/streamed-${totalSize}-${expectedHash}`,
       name: "演示文档.bin",

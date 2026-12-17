@@ -30,6 +30,12 @@ import {
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
+import {
+  READ_ATTACHMENT_STATE_FN,
+  isAttachmentSettleReady,
+  attachmentSeenUpstream,
+  attachmentSettleTimeoutMs,
+} from "./attachment-settle.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -3493,7 +3499,7 @@ async function submitPromptOnPage(page, promptText) {
   }
 }
 
-export async function attachFilesOnPage(page, stagedFiles = [], signal = null, { settleTimeoutMs = 20_000 } = {}) {
+export async function attachFilesOnPage(page, stagedFiles = [], signal = null, { settleTimeoutMs = null } = {}) {
   if (!page || isPageClosed(page) || !Array.isArray(stagedFiles) || stagedFiles.length === 0) {
     return;
   }
@@ -3512,43 +3518,10 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
     );
   }
 
-  const hasImagePayload = filePayloads.some((f) => /^image\//i.test(f.mimeType));
   const readComposerPreviewState = () =>
-    page
-      .evaluate((expectImg) => {
-        const area =
-          document.querySelector("input-area-v2, .input-area-container, form") ||
-          document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
-          document;
-        const previews = Array.from(
-          area.querySelectorAll(
-            'uploader-file-preview, xap-deferred-image-loader, .file-preview, .file-preview-container, [data-test-id*="file-preview"], [data-test-id*="cancel-upload"], [data-test-id*="remove-file"], button[aria-label*="Remove file" i], button[aria-label*="Remove image" i], button[aria-label*="移除"]'
-          )
-        );
-        const previewImgs = Array.from(
-          area.querySelectorAll(
-            'uploader-file-preview img, .file-preview img, .file-preview-container img, [data-test-id*="file-preview"] img, input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"], input-area-v2 img[src^="https://"]'
-          )
-        );
-        const spinners = Array.from(
-          area.querySelectorAll(
-            'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .uploading'
-          )
-        ).filter((el) => {
-          const st = window.getComputedStyle(el);
-          const r = el.getBoundingClientRect();
-          return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
-        });
-        const imgReady =
-          !expectImg ||
-          previewImgs.some((im) => im.complete && (im.naturalWidth || 0) > 0);
-        return {
-          previewCount: previews.length + previewImgs.length,
-          spinnerCount: spinners.length,
-          imgReady,
-        };
-      }, hasImagePayload)
-      .catch(() => ({ previewCount: 0, spinnerCount: 0, imgReady: false }));
+    page.evaluate(READ_ATTACHMENT_STATE_FN).catch(() => ({
+      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0, errorChips: 0,
+    }));
 
   const beforeState = await readComposerPreviewState();
   let attached = false;
@@ -3646,25 +3619,34 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
     throw createRelayError(502, "UPSTREAM_BUSY", "Could not trigger the upstream file upload picker. Please try again later.");
   }
 
-  // 3. Wait for NEW Gemini composer attachment chip/thumbnail to render and
-  // finish uploading. On timeout, fail loudly — never submit the prompt
-  // without its attachment.
-  const uploadDeadline = Date.now() + Math.max(50, Number(settleTimeoutMs) || 20_000);
+  // 3. Wait until upstream confirms every attachment chip is present and
+  // finished uploading (no progress, image previews loaded, stable).
+  // On timeout/error, fail loudly — never submit without the attachment.
+  const expected = {
+    files: filePayloads.length,
+    images: filePayloads.filter((f) => /^image\//i.test(f.mimeType)).length,
+  };
+  const totalBytes = filePayloads.reduce((n, f) => n + f.buffer.length, 0);
+  const uploadDeadline = Date.now() + (
+    Number(settleTimeoutMs) > 0
+      ? Math.max(50, Number(settleTimeoutMs))
+      : attachmentSettleTimeoutMs(totalBytes)
+  );
   let seenPreview = false;
   let stableReadyTicks = 0;
   let settled = false;
+  let upstreamError = false;
   while (Date.now() < uploadDeadline) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
     }
     const status = await readComposerPreviewState();
-    if (status.previewCount > beforeState.previewCount) {
-      seenPreview = true;
-    }
-    if (seenPreview && status.spinnerCount === 0 && status.imgReady) {
+    if (attachmentSeenUpstream(status, beforeState)) seenPreview = true;
+    if (status.errorChips > 0) { upstreamError = true; break; }
+    if (isAttachmentSettleReady(status, beforeState, expected)) {
       stableReadyTicks += 1;
-      if (stableReadyTicks >= 2) {
-        await page.waitForTimeout?.(500).catch(() => {});
+      if (stableReadyTicks >= 4) {
+        await page.waitForTimeout?.(400).catch(() => {});
         settled = true;
         break;
       }
@@ -3677,9 +3659,11 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
     throw createRelayError(
       502,
       "UPSTREAM_BUSY",
-      seenPreview
-        ? "The attachment did not finish uploading upstream; the message was not sent without it. Please retry."
-        : "The attachment never appeared in the upstream composer; the message was not sent without it. Please retry."
+      upstreamError
+        ? "Gemini rejected the attachment upload; the message was not sent without it. Please retry."
+        : seenPreview
+          ? "The attachment did not finish uploading upstream; the message was not sent without it. Please retry."
+          : "The attachment never appeared in the upstream composer; the message was not sent without it. Please retry."
     );
   }
 }
@@ -4053,8 +4037,10 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
           if (canUsePageNativeAttach && validStagedFiles.length > 0) {
             tripletEmitter.emitEvent("status", {
-              stage: "streaming",
+              stage: "uploading_attachments",
+              phase: "uploading_attachments",
               message: "Uploading attachments to Gemini…",
+              statusText: "Uploading attachments to Gemini…",
             });
             if (nativeX11Display) {
               const attachRes = await x11AttachFilesOnPage(page, validStagedFiles, {
