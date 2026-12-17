@@ -441,7 +441,8 @@ export function createMediaStreamRelay({
             } catch {}
             idleGuard.destroy(err);
           }, idleMs);
-          idleTimer.unref?.();
+          // No unref: the watchdog must fire even if nothing else keeps the
+          // event loop alive; it is always cleared when the pipeline ends.
         };
         const idleGuard = new Transform({
           transform(chunk, _encoding, callback) {
