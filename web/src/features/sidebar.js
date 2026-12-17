@@ -51,9 +51,9 @@ export const SIDEBAR_NAV_ITEMS = Object.freeze([
 ]);
 
 export const SIDEBAR_THEME_OPTIONS = Object.freeze([
-  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight }),
-  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark }),
-  Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem }),
+  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight, icon: "sun" }),
+  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark, icon: "moon" }),
+  Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem, icon: "monitor" }),
 ]);
 
 function normalizeText(value) {
@@ -1534,23 +1534,30 @@ export function createSidebar(options = {}) {
       }
 
       for (const opt of SIDEBAR_THEME_OPTIONS) {
+        const isActive = currentTheme === opt.mode;
         const btn = doc.createElement("button");
         btn.type = "button";
-        btn.className =
-          currentTheme === opt.mode
-            ? "gem-ws-popover-item is-active"
-            : "gem-ws-popover-item";
+        btn.className = isActive
+          ? "gem-ws-popover-item is-active"
+          : "gem-ws-popover-item";
         btn.setAttribute("role", "menuitemradio");
-        btn.setAttribute("aria-checked", currentTheme === opt.mode ? "true" : "false");
+        btn.setAttribute("aria-checked", isActive ? "true" : "false");
         btn.setAttribute("data-theme-mode", opt.mode);
 
         const iconSpan = doc.createElement("span");
         iconSpan.className = "gem-ws-icon";
-        setIconHtml(iconSpan, currentTheme === opt.mode ? Icons.check : Icons.sunMoon);
+        setIconHtml(iconSpan, Icons[opt.icon] || Icons.sunMoon);
         const textSpan = doc.createElement("span");
         textSpan.textContent = opt.label;
         btn.appendChild(iconSpan);
         btn.appendChild(textSpan);
+        if (isActive) {
+          const checkSpan = doc.createElement("span");
+          checkSpan.className = "gem-ws-popover-check";
+          checkSpan.setAttribute("aria-hidden", "true");
+          setIconHtml(checkSpan, Icons.check);
+          btn.appendChild(checkSpan);
+        }
         btn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
           setThemeMode(opt.mode);

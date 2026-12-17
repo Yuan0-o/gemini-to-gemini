@@ -701,6 +701,17 @@ html.dark .gem-ws-temp-banner {
   color: var(--on-primary-container);
 }
 
+.gem-ws-popover-check {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: currentColor;
+}
+
 .gem-ws-popover-item--danger {
   color: var(--red);
 }

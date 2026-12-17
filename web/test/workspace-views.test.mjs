@@ -28,6 +28,7 @@ import { createDraftStore } from "../src/core/draft-store.js";
 import { OVERLAY_TYPES, createOverlayManager } from "../src/core/overlay-manager.js";
 import { ApiError } from "../src/core/api-client.js";
 import { createLightbox } from "../src/features/lightbox.js";
+import { Icons } from "../src/icons.js";
 
 import {
   SIDEBAR_DRAWER_OVERLAY_ID,
@@ -35,6 +36,7 @@ import {
   SIDEBAR_NAV_ITEMS,
   SIDEBAR_RENAME_MODAL_OVERLAY_ID,
   SIDEBAR_SETTINGS_MENU_OVERLAY_ID,
+  SIDEBAR_THEME_OPTIONS,
   createSidebar,
   getVisibleNavItems,
   isAdminRole,
@@ -2223,4 +2225,59 @@ test("M12-17: logout is absent from DOM for ordinary users and present for admin
     h.overlays.destroy();
     h.store.destroy();
   }
+});
+
+test("M12-18: theme settings menu renders distinct icons and trailing active check", async () => {
+  const iconKeys = SIDEBAR_THEME_OPTIONS.map((o) => o.icon);
+  assert.deepEqual(iconKeys, ["sun", "moon", "monitor"]);
+  const uniqueSvgs = new Set(iconKeys.map((k) => Icons[k]));
+  assert.equal(uniqueSvgs.size, 3);
+
+  const h = createHarness({ role: "user" });
+  const sidebar = createSidebar({
+    container: h.container,
+    bannerContainer: h.bannerContainer,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api: {
+      async listConversations() {
+        return { pinnedItems: [], items: [], nextCursor: null, hasMore: false };
+      },
+    },
+    doc: h.doc,
+    win: h.win,
+    autoLoad: false,
+  });
+  await sidebar.mount();
+
+  for (const activeMode of ["light", "dark", "system"]) {
+    sidebar.setThemeMode(activeMode);
+    sidebar.openSettingsMenu();
+    const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+    assert.ok(menu);
+
+    for (const opt of SIDEBAR_THEME_OPTIONS) {
+      const btn = menu.querySelector(`[data-theme-mode="${opt.mode}"]`);
+      assert.ok(btn, `missing theme option ${opt.mode}`);
+      const leading = btn.querySelector(".gem-ws-icon");
+      assert.equal(leading?.innerHTML, Icons[opt.icon], `${opt.mode} should keep its own icon`);
+
+      const check = btn.querySelector(".gem-ws-popover-check");
+      if (opt.mode === activeMode) {
+        assert.equal(btn.classList.contains("is-active"), true);
+        assert.equal(btn.getAttribute("aria-checked"), "true");
+        assert.equal(check?.innerHTML, Icons.check);
+      } else {
+        assert.equal(btn.classList.contains("is-active"), false);
+        assert.equal(btn.getAttribute("aria-checked"), "false");
+        assert.equal(check, null);
+      }
+    }
+    sidebar.closeSettingsMenu();
+  }
+
+  sidebar.destroy();
+  h.overlays.destroy();
+  h.store.destroy();
 });
