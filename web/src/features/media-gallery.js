@@ -16,6 +16,7 @@ import {
   translateError,
 } from "../core/api-client.js";
 import { overlayManager as defaultOverlayManager } from "../core/overlay-manager.js";
+import { resolveMediaBlob } from "../core/media-cache.js";
 
 export const MEDIA_KINDS = Object.freeze({
   IMAGE: "image",
@@ -1404,6 +1405,59 @@ export function createMediaGallery({
     }
   }
 
+  // Browser-local cache first: a hit renders with zero network requests
+  // and no token expiry. Images fetch through fetchMediaWithRecovery on a
+  // miss (expired tokens renew silently, then the blob is cached);
+  // video/audio keep streaming immediately and cache in the background.
+  function assignMediaSrc(el, item) {
+    if (!el || !item?.streamUrl) return;
+    const streaming = item.kind === MEDIA_KINDS.VIDEO || item.kind === MEDIA_KINDS.AUDIO;
+    const fetchBlob = async () => {
+      const fetched = await apiClient.fetchMediaWithRecovery({
+        url: item.streamUrl,
+        cid: item.cid || cid,
+        mediaId: item.mediaId,
+        refreshOnForbidden: true,
+        onRefreshing: () => {},
+      });
+      if (fetched?.url && fetched.url !== item.streamUrl) {
+        item.streamUrl = fetched.url;
+      }
+      return fetched.response.blob();
+    };
+    if (streaming) {
+      el.src = item.streamUrl;
+      void resolveMediaBlob({ cid: item.cid || cid, mediaId: item.mediaId, streamUrl: item.streamUrl, fetchBlob })
+        .then(({ blob, fromCache }) => {
+          if (destroyed || !blob) return;
+          if (fromCache) {
+            el.src = URL.createObjectURL(blob);
+            el.load?.();
+          }
+          const refs = tileDomMap.get(item.itemKey);
+          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = URL.createObjectURL(blob);
+        })
+        .catch(() => {});
+      return;
+    }
+    void resolveMediaBlob({ cid: item.cid || cid, mediaId: item.mediaId, streamUrl: item.streamUrl, fetchBlob })
+      .then(({ blob }) => {
+        if (destroyed) return;
+        if (blob) {
+          el.src = URL.createObjectURL(blob);
+          const refs = tileDomMap.get(item.itemKey);
+          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = URL.createObjectURL(blob);
+        } else {
+          el.src = item.streamUrl;
+        }
+      })
+      .catch(() => {
+        // Fetch/renewal failed: fall back to direct src so the existing
+        // error/recovery overlay path handles it (retry fetch, not regen).
+        if (!destroyed) el.src = item.streamUrl;
+      });
+  }
+
   function applyDomUrl(itemKey, item, { reloadElement = false } = {}) {
     const refs = tileDomMap.get(itemKey);
     if (!refs) return;
@@ -1412,15 +1466,10 @@ export function createMediaGallery({
       refs.downloadLinkEl.href = downloadHref;
     }
     if (refs.mediaEl && reloadElement && item.streamUrl) {
-      if (item.kind === MEDIA_KINDS.IMAGE) {
-        refs.mediaEl.src = item.streamUrl;
-      } else {
-        if (item.posterUrl && item.kind === MEDIA_KINDS.VIDEO) {
-          refs.mediaEl.poster = item.posterUrl;
-        }
-        refs.mediaEl.src = item.streamUrl;
-        refs.mediaEl.load?.();
+      if (item.posterUrl && item.kind === MEDIA_KINDS.VIDEO) {
+        refs.mediaEl.poster = item.posterUrl;
       }
+      assignMediaSrc(refs.mediaEl, item);
     }
   }
 
@@ -1695,7 +1744,7 @@ export function createMediaGallery({
 
         const imgEl = doc.createElement("img");
         imgEl.className = "gem-mg-img";
-        imgEl.src = item.streamUrl;
+        assignMediaSrc(imgEl, item);
         imgEl.alt = item.alt || UI_COPY.nav.images;
         imgEl.loading = "lazy";
         imgEl.decoding = "async";
@@ -1839,7 +1888,7 @@ export function createMediaGallery({
       videoEl.setAttribute("controls", "");
       videoEl.setAttribute("playsinline", "");
       videoEl.setAttribute("preload", "metadata");
-      videoEl.src = item.streamUrl;
+      assignMediaSrc(videoEl, item);
       if (item.posterUrl) {
         videoEl.poster = item.posterUrl;
         videoEl.setAttribute("poster", item.posterUrl);
@@ -2013,7 +2062,7 @@ export function createMediaGallery({
       audioEl.preload = "metadata";
       audioEl.setAttribute("controls", "");
       audioEl.setAttribute("preload", "metadata");
-      audioEl.src = item.streamUrl;
+      assignMediaSrc(audioEl, item);
       mediaElements.add(audioEl);
 
       const onAudioReady = () => {

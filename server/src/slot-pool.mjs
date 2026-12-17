@@ -1540,7 +1540,7 @@ export class GeminiSlotRuntime {
    * NEVER calls enqueue()). Safe to invoke concurrently by M01 mediaStreamRelay / uploadStreamRelay
    * even while the slot queue is saturated by a long chat/task stream.
    */
-  async getGoogleCookieHeader(targetUrl = "https://gemini.google.com") {
+  async getGoogleCookieHeader(targetUrl = "https://gemini.google.com", { forceRefresh = false } = {}) {
     if (this.disposed || this.isLoginLocked()) {
       return "";
     }
@@ -1558,6 +1558,7 @@ export class GeminiSlotRuntime {
     const now = this.pool.nowFn();
     const ttlMs = this.pool.cookieTtlMs;
     const isFresh =
+      !forceRefresh &&
       this._cookieSnapshot.fetchedAt > 0 &&
       now - this._cookieSnapshot.fetchedAt < ttlMs &&
       this._cookieSnapshot.cookies.length > 0;

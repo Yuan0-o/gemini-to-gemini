@@ -333,19 +333,41 @@ export function createMediaStreamRelay({
         }
       }
 
-      upstream = await streamRequest(
-        targetUrl,
-        {
-          method,
-          headers: forwardHeaders,
-          timeoutMs: upstreamTimeoutMs,
-          maxRedirects,
-          isAllowedRedirectHost: (_nextHost, nextUrl) => isAllowedGoogleUrl(nextUrl.toString()),
-          isSameSiteHost: (curHost, nextHost) => isSameGoogleSite(curHost, nextHost),
-          signal: controller.signal,
-        },
-        effectiveProxy
-      );
+      const doStreamRequest = (headers) =>
+        streamRequest(
+          targetUrl,
+          {
+            method,
+            headers,
+            timeoutMs: upstreamTimeoutMs,
+            maxRedirects,
+            isAllowedRedirectHost: (_nextHost, nextUrl) => isAllowedGoogleUrl(nextUrl.toString()),
+            isSameSiteHost: (curHost, nextHost) => isSameGoogleSite(curHost, nextHost),
+            signal: controller.signal,
+          },
+          effectiveProxy
+        );
+      upstream = await doStreamRequest(forwardHeaders);
+      // Instant-"expired" root cause: the ephemeral rd-gg upstream URL
+      // refuses (403/404) when fetched with a stale cookie snapshot, long
+      // before our 15-minute token expires. Retry the FETCH once with a
+      // force-refreshed Google cookie header before reporting expiry, so
+      // a just-generated link is usable immediately.
+      if (
+        (Number(upstream.status) === 403 || Number(upstream.status) === 404) &&
+        typeof slotCtx.getGoogleCookieHeader === "function" &&
+        !clientClosed
+      ) {
+        upstream.abort();
+        const freshCookies = String(
+          (await slotCtx.getGoogleCookieHeader(targetUrl, { forceRefresh: true }).catch(() => "")) || ""
+        );
+        if (freshCookies && freshCookies !== cookieHeader) {
+          upstream = await doStreamRequest({ ...forwardHeaders, cookie: freshCookies });
+        } else if (freshCookies) {
+          upstream = await doStreamRequest({ ...forwardHeaders, cookie: freshCookies });
+        }
+      }
 
       if (clientClosed || res.destroyed || res.writableEnded) {
         upstream.abort();

@@ -1807,9 +1807,26 @@ export async function runPageStreamingLoop({
           }
         }
 
+        // Settlement standard: the UPSTREAM turn has truly finished.
+        // Media arriving early is NOT completion — while upstream still
+        // generates (stop button / active spinner present) we keep
+        // waiting even if media already reached the frontend.
+        // Upstream-finished evidence: visible completion action bar,
+        // no stop button, no active spinner, turn unchanged. This
+        // overrides isGenerating false positives (unmapped-blob pending
+        // placeholder, stuck aria-busy) that spun until the deadline.
+        const upstreamFinished =
+          hasObservedOutput &&
+          Boolean(snap.hasActionBar) &&
+          !snap.hasStopButton &&
+          !(Number(snap.activeSpinnerCount) > 0) &&
+          (snap.hasStopButton !== undefined || !snap.hasActiveGenerationSignal) &&
+          !tickHasChanges;
         const isSettledTick =
           !mediaHold &&
-          (!snap.isGenerating || (Boolean(snap.awaitingConfirmation) && !tickHasChanges && hasObservedOutput));
+          (!snap.isGenerating ||
+            upstreamFinished ||
+            (Boolean(snap.awaitingConfirmation) && !tickHasChanges && hasObservedOutput));
         if (isSettledTick) {
           stableTicks += 1;
           const needed = snap.awaitingConfirmation
@@ -2175,7 +2192,13 @@ async function readModelTurnSnapshotFromPage(
               'mat-progress-spinner, mat-spinner, [role="progressbar"], .loading-indicator, .response-streaming, [aria-busy="true"], thinking-overlay, thinking-dots-animation'
             )
           ).filter((el) => {
-            if (el.closest("generated-image, single-image") || !isVis(el)) return false;
+            if (
+              el.closest(
+                "generated-image, single-image, generated-video, generated-audio, music-card, .generated-video, .video-card, .audio-player"
+              ) ||
+              !isVis(el)
+            )
+              return false;
             const tag = (el.tagName || "").toLowerCase();
             if (tag === "thinking-overlay") {
               const hasDots = Boolean(
@@ -2197,7 +2220,7 @@ async function readModelTurnSnapshotFromPage(
             (targetEl.className || "").toString().toLowerCase().includes("streaming"))
       );
 
-      const hasPendingGenImage = Boolean(
+      let hasPendingGenImage = Boolean(
         targetEl &&
           Array.from(targetEl.querySelectorAll("generated-image")).some((gi) => {
             const rect = gi.getBoundingClientRect();
@@ -2256,21 +2279,32 @@ async function readModelTurnSnapshotFromPage(
         }
         return !mediaElHasPlayableSrc(el);
       };
-      const hasPendingGenVideo = Boolean(
+      let hasPendingGenVideo = Boolean(
         targetEl &&
           Array.from(
             targetEl.querySelectorAll("generated-video, .generated-video, .video-card, video")
           ).some(isPendingGenCard)
       );
-      const hasPendingGenAudio = Boolean(
+      let hasPendingGenAudio = Boolean(
         targetEl &&
           Array.from(
             targetEl.querySelectorAll("generated-audio, music-card, .generated-audio, .audio-player, audio")
           ).some(isPendingGenCard)
       );
-      const hasPendingGenMedia = Boolean(hasPendingGenImage || hasPendingGenVideo || hasPendingGenAudio);
-
       const rawTurn = targetEl ? extractor.extractModelTurnElement(targetEl) : null;
+      // Extracted media wins over placeholder heuristics: a blob <img>
+      // with no in-page blob map (X11 mode) reads as "pending" forever
+      // even after the extractor already returned the image, which kept
+      // isGenerating true and the turn never settled (frontend spinner).
+      const extractedKinds = new Set(
+        (Array.isArray(rawTurn?.media) ? rawTurn.media : []).map((m) =>
+          String(m?.kind || "").toLowerCase(),
+        ),
+      );
+      if (extractedKinds.has("image")) hasPendingGenImage = false;
+      if (extractedKinds.has("video")) hasPendingGenVideo = false;
+      if (extractedKinds.has("audio") || extractedKinds.has("video")) hasPendingGenAudio = false;
+      const hasPendingGenMedia = Boolean(hasPendingGenImage || hasPendingGenVideo || hasPendingGenAudio);
       const isLatestModelNode = Boolean(
         targetEl && effectiveModelNodes.length > 0 && targetEl === effectiveModelNodes[effectiveModelNodes.length - 1]
       );
@@ -2434,6 +2468,9 @@ async function readModelTurnSnapshotFromPage(
         hasPendingGenAudio,
         hasPendingGenMedia,
         hasActiveGenerationSignal: Boolean(stopBtn || activeSpinners.length > 0 || targetBusy),
+        hasStopButton: Boolean(stopBtn),
+        activeSpinnerCount: activeSpinners.length,
+        targetBusy,
         awaitingConfirmation,
         hasActionBar: opts.isTaskMode && isRealGemini ? taskActionBarReady : hasActionBar,
         hasSubstantiveBody,

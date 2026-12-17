@@ -59,11 +59,14 @@ export function normalizeModelId(raw) {
 }
 
 // Coerce a requested model to one the tier may use. Empty stays empty
-// (caller defaults); unknown ids and over-tier ids fall back to Auto.
+// (caller defaults); over-tier catalog ids fall back to Auto. Non-catalog
+// ids (legacy upstream mode ids like gemini-2.5-pro) pass through: the
+// upstream menu itself decides whether they exist for the account.
 export function coerceModelForTier(rawModel, tier) {
   const raw = String(rawModel ?? "").trim();
   if (!raw) return "";
   const id = normalizeModelId(raw);
+  if (!MODEL_CATALOG.some((m) => m.id === id)) return raw;
   return allowedModelIdsForTier(tier).includes(id) ? id : "auto";
 }
 

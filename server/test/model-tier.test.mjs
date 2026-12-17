@@ -46,5 +46,5 @@ test("modelsForTier / filterModelsForTier catalog order + Carbon definition", ()
     filterModelsForTier([{ id: "carbon" }, { id: "neon" }], "pro").map((m) => m.id),
     ["auto", "hydrogen", "neon"],
   );
-  assert.equal(coerceModelForTier("bogus-model", "ultra"), "auto");
+  assert.equal(coerceModelForTier("gemini-2.5-pro", "pro"), "gemini-2.5-pro"); // legacy upstream id passes
 });

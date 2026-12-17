@@ -365,3 +365,101 @@ test("configurePageComposer activates Chinese-labelled tool, removes stale, fail
     await browser.close().catch(() => {});
   }
 });
+
+test("runPageStreamingLoop waits for upstream finish after media arrives, then settles", async () => {
+  // Standard: upstream truly finished. Phase 1: media already arrived
+  // but stop button/spinner still present -> must keep waiting.
+  // Phase 2: stop/spinner gone + action bar (only false-positive pending
+  // placeholder remains) -> settle promptly, no deadline spin.
+  let cid = "cid-img-stuck";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-i", cid, requestId: "req-i" }),
+    emitEvent: () => {},
+  };
+  const startedAt = Date.now();
+  const res = await runPageStreamingLoop({
+    runtime: { slotId: "slot-i", bindCidPage: () => {}, signMediaToken: () => "/api/gemini/media/fake" },
+    page: { isClosed: () => false },
+    tripletEmitter: emitter,
+    controller: new AbortController(),
+    tracker: new TurnDeltaTracker(),
+    activeRecord: { turnIndex: 1, latestTurn: null },
+    wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+    pollIntervalMs: 15,
+    timeoutMs: 5000,
+    stableTicksRequired: 2,
+    expectMediaKinds: ["image"],
+    mediaGraceMs: 20_000,
+    requestedTools: ["image_gen"],
+    readSnapshot: async () => ({
+      found: true,
+      turnIndex: 1,
+      cid,
+      isGenerating: true,
+      hasPendingGenImage: true, // unmapped blob placeholder (false positive)
+      hasPendingGenMedia: true,
+      // Upstream still generating for the first 250ms despite media arrival.
+      hasActiveGenerationSignal: Date.now() - startedAt < 250,
+      hasStopButton: Date.now() - startedAt < 250,
+      activeSpinnerCount: Date.now() - startedAt < 250 ? 1 : 0,
+      hasActionBar: true,
+      rawTurn: {
+        role: "model",
+        markdown: "Here is your image.",
+        media: [{
+          kind: "image",
+          upstreamUrl: "https://lh3.googleusercontent.com/rd-gg/img-1",
+          url: "https://lh3.googleusercontent.com/rd-gg/img-1",
+          mimeType: "image/png",
+          filename: "img-1.png",
+        }],
+      },
+    }),
+  });
+  assert.equal(res.stopped, false);
+  assert.ok(Date.now() - startedAt >= 250, "must not settle on media arrival while upstream generating");
+  assert.ok(Date.now() - startedAt < 2000, "must settle promptly once upstream finished");
+  assert.ok((res.turn.media || []).some((m) => m.kind === "image"));
+});
+
+test("runPageStreamingLoop settles substantive canvas turn despite stuck generating signal", async () => {
+  let cid = "cid-canvas-stuck";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-c", cid, requestId: "req-c" }),
+    emitEvent: () => {},
+  };
+  const startedAt = Date.now();
+  const res = await runPageStreamingLoop({
+    runtime: { slotId: "slot-c", bindCidPage: () => {} },
+    page: { isClosed: () => false },
+    tripletEmitter: emitter,
+    controller: new AbortController(),
+    tracker: new TurnDeltaTracker(),
+    activeRecord: { turnIndex: 1, latestTurn: null },
+    wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+    pollIntervalMs: 15,
+    timeoutMs: 5000,
+    stableTicksRequired: 2,
+    expectMediaKinds: [],
+    requestedTools: ["canvas"],
+    readSnapshot: async () => ({
+      found: true,
+      turnIndex: 1,
+      cid,
+      isGenerating: true,
+      hasActionBar: true,
+      rawTurn: {
+        role: "model",
+        markdown: "Canvas ready.",
+        media: [],
+        canvases: [{ title: "Doc", content: "# Hello\n".repeat(20), language: "markdown" }],
+      },
+    }),
+  });
+  assert.equal(res.stopped, false);
+  assert.ok(Date.now() - startedAt < 3000);
+});
