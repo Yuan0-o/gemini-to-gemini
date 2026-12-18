@@ -1,0 +1,544 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const testRoot = fs.mkdtempSync(path.join(__dirname, "..", ".doc-file-test-"));
+process.env.DATA_DIR = path.join(testRoot, "data");
+process.env.GENERATED_FILE_CACHE_DIR = path.join(testRoot, "file-cache");
+
+const {
+  synthesizeDocumentFiles,
+  inferCanvasFileFormat,
+  detectFileRequest,
+  buildLocalFile,
+  buildZip,
+  crc32,
+} = await import("../src/document-files.mjs");
+const { GeneratedFileCache, GENERATED_FILE_CACHE_TTL_MS } = await import(
+  "../src/generated-file-cache.mjs"
+);
+const { normalizeExtractedTurn, normalizeConversationTurns, GENERATED_FILE_CHIP_SELECTOR } =
+  await import("../src/turn-extractor.mjs");
+const { downloadGeneratedFile, prefetchGeneratedFiles, sanitizeFileDomProbe } = await import(
+  "../src/slot-chat-actions.mjs"
+);
+
+after(() => {
+  fs.rmSync(testRoot, { recursive: true, force: true });
+});
+
+const DOC = "# Quarterly Report\n\nRevenue grew.\n\n| Item | Amount |\n| --- | --- |\n| Sales | 42 |\n| Costs | 7 |\n\n- First\n- Second\n";
+
+describe("format inference", () => {
+  it("infers every requested format from the prompt", () => {
+    const cases = [
+      ["Make a PDF of this", "pdf"],
+      ["Create a Word document", "docx"],
+      ["Export as docx please", "docx"],
+      ["Build an Excel spreadsheet", "xlsx"],
+      ["Give me a CSV file", "csv"],
+      ["Make a PowerPoint presentation", "pptx"],
+      ["Output markdown file", "md"],
+      ["Save as plain text txt", "txt"],
+      ["生成一个 PDF 文件", "pdf"],
+      ["做成 Excel 表格", "xlsx"],
+      ["导出 Word 文档", "docx"],
+      ["制作幻灯片 pptx", "pptx"],
+    ];
+    for (const [prompt, ext] of cases) {
+      assert.equal(
+        inferCanvasFileFormat({ title: "Report", kind: "document" }, { prompt }),
+        ext,
+        prompt
+      );
+    }
+  });
+
+  it("defaults document canvas to PDF and preserves native extension", () => {
+    assert.equal(inferCanvasFileFormat({ title: "Report", kind: "document" }), "pdf");
+    assert.equal(
+      inferCanvasFileFormat({ title: "budget.xlsx", kind: "document" }, { prompt: "make a pdf" }),
+      "xlsx"
+    );
+    assert.equal(inferCanvasFileFormat({ title: "script", kind: "code", language: "python" }), "py");
+    assert.equal(inferCanvasFileFormat({ title: "page", kind: "html" }), "html");
+  });
+
+  it("detects clear file requests only", () => {
+    assert.equal(detectFileRequest("Generate a PDF report").requested, true);
+    assert.equal(detectFileRequest("生成一个 Excel 文件").format, "xlsx");
+    assert.equal(detectFileRequest("What is a PDF?").requested, false);
+    assert.equal(detectFileRequest("hello").requested, false);
+  });
+});
+
+describe("synthesizeDocumentFiles", () => {
+  it("turns document/code canvases into files for all formats", () => {
+    for (const [prompt, ext] of [
+      ["make a pdf", "pdf"],
+      ["make a word doc", "docx"],
+      ["make an excel file", "xlsx"],
+      ["make a pptx", "pptx"],
+      ["export csv", "csv"],
+      ["export markdown", "md"],
+    ]) {
+      const [entry] = synthesizeDocumentFiles(
+        { canvases: [{ canvasId: "c1", title: "Report", kind: "document", content: DOC }] },
+        { prompt }
+      );
+      assert.equal(entry.source, "canvas");
+      assert.equal(entry.filename, `Report.${ext}`);
+      assert.equal(entry.format, ext);
+      assert.equal(entry.extractionState, "ready");
+    }
+    const [code] = synthesizeDocumentFiles(
+      { canvases: [{ title: "main", kind: "code", language: "python", content: "print(1)" }] },
+      {}
+    );
+    assert.equal(code.filename, "main.py");
+  });
+
+  it("skips canvases already represented by a real file; pending stays pending", () => {
+    const out = synthesizeDocumentFiles(
+      {
+        canvases: [{ title: "Report", kind: "document", content: DOC }],
+        generatedFiles: [{ filename: "Report.pdf" }],
+      },
+      { prompt: "make a pdf" }
+    );
+    assert.equal(out.length, 0);
+    const [pending] = synthesizeDocumentFiles(
+      { canvases: [{ title: "Report", kind: "chip", content: "", pending: true }] },
+      {}
+    );
+    assert.equal(pending.extractionState, "pending");
+  });
+
+  it("H3: offers Save reply as file only when clearly requested and nothing produced", () => {
+    const [entry] = synthesizeDocumentFiles(
+      { canvases: [], generatedFiles: [], markdown: "Here is your report." },
+      { prompt: "Generate an Excel file with the data" }
+    );
+    assert.equal(entry.source, "local-reply");
+    assert.equal(entry.localExport, true);
+    assert.match(entry.name, /Save reply as XLSX \(local export\)/);
+    assert.equal(
+      synthesizeDocumentFiles({ markdown: "hi" }, { prompt: "hello" }).length,
+      0
+    );
+    assert.equal(
+      synthesizeDocumentFiles(
+        { markdown: "hi", generatedFiles: [{ filename: "a.pdf" }] },
+        { prompt: "make a pdf" }
+      ).length,
+      0
+    );
+  });
+});
+
+describe("local rendering", () => {
+  it("builds valid files for every format", async () => {
+    const pdf = await buildLocalFile({
+      title: "Report",
+      content: DOC,
+      format: "pdf",
+      chromiumLauncher: { launch: async () => { throw new Error("no browser in test"); } },
+    });
+    assert.equal(pdf.buffer.subarray(0, 4).toString(), "%PDF");
+    assert.ok(pdf.buffer.length > 200);
+
+    for (const [format, part] of [
+      ["docx", "word/document.xml"],
+      ["xlsx", "xl/worksheets/sheet1.xml"],
+      ["pptx", "ppt/slides/slide1.xml"],
+    ]) {
+      const built = await buildLocalFile({ title: "Report", content: DOC, format });
+      assert.equal(built.buffer.subarray(0, 2).toString(), "PK", format);
+      assert.ok(built.buffer.includes(Buffer.from(part)), `${format} contains ${part}`);
+      assert.ok(built.buffer.includes(Buffer.from("[Content_Types].xml")));
+    }
+    const docx = await buildLocalFile({ title: "Report", content: DOC, format: "docx" });
+    assert.ok(docx.buffer.includes(Buffer.from("Quarterly Report")));
+    const xlsx = await buildLocalFile({ title: "Report", content: DOC, format: "xlsx" });
+    assert.ok(xlsx.buffer.includes(Buffer.from("Sales")));
+    assert.ok(xlsx.buffer.includes(Buffer.from("<v>42</v>")));
+
+    const csv = await buildLocalFile({ title: "Report", content: DOC, format: "csv" });
+    assert.match(csv.buffer.toString(), /Item,Amount\r\nSales,42/);
+    const md = await buildLocalFile({ title: "Report", content: DOC, format: "md" });
+    assert.match(md.buffer.toString(), /# Quarterly Report/);
+    const code = await buildLocalFile({ title: "main", content: "print(1)", format: "py" });
+    assert.equal(code.buffer.toString(), "print(1)");
+    const doc = await buildLocalFile({ title: "Report", content: DOC, format: "doc" });
+    assert.match(doc.buffer.toString(), /urn:schemas-microsoft-com:office:word/);
+    const json = await buildLocalFile({ title: "data", content: '{"a":1}', format: "json" });
+    assert.deepEqual(JSON.parse(json.buffer.toString()), { a: 1 });
+  });
+
+  it("zip writer produces a readable stored archive", () => {
+    const zip = buildZip([{ name: "a.txt", data: "hello" }]);
+    assert.equal(zip.readUInt32LE(0), 0x04034b50);
+    assert.equal(crc32(Buffer.from("hello")), 0x3610a686);
+    assert.ok(zip.includes(Buffer.from("a.txt")));
+  });
+});
+
+describe("1-day generated-file cache", () => {
+  it("expiry is fixed at first cache; access/re-put never resets it", () => {
+    let now = 1_000_000;
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c1"), nowFn: () => now });
+    const id = { ownerUserId: "alice", slotId: "s1", cid: "conv1", turnIndex: 1, fileIndex: 0, filename: "r.pdf", format: "pdf", source: "canvas" };
+    const first = cache.put(id, { buffer: Buffer.from("v1"), filename: "r.pdf", mimeType: "application/pdf" });
+    assert.equal(first.expiresAt, now + GENERATED_FILE_CACHE_TTL_MS);
+    now += 12 * 60 * 60 * 1000;
+    const hit = cache.get(id);
+    assert.equal(hit.buffer.toString(), "v1");
+    assert.equal(hit.expiresAt, first.expiresAt, "access must not reset countdown");
+    const reput = cache.put(id, { buffer: Buffer.from("v2"), filename: "r.pdf" });
+    assert.equal(reput.buffer.toString(), "v1");
+    assert.equal(reput.expiresAt, first.expiresAt, "re-put must not reset countdown");
+  });
+
+  it("after expiry bytes+meta are deleted and ensure re-fetches for another day", async () => {
+    let now = 5_000_000;
+    const dir = path.join(testRoot, "c2");
+    const cache = new GeneratedFileCache({ dir, nowFn: () => now });
+    const id = { ownerUserId: "alice", slotId: "s1", cid: "conv2", filename: "r.pdf" };
+    let fetches = 0;
+    const fetcher = async () => ({ buffer: Buffer.from(`fetch-${++fetches}`), filename: "r.pdf", mimeType: "application/pdf" });
+    const a = await cache.ensure(id, fetcher);
+    assert.equal(a.buffer.toString(), "fetch-1");
+    const b = await cache.ensure(id, fetcher);
+    assert.equal(b.cached, true);
+    assert.equal(fetches, 1);
+    now += GENERATED_FILE_CACHE_TTL_MS + 1;
+    assert.equal(cache.get(id), null, "expired entry is gone");
+    assert.equal(fs.readdirSync(dir).length, 0, "bytes+meta deleted");
+    const c = await cache.ensure(id, fetcher);
+    assert.equal(c.buffer.toString(), "fetch-2", "re-entry after expiry re-fetches");
+    assert.equal(c.expiresAt, now + GENERATED_FILE_CACHE_TTL_MS);
+  });
+
+  it("cross-account access is denied and conversation purge removes entries", () => {
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c3") });
+    const alice = { ownerUserId: "alice", slotId: "s1", cid: "conv3", filename: "r.pdf" };
+    cache.put(alice, { buffer: Buffer.from("secret"), filename: "r.pdf" });
+    assert.equal(cache.get({ ...alice, ownerUserId: "bob" }), null);
+    assert.equal(cache.get({ ...alice, cid: "other" }), null);
+    assert.equal(cache.purgeConversation({ cid: "conv3" }), 1);
+    assert.equal(cache.get(alice), null);
+  });
+
+  it("sweep deletes only expired entries", () => {
+    let now = 9_000_000;
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c4"), nowFn: () => now });
+    cache.put({ ownerUserId: "a", cid: "old", filename: "a.pdf" }, { buffer: Buffer.from("x"), filename: "a.pdf" });
+    now += GENERATED_FILE_CACHE_TTL_MS + 1;
+    cache.put({ ownerUserId: "a", cid: "new", filename: "b.pdf" }, { buffer: Buffer.from("y"), filename: "b.pdf" });
+    assert.equal(cache.sweepExpired(), 1);
+    assert.ok(cache.get({ ownerUserId: "a", cid: "new", filename: "b.pdf" }));
+  });
+});
+
+describe("normalizer synthesis (live + history)", () => {
+  it("canvas document becomes a downloadable file chip, canvas UI data kept server-side", () => {
+    const turn = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "Your document is ready.",
+        canvases: [{ canvasId: "cv1", title: "Report", kindHint: "document", language: "markdown", content: DOC }],
+        generatedFiles: [],
+      },
+      { cid: "conv9", turnIndex: 1, prompt: "Create a Word document" }
+    );
+    assert.equal(turn.generatedFiles.length, 1);
+    const file = turn.generatedFiles[0];
+    assert.equal(file.filename, "Report.docx");
+    assert.equal(file.source, "canvas");
+    assert.equal(file.extractionState, "ready");
+    assert.match(file.downloadUrl, /source=canvas&canvasId=cv1&format=docx/);
+    assert.equal(file.canvasContent, undefined, "content must not leak to client DTO");
+  });
+
+  it("history path infers format from the preceding user prompt", () => {
+    const turns = normalizeConversationTurns(
+      [
+        { role: "user", markdown: "Make an Excel spreadsheet of sales" },
+        {
+          role: "model",
+          markdown: "Done",
+          canvases: [{ title: "Sales", kindHint: "document", content: DOC }],
+        },
+      ],
+      { cid: "conv10" }
+    );
+    assert.equal(turns[1].generatedFiles[0].filename, "Sales.xlsx");
+  });
+
+  it("H3 fallback appears in history when nothing was produced", () => {
+    const turns = normalizeConversationTurns(
+      [
+        { role: "user", markdown: "Generate a PDF report" },
+        { role: "model", markdown: "Your PDF is ready to download." },
+      ],
+      { cid: "conv11" }
+    );
+    assert.equal(turns[1].generatedFiles[0].source, "local-reply");
+    assert.equal(turns[1].generatedFiles[0].filename, "reply.pdf");
+  });
+});
+
+describe("download branch + auto-prefetch + cache integration", () => {
+  function fakeRuntime(cache) {
+    return {
+      slotId: "slot-doc-test",
+      page: null,
+      context: { pages: () => [] },
+      ensureReady: async () => true,
+      enqueue: (fn) => fn(),
+      generatedFileCache: cache,
+    };
+  }
+  async function collect(runtime, args) {
+    const chunks = [];
+    let meta = {};
+    const result = await downloadGeneratedFile(runtime, {
+      ...args,
+      onStreamReady: async ({ stream, filename, mimeType }) => {
+        meta = { filename, mimeType };
+        for await (const c of stream) chunks.push(c);
+      },
+    });
+    return { result, meta, buffer: Buffer.concat(chunks) };
+  }
+
+  it("canvas download renders locally when panel unavailable, then serves from cache", async () => {
+    let now = 20_000_000;
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c5"), nowFn: () => now });
+    const runtime = fakeRuntime(cache);
+    const args = {
+      userId: "alice",
+      cid: "convDl1",
+      turnIndex: 1,
+      fileIndex: 0,
+      filename: "Report.docx",
+      source: "canvas",
+      canvasId: "cv1",
+      format: "docx",
+      title: "Report",
+      canvasContent: DOC,
+      _useCache: true,
+    };
+    const first = await collect(runtime, args);
+    assert.equal(first.buffer.subarray(0, 2).toString(), "PK");
+    assert.equal(first.result.cached, false);
+    now += 60_000;
+    const second = await collect(runtime, { ...args, canvasContent: "" });
+    assert.equal(second.result.cached, true, "second access hits 1-day cache");
+    assert.deepEqual(second.buffer, first.buffer);
+    // Cross-account: bob cannot read alice's cached file (and has no content).
+    await assert.rejects(
+      collect(runtime, { ...args, userId: "bob", canvasContent: "" }),
+      (err) => err.status === 404
+    );
+    // After expiry, re-access re-fetches (local render) and re-caches.
+    now += GENERATED_FILE_CACHE_TTL_MS;
+    const third = await collect(runtime, args);
+    assert.equal(third.result.cached, false);
+    assert.equal(third.buffer.subarray(0, 2).toString(), "PK");
+  });
+
+  it("local-reply download is labelled local export content", async () => {
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c6") });
+    const runtime = fakeRuntime(cache);
+    const { buffer, meta } = await collect(runtime, {
+      userId: "alice",
+      cid: "convDl2",
+      turnIndex: 1,
+      filename: "reply.csv",
+      source: "local-reply",
+      format: "csv",
+      title: "Reply",
+      canvasContent: DOC,
+      _useCache: true,
+    });
+    assert.match(buffer.toString(), /Item,Amount/);
+    assert.match(meta.mimeType, /text\/csv/);
+  });
+
+  it("prefetch auto-fetches ready files once; re-entry does not refetch", async () => {
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c7") });
+    const runtime = fakeRuntime(cache);
+    const turns = [
+      {
+        turnIndex: 1,
+        role: "model",
+        markdown: "done",
+        canvases: [{ canvasId: "cv9", title: "Report", kind: "document", content: DOC }],
+        generatedFiles: [
+          {
+            fileId: "gf1",
+            fileIndex: 0,
+            filename: "Report.pdf",
+            name: "Report",
+            source: "canvas",
+            canvasId: "cv9",
+            format: "pdf",
+            extractionState: "ready",
+          },
+        ],
+      },
+    ];
+    const first = await prefetchGeneratedFiles(runtime, { userId: "alice", cid: "convPrefetch", turns });
+    assert.equal(first.fetched, 1);
+    const second = await prefetchGeneratedFiles(runtime, { userId: "alice", cid: "convPrefetch", turns });
+    assert.equal(second.fetched, 0);
+    assert.equal(second.skipped, 1);
+  });
+});
+
+describe("DOM probe sanitization", () => {
+  it("probe output contains no URLs, emails, or long raw text", () => {
+    const probe = sanitizeFileDomProbe({
+      turnTags: { "immersive-entry-chip": 1, "evil tag with spaces and ?query=secret": 2 },
+      testIds: ["generated-file-chip", "https://example.com/x?token=abc"],
+      buttons: [{ kind: "download", hasExt: true, ext: "pdf" }, { kind: "weird", ext: "a@b.com" }],
+      anchors: [{ host: "docs.google.com", firstSegment: "document", hasDownload: false }],
+      panelOpen: true,
+      panelSizeBucket: "large",
+      shadowHosts: 3,
+    });
+    const serialized = JSON.stringify(probe);
+    assert.ok(!serialized.includes("?"), serialized);
+    assert.ok(!serialized.includes("@"), serialized);
+    assert.ok(!serialized.includes("token"), serialized);
+    for (const value of serialized.match(/"([^"]*)"/g) || []) {
+      assert.ok(value.length <= 44, value);
+    }
+    assert.equal(probe.turnTags["immersive-entry-chip"], 1);
+  });
+
+  it("shared selector covers extractor chip kinds", () => {
+    for (const sel of ["generated-file", "file-download-chip", "[data-test-id*='download-file']", "a[download]"]) {
+      assert.ok(GENERATED_FILE_CHIP_SELECTOR.includes(sel), sel);
+    }
+  });
+});
+
+// DOM extraction tests need a real Chromium; skip gracefully on local
+// Playwright/browser mismatch (CI provides a matching browser).
+describe("browser extraction: shadow DOM, click-only, artifact, panel scope", () => {
+  let browser = null;
+  let page = null;
+  before(async () => {
+    try {
+      const { chromium } = await import("playwright");
+      browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
+      page = await browser.newPage();
+    } catch {
+      browser = null;
+    }
+  });
+  after(async () => {
+    await browser?.close().catch(() => {});
+  });
+
+  async function extract(html) {
+    const { BROWSER_TURN_EXTRACTOR_SCRIPT } = await import("../src/turn-extractor.mjs");
+    await page.setContent(`<model-response>${html}</model-response>`);
+    return page.evaluate((script) => {
+      const extractor = eval(script);
+      return extractor.extractModelTurnElement(document.querySelector("model-response"));
+    }, BROWSER_TURN_EXTRACTOR_SCRIPT);
+  }
+
+  it("finds a generated-file inside shadow DOM", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>done</p></div>
+      <div id="host"></div>
+      <script>
+        const root = document.getElementById("host").attachShadow({ mode: "open" });
+        root.innerHTML = '<generated-file><span class="file-name-lr">shadow.pdf</span><button aria-label="Download shadow.pdf"></button></generated-file>';
+      </script>`);
+    assert.ok(
+      turn.generatedFiles.some((f) => f.filename === "shadow.pdf"),
+      JSON.stringify(turn.generatedFiles)
+    );
+    assert.ok(turn.generatedFileStats.shadowHosts >= 1);
+  });
+
+  it("click-only cards carry chipLocator ordinal", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>done</p></div>
+      <div class="card"><span>first.pdf</span><button aria-label="Download"></button></div>
+      <div class="card"><span>second.xlsx</span><button aria-label="Download"></button></div>`);
+    const clickOnly = turn.generatedFiles.filter((f) => f.chipLocator?.kind === "clickOnly");
+    assert.equal(clickOnly.length, 2, JSON.stringify(turn.generatedFiles));
+    assert.deepEqual(clickOnly.map((f) => f.chipLocator.ordinal), [0, 1]);
+    assert.equal(turn.generatedFileStats.clickOnlyCards, 2);
+  });
+
+  it("artifact card with .pdf becomes a file", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>done</p></div>
+      <remy-output-artifact-card>
+        <a href="https://docs.google.com/document/d/abc123/export?format=pdf">
+          <span class="artifact-title">report.pdf</span>
+        </a>
+      </remy-output-artifact-card>`);
+    assert.ok(
+      turn.generatedFiles.some((f) => f.filename === "report.pdf" && f.source === "artifact"),
+      JSON.stringify(turn.generatedFiles)
+    );
+  });
+
+  it("side panel is scoped to the matching canvas title", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const { BROWSER_TURN_EXTRACTOR_SCRIPT } = await import("../src/turn-extractor.mjs");
+    await page.setContent(`
+      <model-response>
+        <div class="markdown"><p>done</p></div>
+        <immersive-entry-chip>
+          <inline-preview><div class="inline-preview-container">
+            <div class="title-container"><span class="title">My Report</span></div>
+          </div></inline-preview>
+        </immersive-entry-chip>
+      </model-response>
+      <immersive-panel>
+        <div class="title-container"><span class="title">Other Doc</span></div>
+        <immersive-editor><div class="ProseMirror"><p>WRONG DOCUMENT CONTENT HERE</p></div></immersive-editor>
+      </immersive-panel>
+      <immersive-panel>
+        <div class="title-container"><span class="title">My Report</span></div>
+        <immersive-editor><div class="ProseMirror"><p>RIGHT DOCUMENT CONTENT HERE</p></div></immersive-editor>
+      </immersive-panel>`);
+    const turn = await page.evaluate((script) => {
+      const extractor = eval(script);
+      return extractor.extractModelTurnElement(document.querySelector("model-response"));
+    }, BROWSER_TURN_EXTRACTOR_SCRIPT);
+    const canvas = turn.canvases.find((c) => c.title === "My Report");
+    assert.ok(canvas, JSON.stringify(turn.canvases));
+    assert.match(canvas.content, /RIGHT DOCUMENT/);
+    assert.doesNotMatch(canvas.content, /WRONG/);
+  });
+
+  it("spinning canvas chip counts as pending file", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>working</p></div>
+      <immersive-entry-chip>
+        <gem-processing-card>
+          <span class="card-title">Report</span>
+          <mat-progress-spinner></mat-progress-spinner>
+        </gem-processing-card>
+      </immersive-entry-chip>`);
+    assert.ok(turn.pendingMedia.file >= 1, JSON.stringify(turn.pendingMedia));
+    assert.ok(turn.canvases.some((c) => c.pending));
+  });
+});

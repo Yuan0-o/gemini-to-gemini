@@ -11,7 +11,11 @@ import {
   sanitizeMediaFilename,
   sanitizeMimeType,
 } from "./relay-provider.mjs";
+import { Readable } from "node:stream";
 import {
+  GENERATED_FILE_CHIP_SELECTOR,
+  GENERATED_FILE_NAME_SELECTOR,
+  CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR,
   MAX_CANVAS_CONTENT_BYTES,
   BROWSER_TURN_EXTRACTOR_SCRIPT,
   classifyCanvasArtifact,
@@ -46,6 +50,13 @@ import {
   attachmentSettleTimeoutMs,
   attachmentSeenTimeoutMs,
 } from "./attachment-settle.mjs";
+import {
+  buildLocalFile,
+  extensionOf,
+  inferFormatFromText,
+  mimeForFormat,
+} from "./document-files.mjs";
+import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -1582,7 +1593,7 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
   };
 }
 
-async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, turnIndex, resolveFrames = true } = {}) {
+async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, turnIndex, resolveFrames = true, prompt = "" } = {}) {
   if (!rawTurn || typeof rawTurn !== "object") return null;
   let workingTurn = rawTurn;
   if (
@@ -1604,6 +1615,7 @@ async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, tur
     slotId: runtime?.slotId || "",
     userId: String(userId || ""),
     runtime,
+    prompt,
   });
 }
 
@@ -1683,6 +1695,7 @@ export async function runPageStreamingLoop({
   requestedTools = [],
   onDeadlineExtended = null,
   expectsFileHint = false,
+  promptText = "",
 }) {
   const loopStartedAt = Date.now();
   const baseTimeoutMs = Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
@@ -1835,6 +1848,7 @@ export async function runPageStreamingLoop({
               cid: tripletEmitter.getCid(),
               turnIndex: lastTurnIndex,
               resolveFrames: !snap.isGenerating,
+              prompt: promptText,
             });
         if (!canSkipNormalize) {
           lastNormalizedCid = snap.cid || lastNormalizedCid;
@@ -2129,6 +2143,7 @@ export async function runPageStreamingLoop({
           cid: tripletEmitter.getCid(),
           turnIndex: Number.isInteger(quickSnap.turnIndex) ? quickSnap.turnIndex : lastTurnIndex,
           resolveFrames: false,
+          prompt: promptText,
         }).catch(() => null);
         if (partialNorm) {
           activeRecord.latestTurn = partialNorm;
@@ -2212,20 +2227,36 @@ export async function runPageStreamingLoop({
         let foundFileChip = false;
         while (Date.now() < fileSettleDeadline && !controller.signal.aborted && !isPageClosed(page)) {
           const hasFileChip = await page
-            .evaluate((turnIdx) => {
-              const turns = Array.from(
-                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
-              );
-              const scope =
-                (Number.isInteger(turnIdx) && turns[turnIdx]) ||
-                document.querySelector("model-response:last-of-type") ||
-                document;
-              return Boolean(
-                scope.querySelector(
-                  "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]"
-                )
-              );
-            }, lastTurnIndex)
+            .evaluate(
+              ({ turnIdx, chipSelector }) => {
+                const turns = Array.from(
+                  document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+                );
+                const modelTurns = turns.filter(
+                  (t) =>
+                    t.tagName.toLowerCase() === "model-response" ||
+                    String(t.getAttribute("data-role") || "").toLowerCase() === "model"
+                );
+                const scope =
+                  (Number.isInteger(turnIdx) && turns[turnIdx]) ||
+                  modelTurns[modelTurns.length - 1] ||
+                  document;
+                if (scope.querySelector(chipSelector)) return true;
+                // A finished Canvas chip is a downloadable document too;
+                // a spinning one is still pending, keep waiting.
+                const canvasChip = scope.querySelector("immersive-entry-chip, inline-preview");
+                if (
+                  canvasChip &&
+                  !canvasChip.querySelector(
+                    "mat-spinner, mat-progress-spinner, mat-progress-bar, [role='progressbar'], .spinner, [class*='spinner'], [aria-busy='true']"
+                  )
+                ) {
+                  return true;
+                }
+                return false;
+              },
+              { turnIdx: lastTurnIndex, chipSelector: GENERATED_FILE_CHIP_SELECTOR }
+            )
             .catch(() => false);
           if (hasFileChip) {
             foundFileChip = true;
@@ -2247,9 +2278,13 @@ export async function runPageStreamingLoop({
               unresolvedFile: stats.unresolvedFile ?? 0,
               droppedNoName: stats.droppedNoName ?? 0,
               customTags: stats.customTags ?? [],
+              documentCanvases: stats.documentCanvases ?? 0,
+              shadowHosts: stats.shadowHosts ?? 0,
+              clickOnlyCards: stats.clickOnlyCards ?? 0,
               settleWaitedMs: Date.now() - fileSettleStartedAt,
             })
           );
+          void collectFileDomProbe(page, lastTurnIndex).catch(() => null);
         }
       }
     }
@@ -2267,6 +2302,7 @@ export async function runPageStreamingLoop({
         cid: tripletEmitter.getCid(),
         turnIndex: lastTurnIndex,
         resolveFrames: true,
+        prompt: promptText,
       });
       if (norm) {
         if (
@@ -2326,6 +2362,19 @@ export async function runPageStreamingLoop({
       turnIndex: lastTurnIndex,
       latestTurn: activeRecord.latestTurn,
     });
+
+  // Auto-fetch generated/canvas files server-side as soon as the turn
+  // returns (not only on click) into the 1-day cache.
+  if (
+    Array.isArray(resolvedTurn?.generatedFiles) &&
+    resolvedTurn.generatedFiles.some((f) => f?.extractionState === "ready")
+  ) {
+    schedulePrefetchGeneratedFiles(runtime, {
+      userId: tripletEmitter.getTriplet().userId,
+      cid: tripletEmitter.getCid(),
+      turns: [{ ...resolvedTurn, turnIndex: lastTurnIndex }],
+    });
+  }
 
   return {
     stopped: false,
@@ -4781,6 +4830,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 mediaGraceMs: toolTiming.mediaGraceMs,
                 requestedTools: normalizedTools,
                 expectsFileHint: promptOrReplySuggestsFile({ prompt: promptText }),
+                promptText,
                 readSnapshot: () =>
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
@@ -9397,6 +9447,373 @@ export function classifyGeneratedFileStreamFailure(status, { authExpired = false
 }
 
 /**
+ * Structure-only DOM probe for missing generated files. Logs tag counts,
+ * test-id kinds, reduced button-label kinds, anchor host+first-segment,
+ * shadow-host counts, and panel state — never raw text, URLs, or query
+ * strings — so H1 (canvas) / H2 (missed chip) / H3 (nothing produced)
+ * can be told apart from production logs safely.
+ */
+export function sanitizeFileDomProbe(raw = {}) {
+  const cleanCountMap = (obj) => {
+    const out = {};
+    if (obj && typeof obj === "object") {
+      for (const [k, v] of Object.entries(obj).slice(0, 40)) {
+        const key = String(k).toLowerCase();
+        if (!/^[a-z][a-z0-9-]*$/.test(key)) continue;
+        out[key.slice(0, 40)] = Math.min(999, Number(v) || 0);
+      }
+    }
+    return out;
+  };
+  const cleanList = (arr, max = 40) =>
+    (Array.isArray(arr) ? arr : [])
+      .map((v) => String(v).toLowerCase())
+      .filter((v) => /^[a-z0-9][a-z0-9._-]*$/.test(v) && !v.includes(".."))
+      .map((v) => v.slice(0, 40))
+      .slice(0, max);
+  return {
+    turnTags: cleanCountMap(raw.turnTags),
+    siblingTags: cleanCountMap(raw.siblingTags),
+    panelTags: cleanCountMap(raw.panelTags),
+    overlayTags: cleanCountMap(raw.overlayTags),
+    shadowHosts: Math.min(999, Number(raw.shadowHosts) || 0),
+    shadowHostTags: cleanList(raw.shadowHostTags),
+    testIds: cleanList(raw.testIds),
+    buttons: (Array.isArray(raw.buttons) ? raw.buttons : []).slice(0, 40).map((b) => ({
+      kind: ["download", "export", "share", "pdf", "docs", "print", "copy", "other"].includes(b?.kind)
+        ? b.kind
+        : "other",
+      hasExt: Boolean(b?.hasExt),
+      ext: /^[a-z0-9]{2,6}$/.test(String(b?.ext || "").toLowerCase())
+        ? String(b.ext).toLowerCase()
+        : "",
+    })),
+    anchors: (Array.isArray(raw.anchors) ? raw.anchors : []).slice(0, 40).map((a) => ({
+      host: String(a?.host || "").toLowerCase().replace(/[^a-z0-9.-]/g, "").slice(0, 40),
+      firstSegment: String(a?.firstSegment || "").toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 40),
+      hasDownload: Boolean(a?.hasDownload),
+    })),
+    panelOpen: Boolean(raw.panelOpen),
+    panelSizeBucket: ["none", "small", "medium", "large"].includes(raw.panelSizeBucket)
+      ? raw.panelSizeBucket
+      : "none",
+    iframeHosts: cleanList(raw.iframeHosts, 10),
+  };
+}
+
+export async function collectFileDomProbe(page, turnIdx = -1) {
+  if (!page || typeof page.evaluate !== "function" || isPageClosed(page)) return null;
+  const raw = await page
+    .evaluate((tIdx) => {
+      const tagCounts = (scope) => {
+        const counts = {};
+        if (!scope) return counts;
+        const stack = [scope];
+        let visited = 0;
+        while (stack.length && visited < 3000) {
+          const cur = stack.pop();
+          if (!cur) continue;
+          visited += 1;
+          if (cur.nodeType === 1) {
+            const tag = String(cur.tagName || "").toLowerCase();
+            if (tag.includes("-")) counts[tag] = (counts[tag] || 0) + 1;
+          }
+          if (cur.shadowRoot) stack.push(cur.shadowRoot);
+          if (cur.children) for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+        }
+        return Object.fromEntries(Object.entries(counts).slice(0, 40));
+      };
+      const turns = Array.from(
+        document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+      );
+      const modelTurns = turns.filter(
+        (t) => t.tagName.toLowerCase() === "model-response" || t.getAttribute("data-role") === "model"
+      );
+      const turn = (Number.isInteger(tIdx) && turns[tIdx]) || modelTurns[modelTurns.length - 1] || null;
+      const container = turn?.closest("conversation-container") || turn?.parentElement || null;
+      const panel = document.querySelector("immersive-panel, code-immersive-panel");
+      const overlay = document.querySelector(
+        "[role='menu'], .cdk-overlay-container, mat-menu, [data-test-id*='export-menu']"
+      );
+      let shadowHosts = 0;
+      const shadowHostTags = [];
+      const stack = [document.body];
+      let visited = 0;
+      while (stack.length && visited < 3000) {
+        const cur = stack.pop();
+        if (!cur) continue;
+        visited += 1;
+        if (cur.shadowRoot) {
+          shadowHosts += 1;
+          const tag = String(cur.tagName || "").toLowerCase();
+          if (tag && !shadowHostTags.includes(tag)) shadowHostTags.push(tag);
+          stack.push(cur.shadowRoot);
+        }
+        if (cur.children) for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+      }
+      const testIds = [];
+      for (const el of document.querySelectorAll("[data-test-id]")) {
+        const v = String(el.getAttribute("data-test-id") || "");
+        if (/file|download|export|share|canvas|immersive|artifact/i.test(v) && !testIds.includes(v)) {
+          testIds.push(v);
+        }
+        if (testIds.length >= 40) break;
+      }
+      const buttons = Array.from(document.querySelectorAll("button[aria-label]"))
+        .slice(0, 80)
+        .map((b) => {
+          const label = String(b.getAttribute("aria-label") || "").toLowerCase();
+          const kind = /download|下载/.test(label)
+            ? "download"
+            : /export|导出/.test(label)
+              ? "export"
+              : /share|分享/.test(label)
+                ? "share"
+                : /pdf/.test(label)
+                  ? "pdf"
+                  : /docs|文档/.test(label)
+                    ? "docs"
+                    : /print|打印/.test(label)
+                      ? "print"
+                      : /copy|复制/.test(label)
+                        ? "copy"
+                        : "other";
+          const extMatch = label.match(/\.([a-z0-9]{2,6})\b/);
+          return { kind, hasExt: Boolean(extMatch), ext: extMatch ? extMatch[1] : "" };
+        })
+        .filter((b) => b.kind !== "other" || b.hasExt)
+        .slice(0, 40);
+      const anchors = Array.from(document.querySelectorAll("a[href]"))
+        .slice(0, 80)
+        .map((a) => {
+          try {
+            const u = new URL(a.href);
+            return {
+              host: u.hostname,
+              firstSegment: u.pathname.split("/").filter(Boolean)[0] || "",
+              hasDownload: a.hasAttribute("download"),
+            };
+          } catch {
+            return { host: "", firstSegment: "", hasDownload: a.hasAttribute("download") };
+          }
+        })
+        .filter((a) => /google|drive|docs/.test(a.host) || a.hasDownload)
+        .slice(0, 40);
+      const panelTextLen = panel ? String(panel.textContent || "").length : 0;
+      const iframeHosts = Array.from(document.querySelectorAll("iframe[src]"))
+        .map((f) => {
+          try { return new URL(f.src).hostname; } catch { return ""; }
+        })
+        .filter(Boolean)
+        .slice(0, 10);
+      return {
+        turnTags: tagCounts(turn),
+        siblingTags: tagCounts(container),
+        panelTags: tagCounts(panel),
+        overlayTags: tagCounts(overlay),
+        shadowHosts,
+        shadowHostTags,
+        testIds,
+        buttons,
+        anchors,
+        panelOpen: Boolean(panel),
+        panelSizeBucket: !panel ? "none" : panelTextLen < 500 ? "small" : panelTextLen < 5000 ? "medium" : "large",
+        iframeHosts,
+      };
+    }, turnIdx)
+    .catch(() => null);
+  if (!raw) return null;
+  const probe = sanitizeFileDomProbe(raw);
+  console.warn("[slot-chat] file_dom_probe", JSON.stringify(probe));
+  return probe;
+}
+
+const prefetchInFlight = new Set();
+
+/**
+ * Auto-fetch every ready generated/canvas file in `turns` into the 1-day
+ * server cache (fire-and-forget friendly; sequential to avoid queue
+ * pileup). Cache hits are skipped without touching the browser, and
+ * access never resets the expiry countdown.
+ */
+export async function prefetchGeneratedFiles(
+  runtime,
+  { userId = "", ownerUserId = "", cid = "", turns = [] } = {}
+) {
+  const cleanCid = normalizeCid(cid);
+  if (!runtime || !cleanCid || !Array.isArray(turns)) return { fetched: 0, skipped: 0 };
+  const owner = String(ownerUserId || userId || "");
+  const cache = runtime.generatedFileCache || getGeneratedFileCache();
+  let fetched = 0;
+  let skipped = 0;
+  for (const turn of turns) {
+    const files = Array.isArray(turn?.generatedFiles) ? turn.generatedFiles : [];
+    for (const file of files) {
+      if (!file || file.extractionState === "pending" || file.extractionState === "unresolved") continue;
+      const identity = {
+        ownerUserId: owner,
+        slotId: String(runtime.slotId || ""),
+        cid: cleanCid,
+        turnIndex: Number.isInteger(turn.turnIndex) ? turn.turnIndex : -1,
+        fileIndex: Number.isInteger(file.fileIndex) ? file.fileIndex : 0,
+        fileId: String(file.fileId || file.mediaId || ""),
+        canvasId: String(file.canvasId || ""),
+        source: String(file.source || ""),
+        format: String(file.format || extensionOf(file.filename || "")),
+        filename: String(file.filename || ""),
+      };
+      if (cache.get(identity)) { skipped += 1; continue; }
+      const flightKey = generatedFileCacheKey(identity);
+      if (prefetchInFlight.has(flightKey)) { skipped += 1; continue; }
+      prefetchInFlight.add(flightKey);
+      try {
+        const canvas =
+          (Array.isArray(turn.canvases) ? turn.canvases : []).find(
+            (c) => file.canvasId && c.canvasId === file.canvasId
+          ) ||
+          (Array.isArray(turn.canvases) ? turn.canvases[file.blockIndex || 0] : null);
+        await downloadGeneratedFile(runtime, {
+          userId: owner,
+          ownerUserId: owner,
+          cid: cleanCid,
+          turnIndex: identity.turnIndex,
+          fileIndex: identity.fileIndex,
+          filename: identity.filename,
+          source: identity.source,
+          fileId: identity.fileId,
+          canvasId: identity.canvasId,
+          format: identity.format,
+          title: String(canvas?.title || file.name || ""),
+          blockIndex: Number.isInteger(file.blockIndex) ? file.blockIndex : 0,
+          chipLocator: file.chipLocator || null,
+          canvasContent:
+            file.source === "local-reply"
+              ? String(turn.markdown || "")
+              : String(canvas?.content || ""),
+          onStreamReady: async ({ stream }) => {
+            for await (const _chunk of stream) { /* cache layer buffers */ }
+          },
+        });
+        fetched += 1;
+      } catch {
+        skipped += 1;
+      } finally {
+        prefetchInFlight.delete(flightKey);
+      }
+    }
+  }
+  return { fetched, skipped };
+}
+
+export function schedulePrefetchGeneratedFiles(runtime, opts = {}) {
+  const promise = prefetchGeneratedFiles(runtime, opts).catch(() => null);
+  promise.catch?.(() => {});
+  return promise;
+}
+
+/**
+ * Try Gemini's own Canvas export: open Share/Export in the panel and
+ * click an item matching the requested format / download. Returns
+ * { buffer, filename } on a captured download, { docUrl } when Export
+ * to Docs/Sheets/Slides opened a Google doc, or null.
+ */
+async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000, allowDocsExport = false } = {}) {
+  const fmt = String(format || "").toLowerCase();
+  const opened = await page
+    .evaluate(() => {
+      const panel = document.querySelector(
+        "immersive-panel, code-immersive-panel, [data-test-id='canvas-panel']"
+      );
+      if (!panel) return false;
+      const buttons = Array.from(panel.querySelectorAll("button"));
+      const exportBtn = buttons.find((b) =>
+        /share|export|download|分享|导出|下载/i.test(
+          `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
+        )
+      );
+      if (!exportBtn) return false;
+      exportBtn.click();
+      return true;
+    })
+    .catch(() => false);
+  if (!opened) return null;
+  await new Promise((r) => { const t = setTimeout(r, 600); t.unref?.(); });
+
+  const itemTag = `gem-canvas-export-${crypto.randomBytes(6).toString("hex")}`;
+  const found = await page
+    .evaluate(
+      ({ wantedFormat, tag, allowDocs }) => {
+        const items = Array.from(
+          document.querySelectorAll(
+            "[role='menuitem'], [role='option'], mat-menu button, .cdk-overlay-container button, [data-test-id*='export'] button"
+          )
+        );
+        const scored = items
+          .map((el) => {
+            const text = String(el.textContent || el.getAttribute("aria-label") || "").toLowerCase();
+            let score = -1;
+            if (wantedFormat && text.includes(wantedFormat)) score = 100;
+            else if (/download|下载/.test(text)) score = 60;
+            else if (/pdf/.test(text)) score = 50;
+            else if (/export|导出/.test(text)) score = 40;
+            if (/docs|sheets|slides/.test(text)) score = allowDocs ? Math.min(score, 20) : -1;
+            return { el, score, text };
+          })
+          .filter((x) => x.score >= 0)
+          .sort((a, b) => b.score - a.score);
+        if (!scored.length) return null;
+        scored[0].el.setAttribute("data-gem-export-target", tag);
+        return { score: scored[0].score };
+      },
+      { wantedFormat: fmt, tag: itemTag, allowDocs: allowDocsExport }
+    )
+    .catch(() => null);
+  if (!found) return null;
+
+  const context = page.context?.();
+  const newPagePromise = context?.waitForEvent
+    ? context.waitForEvent("page", { timeout: Math.min(timeoutMs, 10_000) }).catch(() => null)
+    : Promise.resolve(null);
+  try {
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: Math.min(timeoutMs, 10_000) }).catch(() => null),
+      page.locator(`[data-gem-export-target="${itemTag}"]`).first().click({ timeout: 5_000 }),
+    ]);
+    if (download) {
+      const suggested = String(download.suggestedFilename?.() || "");
+      const stream = await download.createReadStream().catch(() => null);
+      if (stream) {
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        await download.delete?.().catch(() => {});
+        const buffer = Buffer.concat(chunks);
+        if (buffer.length) return { buffer, filename: suggested };
+      }
+    }
+    const newPage = await Promise.race([
+      newPagePromise,
+      new Promise((r) => { const t = setTimeout(() => r(null), 1500); t.unref?.(); }),
+    ]);
+    const docUrl = String(newPage?.url?.() || page.url?.() || "");
+    if (/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[a-zA-Z0-9_-]+/.test(docUrl)) {
+      if (newPage && newPage !== page) await newPage.close?.().catch(() => {});
+      return { docUrl };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await page
+      .evaluate((tag) => {
+        document.querySelectorAll(`[data-gem-export-target="${tag}"]`).forEach((el) =>
+          el.removeAttribute("data-gem-export-target")
+        );
+      }, itemTag)
+      .catch(() => {});
+  }
+}
+
+/**
  * Triggers Google Gemini's native generated-file download card (e.g. ZIP / PDF / Markdown archives
  * produced by Task / Computer Use turns) and streams the file directly to the caller!
  * Fast-path optimizations:
@@ -9409,14 +9826,25 @@ export async function downloadGeneratedFile(
   runtime,
   {
     userId = "",
+    ownerUserId = "",
     cid,
     turnIndex = -1,
     fileIndex = 0,
     filename = "",
+    source = "",
+    fileId = "",
+    canvasId = "",
+    format = "",
+    title = "",
+    blockIndex = 0,
+    chipLocator = null,
+    canvasContent = "",
     signal = null,
     timeoutMs = 60_000,
     onStreamReady = null,
     _streamRequest = proxyStreamRequest,
+    _bypassCache = false,
+    _useCache = undefined,
   } = {}
 ) {
   const cleanCid = normalizeCid(cid);
@@ -9426,6 +9854,87 @@ export async function downloadGeneratedFile(
   const reqTurnIdx = Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1;
   const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
   const reqName = String(filename || "").trim();
+  const reqSource = String(source || "").trim();
+  const reqFormat = String(format || extensionOf(reqName) || "").trim().toLowerCase();
+  const owner = String(ownerUserId || userId || "").trim();
+
+  // 1-day server cache: auto-fetched/clicked files are served from cache
+  // until the fixed expiry (access never resets it); after expiry the
+  // next access re-fetches upstream and caches another day. Identity
+  // includes the owner, so cross-account reads are impossible.
+  const useCache =
+    !_bypassCache &&
+    Boolean(owner) &&
+    (_useCache !== undefined ? Boolean(_useCache) : _streamRequest === proxyStreamRequest);
+  if (useCache) {
+    const cache = runtime?.generatedFileCache || getGeneratedFileCache();
+    const identity = {
+      ownerUserId: owner,
+      slotId: String(runtime?.slotId || ""),
+      cid: cleanCid,
+      turnIndex: reqTurnIdx,
+      fileIndex: reqFileIdx,
+      fileId: String(fileId || ""),
+      canvasId: String(canvasId || ""),
+      source: reqSource,
+      format: reqFormat,
+      filename: reqName,
+    };
+    const entry = await cache.ensure(identity, async () => {
+      const chunks = [];
+      let resolvedName = reqName;
+      let resolvedMime = mimeForFormat(reqFormat);
+      const inner = await downloadGeneratedFile(runtime, {
+        userId,
+        ownerUserId: owner,
+        cid: cleanCid,
+        turnIndex: reqTurnIdx,
+        fileIndex: reqFileIdx,
+        filename: reqName,
+        source: reqSource,
+        fileId,
+        canvasId,
+        format: reqFormat,
+        title,
+        blockIndex,
+        chipLocator,
+        canvasContent,
+        signal,
+        timeoutMs,
+        _streamRequest,
+        _bypassCache: true,
+        onStreamReady: async ({ stream, filename: fn, mimeType }) => {
+          if (fn) resolvedName = fn;
+          if (mimeType) resolvedMime = mimeType;
+          for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+        },
+      });
+      return {
+        buffer: Buffer.concat(chunks),
+        filename: inner?.filename || resolvedName || "download.bin",
+        mimeType: inner?.mimeType || resolvedMime,
+      };
+    });
+    if (!entry?.buffer?.length) {
+      throw createRelayError(502, "UPSTREAM_BUSY", "The generated file could not be fetched");
+    }
+    if (typeof onStreamReady === "function") {
+      await onStreamReady({
+        stream: Readable.from([entry.buffer]),
+        filename: entry.filename,
+        mimeType: entry.mimeType,
+        contentLength: String(entry.buffer.length),
+        pipeline,
+      });
+    }
+    return {
+      ok: true,
+      filename: entry.filename,
+      mimeType: entry.mimeType,
+      cached: Boolean(entry.cached),
+      cacheExpiresAt: entry.expiresAt || null,
+    };
+  }
   const slotKey = String(runtime?.slotId || "default");
   const cacheKey = `${slotKey}|${cleanCid}|${reqTurnIdx}|${reqFileIdx}|${reqName.toLowerCase()}`;
 
@@ -9516,6 +10025,145 @@ export async function downloadGeneratedFile(
   };
 
   try {
+    // Canvas / local-reply branch: Canvas UI stays removed; the document
+    // is delivered as a generated file. Order: Gemini native export,
+    // then local render from panel/cached content, then (only when no
+    // content is available) Export-to-Docs — never create a Drive doc
+    // when a local render works.
+    if (reqSource === "canvas" || reqSource === "local-reply") {
+      const fmt = reqFormat || "pdf";
+      const docTitle =
+        String(title || "").trim() || reqName.replace(/\.[^.]+$/, "") || "Document";
+      const emitBuffer = async (buffer, outName, outMime) => {
+        if (typeof onStreamReady === "function") {
+          await onStreamReady({
+            stream: Readable.from([buffer]),
+            filename: outName,
+            mimeType: outMime,
+            contentLength: String(buffer.length),
+            pipeline,
+          });
+        }
+        return { ok: true, filename: outName, mimeType: outMime, source: reqSource };
+      };
+
+      if (reqSource === "local-reply" && String(canvasContent || "").trim()) {
+        const local = await buildLocalFile({ title: docTitle, content: canvasContent, format: fmt });
+        return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
+      }
+
+      let panelContent = String(canvasContent || "");
+      let panelTitle = docTitle;
+      let native = null;
+      let docUrl = "";
+      try {
+        const queueRes = await runInRuntimeQueue(
+          runtime,
+          async (execRuntime = runtime) => {
+            const activeRt = execRuntime || runtime;
+            if (controller.signal.aborted) throw createAbortError(controller.signal.reason);
+            await activeRt.ensureReady?.();
+            const page = activeRt.page;
+            if (!page || isPageClosed(page)) return null;
+            await navigatePageIfNeeded(page, activeRt, {
+              cid: cleanCid,
+              waitSelector: "immersive-entry-chip, inline-preview, immersive-panel, model-response",
+              signal: controller.signal,
+            });
+            const clicked = await clickCanvasChipIfNeeded(page, {
+              canvasId: String(canvasId || ""),
+              turnIndex: reqTurnIdx,
+              blockIndex: Number.isInteger(Number(blockIndex)) ? Number(blockIndex) : 0,
+              title: docTitle,
+            }).catch(() => null);
+            if (typeof page.waitForFunction === "function") {
+              await page
+                .waitForFunction(
+                  () =>
+                    Boolean(
+                      document.querySelector(
+                        "immersive-panel, code-immersive-panel, [data-test-id='canvas-panel']"
+                      )
+                    ),
+                  null,
+                  { timeout: 5000 }
+                )
+                .catch(() => {});
+            }
+            const extracted = await extractOpenCanvasPanel(page, {
+              fallbackTitle: docTitle,
+            }).catch(() => null);
+            const content = String(extracted?.content || "");
+            let nativeRes = null;
+            if (clicked?.ok !== false) {
+              nativeRes = await attemptNativeCanvasExport(page, {
+                format: fmt,
+                timeoutMs: Math.min(timeoutMs, 20_000),
+                // Only allow creating a Drive doc when we have no
+                // content to render locally.
+                allowDocsExport: !content && !panelContent,
+              }).catch(() => null);
+            }
+            return {
+              content,
+              title: String(extracted?.title || ""),
+              native: nativeRes?.buffer ? nativeRes : null,
+              docUrl: String(nativeRes?.docUrl || ""),
+            };
+          },
+          { signal: controller.signal, userId: String(userId || ""), cid: cleanCid, timeoutMs }
+        );
+        if (queueRes) {
+          if (queueRes.content) panelContent = queueRes.content;
+          if (queueRes.title) panelTitle = queueRes.title;
+          native = queueRes.native;
+          docUrl = queueRes.docUrl;
+        }
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+        // Fall through to local render from cached content.
+      }
+
+      if (native?.buffer?.length) {
+        const nativeExt = extensionOf(native.filename || "");
+        if (nativeExt === fmt || !panelContent.trim()) {
+          return emitBuffer(
+            native.buffer,
+            reqName || native.filename || `${panelTitle}.${fmt}`,
+            mimeForFormat(nativeExt || fmt)
+          );
+        }
+      }
+      if (panelContent.trim()) {
+        const local = await buildLocalFile({ title: panelTitle, content: panelContent, format: fmt });
+        return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
+      }
+      if (docUrl) {
+        const idMatch = docUrl.match(/\/(?:document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/);
+        const kindMatch = docUrl.match(/docs\.google\.com\/(document|spreadsheets|presentation)\//);
+        if (idMatch && kindMatch) {
+          const exportFormat = ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt", "html"].includes(fmt)
+            ? fmt
+            : "pdf";
+          const exportUrl = `https://docs.google.com/${kindMatch[1]}/d/${idMatch[1]}/export?format=${exportFormat}`;
+          const directRes = await streamDirectHttpsUrl(
+            exportUrl,
+            reqName || `${panelTitle}.${exportFormat}`,
+            mimeForFormat(exportFormat)
+          ).catch(() => null);
+          if (directRes?.ok) return directRes;
+        }
+      }
+      if (native?.buffer?.length) {
+        return emitBuffer(native.buffer, reqName || native.filename, mimeForFormat(fmt));
+      }
+      throw createRelayError(
+        404,
+        "NOT_FOUND",
+        "Could not fetch the canvas document. Please retry fetching it."
+      );
+    }
+
     // Fast Path 0: Stream directly from 90s resolved URL cache with ZERO Playwright overhead!
     pruneGeneratedFileUrlCache();
     const cachedHit = resolvedGeneratedFileUrlCache.get(cacheKey);
@@ -9544,12 +10192,9 @@ export async function downloadGeneratedFile(
           );
           if (warmMatch) {
             const hasChip = await warmMatch
-              .evaluate(() =>
-                Boolean(
-                  document.querySelector(
-                    "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]"
-                  )
-                )
+              .evaluate(
+                (sel) => Boolean(document.querySelector(sel)),
+                GENERATED_FILE_CHIP_SELECTOR
               )
               .catch(() => false);
             if (hasChip) {
@@ -9563,46 +10208,94 @@ export async function downloadGeneratedFile(
         }
         await navigatePageIfNeeded(page, activeRt, {
           cid: cleanCid,
-          waitSelector: "generated-file, generated-file-chip, a[download]",
+          waitSelector: GENERATED_FILE_CHIP_SELECTOR,
           signal: controller.signal,
         });
 
         // Brief wait if model-response mounted before <generated-file> finished hydrating
         if (typeof page.waitForSelector === "function") {
           await page
-            .waitForSelector("generated-file, generated-file-chip, a[download]", { timeout: 6000 })
+            .waitForSelector(GENERATED_FILE_CHIP_SELECTOR, { timeout: 6000 })
             .catch(() => {});
         }
 
         const tagId = `gem-dl-${crypto.randomBytes(6).toString("hex")}`;
         const located = await page.evaluate(
-          ({ tIdx, fIdx, fName, tag }) => {
+          ({ tIdx, fIdx, fName, tag, chipSelector, nameSelector, clickOnlySelector, locator }) => {
+            const findDeepAll = (root, selector, maxNodes = 3000) => {
+              const out = [];
+              const seen = new Set();
+              let visited = 0;
+              const stack = [root];
+              while (stack.length && visited < maxNodes) {
+                const cur = stack.pop();
+                if (!cur) continue;
+                visited += 1;
+                if (cur !== root && cur.nodeType === 1) {
+                  let m = false;
+                  try { m = cur.matches(selector); } catch {}
+                  if (m && !seen.has(cur)) { seen.add(cur); out.push(cur); }
+                }
+                if (cur.shadowRoot) stack.push(cur.shadowRoot);
+                if (cur.children) {
+                  for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+                }
+              }
+              return out;
+            };
             const allTurns = Array.from(
               document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
             );
-            const chipSelector =
-              "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]";
             const collectChips = (scope) =>
-              Array.from(scope.querySelectorAll(chipSelector)).filter((ch) => {
-                // Anchors inside a chip are the chip's own link, not a
-                // separate file; standalone a[download] must look Google/blob.
+              findDeepAll(scope, `${chipSelector}, remy-output-artifact-card, drive-card, workspace-card`).filter((ch) => {
                 if (ch.tagName && ch.tagName.toLowerCase() === "a") {
                   if (ch.closest("generated-file, generated-file-chip")) return false;
                   const href = String(ch.getAttribute("href") || ch.href || "");
                   return (
                     href.startsWith("blob:") ||
-                    /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com)\//i.test(href)
+                    /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com|google\.com)\//i.test(href)
                   );
                 }
                 return true;
               });
+            // Click-only cards: same rule as the extractor (download/export
+            // button + visible filename ancestor), addressed by ordinal.
+            const collectClickOnly = (scope) => {
+              const cards = [];
+              for (const btn of findDeepAll(scope, clickOnlySelector)) {
+                if (
+                  btn.closest &&
+                  btn.closest(
+                    "generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources"
+                  )
+                ) continue;
+                let card = btn.parentElement;
+                for (let depth = 0; depth < 4 && card && card !== scope; depth += 1) {
+                  const text = String(card.textContent || "");
+                  if (/\S+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|md|json|html?)\b/i.test(text)) {
+                    if (!cards.includes(card)) cards.push(card);
+                    break;
+                  }
+                  card = card.parentElement;
+                }
+              }
+              return cards;
+            };
             const chipName = (ch) => {
-              const nameEl = ch.querySelector?.(".file-name-lr, [class*='file-name']");
+              const nameEl = ch.querySelector?.(nameSelector);
+              const leaf = (() => {
+                for (const el of ch.querySelectorAll?.("span, div, p") || []) {
+                  const t = String(el.textContent || "").trim();
+                  if (t.length <= 160 && /\.[a-z0-9]{2,6}$/i.test(t) && !t.includes(" ")) return t;
+                }
+                return "";
+              })();
               return String(
                 ch.getAttribute?.("download") ||
                   nameEl?.getAttribute("title") ||
                   nameEl?.textContent ||
                   ch.getAttribute?.("title") ||
+                  leaf ||
                   (ch.tagName && ch.tagName.toLowerCase() === "a" ? ch.textContent : "") ||
                   ""
               ).trim();
@@ -9624,13 +10317,31 @@ export async function downloadGeneratedFile(
               return filenameOnly ? null : chips[fIdx] || chips[0] || null;
             };
 
-            // Filename-stem match first (turn scope, then whole document)
-            // so index drift never downloads the wrong file / 404s.
-            let targetChip =
-              (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx], { filenameOnly: Boolean(fName) }) : null) ||
-              (fName ? pickFromScope(document, { filenameOnly: true }) : null) ||
-              (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null) ||
-              pickFromScope(document);
+            let targetChip = null;
+            if (locator && locator.kind === "clickOnly") {
+              const ordinal = Number(locator.ordinal) || 0;
+              const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
+              targetChip =
+                collectClickOnly(scope)[ordinal] ||
+                collectClickOnly(document)[ordinal] ||
+                null;
+            }
+            if (!targetChip) {
+              targetChip =
+                (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx], { filenameOnly: Boolean(fName) }) : null) ||
+                (fName ? pickFromScope(document, { filenameOnly: true }) : null) ||
+                (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null) ||
+                pickFromScope(document);
+            }
+            if (!targetChip) {
+              // Click-only fallback by filename even without a locator.
+              const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
+              const cards = collectClickOnly(scope);
+              targetChip =
+                cards.find((c) => chipName(c).toLowerCase() === String(fName || "").toLowerCase()) ||
+                cards[0] ||
+                null;
+            }
             if (!targetChip) {
               return { ok: false, message: "Could not find the corresponding generated-file download card" };
             }
@@ -9652,19 +10363,35 @@ export async function downloadGeneratedFile(
               const mapped = window.__gemBlobUrlMap.get(directUrl);
               if (mapped && String(mapped).startsWith("https://")) directUrl = String(mapped).trim();
             }
+            const iconBtn = Array.from(targetChip.querySelectorAll?.("button") || []).find((b) =>
+              b.querySelector?.("mat-icon[fonticon='download'], mat-icon[fonticon='file_download'], gem-icon[fonticon='download']")
+            );
             const clickTarget =
               (isAnchor ? targetChip : null) ||
-              targetChip.querySelector("button[aria-label*='Download' i], button[aria-label*='下载'], .download-icon-button button, .chip-lr.clickable") ||
+              targetChip.querySelector(
+                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button button, .chip-lr.clickable"
+              ) ||
+              iconBtn ||
               anchorEl ||
               targetChip;
             clickTarget.setAttribute("data-gem-dl-target", tag);
             clickTarget.scrollIntoView?.({ block: "center", behavior: "instant" });
             return { ok: true, fallbackName: chipName(targetChip), directUrl };
           },
-          { tIdx: reqTurnIdx, fIdx: reqFileIdx, fName: reqName, tag: tagId }
+          {
+            tIdx: reqTurnIdx,
+            fIdx: reqFileIdx,
+            fName: reqName,
+            tag: tagId,
+            chipSelector: GENERATED_FILE_CHIP_SELECTOR,
+            nameSelector: GENERATED_FILE_NAME_SELECTOR,
+            clickOnlySelector: CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR,
+            locator: chipLocator && typeof chipLocator === "object" ? chipLocator : null,
+          }
         );
 
         if (!located?.ok) {
+          void collectFileDomProbe(page, reqTurnIdx).catch(() => null);
           throw createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
         }
 

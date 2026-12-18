@@ -170,6 +170,12 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
         ...(safeUpstream ? { _upstreamUrl: safeUpstream } : {}),
         ...(f?.sizeLabel ? { sizeLabel: String(f.sizeLabel) } : {}),
         ...(f?.previewTable && typeof f.previewTable === "object" ? { previewTable: f.previewTable } : {}),
+        ...(f?.source ? { source: String(f.source) } : {}),
+        ...(f?.canvasId ? { canvasId: String(f.canvasId) } : {}),
+        ...(f?.format ? { format: String(f.format) } : {}),
+        ...(f?.localExport ? { localExport: true } : {}),
+        ...(f?.chipLocator && typeof f.chipLocator === "object" ? { chipLocator: f.chipLocator } : {}),
+        ...(Number.isInteger(f?.blockIndex) ? { blockIndex: f.blockIndex } : {}),
       };
     });
 

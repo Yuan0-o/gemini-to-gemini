@@ -642,6 +642,10 @@ html.dark .gem-step-icon--complete {
   justify-content: center;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   transition: transform 0.14s ease, box-shadow 0.14s ease;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
 }
 
 .gem-generated-file-card:hover .gem-generated-file-dl {

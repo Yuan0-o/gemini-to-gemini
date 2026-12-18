@@ -11,6 +11,7 @@ import {
 } from "./relay-provider.mjs";
 import {
   BROWSER_TURN_EXTRACTOR_SCRIPT,
+  GENERATED_FILE_CHIP_SELECTOR,
   createStableId,
   hydrateMultiStepElicitationCard,
   normalizeConversationTurns,
@@ -29,6 +30,7 @@ import { isGeminiAppUrl, isGoogleAuthUrl } from "./gemini-auth-state.mjs";
  * - All per-slot state lives in a `WeakMap<runtime, SlotConvState>` so slot teardown frees memory cleanly.
  */
 
+export { GENERATED_FILE_CHIP_SELECTOR };
 export const GEMINI_APP_URL = "https://gemini.google.com/app";
 export const DEFAULT_LIST_LIMIT = 40;
 export const MAX_LIST_LIMIT = 100;
@@ -1907,7 +1909,7 @@ async function extractRawConversationFromUpstream(
                 }
                 if (
                   lastMr.querySelector(
-                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, generated-file-chip, file-preview-chip, generated-file-senna-preview, immersive-entry-chip, inline-preview"
+                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], immersive-entry-chip, inline-preview"
                   )
                 ) {
                   return true;
@@ -1951,7 +1953,7 @@ async function extractRawConversationFromUpstream(
             im.setAttribute("loading", "eager");
           });
           const targets = document.querySelectorAll(
-            ".svg-preview, genui-sandbox, generated-image, single-image, immersive-entry-chip, inline-preview, generated-file, generated-file-chip, file-preview-chip, generated-file-senna-preview"
+            ".svg-preview, genui-sandbox, generated-image, single-image, immersive-entry-chip, inline-preview, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
           );
           for (const el of targets) {
             try {

@@ -42,6 +42,7 @@ import {
   confirmTurnAction,
   triggerInteractiveCardAction,
   downloadGeneratedFile,
+  schedulePrefetchGeneratedFiles,
   validateModifyStyle,
   validateFeedbackRating,
   validateShareMode,
@@ -66,6 +67,7 @@ import {
 } from "./slot-workspace-features.mjs";
 import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
+import { getGeneratedFileCache } from "./generated-file-cache.mjs";
 
 /**
  * M06B Workspace Router (/api/gemini/* & deprecated /api/relay/*):
@@ -904,8 +906,24 @@ export function createWorkspaceRouter({
     confirmTurnAction: chatActionsMod?.confirmTurnAction || confirmTurnAction,
     triggerInteractiveCardAction: chatActionsMod?.triggerInteractiveCardAction || triggerInteractiveCardAction,
     downloadGeneratedFile: chatActionsMod?.downloadGeneratedFile || downloadGeneratedFile,
+    schedulePrefetchGeneratedFiles:
+      chatActionsMod?.schedulePrefetchGeneratedFiles || schedulePrefetchGeneratedFiles,
   };
   const bgConvRefreshBySlot = new Set();
+  // Auto-fetch generated/canvas files into the 1-day cache on conversation
+  // open/re-entry (cache hits skip the browser; expiry is never reset).
+  const scheduleFilePrefetch = (runtime, ownerUserId, cid, turns) => {
+    try {
+      if (!runtime || !cid || !Array.isArray(turns)) return;
+      if (!turns.some((t) => Array.isArray(t?.generatedFiles) && t.generatedFiles.length > 0)) return;
+      chatApi.schedulePrefetchGeneratedFiles?.(runtime, {
+        userId: ownerUserId,
+        ownerUserId,
+        cid,
+        turns,
+      });
+    } catch {}
+  };
   const featureApi = {
     getImagesStudio: workspaceFeaturesMod?.getImagesStudio || getImagesStudio,
     generateStudioImage: workspaceFeaturesMod?.generateStudioImage || generateStudioImage,
@@ -2172,6 +2190,12 @@ export function createWorkspaceRouter({
                 }
               } catch {}
             }
+            scheduleFilePrefetch(
+              runtime,
+              cacheOwnerUserId,
+              upstreamCid,
+              ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), activeJob)
+            );
             res.json({
               ok: true,
               ...cachedConv,
@@ -2298,6 +2322,7 @@ export function createWorkspaceRouter({
           }
         }
       }
+      scheduleFilePrefetch(runtime, cacheOwnerUserId, upstreamCid, result?.turns);
       res.json({
         ok: true,
         ...result,
@@ -2450,6 +2475,15 @@ export function createWorkspaceRouter({
       );
       try { purgeConversationRuntimeState(runtime, upstreamCid); } catch {}
       try { purgeConversationRuntimeState(runtime, cid); } catch {}
+      // Deleted conversation: purge its 1-day generated-file cache.
+      try {
+        const fileCache = getGeneratedFileCache();
+        for (const t of targets) {
+          fileCache.purgeConversation({ slotId: t.slotId, cid: t.cid });
+        }
+        fileCache.purgeConversation({ cid: upstreamCid });
+        fileCache.purgeConversation({ cid });
+      } catch {}
       migrationManager?.deleteLogicalConversation(cid, deleteOwnerUserId, {
         isAdmin: isAdminUser(req.user), slotId, upstreamCid,
       });
@@ -3099,6 +3133,14 @@ export function createWorkspaceRouter({
         });
       }
       if (!deletedDuringStream && !isTemporary && ownerRegisterCid && result?.turn) {
+        // Auto-fetch generated/canvas files into the 1-day cache as soon
+        // as the turn returns (covers non-streaming-loop paths too).
+        scheduleFilePrefetch(
+          activeRuntimeAfterSend || ctx.runtime,
+          ctx.effectiveOwnerUserId || ctx.userId,
+          ownerRegisterCid,
+          [result.turn]
+        );
         recordTurnMediaAssets({ ...ctx, slotId: activeSlotIdAfterSend }, ownerRegisterCid, result.turn, body.prompt);
         slotPool.updateConversationMeta?.(activeSlotIdAfterSend, ownerRegisterCid, {
           // Follow-ups must not clobber a renamed/official title.
@@ -3650,6 +3692,47 @@ export function createWorkspaceRouter({
       const rawFileIdx = req.query?.fileIndex;
       const fileIndex = rawFileIdx !== undefined && rawFileIdx !== "" ? Number.parseInt(String(rawFileIdx), 10) : 0;
       const filename = String(req.query?.filename || "").trim();
+      const source = String(req.query?.source || "").trim();
+      const canvasId = String(req.query?.canvasId || "").trim();
+      const format = String(req.query?.format || "").trim();
+      // Enrich canvas/local-reply downloads from the local text cache so
+      // local rendering works even after the 1-day file cache expires
+      // and the upstream panel is gone.
+      let canvasContent = "";
+      let docTitle = "";
+      let blockIndex = 0;
+      let chipLocator = null;
+      let fileId = "";
+      try {
+        const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
+        const cachedConv = localCache?.getConversationForUser?.(ctx.slotId, upstreamCid, {
+          userId: ctx.userId,
+          runtime: ctx.runtime,
+          allowSharedRead: true,
+          isAdmin: ctx.isAdmin,
+        });
+        const turn = (cachedConv?.turns || []).find(
+          (t) => Number(t.turnIndex) === turnIndex
+        ) || (cachedConv?.turns || [])[turnIndex];
+        const file = (turn?.generatedFiles || []).find(
+          (f) => Number(f.fileIndex) === fileIndex || f.filename === filename
+        );
+        if (file) {
+          blockIndex = Number.isInteger(file.blockIndex) ? file.blockIndex : 0;
+          chipLocator = file.chipLocator || null;
+          docTitle = String(file.name || "");
+          fileId = String(file.fileId || file.mediaId || "");
+        }
+        const canvas = (turn?.canvases || []).find(
+          (c) => (canvasId && c.canvasId === canvasId) || Number(c.blockIndex) === blockIndex
+        );
+        if (canvas) {
+          canvasContent = String(canvas.content || "");
+          docTitle = docTitle || String(canvas.title || "");
+        } else if (source === "local-reply") {
+          canvasContent = String(turn?.markdown || "");
+        }
+      } catch {}
 
       if (typeof chatApi.downloadGeneratedFile !== "function") {
         throw createSlotError(501, "UPSTREAM_BUSY", "The generated-file download endpoint is not enabled");
@@ -3657,10 +3740,19 @@ export function createWorkspaceRouter({
 
       await chatApi.downloadGeneratedFile(ctx.runtime, {
         userId: ctx.userId,
+        ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
         cid: upstreamCid,
         turnIndex: Number.isInteger(turnIndex) ? turnIndex : -1,
         fileIndex: Number.isInteger(fileIndex) && fileIndex >= 0 ? fileIndex : 0,
         filename,
+        source,
+        fileId,
+        canvasId,
+        format,
+        title: docTitle,
+        blockIndex,
+        chipLocator,
+        canvasContent,
         signal: tracker.signal,
         onStreamReady: async ({ stream, filename: resolvedName, mimeType, contentLength = "", pipeline }) => {
           if (res.headersSent || res.writableEnded) {

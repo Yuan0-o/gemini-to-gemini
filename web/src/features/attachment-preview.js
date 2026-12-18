@@ -258,6 +258,10 @@ export function openAttachmentPreview({
   const mediaId = String(attachment.mediaId || "").trim();
   let streamUrl = isSafeMediaStreamUrl(attachment.streamUrl) ? attachment.streamUrl : "";
   const localBlob = attachment.blob instanceof Blob ? attachment.blob : null;
+  // Generated/canvas files fetch through their download route instead of
+  // a media streamUrl; the caller supplies the blob fetcher.
+  const fetchBlobOverride =
+    typeof attachment.fetchBlob === "function" ? attachment.fetchBlob : null;
   const localUrl = typeof attachment.previewUrl === "string" && /^(blob:|data:image\/)/.test(attachment.previewUrl)
     ? attachment.previewUrl : "";
   const { type, language = "", delimiter = "," } = detectPreviewType({ name, mimeType });
@@ -376,7 +380,7 @@ export function openAttachmentPreview({
     dl.type = "button";
     dl.className = "gem-att-preview-download-btn";
     dl.textContent = "Download file";
-    const canDownload = Boolean(localBlob || streamUrl || localUrl);
+    const canDownload = Boolean(localBlob || streamUrl || localUrl || fetchBlobOverride);
     dl.disabled = !canDownload;
     if (!canDownload) dl.title = "Download is not available for this attachment.";
     dl.addEventListener("click", () => { void download(); });
@@ -386,6 +390,7 @@ export function openAttachmentPreview({
 
   async function fetchBlob() {
     if (localBlob) return localBlob;
+    if (fetchBlobOverride) return await fetchBlobOverride();
     if (!streamUrl) throw new Error("This attachment is no longer available to preview.");
     const { response, url } = await apiClient.fetchMediaWithRecovery({
       url: streamUrl, cid, mediaId, signal: abort?.signal,
@@ -395,6 +400,14 @@ export function openAttachmentPreview({
   }
 
   async function fetchText() {
+    if (fetchBlobOverride && !localBlob) {
+      const blob = await fetchBlobOverride();
+      const buf = await blob.slice(0, PREVIEW_TEXT_MAX_BYTES).arrayBuffer();
+      return {
+        text: new TextDecoder("utf-8", { fatal: false }).decode(buf),
+        truncated: blob.size > PREVIEW_TEXT_MAX_BYTES,
+      };
+    }
     if (localBlob) {
       const buf = await localBlob.slice(0, PREVIEW_TEXT_MAX_BYTES).arrayBuffer();
       return {
@@ -413,7 +426,11 @@ export function openAttachmentPreview({
   async function download() {
     try {
       let href = "";
-      if (localBlob) {
+      if (fetchBlobOverride && !localBlob && !streamUrl) {
+        const blob = await fetchBlobOverride();
+        href = URL.createObjectURL(blob);
+        objectUrls.push(href);
+      } else if (localBlob) {
         href = URL.createObjectURL(localBlob);
         objectUrls.push(href);
       } else if (streamUrl) {
@@ -435,7 +452,7 @@ export function openAttachmentPreview({
 
   async function render() {
     try {
-      if (!localBlob && !streamUrl && !localUrl) {
+      if (!localBlob && !streamUrl && !localUrl && !fetchBlobOverride) {
         infoState("This attachment is no longer available. It may have expired upstream.");
         downloadBtn.disabled = true;
         return;
@@ -450,7 +467,7 @@ export function openAttachmentPreview({
         );
         return;
       }
-      if (!localBlob && !streamUrl && !localUrl) {
+      if (!localBlob && !streamUrl && !localUrl && !fetchBlobOverride) {
         infoState("This attachment is no longer available. It may have expired upstream.");
         downloadBtn.disabled = true;
         return;
@@ -491,8 +508,10 @@ export function openAttachmentPreview({
         media.controls = true;
         media.playsInline = true;
         media.preload = "metadata";
-        if (localBlob) {
-          const src = URL.createObjectURL(localBlob);
+        if (localBlob || fetchBlobOverride) {
+          const blob = localBlob || (await fetchBlobOverride());
+          if (destroyed) return;
+          const src = URL.createObjectURL(blob);
           objectUrls.push(src);
           media.src = src;
         } else {

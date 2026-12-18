@@ -5,6 +5,23 @@ import {
   sanitizeMimeType,
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
+import { synthesizeDocumentFiles, mimeForFormat } from "./document-files.mjs";
+
+export { synthesizeDocumentFiles } from "./document-files.mjs";
+
+/**
+ * Shared generated-file chip selector + name rules. The browser extractor
+ * below is serialized standalone, so it carries an identical literal;
+ * extraction, settle polling, hydration, and the download route must all
+ * use this exact selector so anything extracted can also be downloaded.
+ */
+export const GENERATED_FILE_CHIP_SELECTOR =
+  "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], a[download]";
+export const GENERATED_FILE_NAME_SELECTOR =
+  ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .artifact-title, .card-title, .title, .label";
+export const CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR =
+  "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出']";
+
 
 /**
  * Rich Turn Extractor & Turn DTO Normalizer (M02):
@@ -845,6 +862,46 @@ function __createBrowserTurnExtractor() {
       }
     }
     return null;
+  }
+
+  // Bounded deep query: like querySelectorAll but descends into open
+  // shadow roots (Gemini mounts some file chips inside shadow DOM).
+  function findDeepAll(root, selector, maxNodes = 2000) {
+    const out = [];
+    const seen = new Set();
+    let visited = 0;
+    const stack = [root];
+    while (stack.length > 0 && visited < maxNodes) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      visited += 1;
+      if (cur !== root && cur.nodeType === 1) {
+        let matches = false;
+        try { matches = typeof cur.matches === "function" && cur.matches(selector); } catch {}
+        if (matches && !seen.has(cur)) { seen.add(cur); out.push(cur); }
+      }
+      if (cur.shadowRoot) stack.push(cur.shadowRoot);
+      if (cur.children) {
+        for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+      }
+    }
+    return out;
+  }
+
+  function countShadowHosts(root, maxNodes = 2000) {
+    let hosts = 0;
+    let visited = 0;
+    const stack = [root];
+    while (stack.length > 0 && visited < maxNodes) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      visited += 1;
+      if (cur.shadowRoot) { hosts += 1; stack.push(cur.shadowRoot); }
+      if (cur.children) {
+        for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+      }
+    }
+    return hosts;
   }
 
   function normalizeAlignValue(raw) {
@@ -2029,7 +2086,7 @@ function __createBrowserTurnExtractor() {
 
     const GOOGLE_FILE_DOWNLOAD_RE =
       /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download|gemini\.google\.com\/[^?#]*\/download\b/i;
-    const generatedFileStats = { matched: 0, droppedNoName: 0, pending: 0 };
+    const generatedFileStats = { matched: 0, droppedNoName: 0, pending: 0, documentCanvases: 0, shadowHosts: 0, clickOnlyCards: 0 };
     const resolveBlobMapUrl = (rawUrl) => {
       const src = String(rawUrl || "").trim();
       if (!src.startsWith("blob:")) return src;
@@ -2062,8 +2119,15 @@ function __createBrowserTurnExtractor() {
       if (!node || safeLowerTag(node) !== "a") return false;
       const href = String(node.getAttribute("href") || node.href || "").trim();
       if (!href) return false;
-      if (node.closest && node.closest("generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, thinking-overlay, .thinking, [class*='thinking'], sources-carousel, grounding-sources, generated-image, generated-video, generated-audio, music-card, youtube-card, base-video, workspace-card, drive-card, rich-card")) {
+      if (node.closest && node.closest("generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, thinking-overlay, .thinking, [class*='thinking'], sources-carousel, grounding-sources, generated-image, generated-video, generated-audio, music-card, youtube-card, base-video, rich-card")) {
         return false;
+      }
+      // Drive/Workspace cards pointing at a document or an export URL are
+      // files, not just rich cards.
+      if (node.closest && node.closest("workspace-card, drive-card")) {
+        const docHref = String(node.getAttribute("href") || node.href || "");
+        return /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip)(?:[?#]|$)/i.test(docHref) ||
+          /docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(docHref);
       }
       const downloadName = String(node.getAttribute("download") || "").trim();
       if (href.startsWith("blob:")) return Boolean(downloadName) || /\.[a-z0-9]{1,10}$/i.test(downloadName);
@@ -2075,7 +2139,7 @@ function __createBrowserTurnExtractor() {
       return false;
     };
 
-    const extractGeneratedFile = (fileNode) => {
+    const extractGeneratedFile = (fileNode, extractOpts = {}) => {
       if (!fileNode || visitedGeneratedFiles.has(fileNode)) return;
       visitedGeneratedFiles.add(fileNode);
       const isAnchor = safeLowerTag(fileNode) === "a";
@@ -2083,7 +2147,7 @@ function __createBrowserTurnExtractor() {
       const nameEl = isAnchor
         ? null
         : fileNode.querySelector(
-            ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .title, .label"
+            ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .artifact-title, .card-title, .title, .label"
           );
       const typeEl = isAnchor ? null : fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
       const btnEl = isAnchor ? null : fileNode.querySelector("button[aria-label]");
@@ -2234,6 +2298,8 @@ function __createBrowserTurnExtractor() {
             ? "pending"
             : "ready",
         ...(previewTable ? { previewTable } : {}),
+        ...(extractOpts.source ? { source: extractOpts.source } : {}),
+        ...(extractOpts.chipLocator ? { chipLocator: extractOpts.chipLocator } : {}),
       });
     };
 
@@ -2341,6 +2407,14 @@ function __createBrowserTurnExtractor() {
         const iconEl = cardNode.querySelector("img.artifact-icon, img");
         const thumbUrl = iconEl ? pickUpstreamUrl(iconEl, []) : "";
         const cardType = /(?:docs|drive|sheets|slides)\.google\.com\//i.test(href) ? "workspace" : "web";
+        // Artifact cards that point at a document/export are downloadable
+        // files in addition to rich cards.
+        if (
+          /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip)(?:[?#]|$)/i.test(`${title} ${href}`) ||
+          /docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(href)
+        ) {
+          extractGeneratedFile(cardNode, { source: "artifact" });
+        }
         const dedupeKey = `${cardType}|${href || title}`;
         if ((!title && !href) || seenRichCardKeys.has(dedupeKey)) return;
         seenRichCardKeys.add(dedupeKey);
@@ -2375,6 +2449,13 @@ function __createBrowserTurnExtractor() {
         String(cardNode.getAttribute("data-subtitle") || "").trim() ||
         (subtitleEl ? cleanTextNoIcons(subtitleEl) : "");
 
+      if (
+        (cardType === "workspace" || /drive-card|workspace-card/.test(tag)) &&
+        (/\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip)(?:[?#]|$)/i.test(`${title} ${href}`) ||
+          /docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(href))
+      ) {
+        extractGeneratedFile(cardNode, { source: "artifact" });
+      }
       const dedupeKey = `${cardType}|${href || title}`;
       if ((!title && !href) || seenRichCardKeys.has(dedupeKey)) return;
       seenRichCardKeys.add(dedupeKey);
@@ -2465,10 +2546,26 @@ function __createBrowserTurnExtractor() {
 
         // If the page auto-expanded the right-hand Canvas panel on a wide desktop, extract the matching document body directly
         if (isInlinePreviewNode) {
-          const sideDoc =
-            document.querySelector(
-              "immersive-panel immersive-editor .ProseMirror, immersive-panel .doc-preview .ProseMirror, immersive-panel .markdown, response-container ~ immersive-panel .ProseMirror"
-            ) || null;
+          // Scope to the panel matching THIS chip's id or title — never
+          // grab another turn's open document.
+          const panels = Array.from(
+            document.querySelectorAll("immersive-panel, code-immersive-panel")
+          );
+          const matchingPanel = panels.find((panel) => {
+            const panelId =
+              panel.getAttribute("data-canvas-id") || panel.getAttribute("data-immersive-id") || "";
+            if (explicitId && panelId) return panelId === explicitId;
+            const panelTitleEl = panel.querySelector(
+              ".title-container .title, .title-wrapper .title, .card-title, .title, header h2"
+            );
+            const panelTitle = panelTitleEl ? cleanTextNoIcons(panelTitleEl) : "";
+            return Boolean(title && title !== "Canvas" && panelTitle && panelTitle === title);
+          });
+          const sideDoc = matchingPanel
+            ? matchingPanel.querySelector(
+                "immersive-editor .ProseMirror, .doc-preview .ProseMirror, .markdown, .ProseMirror"
+              )
+            : null;
           if (sideDoc) {
             const sideMd =
               toMd(sideDoc, 0, true).replace(/\n{3,}/g, "\n\n").trim() ||
@@ -2555,6 +2652,16 @@ function __createBrowserTurnExtractor() {
         const subEl = procCard.querySelector(".card-subtitle, .subtitle, .timestamp, time");
         const chipSubtitle = subEl ? cleanTextNoIcons(subEl) : "";
         const langAttr = procCard.getAttribute("data-language") || hostChip.getAttribute("data-language") || "";
+        const chipPending = Boolean(
+          hostChip.querySelector(
+            "mat-spinner, mat-progress-spinner, mat-progress-bar, [role='progressbar'], .spinner, [class*='spinner'], [aria-busy='true']"
+          ) || hostChip.getAttribute("aria-busy") === "true"
+        );
+        if (chipPending) {
+          // Canvas still generating: the turn must not settle yet.
+          pendingMedia.file += 1;
+          generatedFileStats.pending += 1;
+        }
         canvases.push({
           canvasId: explicitId,
           title: chipTitle,
@@ -2563,6 +2670,7 @@ function __createBrowserTurnExtractor() {
           kindHint: "chip",
           content: "",
           openable: true,
+          ...(chipPending ? { pending: true } : {}),
         });
         return;
       }
@@ -3525,17 +3633,20 @@ function __createBrowserTurnExtractor() {
     let markdown = toMd(mdRoot, 0, false).replace(/\n{3,}/g, "\n\n").trim();
 
     // 2. Capture structured elements placed outside mdRoot inside rootEl
-    for (const extraCanvas of rootEl.querySelectorAll(
+    for (const extraCanvas of findDeepAll(
+      rootEl,
       "immersive-entry-chip, inline-preview, gem-processing-card, genui-sandbox, .svg-preview, .genui-container, .interactive-preview, iframe[srcdoc]"
     )) {
       extractCanvasOrGenUi(extraCanvas);
     }
-    for (const extraCard of rootEl.querySelectorAll(
+    for (const extraCard of findDeepAll(
+      rootEl,
       "youtube-card, yt-card, base-video, maps-card, place-card, map-place-card, workspace-card, drive-card, docs-card, gmail-card, calendar-card, remy-output-artifact-card, web-card, link-preview-card, rich-card, [data-card-type], [data-rich-card], .youtube-card, .base-video-card, .maps-card, .place-card, .workspace-card, .remy-output-artifact-card, .rich-card"
     )) {
       extractRichCard(extraCard);
     }
-    for (const extraGenFile of rootEl.querySelectorAll(
+    for (const extraGenFile of findDeepAll(
+      rootEl,
       "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
     )) {
       if (
@@ -3549,7 +3660,9 @@ function __createBrowserTurnExtractor() {
     }
     // Click-only file cards: download button + visible filename label,
     // no anchor and no generated-file tag.
-    for (const dlBtn of rootEl.querySelectorAll(
+    let clickOnlyOrdinal = 0;
+    for (const dlBtn of findDeepAll(
+      rootEl,
       "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出']"
     )) {
       if (
@@ -3564,13 +3677,21 @@ function __createBrowserTurnExtractor() {
       for (let depth = 0; depth < 4 && card && card !== rootEl; depth += 1) {
         const text = String(card.textContent || "");
         if (/\S+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|md|json|html?)\b/i.test(text)) {
-          extractGeneratedFile(card);
+          const before = generatedFiles.length;
+          extractGeneratedFile(card, {
+            source: "click-only",
+            chipLocator: { kind: "clickOnly", ordinal: clickOnlyOrdinal },
+          });
+          if (generatedFiles.length > before) {
+            clickOnlyOrdinal += 1;
+            generatedFileStats.clickOnlyCards += 1;
+          }
           break;
         }
         card = card.parentElement;
       }
     }
-    for (const extraAnchor of rootEl.querySelectorAll("a[download], a[href]")) {
+    for (const extraAnchor of findDeepAll(rootEl, "a[download], a[href]")) {
       if (isGeneratedFileAnchor(extraAnchor)) extractGeneratedFile(extraAnchor);
     }
     for (const extraMedia of rootEl.querySelectorAll(
@@ -4053,6 +4174,11 @@ function __createBrowserTurnExtractor() {
         pendingFile: pendingMedia.file,
         unresolvedFile: unresolvedBlobMedia.file,
         canvases: canvases.length,
+        documentCanvases: canvases.filter((c) =>
+          ["document", "chip", "code"].includes(String(c.kindHint || ""))
+        ).length,
+        shadowHosts: countShadowHosts(rootEl),
+        clickOnlyCards: generatedFileStats.clickOnlyCards,
         richCards: richCards.length,
         customTags: [
           ...new Set(
@@ -4901,6 +5027,7 @@ function normalizeCanvases(rawCanvases, turnSeed, maxContentBytes = MAX_CANVAS_C
       isInteractive: Boolean(raw.isInteractive !== undefined ? raw.isInteractive : classified.isInteractive),
       openable: Boolean(raw.openable !== undefined ? raw.openable : classified.openable),
       inlinePreview: Boolean(raw.inlinePreview),
+      ...(raw.pending ? { pending: true } : {}),
     });
   }
   return out;
@@ -4930,8 +5057,16 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const fileId =
       String(raw.fileId || raw.mediaId || "").trim() ||
       createStableId("gfile", `${turnSeed}|${fileIndex}|${filename}`);
+    const source = ["canvas", "local-reply", "click-only", "artifact"].includes(String(raw.source || ""))
+      ? String(raw.source)
+      : "";
+    const canvasId = String(raw.canvasId || "").trim().slice(0, 200);
+    const format = String(raw.format || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const downloadUrl = cleanCid
-      ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}`
+      ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}` +
+        (source ? `&source=${encodeURIComponent(source)}` : "") +
+        (canvasId ? `&canvasId=${encodeURIComponent(canvasId)}` : "") +
+        (format ? `&format=${encodeURIComponent(format)}` : "")
       : "";
 
     // Resolve the direct upstream URL when extraction captured one
@@ -4978,6 +5113,10 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       extractionState = "unresolved";
     } else if (String(raw.extractionState || "") === "ready" && downloadUrl) {
       extractionState = "ready";
+    } else if ((source === "canvas" || source === "local-reply") && downloadUrl && String(raw.extractionState || "") !== "pending") {
+      extractionState = "ready";
+    } else if (String(raw.extractionState || "") === "pending") {
+      extractionState = "pending";
     }
 
     const rawPreview = raw.previewTable && typeof raw.previewTable === "object" ? raw.previewTable : null;
@@ -5005,6 +5144,23 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       downloadUrl,
       extractionState,
       ...(previewTable ? { previewTable } : {}),
+      ...(source ? { source } : {}),
+      ...(canvasId ? { canvasId } : {}),
+      ...(format ? { format } : {}),
+      ...(raw.localExport ? { localExport: true } : {}),
+      ...(raw.chipLocator && typeof raw.chipLocator === "object"
+        ? {
+            chipLocator: {
+              kind: String(raw.chipLocator.kind || ""),
+              ordinal: Number.isInteger(Number(raw.chipLocator.ordinal))
+                ? Number(raw.chipLocator.ordinal)
+                : 0,
+            },
+          }
+        : {}),
+      ...(Number.isInteger(Number(raw.blockIndex)) && Number(raw.blockIndex) >= 0
+        ? { blockIndex: Number(raw.blockIndex) }
+        : {}),
     });
   }
   return out;
@@ -5363,9 +5519,6 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     role === "model" ? sanitizePendingCounts(src.pendingMedia) : sanitizePendingCounts(null);
   const unresolvedBlobMedia =
     role === "model" ? sanitizePendingCounts(src.unresolvedBlobMedia) : sanitizePendingCounts(null);
-  const generatedFiles =
-    role === "model" ? normalizeGeneratedFiles(src.generatedFiles, { ...options, turnIndex }, turnSeed) : [];
-
   const combinedRawCanvases = [
     ...(Array.isArray(src.canvases) ? src.canvases : []),
     ...(Array.isArray(src.canvasBlocks) ? src.canvasBlocks : []),
@@ -5378,6 +5531,21 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
           options.maxContentBytes || MAX_CANVAS_CONTENT_BYTES,
           turnIndex
         )
+      : [];
+
+  // Canvas documents become downloadable generated files (Canvas UI stays
+  // removed; only the file chip shows). H3 local-reply fallback included.
+  const rawGeneratedFiles = Array.isArray(src.generatedFiles) ? src.generatedFiles : [];
+  const synthesized =
+    role === "model"
+      ? synthesizeDocumentFiles(
+          { canvases, generatedFiles: rawGeneratedFiles, markdown },
+          { prompt: String(options.prompt || options.previousUserPrompt || ""), turnIndex }
+        ).map((entry, n) => ({ ...entry, fileIndex: rawGeneratedFiles.length + n }))
+      : [];
+  const generatedFiles =
+    role === "model"
+      ? normalizeGeneratedFiles([...rawGeneratedFiles, ...synthesized], { ...options, turnIndex }, turnSeed)
       : [];
 
   const rawUserAtts = Array.isArray(src.userAttachments)
@@ -5461,6 +5629,9 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
             pendingFile: Number(src.generatedFileStats.pendingFile) || 0,
             unresolvedFile: Number(src.generatedFileStats.unresolvedFile) || 0,
             canvases: Number(src.generatedFileStats.canvases) || 0,
+            documentCanvases: Number(src.generatedFileStats.documentCanvases) || 0,
+            shadowHosts: Number(src.generatedFileStats.shadowHosts) || 0,
+            clickOnlyCards: Number(src.generatedFileStats.clickOnlyCards) || 0,
             richCards: Number(src.generatedFileStats.richCards) || 0,
             customTags: Array.isArray(src.generatedFileStats.customTags)
               ? src.generatedFileStats.customTags.slice(0, 16).map(String)
@@ -5486,10 +5657,17 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
 
 export function normalizeConversationTurns(rawTurns, options = {}) {
   if (!Array.isArray(rawTurns)) return [];
-  return rawTurns.map((raw, idx) =>
-    normalizeExtractedTurn(raw, {
+  let previousUserPrompt = String(options.prompt || "");
+  return rawTurns.map((raw, idx) => {
+    const role = String(raw?.role || "").toLowerCase();
+    const turn = normalizeExtractedTurn(raw, {
       ...options,
       turnIndex: idx,
-    })
-  );
+      previousUserPrompt,
+    });
+    if (role === "user" || turn.role === "user") {
+      previousUserPrompt = String(raw?.markdown ?? raw?.text ?? turn.markdown ?? "");
+    }
+    return turn;
+  });
 }

@@ -301,6 +301,13 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
         ? "ready"
         : "pending",
     ...(previewTable ? { previewTable } : {}),
+    ...(raw.source ? { source: String(raw.source) } : {}),
+    ...(raw.canvasId ? { canvasId: String(raw.canvasId) } : {}),
+    ...(raw.format ? { format: String(raw.format) } : {}),
+    ...(raw.localExport ? { localExport: true } : {}),
+    ...(raw.chipLocator && typeof raw.chipLocator === "object"
+      ? { chipLocator: { kind: String(raw.chipLocator.kind || ""), ordinal: Number(raw.chipLocator.ordinal) || 0 } }
+      : {}),
   };
 }
 
@@ -1769,13 +1776,15 @@ export function createTurnRenderer(options = {}) {
       const typeEl = doc.createElement("div");
       typeEl.className = "gem-generated-file-type";
       typeEl.textContent =
-        file.size != null && Number(file.size) > 0
+        (file.size != null && Number(file.size) > 0
           ? `${file.fileType || "FILE"} · ${formatByteSize(file.size)}`
-          : file.fileType || "FILE";
+          : file.fileType || "FILE") + (file.localExport ? " · Local export" : "");
       card.appendChild(typeEl);
 
-      const dlBtn = doc.createElement("span");
+      const dlBtn = doc.createElement("button");
+      dlBtn.type = "button";
       dlBtn.className = "gem-generated-file-dl";
+      dlBtn.setAttribute("data-generated-file-action", "download");
       const isPendingFile = !hasUrl && (file.extractionState === "pending" || file.extractionState === "unresolved");
       dlBtn.setAttribute(
         "aria-label",
@@ -1875,9 +1884,42 @@ export function createTurnRenderer(options = {}) {
             dlBtn.innerHTML = Icons.download;
           }
         };
-        card.addEventListener("click", async (ev) => {
+        dlBtn.addEventListener("click", async (ev) => {
           ev.preventDefault();
+          ev.stopPropagation();
           await runDownload();
+        });
+        card.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          // Click = preview (attachment preview: pdf/md/csv/code/image/
+          // video inline; office = info + download). Download button
+          // above downloads directly.
+          let cachedBlobPromise = null;
+          openAttachmentPreview({
+            attachment: {
+              name: file.filename || file.name,
+              mimeType: file.mimeType,
+              size: file.size,
+              mediaId: file.mediaId || file.fileId,
+              streamUrl: file.streamUrl || "",
+              fetchBlob: () => {
+                if (!cachedBlobPromise) {
+                  cachedBlobPromise = fetchGeneratedFileBlob(file, {
+                    api,
+                    cid: currentCid,
+                    fetchImpl:
+                      typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch,
+                  });
+                }
+                return cachedBlobPromise;
+              },
+            },
+            cid: currentCid,
+            apiClient: api,
+            overlayManager: overlays,
+            doc,
+            win,
+          });
         });
       }
 
