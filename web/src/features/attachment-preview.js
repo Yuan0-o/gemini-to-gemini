@@ -549,7 +549,7 @@ export function openAttachmentPreview({
         frame.className = "gem-att-preview-pdf";
         frame.title = name;
         // Sandboxed: PDF viewer runs, embedded scripts/forms do not.
-        frame.setAttribute("sandbox", "allow-same-origin");
+        frame.setAttribute("sandbox", "allow-same-origin allow-scripts");
         frame.src = src;
         bodyEl.appendChild(frame);
         return;

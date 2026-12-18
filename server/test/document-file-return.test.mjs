@@ -542,3 +542,24 @@ describe("browser extraction: shadow DOM, click-only, artifact, panel scope", ()
     assert.ok(turn.canvases.some((c) => c.pending));
   });
 });
+
+describe("HTML canvas documents", () => {
+  const HTML = '<!DOCTYPE html><html lang="zh-CN" data-bard-pagination-done="1"><head><script data-bard-client-injected="true">evil()</script></head><body><h1>刘备生平传略</h1><p>Formatted body text</p><table><tr><th>Item</th><th>Amount</th></tr><tr><td>Sales</td><td>42</td></tr></table></body></html>';
+  it("renders formatted PDF, not raw HTML source", async () => {
+    const pdf = await buildLocalFile({ title: "刘备", content: HTML, format: "pdf" });
+    assert.equal(pdf.buffer.subarray(0, 4).toString(), "%PDF");
+    assert.ok(!pdf.buffer.includes(Buffer.from("DOCTYPE")));
+    assert.ok(!pdf.buffer.includes(Buffer.from("data-bard")));
+    assert.ok(!pdf.buffer.includes(Buffer.from("evil")));
+  });
+  it("converts HTML for other formats without scripts", async () => {
+    for (const format of ["docx", "xlsx", "pptx", "csv", "md", "html"]) {
+      const built = await buildLocalFile({ title: "刘备", content: HTML, format });
+      assert.ok(!built.buffer.includes(Buffer.from("data-bard")), format);
+      assert.ok(!built.buffer.includes(Buffer.from("evil")), format);
+    }
+    const md = await buildLocalFile({ title: "x", content: HTML, format: "md" });
+    assert.match(md.buffer.toString(), /# 刘备生平传略/);
+    assert.match(md.buffer.toString(), /Formatted body text/);
+  });
+});
