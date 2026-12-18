@@ -387,6 +387,13 @@ html.dark .gem-images-tool-pill {
   outline: none;
 }
 
+.gem-composer-ta:focus,
+.gem-composer-ta:focus-visible {
+  outline: none !important;
+  outline-offset: 0 !important;
+  border-radius: 0;
+}
+
 .gem-composer-ta.is-image-ta {
   padding: 2px 4px;
   min-height: 26px;

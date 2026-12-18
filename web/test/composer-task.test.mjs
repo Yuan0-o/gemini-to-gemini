@@ -1184,3 +1184,8 @@ test("10. composer single-line centering: phone 36px / desktop 38px shared CSS v
   assert.match(js, /getPropertyValue\("--gem-composer-single-line"\)/);
   assert.doesNotMatch(js, /Math\.max\(38, sh\)/);
 });
+
+test("11. composer textarea focus has no inner outline box (global focus-visible override)", async () => {
+  const css = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
+  assert.match(css, /\.gem-composer-ta:focus,\s*\n\.gem-composer-ta:focus-visible \{\s*\n\s*outline: none !important;\s*\n\s*outline-offset: 0 !important;\s*\n\s*border-radius: 0;\s*\n\}/);
+});
