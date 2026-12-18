@@ -18,7 +18,7 @@ import { slotPool } from "./slot-pool.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
-import { createGateway, secretOk } from "./gateway.mjs";
+import { createGateway, secretOk, handoffRedirectPath, HANDOFF_TTL_MS } from "./gateway.mjs";
 import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
   runLegacyOwnershipMigration,
@@ -769,14 +769,19 @@ export function createServerRuntime({
     if(resolvedNodeType==="slave"&&user.role!=="admin") return res.status(403).json({ok:false,code:"FORBIDDEN",error:"Only administrators may sign in."});
     loginFailures.delete(rlKey); const token=crypto.randomBytes(32).toString("hex");
     dbInstance.prepare("INSERT INTO web_sessions(token,user_id,expires_at) VALUES (?,?,?)").run(token,user.id,now+7*24*3600*1000);
-    try{return res.json({ok:true,ticket:gateway.issueTicket(token,user.role),expiresInMs:30000,role:user.role});}catch{return res.status(503).json({ok:false,code:"UPSTREAM_BUSY",error:"Busy"});}
+    try{return res.json({ok:true,ticket:gateway.issueTicket(token,user.role),expiresInMs:HANDOFF_TTL_MS,role:user.role});}catch{return res.status(503).json({ok:false,code:"UPSTREAM_BUSY",error:"Busy"});}
   });
   app.get("/api/auth/handoff", (req,res)=>{
     const v=gateway.consumeTicket(req.query?.t);
-    if(!v){const base=gateway.cfg.loginUrl; return base?res.redirect(303,`${base}/?reauth=1&err=expired`):res.status(401).json({ok:false,error:"Expired"});}
+    if(!v){
+      // Refresh / double-request after a successful consume: the session
+      // cookie is already set, so go to the app instead of "expired".
+      const existing=getTokenFromReq(req);
+      if(existing){try{const row=dbInstance.prepare("SELECT u.role,u.enabled,s.expires_at FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?").get(existing);if(row&&row.enabled&&row.expires_at>Date.now())return res.redirect(303,handoffRedirectPath(row.role));}catch{}}
+      const base=gateway.cfg.loginUrl; return base?res.redirect(303,`${base}/?reauth=1&err=expired`):res.status(401).json({ok:false,error:"Expired"});}
     const secure=isHttpsRequest(req)||gateway.cfg.forceSecure||Boolean(gateway.cfg.loginUrl);
     res.setHeader("Set-Cookie",`g_session=${v.sessionToken}; Path=/; HttpOnly; SameSite=Lax;${secure?" Secure;":""} Max-Age=${7*24*3600}`);
-    return res.redirect(303, v.role==="admin"?"#/admin?gw_handoff=1":"#/chat?gw_handoff=1");
+    return res.redirect(303, handoffRedirectPath(v.role));
   });
 
   app.post("/api/auth/logout", requireAuth, (req, res) => {

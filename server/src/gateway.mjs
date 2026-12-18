@@ -1,5 +1,9 @@
 import crypto from "node:crypto";
-export const HANDOFF_TTL_MS=30000;
+export const HANDOFF_TTL_MS=120000;
+// Must be an absolute path: a fragment-only Location ("#/chat") resolves
+// against /api/auth/handoff itself, so the SPA never loads and a refresh
+// re-hits the already-consumed ticket -> "Sign-in expired".
+export function handoffRedirectPath(role){return role==="admin"?"/#/admin?gw_handoff=1":"/#/chat?gw_handoff=1";}
 export function gatewayConfig(env=process.env){const clean=v=>String(v||"").trim().replace(/\/+$/,"");return{loginUrl:clean(env.GATEWAY_LOGIN_URL),syncUrl:clean(env.GATEWAY_SYNC_URL)||clean(env.GATEWAY_LOGIN_URL),secret:String(env.GATEWAY_SHARED_SECRET||env.GATEWAY_HANDOFF_SECRET||"").trim(),nodeId:String(env.GATEWAY_NODE_ID||"").trim(),publicUrl:clean(env.GATEWAY_NODE_PUBLIC_URL),forceSecure:String(env.GATEWAY_FORCE_SECURE_COOKIE||"")==="1"};}
 export function secretOk(provided,secret){const a=Buffer.from(String(provided||""));const b=Buffer.from(String(secret||""));return b.length>0&&a.length===b.length&&crypto.timingSafeEqual(a,b);}
 export function createGateway({dbInstance,nodeType="master",env=process.env,fetchImpl=globalThis.fetch}={}){
