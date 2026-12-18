@@ -108,7 +108,7 @@ function buildRemoteLoginHash(slotId, slotName = "", nodeId = "") {
 // Login page and workspace shell copy
 const AUTH_COPY = Object.freeze({
   title: "Sign in to Gemini Workspace",
-  subtitle: "Media streams through untouched · Regular chat text is saved locally as needed · Temporary chats are never stored",
+  subtitle: "Gemini's private twin. Chats stay local, temporary ones vanish, and media passes straight through.",
   username: "Username",
   password: "Password",
   submit: "Sign in",
