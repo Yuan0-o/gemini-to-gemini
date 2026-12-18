@@ -1,7 +1,12 @@
+import "katex/dist/katex.min.css";
+import "highlight.js/styles/github-dark.min.css";
 import "./styles.css";
 import "./styles/media.css";
 import "./styles/render.css";
+import "./styles/canvas.css";
 import "./styles/composer-task.css";
+import "./styles/workspace-views.css";
+import "./styles/admin.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
@@ -958,7 +963,7 @@ function createAppController() {
 
   async function ensureCanvasDrawer() {
     if (canvasDrawer) return canvasDrawer;
-    const mod = await Promise.all([import("./features/canvas-drawer.js"), import("./styles/canvas.css")]).then(([m]) => m);
+    const mod = await import("./features/canvas-drawer.js");
     canvasDrawer = mod.createCanvasDrawer({
       store: appStore,
       drafts: draftStore,
@@ -980,7 +985,7 @@ function createAppController() {
 
   async function ensureSecondaryViews() {
     if (secondaryViewsCtrl) return secondaryViewsCtrl;
-    const [mod] = await Promise.all([import("./features/secondary-views.js"), import("./styles/workspace-views.css")]);
+    const mod = await import("./features/secondary-views.js");
     secondaryViewsCtrl = mod.createSecondaryViews({
       store: appStore,
       drafts: draftStore,
@@ -1028,7 +1033,7 @@ function createAppController() {
 
   async function ensureAdminConsole() {
     if (adminConsoleCtrl) return adminConsoleCtrl;
-    const [mod] = await Promise.all([import("./features/admin-console.js"), import("./styles/admin.css")]);
+    const mod = await import("./features/admin-console.js");
     adminConsoleCtrl = mod.createAdminConsole({
       store: appStore,
       overlays: overlayManager,

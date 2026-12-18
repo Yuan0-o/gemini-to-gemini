@@ -14,17 +14,24 @@ test("heavy render vendors stay out of the first-paint bundle", () => {
   for (const src of [main, pipeline, preview]) {
     assert.doesNotMatch(src, /from\s+["']katex["']/);
     assert.doesNotMatch(src, /from\s+["']highlight\.js/);
-    assert.doesNotMatch(src, /import\s+["']katex\/dist/);
-    assert.doesNotMatch(src, /import\s+["']highlight\.js\/styles/);
   }
   // Lazy entry points exist.
   assert.match(pipeline, /ensureKatex\(\)/);
   assert.match(pipeline, /ensureHljs\(\)/);
   assert.match(preview, /ensureHljs\(\)/);
-  // Secondary views + their CSS load on first open only.
+  // Secondary views JS loads on first open only.
   assert.doesNotMatch(main, /from\s+["']\.\/features\/secondary-views\.js["']/);
   assert.match(main, /import\("\.\/features\/secondary-views\.js"\)/);
-  assert.doesNotMatch(main, /import\s+["']\.\/styles\/(admin|canvas|workspace-views)\.css["']/);
+  // ALL CSS is eager: workspace-views.css contains the sidebar/drawer layout,
+  // so lazy CSS breaks mobile layout (regression 2026-12-18). Never lazy-load CSS.
+  for (const css of ["katex/dist/katex.min.css", "highlight.js/styles/github-dark.min.css",
+    "./styles.css", "./styles/media.css", "./styles/render.css", "./styles/canvas.css",
+    "./styles/composer-task.css", "./styles/workspace-views.css", "./styles/admin.css"]) {
+    assert.match(main, new RegExp(`import\\s+["']${css.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']`));
+  }
+  assert.doesNotMatch(main, /import\("\.\/styles\//);
+  const vendors = read("src/render/render-vendors.js");
+  assert.doesNotMatch(vendors, /\.css/);
 });
 
 test("index.html ships an inline loading shell for instant first paint", () => {

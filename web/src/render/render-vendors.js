@@ -3,6 +3,7 @@
  * ~165kB minified). They are only needed when a message actually contains math
  * or code, so they stay out of the first-paint bundle (important on slow /
  * high-RTT links). Until loaded, callers render a plain fallback; when a
+ * vendor CSS stays eager in main.js (layout must never wait on a chunk);
  * vendor arrives we dispatch `gem:render-vendors-ready` so the UI re-renders
  * the visible turns with full math/highlighting.
  */
@@ -35,11 +36,8 @@ export function getHljs() {
 export function ensureKatex() {
   if (katexImpl) return Promise.resolve(katexImpl);
   if (!katexPromise) {
-    katexPromise = Promise.all([
-      import("katex"),
-      import("katex/dist/katex.min.css").catch(() => null),
-    ])
-      .then(([mod]) => {
+    katexPromise = import("katex")
+      .then((mod) => {
         katexImpl = mod?.default || mod;
         notifyReady("katex");
         return katexImpl;
@@ -55,11 +53,8 @@ export function ensureKatex() {
 export function ensureHljs() {
   if (hljsImpl) return Promise.resolve(hljsImpl);
   if (!hljsPromise) {
-    hljsPromise = Promise.all([
-      import("highlight.js/lib/common"),
-      import("highlight.js/styles/github-dark.min.css").catch(() => null),
-    ])
-      .then(([mod]) => {
+    hljsPromise = import("highlight.js/lib/common")
+      .then((mod) => {
         hljsImpl = mod?.default || mod;
         notifyReady("hljs");
         return hljsImpl;
