@@ -3178,14 +3178,6 @@ function createAppController() {
     ) {
       retryMode = "fetch";
     }
-    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
-      ...prev,
-      isStreaming: false,
-      error: failure,
-      errorRetryMode: retryMode,
-      ...(data?.code ? { errorCode: String(data.code) } : {}),
-      thinking: { ...(prev.thinking || {}), isThinking: false },
-    }));
     const mediaIds = [
       ...(Array.isArray(turn?.generatedFiles) ? turn.generatedFiles.map((gf) => gf.mediaId || gf.fileId) : []),
       ...(Array.isArray(turn?.media) ? turn.media.map((m) => m.mediaId) : []),
@@ -3208,6 +3200,14 @@ function createAppController() {
         void handleChatSubmit(retryPayload);
       },
     };
+    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
+      ...prev,
+      isStreaming: false,
+      error: failure,
+      errorRetryMode: retryMode,
+      ...(data?.code ? { errorCode: String(data.code) } : {}),
+      thinking: { ...(prev.thinking || {}), isThinking: false },
+    }));
     renderChatErrorBar();
     return true;
   }
@@ -3712,25 +3712,6 @@ function createAppController() {
       message: message || "",
       cid: meta?.cid || failedCid,
     });
-    // Keep all partial output (including smooth rendering of unclosed formulas/code and finished images); never auto-replay the write request
-    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
-      const hasRealThinking = Boolean(prev.thinking?.text || prev.thinking?.steps?.length);
-      return {
-        ...prev,
-        isStreaming: false,
-        error: message || UI_COPY.feedback.serviceUnavailable,
-        errorRetryMode: retryMode,
-        ...(meta?.code ? { errorCode: String(meta.code) } : {}),
-        stopped: Boolean(prev.markdown || hasRealThinking || prev.media?.length),
-        thinking: {
-          ...(prev.thinking || {}),
-          isThinking: false,
-          title: hasRealThinking ? prev.thinking?.title : "",
-          durationSec: hasRealThinking ? prev.thinking?.durationSec : 0,
-        },
-      };
-    });
-
     chatErrorState = {
       message: message || UI_COPY.feedback.serviceUnavailable,
       canRetry: retryMode === "fetch" ? Boolean(failedCid) : Boolean(lastFailedSubmitPayload),
@@ -3770,6 +3751,25 @@ function createAppController() {
         void handleChatSubmit(retryPayload);
       },
     };
+    // Keep all partial output (including smooth rendering of unclosed formulas/code and finished images); never auto-replay the write request
+    turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
+      const hasRealThinking = Boolean(prev.thinking?.text || prev.thinking?.steps?.length);
+      return {
+        ...prev,
+        isStreaming: false,
+        error: message || UI_COPY.feedback.serviceUnavailable,
+        errorRetryMode: retryMode,
+        ...(meta?.code ? { errorCode: String(meta.code) } : {}),
+        stopped: Boolean(prev.markdown || hasRealThinking || prev.media?.length),
+        thinking: {
+          ...(prev.thinking || {}),
+          isThinking: false,
+          title: hasRealThinking ? prev.thinking?.title : "",
+          durationSec: hasRealThinking ? prev.thinking?.durationSec : 0,
+        },
+      };
+    });
+
     renderChatErrorBar();
     syncChatEmptyState();
     syncViewVisibility(appStore.getState());
@@ -4017,6 +4017,8 @@ function createAppController() {
         lightbox: sharedLightbox,
         // Canvas removed: never wire the drawer (canvas-drawer.js stays unloaded).
         onOpenCanvas: null,
+        shouldSuppressTurnError: (turn) =>
+          Boolean(chatErrorState && turn?.error && chatErrorState.message === turn.error),
         onRemixImage: (mediaItem) => {
           remixMediaInImagesStudio(mediaItem);
         },

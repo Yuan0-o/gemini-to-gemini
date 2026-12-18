@@ -1394,3 +1394,33 @@ test("ghost: evictConversation removes pinned+recent immediately and blocks re-i
   assert.ok(!ghostCids(store).includes("c_evict"));
   sidebar.destroy(); overlays.destroy(); store.destroy();
 });
+
+test("duplicate retry: turn error pill suppressed when lower chat error bar shows same failure", () => {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc, win, themeStorage: createMemoryStorage(),
+    initialState: { user: { id: "u-dedup", role: "user" }, cid: "cid-dedup" },
+  });
+  const overlays = { register() {}, unregister() {}, close() {}, toast() {} };
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  let chatErrorMessage = "Failed to load. Click to retry.";
+  const renderer = createTurnRenderer({
+    container: host, store, overlays, api: {}, doc, win,
+    shouldSuppressTurnError: (turn) =>
+      Boolean(chatErrorMessage && turn?.error && chatErrorMessage === turn.error),
+  });
+  const turns = [
+    { role: "user", turnIndex: 0, markdown: "give me .docs" },
+    { role: "model", turnIndex: 1, markdown: "", error: "Failed to load. Click to retry." },
+  ];
+  renderer.setConversation({ cid: "cid-dedup", isTemporary: false, turns });
+  assert.equal(host.querySelectorAll("[data-turn-error]").length, 0,
+    "small upper pill must not duplicate the lower error card");
+  // Without the lower bar (e.g. historical turn), the pill still shows.
+  chatErrorMessage = "";
+  renderer.setConversation({ cid: "cid-dedup", isTemporary: false, turns });
+  assert.equal(host.querySelectorAll("[data-turn-error]").length, 1);
+  renderer.destroy();
+  store.destroy();
+});

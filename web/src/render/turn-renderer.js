@@ -1132,6 +1132,7 @@ export function createTurnRenderer(options = {}) {
     onMediaUpdated = null,
     onTurnsChange = null,
     onRetryTurn = null,
+    shouldSuppressTurnError = null,
   } = options || {};
 
   let mountEl = container;
@@ -2382,7 +2383,11 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(noteEl);
     }
 
-    if (turn.error && !turn.isStreaming) {
+    // The lower chat error bar already shows this exact failure with its
+    // retry button; don't duplicate it as a small pill inside the turn.
+    const suppressTurnError =
+      typeof shouldSuppressTurnError === "function" && shouldSuppressTurnError(turn);
+    if (turn.error && !turn.isStreaming && !suppressTurnError) {
       const errorBanner = doc.createElement("div");
       errorBanner.className = "gem-stopped-banner gem-turn-error-banner";
       errorBanner.setAttribute("role", "alert");
@@ -2407,7 +2412,7 @@ export function createTurnRenderer(options = {}) {
       bodyCol.appendChild(errorBanner);
     }
 
-    if (turn.stopped || isEmptyCompletedTurn) {
+    if ((turn.stopped || isEmptyCompletedTurn) && !suppressTurnError) {
       const stoppedBanner = doc.createElement("div");
       stoppedBanner.className = "gem-stopped-banner";
       const msgSpan = doc.createElement("span");
