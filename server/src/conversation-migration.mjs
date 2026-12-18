@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { ensureMigrationSchema } from "./db.mjs";
+import { ensureMigrationSchema, isConversationTombstoned } from "./db.mjs";
 
 export function renderSlotMigrationContextPrompt({
   earlySummary = "",
@@ -150,6 +150,73 @@ export function createConversationMigrationManager({
     return sid;
   }
 
+  // Delete permanence: a logical conversation whose local id or active
+  // upstream cid is tombstoned must never be recorded or shown again.
+  function isLogicalTombstoned({ localConvId = "", activeSlotId = "", upstreamConvId = "" } = {}) {
+    const local = normalizeConvId(localConvId);
+    const upstream = normalizeConvId(upstreamConvId);
+    const slot = String(activeSlotId || "").trim();
+    if (local && isConversationTombstoned(dbHandle, "", local)) return true;
+    if (upstream && slot && isConversationTombstoned(dbHandle, slot, upstream)) return true;
+    if (upstream && upstream !== local && isConversationTombstoned(dbHandle, "", upstream) && !slot) return true;
+    return false;
+  }
+
+  function rowIsTombstoned(row) {
+    return isLogicalTombstoned({
+      localConvId: row?.local_conv_id, activeSlotId: row?.active_slot_id,
+      upstreamConvId: row?.upstream_conv_id,
+    });
+  }
+
+  /**
+   * Every (slotId, cid) pair a delete must tombstone for this conversation:
+   * the logical row(s) matched by local id OR upstream cid, all migration
+   * history hops, and ownership rows pointing at the local id.
+   */
+  function getAllUpstreamTargetsForLogicalConv(cid, { slotId = "", upstreamCid = "" } = {}) {
+    const clean = normalizeConvId(cid);
+    const cleanUpstream = normalizeConvId(upstreamCid);
+    const sid = String(slotId || "").trim();
+    const targets = [];
+    const seen = new Set();
+    const add = (s, c, localConvId = "", ownerUserId = "") => {
+      const slot = String(s || "").trim(), cc = normalizeConvId(c);
+      if (!slot || !cc) return;
+      const key = `${slot}\u0000${cc}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({ slotId: slot, cid: cc, localConvId: normalizeConvId(localConvId), ownerUserId: String(ownerUserId || "") });
+    };
+    if (sid && clean) add(sid, clean);
+    if (sid && cleanUpstream) add(sid, cleanUpstream);
+    if (!clean && !cleanUpstream) return targets;
+    try {
+      const rows = dbHandle.prepare(
+        `SELECT * FROM logical_conversations
+          WHERE local_conv_id = ? OR upstream_conv_id = ? OR upstream_conv_id = ?`
+      ).all(clean, clean, cleanUpstream || clean);
+      for (const row of rows) {
+        add(row.active_slot_id, row.upstream_conv_id, row.local_conv_id, row.owner_user_id);
+        add(row.active_slot_id, row.local_conv_id, row.local_conv_id, row.owner_user_id);
+        const hist = dbHandle.prepare(
+          "SELECT from_slot_id, from_upstream_cid, to_slot_id, to_upstream_cid FROM slot_migration_history WHERE local_conv_id = ?"
+        ).all(row.local_conv_id);
+        for (const h of hist) {
+          add(h.from_slot_id, h.from_upstream_cid, row.local_conv_id, row.owner_user_id);
+          add(h.to_slot_id, h.to_upstream_cid, row.local_conv_id, row.owner_user_id);
+        }
+        try {
+          const owned = dbHandle.prepare(
+            "SELECT slot_id, cid, user_id FROM user_conversations WHERE local_conv_id = ?"
+          ).all(row.local_conv_id);
+          for (const o of owned) add(o.slot_id, o.cid, row.local_conv_id, o.user_id);
+        } catch {}
+      }
+    } catch {}
+    return targets;
+  }
+
   function ensureLogicalConversation({
     localConvId = "",
     ownerUserId = "",
@@ -164,6 +231,9 @@ export function createConversationMigrationManager({
     const uid = String(ownerUserId ?? "").trim();
     const cleanUpstream = normalizeConvId(upstreamConvId);
     const cleanLocal = normalizeConvId(localConvId) || cleanUpstream || `lc_${crypto.randomBytes(8).toString("hex")}`;
+    if (isLogicalTombstoned({ localConvId: cleanLocal, activeSlotId, upstreamConvId: cleanUpstream })) {
+      return null;
+    }
     const existing = dbHandle
       .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
       .get(cleanLocal);
@@ -234,6 +304,7 @@ export function createConversationMigrationManager({
       .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
       .get(cleanLocal);
     if (!row) return null;
+    if (rowIsTombstoned(row)) return null;
     return {
       localConvId: row.local_conv_id,
       ownerUserId: row.owner_user_id,
@@ -260,7 +331,7 @@ export function createConversationMigrationManager({
          ORDER BY pinned DESC, updated_at DESC`
       )
       .all(uid);
-    return rows.map((row) => ({
+    return rows.filter((row) => !rowIsTombstoned(row)).map((row) => ({
       localConvId: row.local_conv_id,
       cid: row.local_conv_id,
       id: row.local_conv_id,
@@ -417,6 +488,9 @@ export function createConversationMigrationManager({
     }
     const cleanLocal = normalizeConvId(localConvId);
     if (!cleanLocal) return null;
+    if (isLogicalTombstoned({ localConvId: cleanLocal, activeSlotId: sourceSlotId, upstreamConvId: sourceUpstreamCid })) {
+      return null;
+    }
     const safeRole = role === "user" ? "user" : "assistant";
     const maxRow = dbHandle
       .prepare(
@@ -737,24 +811,45 @@ export function createConversationMigrationManager({
     return getCleanTimeline(cleanLocal);
   }
 
-  function deleteLogicalConversation(localConvId, ownerUserId = "", { isAdmin = false } = {}) {
+  function deleteLogicalConversation(localConvId, ownerUserId = "", { isAdmin = false, slotId = "", upstreamCid = "" } = {}) {
     const cleanLocal = normalizeConvId(localConvId);
-    if (!cleanLocal) return { ok: false, deleted: false };
-    const existing = dbHandle
-      .prepare("SELECT owner_user_id FROM logical_conversations WHERE local_conv_id = ?")
-      .get(cleanLocal);
-    if (existing && !isAdmin && ownerUserId && existing.owner_user_id !== String(ownerUserId)) {
-      const err = new Error("You do not have permission to delete this conversation");
-      err.status = 403;
-      err.code = "FORBIDDEN";
-      throw err;
+    const cleanUpstream = normalizeConvId(upstreamCid);
+    const sid = String(slotId || "").trim();
+    if (!cleanLocal && !cleanUpstream) return { ok: false, deleted: false };
+    // Resolve by local id OR upstream cid so no orphan logical row survives
+    // when the delete request used the upstream id (or vice versa).
+    let rows = [];
+    try {
+      rows = dbHandle.prepare(
+        `SELECT local_conv_id, owner_user_id, active_slot_id, upstream_conv_id
+           FROM logical_conversations
+          WHERE local_conv_id = ? OR upstream_conv_id = ? OR upstream_conv_id = ?`
+      ).all(cleanLocal, cleanLocal, cleanUpstream || cleanLocal);
+    } catch {}
+    if (sid) {
+      rows = rows.filter((r) =>
+        normalizeConvId(r.local_conv_id) === cleanLocal ||
+        String(r.active_slot_id || "") === sid);
     }
-
+    for (const row of rows) {
+      if (!isAdmin && ownerUserId && row.owner_user_id !== String(ownerUserId)) {
+        const err = new Error("You do not have permission to delete this conversation");
+        err.status = 403;
+        err.code = "FORBIDDEN";
+        throw err;
+      }
+    }
+    const localIds = Array.from(new Set([
+      ...(cleanLocal ? [cleanLocal] : []),
+      ...rows.map((r) => normalizeConvId(r.local_conv_id)).filter(Boolean),
+    ]));
     dbHandle.exec("BEGIN IMMEDIATE;");
     try {
-      dbHandle.prepare("DELETE FROM conversation_turns WHERE local_conv_id = ?").run(cleanLocal);
-      dbHandle.prepare("DELETE FROM slot_migration_history WHERE local_conv_id = ?").run(cleanLocal);
-      dbHandle.prepare("DELETE FROM logical_conversations WHERE local_conv_id = ?").run(cleanLocal);
+      for (const id of localIds) {
+        dbHandle.prepare("DELETE FROM conversation_turns WHERE local_conv_id = ?").run(id);
+        dbHandle.prepare("DELETE FROM slot_migration_history WHERE local_conv_id = ?").run(id);
+        dbHandle.prepare("DELETE FROM logical_conversations WHERE local_conv_id = ?").run(id);
+      }
       dbHandle.exec("COMMIT;");
     } catch (err) {
       try {
@@ -762,12 +857,13 @@ export function createConversationMigrationManager({
       } catch {}
       throw err;
     }
-    return { ok: true, deleted: true, localConvId: cleanLocal };
+    return { ok: true, deleted: true, localConvId: cleanLocal, localConvIds: localIds };
   }
 
   function updateLogicalConversationMeta(localConvId, { title, pinned } = {}) {
     const cleanLocal = normalizeConvId(localConvId);
     if (!cleanLocal) return false;
+    if (isLogicalTombstoned({ localConvId: cleanLocal })) return false;
     const existing = dbHandle
       .prepare("SELECT * FROM logical_conversations WHERE local_conv_id = ?")
       .get(cleanLocal);
@@ -1137,6 +1233,8 @@ export function createConversationMigrationManager({
     withMigrationLock,
     ensureLogicalConversation,
     getLogicalConversation,
+    getAllUpstreamTargetsForLogicalConv,
+    isLogicalTombstoned,
     listLogicalConversationsForUser,
     getRouteMeta,
     getCleanTimeline,

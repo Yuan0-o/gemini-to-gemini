@@ -163,8 +163,12 @@ test("admin sees all with owner labels, scope/owner filter, no ownership steal",
   assert.equal(pool.isUserAuthorizedForSlot("bob", "slot-1", "cid_a_1", { userRole: "user" }), false);
 });
 
-test("ERA legacy migration idempotent, never steals, crawl gated", async () => {
-  // cached unowned + one already bob's
+test("ERA sees only own chats: legacy cache/crawl never assigns saga history to ERA", async () => {
+  db.prepare("INSERT OR IGNORE INTO users(id,username,password_hash,role,enabled,slot_id,created_at,updated_at) VALUES ('aaa','AAA','x:y','user',1,'slot-1',?,?)")
+    .run(NOW, NOW);
+  own("cid_era_own", "era", "ERA own chat");
+  own("cid_aaa_1", "aaa", "AAA chat");
+  // Cached unowned saga history + one already bob's.
   pool.localTextCache.saveConversationList("slot-1", {
     items: [{ cid: "legacy_1", title: "Old 1" }, { cid: "legacy_2", title: "Old 2" }, { cid: "cid_b_0", title: "Bob" }],
     pinnedItems: [{ cid: "legacy_pin", title: "Old pin", pinned: true }],
@@ -172,26 +176,87 @@ test("ERA legacy migration idempotent, never steals, crawl gated", async () => {
   db.prepare(`INSERT OR REPLACE INTO cached_conversation_texts(slot_id,cid,user_id,title,turns_json,task_meta_json,has_media,synced_at,updated_at)
               VALUES ('slot-1','legacy_3','','Old 3','[]','{}',0,1,1)`).run();
   const first = migration.runLegacyOwnershipMigration(db);
-  assert.ok(first.migratedCount >= 4, JSON.stringify(first));
+  assert.equal(first.migratedCount, 0, "migration assigns nothing");
   for (const cid of ["legacy_1", "legacy_2", "legacy_3", "legacy_pin"]) {
-    assert.equal(pool.getConversationOwner(cid, "slot-1")?.userId, "era", cid);
+    assert.equal(pool.getConversationOwner(cid, "slot-1"), null, `${cid} stays unassigned`);
   }
   assert.equal(pool.getConversationOwner("cid_b_0", "slot-1").userId, "bob");
-  const second = migration.runLegacyOwnershipMigration(db);
-  assert.equal(second.migratedCount, 0, "idempotent");
+  const second = migration.runLegacyOwnershipMigration(db, { force: true });
+  assert.equal(second.migratedCount, 0, "force still assigns nothing");
 
+  // Upstream list contains all saga history; ERA/AAA must only see their own.
+  studioItems = ["legacy_1", "legacy_2", "legacy_3", "legacy_pin", "cid_era_own", "cid_aaa_1", "cid_b_0"]
+    .map((cid) => ({ cid, title: "Up " + cid }));
   const eraList = await call("era", "GET", "/api/gemini/conversations?limit=100");
-  assert.ok(eraList.json.items.some((i) => i.cid === "legacy_1"));
+  const eraCids = [...eraList.json.items, ...(eraList.json.pinnedItems || [])].map((i) => i.cid);
+  assert.deepEqual(eraCids, ["cid_era_own"], `ERA list must exclude legacy saga chats: ${eraCids}`);
+  const aaaList = await call("aaa", "GET", "/api/gemini/conversations?limit=100");
+  assert.deepEqual(aaaList.json.items.map((i) => i.cid), ["cid_aaa_1"], "AAA/ERA isolation");
+  assert.equal((await call("era", "GET", "/api/gemini/conversations/legacy_1")).status, 403);
+  assert.equal((await call("era", "GET", "/api/gemini/conversations/cid_aaa_1")).status, 403);
+  assert.equal((await call("aaa", "GET", "/api/gemini/conversations/cid_era_own")).status, 403);
 
-  // upstream crawl once, then gated: post-migration unowned not auto-claimed
+  // Admin sees unassigned chats labelled as such, and can open them.
+  const adminList = await call("admin", "GET", "/api/gemini/conversations?limit=200");
+  const adminItems = [...adminList.json.items, ...(adminList.json.pinnedItems || [])];
+  const unassigned = adminItems.filter((i) => i.unassigned);
+  assert.ok(unassigned.some((i) => i.cid === "legacy_1" && i.ownerUserId === ""), "admin sees unassigned");
+  assert.equal(adminItems.find((i) => i.cid === "cid_era_own")?.ownerUsername, "ERA");
+  assert.equal((await call("admin", "GET", "/api/gemini/conversations/legacy_1")).status, 200);
+  assert.equal(pool.getConversationOwner("legacy_1", "slot-1"), null, "admin read must not assign");
+  studioItems = [];
+
+  // Crawl counts unassigned, assigns none; gated, and force assigns none either.
   const crawl1 = await migration.crawlAndMigrateUpstreamUnowned(db, "slot-1", "era",
-    async () => ({ items: [{ cid: "legacy_up_1", title: "Up" }, { cid: "cid_a_2", title: "Alice" }], hasMore: false }));
-  assert.equal(crawl1.migratedCount, 1);
+    async () => ({ items: [{ cid: "legacy_up_1", title: "Up" }, { cid: "cid_a_2", title: "Alice" }], hasMore: false }),
+    { force: true });
+  assert.equal(crawl1.migratedCount, 0);
+  assert.ok(crawl1.unassignedCount >= 1);
+  assert.equal(pool.getConversationOwner("legacy_up_1", "slot-1"), null);
   assert.equal(pool.getConversationOwner("cid_a_2", "slot-1").userId, "alice");
   const crawl2 = await migration.crawlAndMigrateUpstreamUnowned(db, "slot-1", "era",
     async () => ({ items: [{ cid: "legacy_up_2", title: "Later" }], hasMore: false }));
   assert.equal(crawl2.skipped, true);
   assert.equal(pool.getConversationOwner("legacy_up_2", "slot-1"), null);
+});
+
+test("quarantine: mis-assigned legacy ERA rows unassigned unless proven ERA platform activity", async () => {
+  const ts = Date.now();
+  const ins = db.prepare(`INSERT INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,title,last_message_at,source)
+                          VALUES ('slot-1',?,'era',?,?,?,?,'legacy_migration')`);
+  ins.run("cid_q_unproven", ts, ts, "Saga old", ts);
+  ins.run("cid_q_proven", ts, ts, "ERA sent this", ts);
+  ins.run("cid_q_media", ts, ts, "ERA generated", ts);
+  db.prepare(`INSERT OR REPLACE INTO cached_conversation_texts(slot_id,cid,user_id,title,turns_json,task_meta_json,has_media,synced_at,updated_at)
+              VALUES ('slot-1','cid_q_unproven','era','Saga old','[]','{}',0,1,1)`).run();
+  db.prepare(`INSERT INTO logical_conversations(local_conv_id,owner_user_id,title,active_slot_id,upstream_conv_id,created_at,updated_at)
+              VALUES ('cid_q_unproven','era','Saga old','slot-1','cid_q_unproven',?,?)`).run(ts, ts);
+  db.prepare(`INSERT INTO logical_conversations(local_conv_id,owner_user_id,title,active_slot_id,upstream_conv_id,created_at,updated_at)
+              VALUES ('cid_q_proven','era','ERA sent this','slot-1','cid_q_proven',?,?)`).run(ts, ts);
+  db.prepare(`INSERT INTO conversation_turns(local_conv_id,turn_index,role,markdown,created_at,updated_at)
+              VALUES ('cid_q_proven',0,'user','hello from ERA',?,?)`).run(ts, ts);
+  pool.recordMediaAssets("slot-1", "era", "cid_q_media",
+    [{ mediaId: "mq1", kind: "image", _upstreamUrl: "https://lh3.googleusercontent.com/q.png", mimeType: "image/png" }]);
+  // Hydrate RAM owner cache with the mis-assigned row first.
+  assert.equal(pool.getConversationOwner("cid_q_unproven", "slot-1")?.userId, "era");
+
+  const q = migration.quarantineLegacyMigratedConversations(db, { slotId: "slot-1" });
+  assert.equal(q.quarantinedCount, 1);
+  assert.equal(q.keptProvenCount, 2);
+  assert.equal(pool.getConversationOwner("cid_q_unproven", "slot-1"), null, "RAM must not resurrect quarantined row");
+  assert.ok(!pool.listUserConversationIds("era", "slot-1").includes("cid_q_unproven"));
+  assert.equal(pool.getConversationOwner("cid_q_proven", "slot-1")?.userId, "era", "proven ERA chat kept");
+  assert.equal(pool.getConversationOwner("cid_q_media", "slot-1")?.userId, "era", "ERA media chat kept");
+  const src = db.prepare("SELECT source FROM user_conversations WHERE cid='cid_q_proven'").get();
+  assert.equal(src.source, "platform", "proven row upgraded out of legacy_migration");
+  const cacheRow = db.prepare("SELECT user_id FROM cached_conversation_texts WHERE cid='cid_q_unproven'").get();
+  assert.equal(cacheRow.user_id, "", "cached text owner cleared");
+  const audit = migration.auditLegacyMigratedConversations(db, "slot-1");
+  assert.ok(audit.unassigned.some((i) => i.cid === "cid_q_unproven"), "admin audit shows unassigned");
+  assert.equal((await call("era", "GET", "/api/gemini/conversations/cid_q_unproven")).status, 403);
+  assert.equal((await call("admin", "GET", "/api/gemini/conversations/cid_q_unproven")).status, 200);
+  // Idempotent.
+  assert.equal(migration.quarantineLegacyMigratedConversations(db).quarantinedCount, 0);
 });
 
 test("images studio: 0-owned empty, strict filter, sourceCid check", async () => {

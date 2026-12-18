@@ -604,6 +604,10 @@ export function summarizeConvCacheMedia(runtime, cid, rawTurns) {
 function setConvCacheEntry(runtime, state, cid, { title, pinned, taskMeta = null, model = "", mode = "", rawTurns }) {
   const normCid = normalizeCid(cid);
   if (!normCid) return;
+  if (isDeletedCid(runtime, state, normCid)) {
+    removeConvCacheEntry(runtime, state, normCid);
+    return;
+  }
   if (isTempCid(runtime, state, normCid)) {
     removeConvCacheEntry(runtime, state, normCid);
     return;
@@ -669,6 +673,22 @@ function setConvCacheEntry(runtime, state, cid, { title, pinned, taskMeta = null
   }
 }
 
+/**
+ * Delete permanence: a cid is deleted if it is in the volatile RAM set OR a
+ * durable tombstone exists (runtime.isDeletedCid, backed by SQLite). The
+ * durable check is what survives restarts; the Google-side chat may still
+ * exist upstream and must simply never be recorded/shown again.
+ */
+export function isDeletedCid(runtime, state, rawCid) {
+  const cid = normalizeCid(rawCid);
+  if (!cid) return false;
+  if (state?.deletedCids?.has(cid)) return true;
+  if (typeof runtime?.isDeletedCid === "function") {
+    try { if (runtime.isDeletedCid(cid)) return true; } catch {}
+  }
+  return false;
+}
+
 export function invalidateConversationCache(runtime, cid = null) {
   if (!runtime || typeof runtime !== "object") return;
   const state = slotStates.get(runtime);
@@ -693,6 +713,38 @@ export function invalidateConversationCache(runtime, cid = null) {
   } else if (runtime.convCache instanceof Map) {
     runtime.convCache.delete(normCid);
   }
+}
+
+/**
+ * Evict every piece of runtime state for a deleted cid and remember it in the
+ * RAM set (the durable tombstone in SQLite is the source of truth).
+ */
+export function purgeConversationRuntimeState(runtime, cid) {
+  if (!runtime || typeof runtime !== "object") return false;
+  const normCid = normalizeCid(cid);
+  if (!normCid) return false;
+  const state = slotStates.get(runtime);
+  if (state) {
+    state.deletedCids.add(normCid);
+    const inFlight = state.inFlightGetConv.get(normCid);
+    if (inFlight) {
+      try { inFlight.controller?.abort?.("conversation_deleted"); } catch {}
+      state.inFlightGetConv.delete(normCid);
+    }
+    removeConvCacheEntry(runtime, state, normCid);
+    state.lastPinnedItems = (state.lastPinnedItems || []).filter((i) => normalizeCid(i?.cid) !== normCid);
+    state.knownTitles.delete(normCid);
+    state.pendingConfirmationCids.delete(normCid);
+    state.stalePageCids.add(normCid);
+    for (const [id, rec] of Array.from(state.mediaRegistry.entries())) {
+      if (normalizeCid(rec?.cid) === normCid) state.mediaRegistry.delete(id);
+    }
+    for (const [id, rec] of Array.from(state.tempMediaRegistry.entries())) {
+      if (normalizeCid(rec?.cid) === normCid) state.tempMediaRegistry.delete(id);
+    }
+  }
+  if (runtime.convCache instanceof Map) runtime.convCache.delete(normCid);
+  return true;
 }
 
 // ============================================================================
@@ -1290,7 +1342,7 @@ export async function listConversations(
         for (const pItem of domPreScan.pinnedItems) {
           if (
             !isTempCid(runtime, state, pItem.cid) &&
-            !state.deletedCids.has(pItem.cid) &&
+            !isDeletedCid(runtime, state, pItem.cid) &&
             !state.unpinnedCids.has(pItem.cid)
           ) {
             domPinnedByCid.set(pItem.cid, toConversationSummaryDTO(pItem, state, true));
@@ -1303,7 +1355,7 @@ export async function listConversations(
           for (const prevPinned of state.lastPinnedItems) {
             if (
               !isTempCid(runtime, state, prevPinned.cid) &&
-              !state.deletedCids.has(prevPinned.cid) &&
+              !isDeletedCid(runtime, state, prevPinned.cid) &&
               !state.unpinnedCids.has(prevPinned.cid)
             ) {
               pinnedByCid.set(prevPinned.cid, { ...prevPinned, pinned: true });
@@ -1361,7 +1413,7 @@ export async function listConversations(
 
             // Merge pinned rows discovered in RPC response
             for (const pRow of parsed.pinnedRows) {
-              if (isTempCid(runtime, state, pRow.cid) || state.deletedCids.has(pRow.cid)) continue;
+              if (isTempCid(runtime, state, pRow.cid) || isDeletedCid(runtime, state, pRow.cid)) continue;
               state.unpinnedCids.delete(pRow.cid);
               const dto = toConversationSummaryDTO(pRow, state, true);
               pinnedByCid.set(dto.cid, dto);
@@ -1370,7 +1422,7 @@ export async function listConversations(
             // Filter regular rows on this RPC page (excluding temp & deleted & pinned & keyword mismatches)
             const pageRegularMatches = [];
             for (const row of parsed.rows) {
-              if (isTempCid(runtime, state, row.cid) || state.deletedCids.has(row.cid)) continue;
+              if (isTempCid(runtime, state, row.cid) || isDeletedCid(runtime, state, row.cid)) continue;
               if (pinnedByCid.has(row.cid) || domPinnedByCid.has(row.cid)) {
                 const existing = pinnedByCid.get(row.cid);
                 const dto = toConversationSummaryDTO(row, state, true);
@@ -1460,7 +1512,7 @@ export async function listConversations(
           if (!activeCursor && rpcSucceededAtLeastOnce && domPreScan.items.length > 0) {
             const domHeadItems = [];
             for (const rItem of domPreScan.items) {
-              if (isTempCid(runtime, state, rItem.cid) || state.deletedCids.has(rItem.cid)) continue;
+              if (isTempCid(runtime, state, rItem.cid) || isDeletedCid(runtime, state, rItem.cid)) continue;
               if (pinnedByCid.has(rItem.cid) || seenRegularCids.has(rItem.cid)) continue;
               const dto = toConversationSummaryDTO(rItem, state, false);
               if (!matchesSearchKeyword(dto, needle)) continue;
@@ -1485,7 +1537,7 @@ export async function listConversations(
           for (const pItem of domSnap.pinnedItems) {
             if (
               isTempCid(runtime, state, pItem.cid) ||
-              state.deletedCids.has(pItem.cid) ||
+              isDeletedCid(runtime, state, pItem.cid) ||
               state.unpinnedCids.has(pItem.cid)
             ) {
               continue;
@@ -1496,7 +1548,7 @@ export async function listConversations(
           const domRegular = [];
           const seenDom = new Set();
           for (const rItem of domSnap.items) {
-            if (isTempCid(runtime, state, rItem.cid) || state.deletedCids.has(rItem.cid)) continue;
+            if (isTempCid(runtime, state, rItem.cid) || isDeletedCid(runtime, state, rItem.cid)) continue;
             if (pinnedByCid.has(rItem.cid) || seenDom.has(rItem.cid)) continue;
             const dto = toConversationSummaryDTO(rItem, state, false);
             if (!matchesSearchKeyword(dto, needle)) continue;
@@ -1522,7 +1574,7 @@ export async function listConversations(
 
         // Update cached pinned snapshot when loading page 1 without search filter (or merge discovered pinned items)
         const allPinnedList = Array.from(pinnedByCid.values()).filter(
-          (p) => !isTempCid(runtime, state, p.cid) && !state.deletedCids.has(p.cid)
+          (p) => !isTempCid(runtime, state, p.cid) && !isDeletedCid(runtime, state, p.cid)
         );
         if (!activeCursor && !keyword) {
           state.lastPinnedItems = allPinnedList;
@@ -1534,7 +1586,7 @@ export async function listConversations(
           state.lastPinnedItems = Array.from(merged.values()).filter(
             (p) =>
               !isTempCid(runtime, state, p.cid) &&
-              !state.deletedCids.has(p.cid) &&
+              !isDeletedCid(runtime, state, p.cid) &&
               !state.unpinnedCids.has(p.cid)
           );
         }
@@ -1546,7 +1598,7 @@ export async function listConversations(
           (item) =>
             !pinnedIdSet.has(item.cid) &&
             !isTempCid(runtime, state, item.cid) &&
-            !state.deletedCids.has(item.cid)
+            !isDeletedCid(runtime, state, item.cid)
         );
 
         return {
@@ -2204,6 +2256,9 @@ export async function getConversation(
   if (state.disposedTempIds.has(normCid)) {
     throw createRelayError(404, "NOT_FOUND", "This temporary chat has been cleared");
   }
+  if (isDeletedCid(runtime, state, normCid)) {
+    throw createRelayError(404, "NOT_FOUND", "This chat has been deleted");
+  }
 
   const isTemp = isTempCid(runtime, state, normCid);
 
@@ -2283,6 +2338,11 @@ export async function getConversation(
     throw normalizeError(err, "PROXY_10808_ERROR", "Failed to read chat details");
   }
 
+  // Deleted while the upstream read was in flight: never cache or return it.
+  if (isDeletedCid(runtime, state, normCid)) {
+    removeConvCacheEntry(runtime, state, normCid);
+    throw createRelayError(404, "NOT_FOUND", "This chat has been deleted");
+  }
   const effectiveIsTemp = isTemp || isTempCid(runtime, state, normCid);
 
   const hasPendingConfirmation = Boolean(rawResult.taskMeta?.pendingConfirmation);
@@ -3125,6 +3185,9 @@ export async function refreshMediaTokens(
   if (state.disposedTempIds.has(normCid)) {
     throw createRelayError(404, "NOT_FOUND", "This temporary chat has been cleared; its media token cannot be renewed");
   }
+  if (isDeletedCid(runtime, state, normCid)) {
+    throw createRelayError(404, "NOT_FOUND", "This chat has been deleted");
+  }
 
   const isTemp = isTempCid(runtime, state, normCid);
   const activeRegistry = isTemp ? state.tempMediaRegistry : state.mediaRegistry;
@@ -3364,6 +3427,7 @@ export async function extractLiveConversationFromOpenPage(
   if (!normCid || !normUserId) return null;
 
   const state = getSlotState(runtime);
+  if (isDeletedCid(runtime, state, normCid)) return null;
   let extracted = null;
   try {
     await hydrateMultiStepElicitationCard(page).catch(() => false);
@@ -3425,6 +3489,7 @@ export async function extractLiveConversationFromOpenPage(
     return null;
   }
 
+  if (isDeletedCid(runtime, state, normCid)) return null;
   if (!extracted || extracted.__g2gLiveExtract !== true) return null;
   const pageCid = normalizeCid(extracted.pageCid || "");
   if (pageCid && pageCid !== normCid) {

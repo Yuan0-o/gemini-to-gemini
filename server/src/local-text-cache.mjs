@@ -1,4 +1,5 @@
 import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
+import { isConversationTombstoned } from "./db.mjs";
 
 /**
  * Local Text-Only Conversation Cache & Sync Store (Ubuntu LAN Engine).
@@ -354,6 +355,24 @@ export class LocalTextCacheStore {
     }
   }
 
+  /** Durable tombstone check (deleted_conversations); works even if cache writes are disabled. */
+  _isTombstoned(slotId, cid) {
+    return isConversationTombstoned(this.db, slotId, cid);
+  }
+
+  _getTombstonedSet(slotId) {
+    const sid = String(slotId ?? "").trim();
+    const out = new Set();
+    if (!sid || !this.db?.prepare) return out;
+    try {
+      for (const r of this.db.prepare("SELECT cid FROM deleted_conversations WHERE slot_id = ?").all(sid)) {
+        const c = normalizeCid(r?.cid);
+        if (c) out.add(c);
+      }
+    } catch {}
+    return out;
+  }
+
   _buildTitleFallbackMap(slotId) {
     const map = new Map();
     if (!this.enabled) return map;
@@ -363,9 +382,10 @@ export class LocalTextCacheStore {
       const rows = this.db
         .prepare("SELECT cid, title, turns_json FROM cached_conversation_texts WHERE slot_id = ?")
         .all(sid);
+      const tombstoned = this._getTombstonedSet(sid);
       for (const r of rows) {
         const cid = normalizeCid(r?.cid);
-        if (!cid) continue;
+        if (!cid || tombstoned.has(cid)) continue;
         const storedTitle = String(r?.title || "").trim();
         if (!isGenericConversationTitle(storedTitle)) {
           map.set(cid, storedTitle);
@@ -389,6 +409,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!this.enabled || !sid || !normCid) return clean || "New chat";
+    if (this._isTombstoned(sid, normCid)) return clean || "New chat";
     try {
       const row = this.db
         .prepare("SELECT title, turns_json FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?")
@@ -449,7 +470,10 @@ export class LocalTextCacheStore {
 
       // NEVER persist ephemeral isGenerating:true into SQLite disk cache;
       // live generating state is always overlaid from in-memory streamJobs / live upstream scrapes!
-      const safeItems = (Array.isArray(items) ? items : []).slice(0, 200).map((it) => ({
+      const tombstoned = this._getTombstonedSet(sid);
+      const safeItems = (Array.isArray(items) ? items : []).filter(
+        (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
+      ).slice(0, 200).map((it) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
@@ -460,7 +484,9 @@ export class LocalTextCacheStore {
         url: String(it?.url || ""),
         isTemp: false,
       })).filter((it) => it.cid);
-      const safePinned = (Array.isArray(pinnedItems) ? pinnedItems : []).slice(0, 100).map((it) => ({
+      const safePinned = (Array.isArray(pinnedItems) ? pinnedItems : []).filter(
+        (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
+      ).slice(0, 100).map((it) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
@@ -493,6 +519,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       const now = this.nowFn();
       const normModel = normalizeModelId(model);
@@ -620,9 +647,11 @@ export class LocalTextCacheStore {
               : it?.title;
           return { ...it, title: nextTitle, isGenerating: false };
         });
+      const tombstoned = this._getTombstonedSet(sid);
+      const notDeleted = (arr) => heal(arr).filter((it) => !tombstoned.has(normalizeCid(it?.cid || it?.id)));
       return {
-        items: heal(rawItems),
-        pinnedItems: heal(rawPinned),
+        items: notDeleted(rawItems),
+        pinnedItems: notDeleted(rawPinned),
         nextCursor: null,
         hasMore: false,
         syncedAt: Number(row.synced_at || 0),
@@ -642,6 +671,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       const existingRec = this.getRawConversationRecord(sid, normCid);
       const mergedTurns = existingRec?.turns?.length
@@ -691,6 +721,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       let updatedAny = false;
       const rec = this.getRawConversationRecord(sid, normCid);
@@ -755,6 +786,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid || !modelTurn) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       const existing = this.getRawConversationRecord(sid, normCid);
       // Do not truncate older uncached conversations by overwriting with only the latest turn!
@@ -887,6 +919,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return null;
+    if (this._isTombstoned(sid, normCid)) return null;
     try {
       const row = this.db
         .prepare(
@@ -982,6 +1015,7 @@ export class LocalTextCacheStore {
     const normCid = normalizeCid(cid);
     const cleanTitle = String(title ?? "").trim().slice(0, 200);
     if (!sid || !normCid || !cleanTitle) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       this.db
         .prepare("UPDATE cached_conversation_texts SET title = ?, updated_at = ? WHERE slot_id = ? AND cid = ?")
@@ -1005,6 +1039,7 @@ export class LocalTextCacheStore {
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid) return false;
+    if (this._isTombstoned(sid, normCid)) return false;
     try {
       const list = this.getConversationList(sid);
       if (!list) return false;
@@ -1065,9 +1100,10 @@ export class LocalTextCacheStore {
     if (!sid || !Array.isArray(candidateCids) || candidateCids.length === 0) return [];
     const now = this.nowFn();
     const out = [];
+    const tombstoned = this._getTombstonedSet(sid);
     for (const raw of candidateCids) {
       const cid = normalizeCid(raw);
-      if (!cid) continue;
+      if (!cid || tombstoned.has(cid)) continue;
       const row = this.db
         .prepare("SELECT title, synced_at, turns_json FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?")
         .get(sid, cid);

@@ -196,6 +196,21 @@ export function ensureIsolationSchema(targetDb) {
         UNIQUE(slot_id, user_id, url_hash));
       CREATE INDEX IF NOT EXISTS idx_user_media_assets_owner ON user_media_assets(slot_id, user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_user_media_assets_cid ON user_media_assets(slot_id, cid);
+      CREATE TABLE IF NOT EXISTS deleted_conversations (
+        slot_id TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL DEFAULT '',
+        deleted_by_user_id TEXT NOT NULL DEFAULT '',
+        deleted_at INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT 'user_delete',
+        upstream_delete_status TEXT NOT NULL DEFAULT 'skipped',
+        upstream_delete_attempts INTEGER NOT NULL DEFAULT 0,
+        upstream_deleted_at INTEGER NULL,
+        last_upstream_error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (slot_id, cid)
+      );
+      CREATE INDEX IF NOT EXISTS idx_deleted_conversations_slot_status
+        ON deleted_conversations(slot_id, upstream_delete_status, deleted_at DESC);
     `);
     const addCols=(table,cols)=>{
       const have=new Set(targetDb.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
@@ -216,6 +231,26 @@ export function ensureIsolationSchema(targetDb) {
       const upd=targetDb.prepare("UPDATE shared_internal_conversations SET share_token=? WHERE slot_id=? AND cid=? AND share_token=''");
       for(const r of rows) upd.run(crypto.randomBytes(24).toString("base64url"),r.slot_id,r.cid);
     } catch {}
+    // Delete permanence: any pre-existing soft-deleted row becomes a durable
+    // tombstone (upstream Google side is ignored by design: status 'skipped'),
+    // then every local trace of that exact (slot_id, cid) pair is purged.
+    try {
+      const softDeleted = targetDb.prepare(
+        "SELECT slot_id, cid, user_id, deleted_at FROM user_conversations WHERE deleted_at IS NOT NULL"
+      ).all();
+      if (softDeleted.length) {
+        const ins = targetDb.prepare(`INSERT INTO deleted_conversations
+            (slot_id, cid, owner_user_id, deleted_by_user_id, deleted_at, reason, upstream_delete_status)
+          VALUES (?, ?, ?, ?, ?, 'user_delete', 'skipped')
+          ON CONFLICT(slot_id, cid) DO NOTHING`);
+        for (const r of softDeleted) ins.run(r.slot_id, r.cid, r.user_id || "", r.user_id || "", r.deleted_at);
+        for (const t of ["shared_internal_conversations", "user_media_assets", "cached_conversation_texts"]) {
+          try { targetDb.exec(`DELETE FROM ${t} WHERE EXISTS (
+            SELECT 1 FROM deleted_conversations d WHERE d.slot_id = ${t}.slot_id AND d.cid = ${t}.cid)`); } catch {}
+        }
+        targetDb.exec("DELETE FROM user_conversations WHERE deleted_at IS NOT NULL;");
+      }
+    } catch {}
     // Idempotent meta backfill where source tables already exist.
     try { targetDb.exec(`UPDATE user_conversations SET
       title=CASE WHEN title='' THEN COALESCE((SELECT title FROM cached_conversation_texts c WHERE c.slot_id=user_conversations.slot_id AND c.cid=user_conversations.cid),'') ELSE title END,
@@ -227,6 +262,42 @@ export function ensureIsolationSchema(targetDb) {
       WHERE title='' OR is_pinned=0;`); } catch {}
   } catch {}
 }
+const normTombstoneCid = (c) => String(c ?? "").trim().replace(/^c_/, "").trim();
+
+/** Durable delete-permanence check. Empty slotId matches a tombstone on any slot. */
+export function isConversationTombstoned(targetDb, slotId, cid) {
+  const cleanCid = normTombstoneCid(cid);
+  const sid = String(slotId ?? "").trim();
+  if (!targetDb?.prepare || !cleanCid) return false;
+  try {
+    const row = sid
+      ? targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE slot_id = ? AND cid = ?").get(sid, cleanCid)
+      : targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE cid = ? LIMIT 1").get(cleanCid);
+    return Boolean(row);
+  } catch { return false; }
+}
+
+export function getConversationTombstone(targetDb, slotId, cid) {
+  const cleanCid = normTombstoneCid(cid);
+  const sid = String(slotId ?? "").trim();
+  if (!targetDb?.prepare || !cleanCid) return null;
+  try {
+    const row = sid
+      ? targetDb.prepare("SELECT * FROM deleted_conversations WHERE slot_id = ? AND cid = ?").get(sid, cleanCid)
+      : targetDb.prepare("SELECT * FROM deleted_conversations WHERE cid = ? ORDER BY deleted_at DESC LIMIT 1").get(cleanCid);
+    if (!row) return null;
+    return {
+      slotId: row.slot_id, cid: row.cid,
+      ownerUserId: row.owner_user_id || "", deletedByUserId: row.deleted_by_user_id || "",
+      deletedAt: Number(row.deleted_at) || 0, reason: row.reason || "user_delete",
+      upstreamDeleteStatus: row.upstream_delete_status || "skipped",
+      upstreamDeleteAttempts: Number(row.upstream_delete_attempts) || 0,
+      upstreamDeletedAt: row.upstream_deleted_at ? Number(row.upstream_deleted_at) : null,
+      lastUpstreamError: row.last_upstream_error || "",
+    };
+  } catch { return null; }
+}
+
 export function getUserByUsernameCaseInsensitive(username, targetDb=db) {
   const name=String(username??"").trim(); if(!name||!targetDb?.prepare) return null;
   try { return targetDb.prepare("SELECT * FROM users WHERE lower(username)=lower(?) LIMIT 1").get(name)||null; } catch { return null; }

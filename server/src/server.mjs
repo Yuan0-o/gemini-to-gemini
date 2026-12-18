@@ -21,8 +21,8 @@ import { createAdminRouter } from "./admin-routes.mjs";
 import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
   runLegacyOwnershipMigration,
-  resolveLegacyOwnerUser,
   crawlAndMigrateUpstreamUnowned,
+  reconcileTombstonedState,
 } from "./conversation-ownership-migration.mjs";
 import {
   CLUSTER_KEY_HEADER,
@@ -245,7 +245,10 @@ export function createServerRuntime({
   if (startClusterSync && resolvedNodeType === "master") {
     clusterManager.startBackgroundSync();
   }
-  // ERA legacy ownership: assign cached unowned chats before first request.
+  // Delete permanence sweep, then legacy quarantine (unassign mis-assigned ERA rows).
+  try { reconcileTombstonedState(dbInstance); } catch (e) {
+    console.warn("[delete-permanence] startup reconcile failed:", e?.message || e);
+  }
   try { runLegacyOwnershipMigration(dbInstance); } catch (e) {
     console.warn("[legacy-migration] startup migration failed:", e?.message || e);
   }
@@ -998,21 +1001,21 @@ export async function boot({
   if (!skipSlotWarmup) {
     runtime.slotPool.warmUpEnabledSlots()
       .then(async () => {
-        // One-time upstream crawl for ERA legacy chats (system_config gated).
+        // Upstream crawl is opt-in only and NEVER assigns chats to ERA or
+        // anyone: unowned Google history stays unassigned (admin-only).
+        if (process.env.LEGACY_MIGRATION_AUTO_CRAWL !== "1") return;
         try {
           const slots = db.prepare("SELECT id FROM gemini_slots WHERE enabled = 1").all();
           for (const { id: slotId } of slots) {
-            const owner = resolveLegacyOwnerUser(db, slotId);
-            if (!owner || (owner.slot_id && String(owner.slot_id) !== String(slotId))) continue;
             const rt = runtime.slotPool.getSlotRuntime(slotId, { createIfMissing: false });
             if (!rt) continue;
             const listFn = runtime.slotPool.modules?.conversations?.listConversations;
             if (typeof listFn !== "function") continue;
-            const out = await crawlAndMigrateUpstreamUnowned(db, slotId, owner.id, (cursor) =>
+            const out = await crawlAndMigrateUpstreamUnowned(db, slotId, "", (cursor) =>
               listFn(rt, { cursor, limit: 40 })
             );
-            if (out.migratedCount > 0) {
-              console.log(`[legacy-migration] upstream crawl slot ${slotId}: assigned ${out.migratedCount} chats to ${owner.username}`);
+            if (out.unassignedCount > 0) {
+              console.log(`[legacy-quarantine] upstream crawl slot ${slotId}: ${out.unassignedCount} unassigned chats (admin-only)`);
             }
           }
         } catch (e) {

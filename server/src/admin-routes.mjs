@@ -28,9 +28,11 @@ import {
 } from "./cluster-manager.mjs";
 import { createVersionChecker } from "./version-checker.mjs";
 import {
-  resolveLegacyOwnerUser,
   migrateCachedUnownedConversations,
   crawlAndMigrateUpstreamUnowned,
+  auditLegacyMigratedConversations,
+  pruneLegacyMigratedConversations,
+  quarantineLegacyMigratedConversations,
 } from "./conversation-ownership-migration.mjs";
 
 const SERVICE_NAME = "gemini-native-relay-platform";
@@ -657,26 +659,98 @@ export function createAdminRouter({
       const slotId = String(req.params.slotId || "").trim();
       const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
       if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
-      const owner = resolveLegacyOwnerUser(dbHandle, slotId, {
-        targetUsername: String(req.body?.targetUsername || ""),
-        targetUserId: String(req.body?.targetUserId || ""),
-      });
-      if (!owner) throw createRouteError(404, "NOT_FOUND", "Legacy owner user not found");
-      const cached = migrateCachedUnownedConversations(dbHandle, slotId, owner.id);
+      // Nothing is auto-assigned to ERA/anyone anymore: this endpoint
+      // quarantines mis-assigned legacy rows back to unassigned
+      // (admin-visible only) and optionally counts unassigned upstream.
+      const quarantine = quarantineLegacyMigratedConversations(dbHandle, { slotId });
+      for (const q of quarantine.quarantined) {
+        slotPool?.evictConversationOwnershipCache?.(q.cid, slotId);
+      }
+      const cached = migrateCachedUnownedConversations(dbHandle, slotId, "");
       let crawl = null;
       if (req.body?.crawlUpstream) {
         const rt = slotPool?.getSlotRuntime?.(slotId, { createIfMissing: false });
         const listFn = slotPool?.modules?.conversations?.listConversations;
         if (rt && typeof listFn === "function") {
-          crawl = await crawlAndMigrateUpstreamUnowned(dbHandle, slotId, owner.id,
+          crawl = await crawlAndMigrateUpstreamUnowned(dbHandle, slotId, "",
             (cursor) => listFn(rt, { cursor, limit: 40 }), { force: Boolean(req.body?.force) });
         }
       }
       res.json({
-        ok: true, slotId, targetUserId: owner.id, targetUsername: owner.username,
-        migratedCount: cached.migratedCount + (crawl?.migratedCount || 0),
+        ok: true, slotId, migratedCount: 0,
+        quarantinedCount: quarantine.quarantinedCount,
+        keptProvenCount: quarantine.keptProvenCount,
+        unassignedCount: cached.unassignedCount,
         cached, crawl,
       });
+    } catch (err) { sendError(res, err); }
+  });
+
+  // Collect live upstream cids for audit/prune missing-upstream checks.
+  const fetchUpstreamCids = async (slotId) => {
+    const rt = slotPool?.getSlotRuntime?.(slotId, { createIfMissing: false });
+    const listFn = slotPool?.modules?.conversations?.listConversations;
+    if (!rt || typeof listFn !== "function") return null;
+    const cids = [];
+    let cursor = "";
+    for (let page = 0; page < 20; page += 1) {
+      const res = await listFn(rt, { cursor, limit: 100 });
+      for (const it of [...(res?.pinnedItems || []), ...(res?.items || [])]) {
+        const c = String(it?.cid || it?.id || "").trim().replace(/^c_/, "");
+        if (c) cids.push(c);
+      }
+      cursor = String(res?.nextCursor || "").trim();
+      if (!cursor || res?.hasMore === false) break;
+    }
+    return cids;
+  };
+
+  adminSubRouter.get("/slots/:slotId/legacy-migration/audit", async (req, res) => {
+    try {
+      const slotId = String(req.params.slotId || "").trim();
+      const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
+      if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
+      let upstreamCids = null, upstreamCheckError = "";
+      if (req.query?.checkUpstream === "1" || req.query?.checkUpstream === "true") {
+        try {
+          upstreamCids = await fetchUpstreamCids(slotId);
+          if (!upstreamCids) upstreamCheckError = "slot runtime unavailable";
+        } catch (err) {
+          upstreamCheckError = String(err?.message || "upstream list failed");
+        }
+      }
+      const audit = auditLegacyMigratedConversations(dbHandle, slotId, { upstreamCids });
+      res.json({ ok: true, ...audit, ...(upstreamCheckError ? { upstreamCheckError } : {}) });
+    } catch (err) { sendError(res, err); }
+  });
+
+  adminSubRouter.post("/slots/:slotId/legacy-migration/prune", async (req, res) => {
+    try {
+      const slotId = String(req.params.slotId || "").trim();
+      const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
+      if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      let upstreamCids = Array.isArray(body.upstreamCids) ? body.upstreamCids : null;
+      if (body.pruneMissingUpstream && !upstreamCids) {
+        upstreamCids = await fetchUpstreamCids(slotId).catch(() => null);
+        if (!upstreamCids) {
+          throw createRouteError(502, "PROXY_10808_ERROR", "Could not list upstream conversations for pruneMissingUpstream");
+        }
+      }
+      const result = pruneLegacyMigratedConversations(dbHandle, slotId, {
+        dryRun: body.dryRun !== false,
+        cids: Array.isArray(body.cids) ? body.cids : null,
+        keepCids: Array.isArray(body.keepCids) ? body.keepCids : null,
+        ownerUserId: String(body.ownerUserId || ""),
+        pruneMissingUpstream: Boolean(body.pruneMissingUpstream),
+        upstreamCids,
+        deletedByUserId: String(req.user?.id || ""),
+        markDeleted: typeof slotPool?.markConversationDeleted === "function"
+          ? (s, c, opts) => slotPool.markConversationDeleted(s, c, opts)
+          : null,
+      });
+      if (!result.ok) throw createRouteError(400, "FORBIDDEN", result.error || "Prune failed");
+      res.json({ ok: true, ...result });
     } catch (err) { sendError(res, err); }
   });
 
@@ -690,6 +764,9 @@ export function createAdminRouter({
       }
       const user = dbHandle.prepare("SELECT id, username FROM users WHERE id = ?").get(newUserId);
       if (!user) throw createRouteError(404, "NOT_FOUND", "Target user not found");
+      if (slotPool?.isConversationDeleted?.(slotId, cid)) {
+        throw createRouteError(404, "NOT_FOUND", "This chat has been deleted");
+      }
       if (typeof slotPool?.reassignConversationOwner !== "function" ||
           !slotPool.reassignConversationOwner(slotId, cid, newUserId)) {
         throw createRouteError(500, "UPSTREAM_BUSY", "Reassign failed");
@@ -1347,6 +1424,8 @@ export function createAdminRouter({
 
       await safeInvoke(() => reclaimProfileLockFn(existing.profile_dir));
       dbHandle.prepare("DELETE FROM gemini_slots WHERE id = ?").run(id);
+      try { dbHandle.prepare("DELETE FROM deleted_conversations WHERE slot_id = ?").run(id); } catch {}
+      try { slotPool?._deletedCids?.delete?.(id); } catch {}
 
       const diskResult = attemptSlotDiskCleanup(existing.profile_dir);
       const cacheCleaned = cleanSlotCacheDir(resolvedCacheBaseDir, id);

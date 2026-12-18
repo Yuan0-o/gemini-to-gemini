@@ -22,6 +22,7 @@ import {
   pinConversation,
   renameConversation,
   deleteConversation,
+  purgeConversationRuntimeState,
   disposeTempChat,
   refreshMediaTokens,
 } from "./slot-conversations.mjs";
@@ -503,6 +504,9 @@ export function createWorkspaceRouter({
     const sid = String(slotId || "").trim();
     if (sid) slotListSwrCache.delete(sid);
   };
+  // Delete permanence: durable tombstone check (Google side ignored).
+  const isDeletedOnSlot = (slotId, cid) =>
+    Boolean(normalizeCid(cid) && slotPool.isConversationDeleted?.(slotId, cid));
   if (slotPool && typeof slotPool === "object") {
     slotPool.onLocalListSynced = (sid) => invalidateSlotListSwr(sid);
   }
@@ -574,6 +578,28 @@ export function createWorkspaceRouter({
       if (oldest === undefined) break;
       streamJobs.delete(oldest);
     }
+  };
+
+  // Delete permanence: abort + evict every stream/watch job for the deleted
+  // cids so neither list merge nor completion handlers can resurrect them.
+  const abortStreamJobsForDelete = (cids) => {
+    const wanted = new Set((cids || []).map((c) => normalizeCid(c)).filter(Boolean));
+    if (!wanted.size) return 0;
+    let aborted = 0;
+    for (const [requestId, job] of Array.from(streamJobs.entries())) {
+      if (!wanted.has(normalizeCid(job.cid))) continue;
+      job.deleted = true;
+      job.stopping = true;
+      job.done = true;
+      job.doneAt = Date.now();
+      try { job.controller?.abort?.("conversation_deleted"); } catch {}
+      for (const sub of Array.from(job.subscribers || [])) {
+        try { sub.close(); } catch {}
+      }
+      streamJobs.delete(requestId);
+      aborted += 1;
+    }
+    return aborted;
   };
 
   const writeSseFrameToRes = (res, { seq = 0, event = "message", data = {} }) => {
@@ -770,12 +796,14 @@ export function createWorkspaceRouter({
     const sid = String(slotId || "").trim();
     const normCid = normalizeCid(cid);
     if (!sid || !normCid || !slotPool?.localTextCache?.enabled) return;
+    if (isDeletedOnSlot(sid, normCid)) return;
     const delays = [4000, 12000, 25000];
     const runAt = (idx) => {
       if (idx >= delays.length) return;
       const delay = idx === 0 ? delays[0] : delays[idx] - delays[idx - 1];
       setTimeout(async () => {
         try {
+          if (isDeletedOnSlot(sid, normCid)) return;
           if (typeof slotPool.syncSlotLocalTextCache === "function") {
             await slotPool.syncSlotLocalTextCache(sid, { maxConvs: 0, includeList: true });
             invalidateSlotListSwr(sid);
@@ -960,7 +988,7 @@ export function createWorkspaceRouter({
    */
   function resolveIsolatedSlotContext(
     req,
-    { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false } = {}
+    { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false, allowTombstoned = false } = {}
   ) {
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
@@ -1053,7 +1081,24 @@ export function createWorkspaceRouter({
         ? ownerInfo?.userId || logicalConv?.ownerUserId || ""
         : userId;
 
-    if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
+    // Delete permanence: tombstoned chats are 404 for everyone (owner,
+    // admin, shared-link holder). Only the delete route itself may resolve
+    // a tombstoned cid, and only for its owner/deleter/admin (idempotent).
+    const tombstone = cleanCid
+      ? slotPool.getConversationTombstone?.(effectiveSlotId, cleanCid) ||
+        (logicalConv?.activeSlotId
+          ? slotPool.getConversationTombstone?.(logicalConv.activeSlotId, logicalConv.upstreamConvId)
+          : null)
+      : null;
+    if (tombstone && !allowTombstoned) {
+      throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
+    }
+    if (tombstone && allowTombstoned && !isAdmin && !isOwner &&
+        tombstone.ownerUserId !== userId && tombstone.deletedByUserId !== userId) {
+      throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
+    }
+
+    if (cleanCid && !(tombstone && allowTombstoned) && typeof slotPool.assertConversationAccess === "function") {
       const targetCheckCid =
         isLogicalOwner && logicalConv.activeSlotId === effectiveSlotId
           ? normalizeCid(logicalConv.upstreamConvId || cleanCid)
@@ -1091,6 +1136,7 @@ export function createWorkspaceRouter({
       ownerUsername: ownerInfo?.username || "",
       effectiveOwnerUserId,
       shareToken,
+      tombstone: tombstone || null,
     };
   }
 
@@ -1107,6 +1153,7 @@ export function createWorkspaceRouter({
   const recordTurnMediaAssets = (ctx, cid, turn, prompt = "") => {
     try {
       if (typeof slotPool.recordMediaAssets !== "function" || !turn) return;
+      if (isDeletedOnSlot(ctx.slotId, cid)) return;
       const owner = ctx.effectiveOwnerUserId || ctx.userId;
       const urlMap = extractMediaUrlMapFromTurn(turn, ctx.runtime, cid);
       const media = [...(Array.isArray(turn.media) ? turn.media : []),
@@ -1546,6 +1593,37 @@ export function createWorkspaceRouter({
           return { ...it, title: betterTitle };
         };
         result = { ...result, items: result.items.map(enrich), pinnedItems: result.pinnedItems.map(enrich) };
+        if (isAdmin && (!ownerFilterUserId || ownerFilterUserId === "__unowned__")) {
+          // Unassigned chats (never proven to belong to a platform user)
+          // are admin-visible only: merge upstream/cache-known cids with no
+          // ownership row. Platform users (ERA included) never get these.
+          const known = new Set([...result.items, ...result.pinnedItems].map((i) => normalizeCid(i.cid)));
+          const unassigned = [];
+          for (const src of enrichByCid.values()) {
+            const c = normalizeCid(src?.cid || src?.id);
+            if (!c || known.has(c) || isDeletedOnSlot(slotId, c)) continue;
+            if (slotPool.getConversationOwner?.(c, slotId)) continue;
+            const title = String(src?.title || "").trim() || "New chat";
+            if (q && !title.toLowerCase().includes(q.toLowerCase())) continue;
+            unassigned.push({
+              cid: c, id: c, title,
+              pinned: Boolean(src?.pinned || src?.isPinned), isPinned: Boolean(src?.pinned || src?.isPinned),
+              updatedAt: Number(src?.updatedAt || src?.last_message_at || src?.updated_at) || 0,
+              snippet: "", localConvId: "",
+              url: `https://gemini.google.com/app/${c}`,
+              isTemp: false, isGenerating: false,
+              ownerUserId: "", ownerUsername: "", unassigned: true,
+            });
+          }
+          if (ownerFilterUserId === "__unowned__") {
+            result = { ...result, items: unassigned.filter((i) => !i.pinned),
+                       pinnedItems: unassigned.filter((i) => i.pinned) };
+          } else if (unassigned.length) {
+            result = { ...result,
+              items: [...result.items, ...unassigned.filter((i) => !i.pinned)],
+              pinnedItems: [...result.pinnedItems, ...unassigned.filter((i) => i.pinned)] };
+          }
+        }
       } else {
         result = await convApi.listConversations(runtime, {
           cursor, limit, q, query: q, force, signal: tracker.signal,
@@ -1591,7 +1669,8 @@ export function createWorkspaceRouter({
       // upgrades any optimistic __pending__<requestId> rows even if user switched away before data.cid arrived!
       const resolvedJobs = [];
       const userSlotJobs = Array.from(streamJobs.values())
-        .filter((j) => !j.isTemporary && j.userId === userId && j.slotId === slotId)
+        .filter((j) => !j.isTemporary && !j.deleted && j.userId === userId && j.slotId === slotId &&
+                       !isDeletedOnSlot(slotId, j.cid))
         .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
 
       for (const job of userSlotJobs) {
@@ -1872,6 +1951,7 @@ export function createWorkspaceRouter({
                 .then((fresh) => {
                   if (
                     fresh &&
+                    !isDeletedOnSlot(slotId, upstreamCid) &&
                     !fresh.isTemporary &&
                     !fresh.isUpstreamGenerating &&
                     !fresh.taskMeta?.pendingConfirmation &&
@@ -1950,6 +2030,9 @@ export function createWorkspaceRouter({
         shareToken: ctx.shareToken,
         userRole: req.user?.role || "",
       });
+      if (isDeletedOnSlot(slotId, upstreamCid) || isDeletedOnSlot(slotId, cid)) {
+        throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
+      }
       if (result && Array.isArray(result.turns)) {
         for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
         slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result.title || null, lastMessageAt: Date.now() });
@@ -2119,27 +2202,61 @@ export function createWorkspaceRouter({
   geminiSubRouter.delete("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { userId, slotId, cid, runtime, logicalConv } = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid, allowTombstoned: true });
+      const { userId, slotId, cid, runtime, logicalConv } = ctx;
       const upstreamCid = logicalConv?.upstreamConvId || cid;
-      let result = { cid, deleted: true };
-      if (!logicalConv || !logicalConv.activeSlotId || logicalConv.activeSlotId === slotId) {
-        result = await convApi.deleteConversation(runtime, {
-          cid: upstreamCid,
-          signal: tracker.signal,
+      const deleteOwnerUserId =
+        ctx.ownerUserId || logicalConv?.ownerUserId || ctx.tombstone?.ownerUserId || userId;
+
+      // Every (slot, cid) hop of this conversation must be tombstoned:
+      // current pair, upstream alias, logical row, migration history.
+      const targetMap = new Map();
+      const addTarget = (s, c) => {
+        const slot = String(s || "").trim(), cc = normalizeCid(c);
+        if (slot && cc) targetMap.set(`${slot}\u0000${cc}`, { slotId: slot, cid: cc });
+      };
+      addTarget(slotId, cid);
+      addTarget(slotId, upstreamCid);
+      if (logicalConv) {
+        addTarget(logicalConv.activeSlotId, logicalConv.upstreamConvId);
+        addTarget(logicalConv.activeSlotId, logicalConv.localConvId);
+      }
+      if (typeof migrationManager?.getAllUpstreamTargetsForLogicalConv === "function") {
+        for (const t of migrationManager.getAllUpstreamTargetsForLogicalConv(cid, { slotId, upstreamCid })) {
+          addTarget(t.slotId, t.cid);
+        }
+      }
+      const targets = Array.from(targetMap.values());
+
+      // Tombstone FIRST (durable, upstream Google side ignored by design:
+      // no upstream delete call, status 'skipped'), purge local traces,
+      // then abort in-flight jobs so completion cannot resurrect anything.
+      for (const t of targets) {
+        slotPool.markConversationDeleted(t.slotId, t.cid, {
+          ownerUserId: deleteOwnerUserId,
+          deletedByUserId: userId,
+          reason: "user_delete",
+          upstreamStatus: "skipped",
         });
+        invalidateSlotListSwr(t.slotId);
       }
-      invalidateSlotListSwr(slotId);
-      const deleteOwnerUserId = slotPool.getConversationOwner?.(upstreamCid, slotId)?.userId || userId;
-      slotPool?.localTextCache?.deleteConversation?.(slotId, upstreamCid);
-      if (typeof slotPool.clearConversationOwner === "function") {
-        slotPool.clearConversationOwner(upstreamCid, slotId);
-      }
-      migrationManager?.deleteLogicalConversation(cid, deleteOwnerUserId, { isAdmin: isAdminUser(req.user) });
+      abortStreamJobsForDelete([cid, upstreamCid, ...targets.map((t) => t.cid)]);
+      try { purgeConversationRuntimeState(runtime, upstreamCid); } catch {}
+      try { purgeConversationRuntimeState(runtime, cid); } catch {}
+      migrationManager?.deleteLogicalConversation(cid, deleteOwnerUserId, {
+        isAdmin: isAdminUser(req.user), slotId, upstreamCid,
+      });
+
       emitUserWorkspaceEvent(userId, { reason: "conversation_deleted", cid });
+      if (deleteOwnerUserId && deleteOwnerUserId !== userId) {
+        emitUserWorkspaceEvent(deleteOwnerUserId, { reason: "conversation_deleted", cid });
+      }
       res.json({
         ok: true,
-        ...result,
+        deleted: true,
         cid,
+        upstreamDeleteStatus: "skipped",
+        tombstones: targets,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -2447,7 +2564,7 @@ export function createWorkspaceRouter({
       const nextCid = normalizeCid(payloadObj.cid || job.cid);
       if (nextCid) {
         job.cid = nextCid;
-        if (nextCid !== lastNotifiedCid) {
+        if (nextCid !== lastNotifiedCid && !job.deleted && !isDeletedOnSlot(ctx.slotId, nextCid)) {
           lastNotifiedCid = nextCid;
           if (typeof slotPool.registerConversationOwner === "function") {
             slotPool.registerConversationOwner(nextCid, {
@@ -2724,14 +2841,18 @@ export function createWorkspaceRouter({
 
       const finalCid = normalizeCid(resolvedLocalCid || activeUpstreamCid || result?.cid || job.cid);
       const ownerRegisterCid = normalizeCid(activeUpstreamCid || finalCid);
-      if (ownerRegisterCid && typeof slotPool.registerConversationOwner === "function") {
+      const deletedDuringStream = Boolean(
+        job.deleted || isDeletedOnSlot(activeSlotIdAfterSend, ownerRegisterCid) ||
+        isDeletedOnSlot(ctx.slotId, ctx.cid) || isDeletedOnSlot(activeSlotIdAfterSend, finalCid)
+      );
+      if (!deletedDuringStream && ownerRegisterCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(ownerRegisterCid, {
           slotId: activeSlotIdAfterSend,
           userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: isTemporary,
         });
       }
-      if (!isTemporary && ownerRegisterCid && result?.turn) {
+      if (!deletedDuringStream && !isTemporary && ownerRegisterCid && result?.turn) {
         recordTurnMediaAssets({ ...ctx, slotId: activeSlotIdAfterSend }, ownerRegisterCid, result.turn, body.prompt);
         slotPool.updateConversationMeta?.(activeSlotIdAfterSend, ownerRegisterCid, {
           title: provisionalTitle || null, lastMessageAt: Date.now(),
@@ -2747,7 +2868,7 @@ export function createWorkspaceRouter({
             (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0) ||
             (Array.isArray(result.turn.interactiveCards) && result.turn.interactiveCards.length > 0))
       );
-      if (!isTemporary && ownerRegisterCid && slotPool?.localTextCache?.enabled) {
+      if (!deletedDuringStream && !isTemporary && ownerRegisterCid && slotPool?.localTextCache?.enabled) {
         if (result?.turn && (!result?.stopped || hasTurnContent)) {
           const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, activeRuntimeAfterSend, ownerRegisterCid);
           slotPool.localTextCache.appendChatTurnText(activeSlotIdAfterSend, ownerRegisterCid, {
@@ -2819,7 +2940,7 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
-      if (!job.isTemporary) {
+      if (!job.isTemporary && !job.deleted) {
         emitUserWorkspaceEvent(ctx.userId, {
           reason: "job_done",
           cid: job.cid || "",
@@ -3667,7 +3788,7 @@ export function createWorkspaceRouter({
     } finally {
       job.done = true;
       job.doneAt = Date.now();
-      if (!job.isTemporary) {
+      if (!job.isTemporary && !job.deleted) {
         emitUserWorkspaceEvent(ctx.userId, {
           reason: "job_done",
           cid: job.cid || "",
@@ -3750,6 +3871,7 @@ export function createWorkspaceRouter({
       const seenKeys = new Set();
       const items = [];
       for (const it of [...assetItems, ...scrapedItems]) {
+        if (it?.cid && isDeletedOnSlot(ctx.slotId, it.cid)) continue;
         const key = String(it.mediaId || it.streamUrl || it.upstreamUrl || "");
         if (key && seenKeys.has(key)) continue;
         if (key) seenKeys.add(key);
@@ -3958,7 +4080,7 @@ export function createWorkspaceRouter({
       const nextCid = normalizeCid(payloadObj.cid || job.cid);
       if (nextCid) {
         job.cid = nextCid;
-        if (nextCid !== lastNotifiedCid) {
+        if (nextCid !== lastNotifiedCid && !job.deleted && !isDeletedOnSlot(ctx.slotId, nextCid)) {
           lastNotifiedCid = nextCid;
           if (typeof slotPool.registerConversationOwner === "function") {
             slotPool.registerConversationOwner(nextCid, {
@@ -4046,7 +4168,10 @@ export function createWorkspaceRouter({
       );
 
       const finalCid = normalizeCid(result?.cid || job.cid);
-      if (finalCid && typeof slotPool.registerConversationOwner === "function") {
+      const deletedDuringGenerate = Boolean(
+        job.deleted || isDeletedOnSlot(ctx.slotId, finalCid) || isDeletedOnSlot(ctx.slotId, ctx.cid)
+      );
+      if (!deletedDuringGenerate && finalCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(finalCid, {
           slotId: ctx.slotId,
           userId: ctx.effectiveOwnerUserId || ctx.userId,
@@ -4055,7 +4180,7 @@ export function createWorkspaceRouter({
           lastMessageAt: Date.now(),
         });
       }
-      if (finalCid && result?.turn) recordTurnMediaAssets(ctx, finalCid, result.turn, body.prompt);
+      if (!deletedDuringGenerate && finalCid && result?.turn) recordTurnMediaAssets(ctx, finalCid, result.turn, body.prompt);
       invalidateSlotListSwr(ctx.slotId);
       const hasTurnContent = Boolean(
         result?.turn &&
@@ -4064,7 +4189,7 @@ export function createWorkspaceRouter({
             (Array.isArray(result.turn.generatedFiles) && result.turn.generatedFiles.length > 0) ||
             (Array.isArray(result.turn.canvases) && result.turn.canvases.length > 0))
       );
-      if (finalCid && slotPool?.localTextCache?.enabled) {
+      if (!deletedDuringGenerate && finalCid && slotPool?.localTextCache?.enabled) {
         if (result?.turn && (!result?.stopped || hasTurnContent)) {
           const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, ctx.runtime, finalCid);
           slotPool.localTextCache.appendChatTurnText(ctx.slotId, finalCid, {
@@ -4375,9 +4500,11 @@ export function createWorkspaceRouter({
   async function syncLiveConversationSnapshot(runtime, page, { slotId, userId, cid }) {
     const cleanCid = normalizeCid(cid);
     if (!runtime || !page || !cleanCid || !userId) return null;
+    if (isDeletedOnSlot(slotId, cleanCid)) return null;
     const extractFn = convApi.extractLiveConversationFromOpenPage || extractLiveConversationFromOpenPage;
     if (typeof extractFn !== "function") return null;
     const snap = await extractFn(runtime, page, { userId, cid: cleanCid });
+    if (isDeletedOnSlot(slotId, cleanCid)) return null;
     if (!snap || !Array.isArray(snap.turns) || snap.turns.length === 0) return null;
 
     if (

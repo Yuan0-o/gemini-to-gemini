@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFile, spawn } from "node:child_process";
 import { chromium } from "playwright";
 import { createX11FocusLock } from "./x11-native-input.mjs";
-import { db as defaultDb, ensureIsolationSchema, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
+import { db as defaultDb, ensureIsolationSchema, isConversationTombstoned, getConversationTombstone, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
 import {
   isDirectProxy,
   maskProxyUrl,
@@ -33,6 +33,7 @@ import {
 } from "./relay-provider.mjs";
 import {
   invalidateConversationCache,
+  purgeConversationRuntimeState,
   normalizeCid,
   listConversations,
   getConversation,
@@ -1422,6 +1423,11 @@ export class GeminiSlotRuntime {
       store: this.pool?.configStore,
       ...opts,
     });
+  }
+
+  isDeletedCid(cid) {
+    if (!this.pool || typeof this.pool.isConversationDeleted !== "function") return false;
+    return this.pool.isConversationDeleted(this.slotId, cid);
   }
 
   isUserAuthorized(userId, cid = "", opts = {}) {
@@ -3325,7 +3331,9 @@ export class SlotPoolManager extends EventEmitter {
     this._cidOwners = new Map(); // cid -> { slotId, userId, isTemp, updatedAt }
     this._requestOwners = new Map(); // requestId -> { slotId, userId, cid, updatedAt }
     this._internalShares = new Map(); // cid -> { slotId, cid, ownerUserId, createdAt }
+    this._deletedCids = new Map(); // slotId -> Set<cid> (durable tombstones, SQLite is source of truth)
     this._ensureOwnershipSchema();
+    this._hydrateDeletedCids();
 
     // Optional Ubuntu LAN local text-only conversation cache & continuous background sync (ZERO binary media/ZIP on disk!)
     const enableLocalTextCache =
@@ -3586,11 +3594,146 @@ export class SlotPoolManager extends EventEmitter {
     }
   }
 
+  _hydrateDeletedCids() {
+    try {
+      const rows = this.db.prepare("SELECT slot_id, cid FROM deleted_conversations").all();
+      for (const r of rows) {
+        const sid = String(r.slot_id || "").trim(), c = normalizeCid(r.cid);
+        if (!sid || !c) continue;
+        if (!this._deletedCids.has(sid)) this._deletedCids.set(sid, new Set());
+        this._deletedCids.get(sid).add(c);
+      }
+    } catch {}
+  }
+
+  /** Durable delete-permanence check (RAM fast path + SQLite source of truth). */
+  isConversationDeleted(slotId, cid) {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return false;
+    if (sid) {
+      if (this._deletedCids.get(sid)?.has(normCid)) return true;
+    } else {
+      for (const set of this._deletedCids.values()) if (set.has(normCid)) return true;
+    }
+    if (isConversationTombstoned(this.db, sid, normCid)) {
+      if (sid) {
+        if (!this._deletedCids.has(sid)) this._deletedCids.set(sid, new Set());
+        this._deletedCids.get(sid).add(normCid);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  getConversationTombstone(slotId, cid) {
+    return getConversationTombstone(this.db, slotId, cid);
+  }
+
+  listDeletedConversations(slotId, { limit = 200, offset = 0 } = {}) {
+    const sid = String(slotId ?? "").trim();
+    if (!sid || !this.db?.prepare) return [];
+    try {
+      return this.db.prepare(
+        `SELECT slot_id, cid, owner_user_id, deleted_by_user_id, deleted_at, reason,
+                upstream_delete_status, upstream_delete_attempts, upstream_deleted_at, last_upstream_error
+           FROM deleted_conversations WHERE slot_id = ?
+          ORDER BY deleted_at DESC LIMIT ? OFFSET ?`
+      ).all(sid, Math.min(1000, Math.max(1, Number(limit) || 200)), Math.max(0, Number(offset) || 0))
+        .map((r) => ({
+          slotId: r.slot_id, cid: normalizeCid(r.cid),
+          ownerUserId: r.owner_user_id || "", deletedByUserId: r.deleted_by_user_id || "",
+          deletedAt: Number(r.deleted_at) || 0, reason: r.reason || "user_delete",
+          upstreamDeleteStatus: r.upstream_delete_status || "skipped",
+          upstreamDeleteAttempts: Number(r.upstream_delete_attempts) || 0,
+          upstreamDeletedAt: r.upstream_deleted_at ? Number(r.upstream_deleted_at) : null,
+          lastUpstreamError: r.last_upstream_error || "",
+        }));
+    } catch { return []; }
+  }
+
+  /**
+   * Tombstone-first permanent platform delete. The Google-side chat is
+   * ignored by design (upstream_delete_status='skipped', no upstream call):
+   * once tombstoned, the cid is never recorded or shown again on this slot.
+   * Purges ownership/share/media/cache traces in one transaction, then
+   * evicts RAM/runtime state. Returns the tombstone record.
+   */
+  markConversationDeleted(slotId, cid, { ownerUserId = "", deletedByUserId = "", reason = "user_delete", upstreamStatus = "skipped" } = {}) {
+    const sid = String(slotId ?? "").trim();
+    const normCid = normalizeCid(cid);
+    if (!sid || !normCid) return null;
+    const now = this.nowFn();
+    const status = ["pending", "deleted", "not_found", "failed_permanent", "skipped"].includes(upstreamStatus)
+      ? upstreamStatus : "skipped";
+    if (this.db?.prepare) {
+      this._ensureOwnershipSchema();
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        this.db.prepare(
+          `INSERT INTO deleted_conversations
+             (slot_id, cid, owner_user_id, deleted_by_user_id, deleted_at, reason, upstream_delete_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(slot_id, cid) DO UPDATE SET
+             owner_user_id = CASE WHEN excluded.owner_user_id <> '' THEN excluded.owner_user_id ELSE deleted_conversations.owner_user_id END,
+             deleted_by_user_id = CASE WHEN excluded.deleted_by_user_id <> '' THEN excluded.deleted_by_user_id ELSE deleted_conversations.deleted_by_user_id END,
+             deleted_at = excluded.deleted_at,
+             reason = excluded.reason,
+             upstream_delete_status = CASE
+               WHEN deleted_conversations.upstream_delete_status IN ('deleted', 'not_found')
+                 THEN deleted_conversations.upstream_delete_status
+               ELSE excluded.upstream_delete_status END`
+        ).run(sid, normCid, String(ownerUserId || ""), String(deletedByUserId || ""), now,
+              String(reason || "user_delete"), status);
+        for (const t of ["user_conversations", "shared_internal_conversations", "user_media_assets", "cached_conversation_texts"]) {
+          try { this.db.prepare(`DELETE FROM ${t} WHERE slot_id = ? AND cid = ?`).run(sid, normCid); } catch {}
+        }
+        // Scrub the cid from the cached sidebar list JSON.
+        try {
+          const row = this.db.prepare("SELECT items_json, pinned_json FROM cached_conversation_lists WHERE slot_id = ?").get(sid);
+          if (row) {
+            const scrub = (json) => {
+              try {
+                const arr = JSON.parse(json || "[]");
+                return JSON.stringify((Array.isArray(arr) ? arr : []).filter(
+                  (i) => normalizeCid(i?.cid || i?.id) !== normCid));
+              } catch { return json || "[]"; }
+            };
+            this.db.prepare("UPDATE cached_conversation_lists SET items_json = ?, pinned_json = ? WHERE slot_id = ?")
+              .run(scrub(row.items_json), scrub(row.pinned_json), sid);
+          }
+        } catch {}
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch {}
+        throw err;
+      }
+    }
+    if (!this._deletedCids.has(sid)) this._deletedCids.set(sid, new Set());
+    this._deletedCids.get(sid).add(normCid);
+    const memOwner = this._cidOwners.get(normCid);
+    if (memOwner && memOwner.slotId === sid) this._cidOwners.delete(normCid);
+    const memShare = this._internalShares.get(normCid);
+    if (memShare && memShare.slotId === sid) this._internalShares.delete(normCid);
+    const rt = this.runtimes.get(sid);
+    if (rt) {
+      try { purgeConversationRuntimeState(rt, normCid); } catch {}
+      try { rt.invalidateConvCache?.(normCid); } catch {}
+    }
+    return this.getConversationTombstone(sid, normCid) || {
+      slotId: sid, cid: normCid, ownerUserId: String(ownerUserId || ""),
+      deletedByUserId: String(deletedByUserId || ""), deletedAt: now,
+      reason: String(reason || "user_delete"), upstreamDeleteStatus: status,
+      upstreamDeleteAttempts: 0, upstreamDeletedAt: null, lastUpstreamError: "",
+    };
+  }
+
   registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false, title = "", isPinned = null, snippet = "", lastMessageAt = 0, localConvId = "", source = "" } = {}) {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
     const uid = String(userId ?? "").trim();
     if (!normCid || !sid) return false;
+    if (this.isConversationDeleted(sid, normCid)) return false;
 
     const existing = this.getConversationOwner(normCid, sid);
     if (existing && existing.userId && uid && existing.userId !== uid) {
@@ -3621,7 +3764,6 @@ export class SlotPoolManager extends EventEmitter {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(slot_id, cid) DO UPDATE SET
                updated_at = excluded.updated_at,
-               deleted_at = NULL,
                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE user_conversations.title END,
                is_pinned = CASE WHEN ? IS NULL THEN user_conversations.is_pinned ELSE excluded.is_pinned END,
                pinned_at = CASE WHEN ? IS NULL THEN user_conversations.pinned_at ELSE excluded.pinned_at END,
@@ -3665,7 +3807,9 @@ export class SlotPoolManager extends EventEmitter {
       try {
         const rows = this.db
           .prepare(
-            "SELECT cid FROM user_conversations WHERE user_id = ? AND slot_id = ? ORDER BY updated_at DESC"
+            `SELECT uc.cid FROM user_conversations uc WHERE uc.user_id = ? AND uc.slot_id = ? AND uc.deleted_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id = uc.slot_id AND d.cid = uc.cid)
+           ORDER BY uc.updated_at DESC`
           )
           .all(uid, sid);
         for (const r of rows) {
@@ -3678,10 +3822,14 @@ export class SlotPoolManager extends EventEmitter {
       } catch {}
     }
 
-    for (const [k, v] of this._cidOwners.entries()) {
-      if (v && !v.isTemp && v.userId === uid && v.slotId === sid && !seen.has(k)) {
-        seen.add(k);
-        ordered.push(k);
+    // With a DB, ownership membership comes from DB only: a stale RAM entry
+    // (e.g. a quarantined legacy row) must never re-show a chat to a user.
+    if (!this.db?.prepare) {
+      for (const [k, v] of this._cidOwners.entries()) {
+        if (v && !v.isTemp && v.userId === uid && v.slotId === sid && !seen.has(k) && !this.isConversationDeleted(sid, k)) {
+          seen.add(k);
+          ordered.push(k);
+        }
       }
     }
 
@@ -3692,20 +3840,17 @@ export class SlotPoolManager extends EventEmitter {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
     if (!normCid) return null;
+    if (this.isConversationDeleted(sid, normCid)) return null;
 
     const mem = this._cidOwners.get(normCid);
-    if (mem && (!sid || mem.slotId === sid) && mem.userId) {
-      return { ...mem };
-    }
-
     if (this.db && typeof this.db.prepare === "function") {
       try {
         const row = sid
           ? this.db
-              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.slot_id = ? AND uc.cid = ?")
+              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.slot_id = ? AND uc.cid = ? AND uc.deleted_at IS NULL")
               .get(sid, normCid)
           : this.db
-              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.cid = ? LIMIT 1")
+              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.cid = ? AND uc.deleted_at IS NULL LIMIT 1")
               .get(normCid);
         if (row && row.user_id) {
           const hydrated = {
@@ -3726,9 +3871,23 @@ export class SlotPoolManager extends EventEmitter {
     }
 
     if (mem && (!sid || mem.slotId === sid)) {
+      // DB present but no ownership row: only temp RAM owners survive;
+      // anything else was unassigned/quarantined and must not resurrect.
+      if (this.db?.prepare && !mem.isTemp) {
+        this._cidOwners.delete(normCid);
+        return null;
+      }
       return { ...mem };
     }
     return null;
+  }
+
+  /** RAM-only eviction after external ownership changes (quarantine). */
+  evictConversationOwnershipCache(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return;
+    this._cidOwners.delete(normCid);
+    this._internalShares.delete(normCid);
   }
 
   clearConversationOwner(cid, slotId = "") {
@@ -3781,6 +3940,7 @@ export class SlotPoolManager extends EventEmitter {
     const sid = String(slotId ?? "").trim();
     const uid = String(userId ?? "").trim();
     if (!normCid || !sid || !uid) return null;
+    if (this.isConversationDeleted(sid, normCid)) return null;
     const now = this.nowFn();
     const existingShare = this.getInternalShare(normCid, sid);
     const shareToken = existingShare?.shareToken && !existingShare.revokedAt
@@ -3811,8 +3971,9 @@ export class SlotPoolManager extends EventEmitter {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
     if (!normCid) return null;
+    if (this.isConversationDeleted(sid, normCid)) return null;
     const mem = this._internalShares.get(normCid);
-    if (mem && (!sid || mem.slotId === sid)) {
+    if (!this.db?.prepare && mem && (!sid || mem.slotId === sid)) {
       return { ...mem };
     }
     if (this.db && typeof this.db.prepare === "function") {
@@ -3919,6 +4080,7 @@ export class SlotPoolManager extends EventEmitter {
     if (!uid || !sid) return false;
 
     const normCid = normalizeCid(cid);
+    if (normCid && this.isConversationDeleted(sid, normCid)) return false;
     const internalSharedAllowed = Boolean(allowInternalSharedRead && normCid && this.isInternallyShared(normCid, sid, shareToken));
     let role = String(userRole || "").trim().toLowerCase();
 
@@ -3969,7 +4131,8 @@ export class SlotPoolManager extends EventEmitter {
     if (!sid || !this.db?.prepare) return null;
     const lim = Math.min(200, Math.max(1, Number(limit) || 40));
     const off = Math.max(0, Number(offset) || 0);
-    const where = ["uc.slot_id = ?", "uc.deleted_at IS NULL"];
+    const where = ["uc.slot_id = ?", "uc.deleted_at IS NULL",
+      "NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id = uc.slot_id AND d.cid = uc.cid)"];
     const params = [sid];
     if (!isAdmin) { where.push("uc.user_id = ?"); params.push(uid); }
     else if (ownerFilterUserId === "__unowned__") { where.push("(uc.user_id = '' OR uc.user_id IS NULL)"); }
@@ -4020,6 +4183,7 @@ export class SlotPoolManager extends EventEmitter {
   updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0 } = {}) {
     const sid = String(slotId || "").trim(), normCid = normalizeCid(cid);
     if (!sid || !normCid || !this.db?.prepare) return false;
+    if (this.isConversationDeleted(sid, normCid)) return false;
     try {
       const now = this.nowFn();
       const info = this.db.prepare(
@@ -4029,7 +4193,7 @@ export class SlotPoolManager extends EventEmitter {
            pinned_at = CASE WHEN ? IS NULL THEN pinned_at WHEN ? = 1 THEN ? ELSE NULL END,
            snippet = CASE WHEN ? IS NULL OR ? = '' THEN snippet ELSE ? END,
            last_message_at = MAX(last_message_at, ?), updated_at = ?
-         WHERE slot_id = ? AND cid = ?`
+         WHERE slot_id = ? AND cid = ? AND deleted_at IS NULL`
       ).run(title, title, title ? String(title).slice(0, 200) : null,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0, now,
@@ -4042,6 +4206,7 @@ export class SlotPoolManager extends EventEmitter {
   recordMediaAssets(slotId, userId, cid, media = [], { prompt = "" } = {}) {
     const sid = String(slotId || "").trim(), uid = String(userId || "").trim();
     if (!sid || !uid || !Array.isArray(media) || !this.db?.prepare) return 0;
+    if (normalizeCid(cid) && this.isConversationDeleted(sid, cid)) return 0;
     let n = 0;
     for (const m of media) {
       const url = String(m?._upstreamUrl || m?.upstreamUrl || m?.url || "").trim();
@@ -4066,9 +4231,11 @@ export class SlotPoolManager extends EventEmitter {
     try {
       const rows = isAdmin
         ? this.db.prepare(`SELECT a.*, u.username AS owner_username FROM user_media_assets a LEFT JOIN users u ON u.id=a.user_id
-             WHERE a.slot_id=? ORDER BY a.created_at DESC LIMIT ?`).all(sid, limit)
+             WHERE a.slot_id=? AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id=a.slot_id AND d.cid=a.cid)
+             ORDER BY a.created_at DESC LIMIT ?`).all(sid, limit)
         : this.db.prepare(`SELECT a.*, '' AS owner_username FROM user_media_assets a
-             WHERE a.slot_id=? AND a.user_id=? ORDER BY a.created_at DESC LIMIT ?`).all(sid, String(userId || ""), limit);
+             WHERE a.slot_id=? AND a.user_id=? AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id=a.slot_id AND d.cid=a.cid)
+             ORDER BY a.created_at DESC LIMIT ?`).all(sid, String(userId || ""), limit);
       return rows.map((r) => ({
         cid: normalizeCid(r.cid), mediaId: String(r.media_id || ""), kind: String(r.kind || "image"),
         upstreamUrl: String(r.upstream_url || ""), prompt: String(r.prompt || ""),
@@ -4082,6 +4249,7 @@ export class SlotPoolManager extends EventEmitter {
   reassignConversationOwner(slotId, cid, newUserId) {
     const sid = String(slotId || "").trim(), normCid = normalizeCid(cid), uid = String(newUserId || "").trim();
     if (!sid || !normCid || !uid || !this.db?.prepare) return false;
+    if (this.isConversationDeleted(sid, normCid)) return false;
     const now = this.nowFn();
     try {
       this.db.exec("BEGIN IMMEDIATE");
@@ -4089,7 +4257,7 @@ export class SlotPoolManager extends EventEmitter {
         const info = this.db.prepare(
           `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, source)
            VALUES (?, ?, ?, ?, ?, 'admin_assigned')
-           ON CONFLICT(slot_id, cid) DO UPDATE SET user_id = excluded.user_id, source = 'admin_assigned', deleted_at = NULL, updated_at = excluded.updated_at`
+           ON CONFLICT(slot_id, cid) DO UPDATE SET user_id = excluded.user_id, source = 'admin_assigned', updated_at = excluded.updated_at WHERE user_conversations.deleted_at IS NULL`
         ).run(sid, normCid, uid, now, now);
         try { this.db.prepare("UPDATE cached_conversation_texts SET user_id=? WHERE slot_id=? AND cid=?").run(uid, sid, normCid); } catch {}
         try { this.db.prepare("UPDATE logical_conversations SET owner_user_id=? WHERE active_slot_id=? AND upstream_conv_id=?").run(uid, sid, normCid); } catch {}
@@ -4111,7 +4279,7 @@ export class SlotPoolManager extends EventEmitter {
       if (Number(row?.cnt || 0) > 1) return true;
       // On Slave nodes, Master users are not stored in local `users`; check distinct owners in `user_conversations` too
       const ownerRow = this.db
-        .prepare("SELECT COUNT(DISTINCT user_id) AS cnt FROM user_conversations WHERE slot_id = ?")
+        .prepare("SELECT COUNT(DISTINCT user_id) AS cnt FROM user_conversations uc WHERE uc.slot_id = ? AND uc.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id = uc.slot_id AND d.cid = uc.cid)")
         .get(sid);
       return Number(ownerRow?.cnt || 0) > 1;
     } catch {
@@ -4127,6 +4295,9 @@ export class SlotPoolManager extends EventEmitter {
       throw createSlotError(403, "FORBIDDEN", "This account is not bound to an available slot");
     }
     if (!normCid) return;
+    if (this.isConversationDeleted(sid, normCid)) {
+      throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
+    }
 
     if (allowAdmin && String(userRole || "").toLowerCase() === "admin") {
       const owner = this.getConversationOwner(normCid, sid);
@@ -4594,7 +4765,9 @@ export class SlotPoolManager extends EventEmitter {
         let ownedRows = [];
         try {
           ownedRows = this.db
-            .prepare("SELECT cid, user_id FROM user_conversations WHERE slot_id = ? ORDER BY updated_at DESC LIMIT 20")
+            .prepare(`SELECT uc.cid, uc.user_id FROM user_conversations uc WHERE uc.slot_id = ? AND uc.deleted_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE d.slot_id = uc.slot_id AND d.cid = uc.cid)
+           ORDER BY uc.updated_at DESC LIMIT 20`)
             .all(sid);
         } catch {}
         const ownerByCid = new Map(ownedRows.map((r) => [normalizeCid(r.cid), String(r.user_id || "")]));
@@ -4615,6 +4788,7 @@ export class SlotPoolManager extends EventEmitter {
             .catch(() => null);
           if (
             conv &&
+            !this.isConversationDeleted(sid, cid) &&
             !conv.isTemporary &&
             !conv.isUpstreamGenerating &&
             !conv.taskMeta?.pendingConfirmation &&
