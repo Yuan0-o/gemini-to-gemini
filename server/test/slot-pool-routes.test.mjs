@@ -853,10 +853,10 @@ test("strict cross-user & cross-slot isolation returns 403 FORBIDDEN across conv
 });
 
 // ============================================================================
-// TEST 7: All 8 Error Enum Classifications & Stack/Credential Redaction
+// TEST 7: All 9 Error Enum Classifications & Stack/Credential Redaction
 // ============================================================================
 
-test("unified error classifier maps all 8 enum codes accurately and strips stacks, paths, and credentials", () => {
+test("unified error classifier maps all 9 enum codes accurately and strips stacks, paths, and credentials", () => {
   const cases = [
     { err: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:10808"), { code: "ECONNREFUSED" }), code: "PROXY_10808_ERROR", status: 502 },
     { err: Object.assign(new Error("Redirected to accounts.google.com"), { status: 401 }), code: "SLOT_AUTH_EXPIRED", status: 401 },
@@ -866,6 +866,7 @@ test("unified error classifier maps all 8 enum codes accurately and strips stack
     { err: Object.assign(new Error("inlineFiles rejected"), { status: 400 }), code: "UNSUPPORTED_FILE", status: 400 },
     { err: Object.assign(new Error("Cross-slot forbidden"), { status: 403 }), code: "FORBIDDEN", status: 403 },
     { err: Object.assign(new Error("Resource not found"), { status: 404 }), code: "NOT_FOUND", status: 404 },
+    { err: Object.assign(new Error("Could not enable the requested image_gen tool upstream (tool_not_verified)"), { code: "TOOL_ACTIVATION_FAILED", status: 502 }), code: "TOOL_ACTIVATION_FAILED", status: 502 },
   ];
 
   const seenCodes = new Set();
