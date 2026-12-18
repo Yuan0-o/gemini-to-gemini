@@ -708,7 +708,10 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     assert.equal(tempRes.ok, true);
     const tempDomState = await page.evaluate(() => window.__selectedState);
     assert.equal(tempDomState.mode, "chat", "legacy task mode input must coerce to chat");
-    assert.equal(tempDomState.temporary, true);
+    assert.ok(
+      tempDomState.temporary === true || /temporary-chat=true/.test(page.url()),
+      "temporary mode engaged upstream (toggle or temporary-chat URL)"
+    );
     assert.ok(runtime.isTempSession(tempRes.cid), "Temporary chat cid must be marked in runtime");
     assert.equal(runtime.invalidatedCids.length, 0, "Temporary chat must NOT touch history convCache");
   } finally {

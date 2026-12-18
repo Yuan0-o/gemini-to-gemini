@@ -3929,6 +3929,7 @@ html.dark .gem-ws-conv-item.is-active {
   /* Display only: no hover/active/click reaction at all. */
   cursor: default;
   pointer-events: none;
+  -webkit-tap-highlight-color: transparent;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -4668,4 +4669,32 @@ html.dark .workspace-split.has-canvas {
   .gem-gen-image-card img   {
     animation: none !important;
   }
+}
+
+/* Official-gap P1: touch visibility, focus ring, safe areas. */
+@media (hover: none), (max-width: 959px) {
+  #app .gem-user-edit-trigger { opacity: 0.72; }
+  #app .gem-ws-conv-menu-btn { opacity: 0.72; width: 40px; height: 40px; }
+  #app .gem-turn-action-btn { width: 40px; height: 40px; min-width: 40px; }
+}
+:focus-visible {
+  outline: 2px solid var(--primary, #0b57d0);
+  outline-offset: 2px;
+}
+input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid var(--primary, #0b57d0);
+  outline-offset: 1px;
+}
+#app .gem-ws-sidebar {
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+  padding-left: max(12px, env(safe-area-inset-left));
+}
+.gem-lightbox-topbar {
+  padding-top: max(10px, env(safe-area-inset-top));
+  padding-left: max(14px, env(safe-area-inset-left));
+  padding-right: max(14px, env(safe-area-inset-right));
+}
+.gem-confirm-backdrop, .gem-sheet-backdrop {
+  padding-bottom: max(18px, env(safe-area-inset-bottom));
 }

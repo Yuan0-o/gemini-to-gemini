@@ -228,6 +228,50 @@ function safeWriteOwnedCidsStorage(storage, userId, cids) {
   }
 }
 
+const METADATA_ONLY_SYNC_REASONS = new Set([
+  "conversation_renamed",
+  "conversation_pinned",
+  "conversation_unpinned",
+]);
+
+/**
+ * Decide whether a workspace_sync event should reload the open
+ * conversation. Self-triggered job_done (this tab just streamed the
+ * reply) and metadata-only events must not wipe/reload the thread —
+ * that was the post-reply "Loading conversation..." stutter.
+ */
+export function shouldReloadActiveConversationOnSync({
+  reason = "",
+  eventCid = "",
+  eventRequestId = "",
+  activeCid = "",
+  view = "chat",
+  isTemporary = false,
+  activeRequestId = "",
+  watchRequestId = "",
+  recentlySettled = null,
+  now = Date.now(),
+  ttlMs = 30_000,
+} = {}) {
+  if (view !== "chat" || isTemporary) return false;
+  const cid = String(eventCid || "").trim();
+  if (!cid || cid !== String(activeCid || "").trim()) return false;
+  if (METADATA_ONLY_SYNC_REASONS.has(String(reason || ""))) return false;
+  const reqId = String(eventRequestId || "").trim();
+  if (reqId) {
+    if (reqId === String(activeRequestId || "").trim()) return false;
+    if (reqId === String(watchRequestId || "").trim()) return false;
+    const settledAt =
+      recentlySettled instanceof Map
+        ? recentlySettled.get(reqId)
+        : recentlySettled?.[reqId];
+    if (Number.isFinite(Number(settledAt)) && now - Number(settledAt) < ttlMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createAppStore(options = {}) {
   const doc = options.doc !== undefined ? options.doc : (globalThis.document ?? null);
   const win = options.win !== undefined ? options.win : (globalThis.window ?? null);
@@ -313,6 +357,7 @@ export function createAppStore(options = {}) {
       return {
         mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
         model: normalizePersistedModelId(parsed?.model),
+        thinkingLevel: normalizeThinkingLevel(parsed?.thinkingLevel),
         byCid,
       };
     } catch {
@@ -453,7 +498,7 @@ export function createAppStore(options = {}) {
     models: Array.isArray(initial.models)
       ? filterModelsForTier(initial.models, tierFromSlotStatus(initial.slotStatus))
       : [],
-    thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel),
+    thinkingLevel: normalizeThinkingLevel(initial.thinkingLevel ?? persistedPrefs.thinkingLevel),
     tools: Array.isArray(initial.tools)
       ? initial.tools.filter((t) => SUPPORTED_TOOLS.includes(t)).slice(-1)
       : [],
@@ -1094,7 +1139,10 @@ export function createAppStore(options = {}) {
   }
 
   function setThinkingLevel(level) {
-    commit({ thinkingLevel: normalizeThinkingLevel(level) });
+    const clean = normalizeThinkingLevel(level);
+    commit({ thinkingLevel: clean });
+    const prefs = readComposerPrefs();
+    writeComposerPrefs({ ...prefs, thinkingLevel: clean });
   }
 
   function toggleTool(toolId) {

@@ -40,6 +40,7 @@ const ATTACHMENT_ALLOWED_FIELDS = Object.freeze([
   "streamUrl",
   "kind",
   "error",
+  "uploadStage",
 ]);
 
 export function createEmptyDraft(cid = "") {

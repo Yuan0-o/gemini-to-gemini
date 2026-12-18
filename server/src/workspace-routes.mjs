@@ -1198,7 +1198,13 @@ export function createWorkspaceRouter({
       const key = `${name}|${mimeType}|${size}`;
       if (seen.has(key)) return;
       seen.add(key);
-      out.push({ name: name.slice(0, 240), mimeType: mimeType.slice(0, 120), size, kind: kind.slice(0, 32) });
+      out.push({
+        mediaId: String(item.mediaId || item.uploadId || "").slice(0, 120),
+        name: name.slice(0, 240),
+        mimeType: mimeType.slice(0, 120),
+        size,
+        kind: kind.slice(0, 32),
+      });
     };
     if (Array.isArray(uploads)) uploads.forEach(addMeta);
     if (Array.isArray(stagedFiles)) stagedFiles.forEach(addMeta);
@@ -1334,6 +1340,24 @@ export function createWorkspaceRouter({
   geminiSubRouter.use(setWorkspaceSecurityHeaders);
   geminiSubRouter.use((req, res, next) => requireAuth(req, res, next));
   geminiSubRouter.use(syncUserSlotBindingMiddleware);
+  // Removed surfaces (Images Studio / Daily Brief / Gems / Saved Info /
+  // Extensions) answer 410 for everyone, admin included; handlers below
+  // are unreachable. Legacy /images/:imgId/png media relay stays live.
+  geminiSubRouter.use((req, res, next) => {
+    const path = String(req.path || "");
+    if (
+      path === "/nav/images" ||
+      path === "/images/generate" ||
+      path === "/daily-brief" || path.startsWith("/daily-brief/") ||
+      path === "/gems" || path.startsWith("/gems/") ||
+      path === "/saved-info" || path.startsWith("/saved-info/") ||
+      path === "/extensions" || path.startsWith("/extensions/")
+    ) {
+      sendWorkspaceError(req, res, createSlotError(410, "FORBIDDEN", "This feature has been removed."));
+      return;
+    }
+    next();
+  });
 
   // 1. Lock-free concurrent streaming routes mounted BEFORE express.json({ limit: "2mb" })
   //    (strictly bypasses slot.enqueue() and never buffers binary payloads)
@@ -2035,7 +2059,8 @@ export function createWorkspaceRouter({
       }
       if (result && Array.isArray(result.turns)) {
         for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
-        slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result.title || null, lastMessageAt: Date.now() });
+        // Reading a chat must not bump it to #1 in Recent.
+        slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result.title || null, preserveOrder: true });
       }
       if (result && Array.isArray(result.turns)) {
         result.turns = ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, result.turns), activeJob);
@@ -2274,10 +2299,17 @@ export function createWorkspaceRouter({
         allowDuringLogin: true,
         allowUnownedTemp: true,
       });
+      const aliasCid =
+        typeof slotPool.resolveTempAlias === "function"
+          ? slotPool.resolveTempAlias(cid || rawTempId, slotId)
+          : "";
       const result = await convApi.disposeTempChat(runtime, {
-        tempId: cid || rawTempId,
+        tempId: aliasCid || cid || rawTempId,
         signal: tracker.signal,
       });
+      if (typeof slotPool.clearTempAlias === "function") {
+        slotPool.clearTempAlias(cid || rawTempId, slotId);
+      }
       if (typeof slotPool.clearConversationOwner === "function") {
         slotPool.clearConversationOwner(cid || rawTempId, slotId);
       }
@@ -2409,20 +2441,21 @@ export function createWorkspaceRouter({
       return;
     }
 
-    const rawPromptText = String(body.prompt ?? "");
-    const hasUploadRefs = Array.isArray(body.uploads) && body.uploads.length > 0;
-    if (!rawPromptText.trim() && !hasUploadRefs) {
-      sendWorkspaceError(
-        req,
-        res,
-        createSlotError(400, "UNSUPPORTED_FILE", "Message content must not be empty")
-      );
-      return;
-    }
-
+    // Temporary chat: a temp_<uuid> handle is not a cid. Strip it into
+    // tempId and resolve with allowUnownedTemp so non-admins are not 403d
+    // on their first temporary message; follow-ups carry the real
+    // upstream temp cid (registered to this user as temp on first send).
+    const rawBodyCid = String(body.cid || "").trim();
+    const bodyTempId =
+      String(body.tempId || "").trim() ||
+      (/^temp[_-]/i.test(rawBodyCid) ? rawBodyCid : "");
+    const effectiveBodyCid = /^temp[_-]/i.test(rawBodyCid) ? "" : rawBodyCid;
     let ctx;
     try {
-      ctx = resolveIsolatedSlotContext(req, { cid: body.cid });
+      ctx = resolveIsolatedSlotContext(req, {
+        cid: effectiveBodyCid,
+        allowUnownedTemp: Boolean(body.temporary),
+      });
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -2487,6 +2520,18 @@ export function createWorkspaceRouter({
 
     const requestId = String(body.requestId || "").trim() || generateRequestId("chat");
     const isTemporary = Boolean(body.temporary);
+    if (isTemporary && bodyTempId) {
+      // Bind tempId -> user now; upstream cid is bound on first frame, so
+      // DELETE /temp/:tempId can resolve and dispose the real session.
+      ctx.runtime?.markTempSession?.(bodyTempId);
+      if (typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(bodyTempId, {
+          slotId: ctx.slotId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
+          isTemp: true,
+        });
+      }
+    }
     if (isTemporary && ctx.cid && typeof slotPool.registerConversationOwner === "function") {
       slotPool.registerConversationOwner(ctx.cid, {
         slotId: ctx.slotId,
@@ -2783,6 +2828,7 @@ export function createWorkspaceRouter({
               timeoutMs: chatTimeoutMs,
               gemId: body.gemId,
               temporary: isTemporary,
+              tempId: bodyTempId,
               imageAspectRatio: body.imageAspectRatio,
               imageFormat: body.imageFormat,
               signal: jobController.signal,
@@ -2792,6 +2838,13 @@ export function createWorkspaceRouter({
           );
 
           activeUpstreamCid = normalizeCid(result?.cid || sendUpstreamCid || job.cid);
+          if (isTemporary && bodyTempId && activeUpstreamCid) {
+            // tempId -> upstream cid binding for reliable disposal.
+            ctx.runtime?.markTempSession?.(activeUpstreamCid);
+            if (typeof slotPool.registerTempAlias === "function") {
+              slotPool.registerTempAlias(bodyTempId, activeUpstreamCid, ctx.slotId);
+            }
+          }
           if (!resolvedLocalCid) resolvedLocalCid = activeUpstreamCid;
 
           if (!isTemporary && migrationManager && resolvedLocalCid) {
@@ -2855,7 +2908,8 @@ export function createWorkspaceRouter({
       if (!deletedDuringStream && !isTemporary && ownerRegisterCid && result?.turn) {
         recordTurnMediaAssets({ ...ctx, slotId: activeSlotIdAfterSend }, ownerRegisterCid, result.turn, body.prompt);
         slotPool.updateConversationMeta?.(activeSlotIdAfterSend, ownerRegisterCid, {
-          title: provisionalTitle || null, lastMessageAt: Date.now(),
+          // Follow-ups must not clobber a renamed/official title.
+          title: ctx.cid ? null : provisionalTitle || null, lastMessageAt: Date.now(),
           snippet: String(result.turn.markdown || "").slice(0, 200) || null,
         });
       }
@@ -3511,24 +3565,82 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
     }
 
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
-      pinCid: hasMigratedAlias(ctx),
+    // Resumable streamJobs execution (like /chat/stream): a socket/tab/CDN
+    // drop during a minutes-long research run detaches the subscriber
+    // only; it must never abort upstream or click Stop. Clients resume
+    // via GET /chat/stream/:requestId?afterSeq=N.
+    pruneStreamJobs();
+    const jobController = new AbortController();
+    const job = {
       requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
-            slotId: ctx.slotId,
-            userId: ctx.effectiveOwnerUserId || ctx.userId,
-            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
-          });
-        }
-      },
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: normalizeCid(ctx.cid),
+      prompt: "deep_research",
+      provisionalTitle: "",
+      mode: "chat",
+      model: "",
+      isTemporary: false,
+      startedAt: Date.now(),
+      seq: 0,
+      events: [],
+      done: false,
+      stopping: false,
+      doneAt: 0,
+      terminalEmitted: false,
+      subscribers: new Set(),
+      controller: jobController,
+    };
+    streamJobs.set(requestId, job);
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+    emitUserWorkspaceEvent(ctx.userId, {
+      reason: "job_started",
+      cid: job.cid || `__pending__${requestId}`,
+      requestId,
+      active: true,
     });
 
     const upstreamCid = resolveUpstreamCid(ctx);
+    const pinLocalCid = hasMigratedAlias(ctx) ? normalizeCid(ctx.cid) : "";
+    const broadcastEvent = (eventName, data = {}) => {
+      const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+      if (safeEvent === "heartbeat") {
+        for (const sub of Array.from(job.subscribers)) sub.sendComment(": keep-alive\n\n");
+        return true;
+      }
+      const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+      const rawPayloadCid = normalizeCid(payloadObj.cid);
+      const nextCid = pinLocalCid || normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid) job.cid = nextCid;
+      const ownerCid = rawPayloadCid || upstreamCid || nextCid;
+      if (ownerCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(ownerCid, {
+          slotId: ctx.slotId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
+          isTemp: Boolean(ctx.runtime?.isTempSession?.(ownerCid)),
+        });
+      }
+      job.seq += 1;
+      const enriched = { ...payloadObj, seq: job.seq, userId: ctx.userId, cid: nextCid, requestId };
+      updateJobSnapshot(job, safeEvent, enriched);
+      const frame = { seq: job.seq, event: safeEvent, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (safeEvent === "done" || safeEvent === "error") job.terminalEmitted = true;
+      for (const sub of Array.from(job.subscribers)) sub.send(frame);
+      return true;
+    };
+    broadcastEvent.emit = broadcastEvent;
+    broadcastEvent.writeComment = (comment = ": keep-alive\n\n") => {
+      for (const sub of Array.from(job.subscribers)) sub.sendComment(comment);
+    };
+    broadcastEvent.heartbeat = broadcastEvent.writeComment;
+    broadcastEvent.write = broadcastEvent.writeComment;
+
+    attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
+
     try {
       await chatApi.approveDeepResearch(
         ctx.runtime,
@@ -3539,20 +3651,41 @@ export function createWorkspaceRouter({
           action,
           editedPlan: body.editedPlan,
           timeoutMs: LONG_GENERATION_TIMEOUT_MS,
-          signal: sse.signal,
+          signal: jobController.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
-        sse.emit
+        broadcastEvent
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
-      invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
-      sse.emitErrorOnce(err);
+      if (!job.terminalEmitted) {
+        const mapped = classifySlotError(err);
+        broadcastEvent("error", {
+          code: mapped.code,
+          status: mapped.status,
+          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+        });
+      }
     } finally {
+      job.done = true;
+      job.doneAt = Date.now();
+      if (!job.deleted) {
+        emitUserWorkspaceEvent(ctx.userId, {
+          reason: "job_done",
+          cid: job.cid || "",
+          requestId,
+          active: false,
+        });
+      }
+      if (job.orphanTimer) {
+        clearTimeout(job.orphanTimer);
+        job.orphanTimer = null;
+      }
+      for (const sub of Array.from(job.subscribers)) sub.close();
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
-      sse.close();
+      ctx.runtime?.clearAbort?.(requestId);
     }
   });
 

@@ -227,7 +227,7 @@ export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model
       : DEFAULT_CHAT_TIMEOUT_MS;
   const requested = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
   const effectiveTimeoutMs = Math.max(requested || DEFAULT_CHAT_TIMEOUT_MS, minimumTimeoutMs);
-  const isSlowReasoningModel = /^(?:neon|pro|thinking|deep)/i.test(String(model || "").trim());
+  const isSlowReasoningModel = /^(?:neon|carbon|ultra|pro|thinking|deep)/i.test(String(model || "").trim());
   const stallTimeoutMs = longRunning
     ? 120_000
     : list.includes("image_gen")
@@ -294,7 +294,7 @@ export function assessExpectedMediaWait({
   const graceLimit = hasPendingGenMedia
     ? rawDropped
       ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
-      : Math.max(Number(graceMs) || 0, 180_000)
+      : Math.max(Number(graceMs) || 0, Number(graceMs) > 0 && Number(graceMs) <= 20_000 ? 60_000 : 180_000)
     : rawDropped
       ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
       : Math.max(Number(graceMs) || 0, 0);
@@ -318,7 +318,7 @@ export const OBSERVED_MEDIA_GRACE_BY_KIND_MS = Object.freeze({
   image: OBSERVED_MEDIA_GRACE_MS,
   video: 90_000,
   audio: 90_000,
-  file: OBSERVED_MEDIA_GRACE_MS,
+  file: 45_000,
 });
 
 /**
@@ -326,6 +326,22 @@ export const OBSERVED_MEDIA_GRACE_BY_KIND_MS = Object.freeze({
  * from the prompt. Only observed media evidence holds settlement; grace
  * expiry settles with text, never fails (unlike explicit tool mode).
  */
+export function promptOrReplySuggestsFile({ prompt = "", markdown = "", stepsText = "" } = {}) {
+  const p = String(prompt || "");
+  const reply = `${String(markdown || "")} ${String(stepsText || "")}`;
+  if (/can'?t|cannot|unable to (?:generate|create)|无法生成|不能生成|无法创建/i.test(reply)) {
+    return false;
+  }
+  const promptHint =
+    /(?:generate|create|export|make|build|output|convert|produce)[^.!?\n]{0,80}\b(?:pdf|docx?|xlsx?|pptx?|csv|zip|archive|report file|document file|spreadsheet|presentation)\b/i.test(p) ||
+    /(?:生成|制作|导出|创建|输出|转成|做成)[^。！？\n]{0,40}(?:pdf|word|docx|excel|xlsx|ppt|pptx|csv|zip|压缩包|文件|文档|表格)/i.test(p) ||
+    /\b(?:pdf|docx|xlsx|pptx)\b[^.!?\n]{0,40}\b(?:file|document|download)\b/i.test(p);
+  const replyHint =
+    /\.pdf\b|\bpdf\b|download|generated file|attached file|file (?:is )?ready|ready to download|document is ready|code execution|ran (?:the )?code/i.test(reply) ||
+    /文档已生成|文档已完成|文件已生成|文件已准备好|点击下载|可以下载|已为你生成|代码执行/.test(reply);
+  return promptHint || replyHint;
+}
+
 export function assessObservedMediaWait({
   media = [],
   generatedFiles = [],
@@ -520,6 +536,9 @@ function normalizeActionError(
     return err;
   }
   const msg = String(err?.message || "");
+  if (err?.code === "UPSTREAM_STREAM_STALL" || /UPSTREAM_STREAM_STALL/.test(msg)) {
+    return createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream model did not start responding. Click to retry.", err);
+  }
   if (/timeout|timed out|超时/i.test(msg)) {
     return createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
   }
@@ -867,12 +886,15 @@ async function runInRuntimeQueue(runtime, taskFn, queueOpts = {}) {
         }
       : queueOpts;
   if (typeof runtime?.runConcurrentPageTask === "function") {
-    return runtime.runConcurrentPageTask((scopedRuntime) => taskFn(scopedRuntime), effectiveQueueOpts);
+    return runtime.runConcurrentPageTask(
+      (scopedRuntime, controls) => taskFn(scopedRuntime, controls),
+      effectiveQueueOpts
+    );
   }
   if (typeof runtime.enqueue === "function") {
-    return runtime.enqueue(() => taskFn(runtime), effectiveQueueOpts);
+    return runtime.enqueue((controls) => taskFn(runtime, controls), effectiveQueueOpts);
   }
-  return taskFn(runtime);
+  return taskFn(runtime, { extendTimeout: () => false });
 }
 
 function resolveAppOrigin(page, runtime) {
@@ -909,7 +931,7 @@ function extractCidFromUrl(rawUrl) {
 async function navigatePageIfNeeded(
   page,
   runtime,
-  { cid = "", gemId = "", forceNewChat = false, timeoutMs = 28_000, waitSelector = "", signal = null } = {}
+  { cid = "", gemId = "", forceNewChat = false, temporary = false, timeoutMs = 28_000, waitSelector = "", signal = null } = {}
 ) {
   if (signal?.aborted) {
     throw createAbortError(signal.reason || "USER_STOP");
@@ -961,6 +983,8 @@ async function navigatePageIfNeeded(
     targetPath = `/app/${encodeURIComponent(cid)}`;
   } else if (gemId) {
     targetPath = `/gem/${encodeURIComponent(gemId)}`;
+  } else if (temporary) {
+    targetPath = "/app?temporary-chat=true";
   }
   const targetUrl = `${origin}${targetPath}`;
 
@@ -971,7 +995,13 @@ async function navigatePageIfNeeded(
     needsGoto = !currentUrl.includes(`/gem/${gemId}`) && !currentUrl.includes(`/gem/${encodeURIComponent(gemId)}`);
   } else if (forceNewChat) {
     const ownerSwitched = Boolean(page._lastOwnerUserId && page._ownerUserId && page._lastOwnerUserId !== page._ownerUserId);
-    needsGoto = ownerSwitched || !currentUrl.startsWith(`${origin}/app`) || /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl);
+    const onTempUrl = /temporary-chat=true/i.test(currentUrl);
+    needsGoto =
+      ownerSwitched ||
+      !currentUrl.startsWith(`${origin}/app`) ||
+      /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl) ||
+      (temporary && !onTempUrl) ||
+      (!temporary && onTempUrl);
     if (!needsGoto && typeof page.evaluate === "function") {
       // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns or a Stop button on screen.
       const hasStaleChatDom = await awaitWithAbort(
@@ -1651,6 +1681,8 @@ export async function runPageStreamingLoop({
   mediaGraceMs = 0,
   observedMediaGraceMs = undefined,
   requestedTools = [],
+  onDeadlineExtended = null,
+  expectsFileHint = false,
 }) {
   const loopStartedAt = Date.now();
   const baseTimeoutMs = Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
@@ -1659,12 +1691,17 @@ export async function runPageStreamingLoop({
   const maxExtendedDeadline = loopStartedAt + Math.max(baseTimeoutMs, MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS);
   let deadline = loopStartedAt + baseTimeoutMs;
 
+  const extendDeadlineTo = (candidate) => {
+    if (candidate > deadline) {
+      deadline = Math.min(maxExtendedDeadline, candidate);
+      try {
+        onDeadlineExtended?.(deadline - Date.now() + 30_000);
+      } catch {}
+    }
+  };
   const bumpDeadlineOnProgress = () => {
     if (!allowActivityDeadlineExtension) return;
-    const candidateDeadline = Date.now() + Math.min(baseTimeoutMs, 600_000);
-    if (candidateDeadline > deadline) {
-      deadline = Math.min(maxExtendedDeadline, candidateDeadline);
-    }
+    extendDeadlineTo(Date.now() + Math.min(baseTimeoutMs, 600_000));
   };
 
   let hasObservedActivity = !expectChange;
@@ -1677,6 +1714,7 @@ export async function runPageStreamingLoop({
   let lastStepsCount = 0;
   let lastThinkingTitle = "";
   let lastNormalizedFp = null;
+  let lastNormalizedCid = "";
   let lastNormalizedWasGenerating = null;
   let mediaWaitSince = null;
   let observedMediaWaitSince = null;
@@ -1747,7 +1785,7 @@ export async function runPageStreamingLoop({
           snap.hasPendingGenImage ||
           snap.hasPendingGenMedia
       );
-      if (hasContent) {
+      if (hasContent && (!expectChange || changedFromPrev || snap.isGenerating)) {
         hasObservedOutput = true;
       }
       const pendingStage = snap.hasPendingGenVideo
@@ -1756,7 +1794,9 @@ export async function runPageStreamingLoop({
           ? ["generating_music", "Creating the music, please wait…"]
           : snap.hasPendingGenImage
             ? ["generating_image", "Drawing the image, please wait…"]
-            : null;
+            : snap.hasPendingGenFile
+              ? ["generating_file", "Creating the file, please wait…"]
+              : null;
       if (pendingStage && !emittedPendingStages.has(pendingStage[0])) {
         emittedPendingStages.add(pendingStage[0]);
         tripletEmitter.emitEvent("status", { stage: pendingStage[0], message: pendingStage[1] });
@@ -1767,7 +1807,7 @@ export async function runPageStreamingLoop({
       }
 
       if (snap.rawTurn.deepResearchPlan?.status === "running") {
-        deadline = Math.max(deadline, loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
+        extendDeadlineTo(loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
       }
       if (hasObservedActivity) {
         if (Number.isInteger(snap.turnIndex) && snap.turnIndex >= 0) {
@@ -1776,6 +1816,7 @@ export async function runPageStreamingLoop({
         }
 
         const canSkipNormalize =
+          !(snap.cid && snap.cid !== lastNormalizedCid) &&
           !lastNormalizedHadUnresolvedBlob &&
           !(Number(snap.rawTurn.unresolvedBlobMedia?.total) > 0) &&
           !(Number(snap.rawTurn.pendingMedia?.file) > 0) &&
@@ -1796,6 +1837,7 @@ export async function runPageStreamingLoop({
               resolveFrames: !snap.isGenerating,
             });
         if (!canSkipNormalize) {
+          lastNormalizedCid = snap.cid || lastNormalizedCid;
           lastNormalizedFp = fp;
           lastNormalizedWasGenerating = Boolean(snap.isGenerating);
           lastNormalizedHadUnresolvedBlob =
@@ -1987,7 +2029,7 @@ export async function runPageStreamingLoop({
             // explicit tools: lift the plain-chat deadline once so the
             // 180s chat timeout cannot truncate generation mid-flight.
             if (observedKinds.some((k) => k === "video" || k === "audio")) {
-              deadline = Math.max(deadline, loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
+              extendDeadlineTo(loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
             }
             if (assessment.reason === "observed_pending_media") observedMediaWaitSince = null;
             else if (!observedMediaWaitSince) observedMediaWaitSince = Date.now();
@@ -1995,7 +2037,18 @@ export async function runPageStreamingLoop({
             hasObservedOutput = true;
           } else {
             if (assessment.reason === "observed_media_grace_expired" && observedMediaWaitSince) {
-              console.log("[slot-chat] observed_media_grace_expired");
+              console.log(
+                "[slot-chat] observed_media_grace_expired",
+                JSON.stringify({
+                  pendingFile: Number(snap.rawTurn.pendingMedia?.file) || 0,
+                  unresolvedFile: Number(snap.rawTurn.unresolvedBlobMedia?.file) || 0,
+                  rawFileCount: Array.isArray(snap.rawTurn.generatedFiles)
+                    ? snap.rawTurn.generatedFiles.length
+                    : 0,
+                  observedKinds,
+                  graceElapsedMs: Date.now() - observedMediaWaitSince,
+                })
+              );
             }
             observedMediaWaitSince = null;
           }
@@ -2151,25 +2204,52 @@ export async function runPageStreamingLoop({
         ? activeRecord.latestTurn.thinking.steps.map((st) => String(st?.label || st?.detail || st?.text || "")).join(" ")
         : "";
       const referencesFile =
-        /\b(?:download|generated file|attached file|file (?:is )?ready|\.zip|\.pdf|\.docx|\.xlsx|\.csv)\b/i.test(latestMdForFile) ||
-        /code execution|ran (?:the )?code|terminal/i.test(latestStepsForFile);
+        expectsFileHint ||
+        promptOrReplySuggestsFile({ markdown: latestMdForFile, stepsText: latestStepsForFile });
       if (referencesFile) {
-        const fileSettleDeadline = Date.now() + 2600;
+        const fileSettleStartedAt = Date.now();
+        const fileSettleDeadline = fileSettleStartedAt + 8000;
+        let foundFileChip = false;
         while (Date.now() < fileSettleDeadline && !controller.signal.aborted && !isPageClosed(page)) {
           const hasFileChip = await page
-            .evaluate(() =>
-              Boolean(
-                document.querySelector(
-                  "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]"
+            .evaluate((turnIdx) => {
+              const turns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const scope =
+                (Number.isInteger(turnIdx) && turns[turnIdx]) ||
+                document.querySelector("model-response:last-of-type") ||
+                document;
+              return Boolean(
+                scope.querySelector(
+                  "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]"
                 )
-              )
-            )
+              );
+            }, lastTurnIndex)
             .catch(() => false);
-          if (hasFileChip) break;
+          if (hasFileChip) {
+            foundFileChip = true;
+            break;
+          }
           await new Promise((resolve) => {
-            const t = setTimeout(resolve, 180);
+            const t = setTimeout(resolve, 200);
             t.unref?.();
           });
+        }
+        if (!foundFileChip) {
+          const stats = activeRecord.latestTurn?.generatedFileStats || {};
+          console.warn(
+            "[slot-chat] generated_file_missing_after_done",
+            JSON.stringify({
+              canvases: stats.canvases ?? activeRecord.latestTurn?.canvases?.length ?? 0,
+              richCards: stats.richCards ?? activeRecord.latestTurn?.richCards?.length ?? 0,
+              pendingFile: stats.pendingFile ?? 0,
+              unresolvedFile: stats.unresolvedFile ?? 0,
+              droppedNoName: stats.droppedNoName ?? 0,
+              customTags: stats.customTags ?? [],
+              settleWaitedMs: Date.now() - fileSettleStartedAt,
+            })
+          );
         }
       }
     }
@@ -2551,7 +2631,13 @@ async function readModelTurnSnapshotFromPage(
       if (extractedKinds.has("image")) hasPendingGenImage = false;
       if (extractedKinds.has("video")) hasPendingGenVideo = false;
       if (extractedKinds.has("audio") || extractedKinds.has("video")) hasPendingGenAudio = false;
-      const hasPendingGenMedia = Boolean(hasPendingGenImage || hasPendingGenVideo || hasPendingGenAudio);
+      const hasPendingGenFile = Boolean(
+        Number(rawTurn?.pendingMedia?.file) > 0 &&
+          !(Array.isArray(rawTurn?.generatedFiles) && rawTurn.generatedFiles.some((f) => f?.extractionState === "ready"))
+      );
+      const hasPendingGenMedia = Boolean(
+        hasPendingGenImage || hasPendingGenVideo || hasPendingGenAudio || hasPendingGenFile
+      );
       const isLatestModelNode = Boolean(
         targetEl && effectiveModelNodes.length > 0 && targetEl === effectiveModelNodes[effectiveModelNodes.length - 1]
       );
@@ -2713,6 +2799,7 @@ async function readModelTurnSnapshotFromPage(
         hasPendingGenImage,
         hasPendingGenVideo,
         hasPendingGenAudio,
+        hasPendingGenFile,
         hasPendingGenMedia,
         hasActiveGenerationSignal: Boolean(stopBtn || activeSpinners.length > 0 || targetBusy),
         hasStopButton: Boolean(stopBtn),
@@ -2760,18 +2847,75 @@ export async function configurePageComposer(
   // (unknown tier never grants Carbon).
   const model = coerceModelForTier(rawModel, accountTier);
 
-  // 1. Temporary chat toggle (when starting new temp chat)
-  if (temporary) {
-    await page
-      .evaluate(() => {
-        const btn = document.querySelector(
-          'button[data-test-id="temporary-chat-button"], button[aria-label*="Temporary chat" i], button[aria-label*="临时对话"]'
-        );
-        if (btn && btn.getAttribute("aria-pressed") !== "true" && btn.getAttribute("data-active") !== "true") {
-          btn.click();
+  // 1. Temporary chat: engage AND verify before typing. Fail closed —
+  // a temporary prompt must never leak into permanent Google history.
+  if (temporary && !cid) {
+    const readTempState = () =>
+      page
+        .evaluate(() => {
+          const btn = document.querySelector(
+            'button[data-test-id="temp-chat-button"], button[data-test-id="temporary-chat-button"]'
+          );
+          return Boolean(
+            /temporary-chat=true/i.test(String(location.href || "")) ||
+              document.querySelector(
+                '[data-test-id*="temp-chat-exit"], [data-temporary-chat="true"], .temporary-chat-banner'
+              ) ||
+              (btn &&
+                (btn.getAttribute("aria-pressed") === "true" ||
+                  btn.getAttribute("data-active") === "true"))
+          );
+        })
+        .catch(() => false);
+    let tempActive = await readTempState();
+    if (tempActive) {
+      // URL may claim temporary while the toggle is still off (SPA did
+      // not engage it): click the toggle too when present and unpressed.
+      await page
+        .evaluate(() => {
+          const btn = document.querySelector(
+            'button[data-test-id="temp-chat-button"], button[data-test-id="temporary-chat-button"]'
+          );
+          if (btn && btn.getAttribute("aria-pressed") === "false") btn.click();
+        })
+        .catch(() => {});
+    }
+    if (!tempActive) {
+      await page
+        .evaluate(() => {
+          const btn = document.querySelector(
+            'button[data-test-id="temp-chat-button"], button[data-test-id="temporary-chat-button"], button[aria-label*="Temporary chat" i], button[aria-label*="临时对话"], a[href*="temporary-chat=true"]'
+          );
+          if (btn && btn.getAttribute("aria-pressed") !== "true" && btn.getAttribute("data-active") !== "true") {
+            btn.click();
+          }
+        })
+        .catch(() => {});
+      for (let i = 0; i < 10 && !tempActive; i += 1) {
+        await page.waitForTimeout?.(150).catch(() => {});
+        tempActive = await readTempState();
+      }
+    }
+    if (!tempActive && typeof page.goto === "function") {
+      const cur = String(page.url?.() || "");
+      if (/^https?:\/\//i.test(cur)) {
+        const origin = new URL(cur).origin;
+        await page
+          .goto(`${origin}/app?temporary-chat=true`, { waitUntil: "domcontentloaded", timeout: 28_000 })
+          .catch(() => {});
+        for (let i = 0; i < 10 && !tempActive; i += 1) {
+          await page.waitForTimeout?.(150).catch(() => {});
+          tempActive = await readTempState();
         }
-      })
-      .catch(() => {});
+      }
+    }
+    if (!tempActive) {
+      throw createRelayError(
+        502,
+        "UPSTREAM_BUSY",
+        "Temporary chat could not be verified upstream, so the message was not sent. Please retry."
+      );
+    }
   }
 
   // Helper: ensure the Chat mode button on Google Gemini composer is genuinely pressed (idempotent & fast)
@@ -2878,7 +3022,8 @@ export async function configurePageComposer(
               Boolean(trigger) &&
               ((w === "auto" && currentTriggerText.includes("auto")) ||
                 (w === "hydrogen" && currentTriggerText.includes("hydrogen")) ||
-                (w === "neon" && currentTriggerText.includes("neon")));
+                (w === "neon" && currentTriggerText.includes("neon")) ||
+                (w === "carbon" && currentTriggerText.includes("carbon")));
 
             if (!alreadyActive) {
               const directModel = Array.from(
@@ -3995,6 +4140,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     stagedFiles: rawStagedFiles = [],
     gemId = null,
     temporary = false,
+    tempId = "",
     imageAspectRatio = "",
     imageFormat = "",
     inlineFiles = undefined,
@@ -4050,9 +4196,15 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(400, "FORBIDDEN", "Please enter a message or attach a streaming upload file");
   }
 
-  const initialCid = normalizeCid(cid);
+  const rawInitialCid = normalizeCid(cid);
+  // temp_<uuid> is a client handle, never an upstream cid.
+  const initialCid = /^temp[_-]/i.test(rawInitialCid) ? "" : rawInitialCid;
+  const cleanTempId =
+    String(tempId || "").trim() || (/^temp[_-]/i.test(rawInitialCid) ? rawInitialCid : "");
   const cleanGemId = gemId ? String(gemId).trim() : "";
-  const isTemporary = Boolean(temporary) || Boolean(initialCid && runtime?.isTempSession?.(initialCid));
+  const isTemporary =
+    Boolean(temporary) || Boolean(cleanTempId) ||
+    Boolean(initialCid && runtime?.isTempSession?.(initialCid));
   const hasStagedOnlyUploads = normalizedUploads.some((u) => String(u.uploadPath || "").startsWith("staged://"));
   if (hasStagedOnlyUploads && validStagedFiles.length < normalizedUploads.length) {
     throw createRelayError(400, "UNSUPPORTED_FILE", "The attachment temporary cache has expired. Please add the attachment again before sending.");
@@ -4117,6 +4269,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   if (isTemporary && initialCid) {
     runtime.markTempSession?.(initialCid);
   }
+  if (isTemporary && cleanTempId) {
+    runtime.markTempSession?.(cleanTempId);
+  }
 
   const heartbeat = startSseHeartbeat(emit, {
     intervalMs: heartbeatIntervalMs,
@@ -4141,7 +4296,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   try {
     const result = await runInRuntimeQueue(
       runtime,
-      async (execRuntime = runtime) => {
+      async (execRuntime = runtime, taskControls = null) => {
         const activeRt = execRuntime || runtime;
         if (controller.signal.aborted) {
           throw createAbortError(controller.signal.reason || "USER_STOP");
@@ -4292,6 +4447,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           await navigatePageIfNeeded(page, runtime, {
             cid: initialCid,
             gemId: cleanGemId,
+            temporary: isTemporary && !initialCid,
             forceNewChat: !initialCid && !cleanGemId,
             waitSelector: initialCid
               ? "model-response, [data-role='model']"
@@ -4323,10 +4479,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           }
 
           const hasImageGenTool = normalizedTools.includes("image_gen");
+          // Thinking level must be applied in X11 too, including resetting
+          // back to balanced (previously balanced was skipped, so a prior
+          // fast/deep selection stuck upstream forever).
           const needsComposerDomConfig =
-            !nativeX11Display ||
-            isTemporary ||
-            (Boolean(thinkingLevel) && normalizeThinkingLevel(thinkingLevel) !== "balanced");
+            !nativeX11Display || isTemporary || Boolean(thinkingLevel);
 
           // Always reconcile the composer: in X11 mode tools are enabled and
           // verified with real clicks inside x11SubmitPromptOnPage (after
@@ -4509,8 +4666,25 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
           for (let attempt = 1; attempt <= maxSubmitAttempts; attempt += 1) {
             const beforeModelCount = await page
-              .evaluate(() => document.querySelectorAll("model-response, [data-role='model']").length)
-              .catch(() => 0);
+              .evaluate(() => {
+                const modelCount = document.querySelectorAll("model-response, [data-role='model']").length;
+                const standalone = Array.from(document.querySelectorAll("response-container")).filter(
+                  (rc) =>
+                    !rc.closest("model-response, [data-role='model']") &&
+                    Boolean(rc.querySelector("spark-thinking-steps, model-thoughts, thinking-overlay, message-content, .markdown"))
+                ).length;
+                return Math.max(modelCount, standalone);
+              })
+              .catch(() => null);
+            if (beforeModelCount === null && initialCid) {
+              // Undercounting (0) would misread historical Turn N as the
+              // new reply; fail fast instead of entering the loop blind.
+              throw createRelayError(
+                504,
+                "UPSTREAM_TIMEOUT",
+                "The upstream conversation did not finish loading. Please retry."
+              );
+            }
 
             if (observerHandle) {
               await observerHandle.disconnect?.().catch?.(() => {});
@@ -4530,6 +4704,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             });
 
             const streamStartedAt = Date.now();
+            let x11Submitted = null;
             if (nativeX11Display) {
               const x11SubmitArgs = {
                 display: nativeX11Display,
@@ -4545,7 +4720,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 attachmentCount: validStagedFiles.length,
               };
               try {
-                await x11SubmitPromptOnPage(page, x11SubmitArgs);
+                const submitRes = await x11SubmitPromptOnPage(page, x11SubmitArgs);
+                x11Submitted = submitRes?.submitted !== false;
               } catch (submitErr) {
                 if (submitErr?.code !== "TOOL_ACTIVATION_FAILED" || controller.signal.aborted) throw submitErr;
                 // X11 could not verify a tool (thrown before typing): fall
@@ -4566,7 +4742,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   imageFormat,
                   skipModelSwitch: true,
                 });
-                await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
+                const retrySubmitRes = await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
+                x11Submitted = retrySubmitRes?.submitted !== false;
               }
             } else {
               await submitPromptOnPage(page, promptText, {
@@ -4574,6 +4751,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               });
             }
 
+            // Pre-stream setup (navigation/attach) must not starve the
+            // stream budget: reset the outer deadline from loop start.
+            taskControls?.extendTimeout?.(effectiveTimeoutMs + 30_000);
             try {
               loopRes = await runPageStreamingLoop({
                 runtime: activeRt,
@@ -4585,17 +4765,22 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 wakeup,
                 pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
                 timeoutMs: effectiveTimeoutMs,
-                // Stall detection also applies with attachments for
-                // media/long-running tools (error, never auto-resend).
-                stallTimeoutMs:
-                  isGeminiPage && (isRealGeminiChat || toolTiming.longRunning || toolTiming.mediaKinds.length > 0)
-                    ? toolTiming.stallTimeoutMs
-                    : 0,
+                onDeadlineExtended: (remainingMs) => taskControls?.extendTimeout?.(remainingMs),
+                // Stall detection everywhere on a real Gemini page,
+                // attachments included (fail fast, never auto-resend with
+                // attachments: maxSubmitAttempts stays 1 there). An
+                // unconfirmed X11 submit gets a short stall window.
+                stallTimeoutMs: isGeminiPage
+                  ? x11Submitted === false
+                    ? Math.min(toolTiming.stallTimeoutMs, 12_000)
+                    : toolTiming.stallTimeoutMs
+                  : 0,
                 expectChange: false,
                 stableTicksRequired: 2,
                 expectMediaKinds: toolTiming.mediaKinds,
                 mediaGraceMs: toolTiming.mediaGraceMs,
                 requestedTools: normalizedTools,
+                expectsFileHint: promptOrReplySuggestsFile({ prompt: promptText }),
                 readSnapshot: () =>
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
@@ -4736,6 +4921,12 @@ export async function streamChatMessage(runtime, params = {}, emit) {
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -5133,6 +5324,7 @@ export async function editUserTurn(
             wakeup,
             pollIntervalMs,
             timeoutMs,
+            stallTimeoutMs: 45_000,
             previousFingerprint,
             expectChange: true,
             readSnapshot: () =>
@@ -5205,6 +5397,12 @@ export async function editUserTurn(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -5372,6 +5570,7 @@ export async function regenerateTurn(
             wakeup,
             pollIntervalMs,
             timeoutMs,
+            stallTimeoutMs: 45_000,
             previousFingerprint,
             expectChange: true,
             readSnapshot: () =>
@@ -5441,6 +5640,12 @@ export async function regenerateTurn(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -5780,6 +5985,7 @@ export async function modifyResponse(
             wakeup,
             pollIntervalMs,
             timeoutMs,
+            stallTimeoutMs: 45_000,
             previousFingerprint,
             expectChange: true,
             readSnapshot: () =>
@@ -5849,6 +6055,12 @@ export async function modifyResponse(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -6925,6 +7137,12 @@ export async function syncCanvasEdit(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -7470,6 +7688,7 @@ export async function approveDeepResearch(
             pollIntervalMs,
             // Deep Research runs for minutes: caller timeout is a floor.
             timeoutMs: Math.max(Number(timeoutMs) || 0, DEFAULT_TASK_TIMEOUT_MS),
+            stallTimeoutMs: 120_000,
             previousFingerprint,
             expectChange: true,
             requestedTools: ["deep_research"],
@@ -7550,6 +7769,12 @@ export async function approveDeepResearch(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -7785,6 +8010,7 @@ export async function confirmTurnAction(
             wakeup,
             pollIntervalMs,
             timeoutMs,
+            stallTimeoutMs: 45_000,
             previousFingerprint,
             expectChange: true,
             readSnapshot: async () => {
@@ -7865,6 +8091,12 @@ export async function confirmTurnAction(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -9119,6 +9351,12 @@ export async function triggerInteractiveCardAction(
       };
     }
 
+    // Kill any orphaned polling loop before the page is recycled.
+    if (!controller.signal.aborted) {
+      try {
+        controller.abort("STREAM_CLEANUP");
+      } catch {}
+    }
     const normalizedErr = normalizeActionError(err);
     tripletEmitter.emitEvent("error", {
       code: normalizedErr.code,
@@ -9309,7 +9547,7 @@ export async function downloadGeneratedFile(
               .evaluate(() =>
                 Boolean(
                   document.querySelector(
-                    "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]"
+                    "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]"
                   )
                 )
               )
@@ -9343,7 +9581,7 @@ export async function downloadGeneratedFile(
               document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
             );
             const chipSelector =
-              "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]";
+              "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], a[download]";
             const collectChips = (scope) =>
               Array.from(scope.querySelectorAll(chipSelector)).filter((ch) => {
                 // Anchors inside a chip are the chip's own link, not a

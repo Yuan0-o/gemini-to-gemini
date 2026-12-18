@@ -2028,7 +2028,8 @@ function __createBrowserTurnExtractor() {
     const visitedRichCards = new WeakSet();
 
     const GOOGLE_FILE_DOWNLOAD_RE =
-      /googleusercontent\.com\/(?:rd-gg-dl|gg-dl)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.googleapis\.com\//i;
+      /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download|gemini\.google\.com\/[^?#]*\/download\b/i;
+    const generatedFileStats = { matched: 0, droppedNoName: 0, pending: 0 };
     const resolveBlobMapUrl = (rawUrl) => {
       const src = String(rawUrl || "").trim();
       if (!src.startsWith("blob:")) return src;
@@ -2078,7 +2079,12 @@ function __createBrowserTurnExtractor() {
       if (!fileNode || visitedGeneratedFiles.has(fileNode)) return;
       visitedGeneratedFiles.add(fileNode);
       const isAnchor = safeLowerTag(fileNode) === "a";
-      const nameEl = isAnchor ? null : fileNode.querySelector(".file-name-lr, [class*='file-name'], .title");
+      generatedFileStats.matched += 1;
+      const nameEl = isAnchor
+        ? null
+        : fileNode.querySelector(
+            ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .title, .label"
+          );
       const typeEl = isAnchor ? null : fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
       const btnEl = isAnchor ? null : fileNode.querySelector("button[aria-label]");
       const iconImg = isAnchor ? null : fileNode.querySelector("img.file-icon-lr, img");
@@ -2113,10 +2119,23 @@ function __createBrowserTurnExtractor() {
       const downloadAttrName = String(
         fileNode.getAttribute?.("download") || anchorEl?.getAttribute?.("download") || ""
       ).trim();
+      const btnLabel = String(btnEl?.getAttribute("aria-label") || "")
+        .replace(/^(?:Download|Export)\s+/i, "")
+        .replace(/^(?:下载|导出)\s*/, "")
+        .trim();
+      const leafFilename = (() => {
+        if (isAnchor) return "";
+        for (const leaf of fileNode.querySelectorAll("span, div, p")) {
+          const t = String(leaf.textContent || "").trim();
+          if (t.length <= 160 && /\.[a-z0-9]{2,6}$/i.test(t) && !t.includes(" ")) return t;
+        }
+        return "";
+      })();
       const displayName =
         (nameEl ? cleanTextNoIcons(nameEl) : "") ||
-        String(btnEl?.getAttribute("aria-label") || "").replace(/^Download\s+/i, "").trim() ||
+        (/^(?:download|export|下载|导出)$/i.test(btnLabel) ? "" : btnLabel) ||
         downloadAttrName ||
+        leafFilename ||
         (isAnchor ? cleanTextNoIcons(fileNode) : "") ||
         filenameFromUrl(upstreamUrl);
       const titleFilename = String(
@@ -2136,7 +2155,7 @@ function __createBrowserTurnExtractor() {
       const hasSpinner = Boolean(
         !isAnchor &&
           fileNode.querySelector(
-            "mat-spinner, .spinner, [class*='spinner'], [class*='loading'], [aria-busy='true']"
+            "mat-spinner, mat-progress-spinner, mat-progress-bar, [role='progressbar'], .spinner, [class*='spinner'], [class*='loading'], [aria-busy='true']"
           )
       );
       const downloadDisabled = Boolean(
@@ -2144,10 +2163,13 @@ function __createBrowserTurnExtractor() {
       );
       if (!displayName && !filename) {
         pendingMedia.file += 1;
+        generatedFileStats.droppedNoName += 1;
+        generatedFileStats.pending += 1;
         return;
       }
       if (hasSpinner || downloadDisabled) {
         pendingMedia.file += 1;
+        generatedFileStats.pending += 1;
       }
       if (upstreamUrl.startsWith("blob:")) {
         unresolvedBlobMedia.file += 1;
@@ -2161,11 +2183,14 @@ function __createBrowserTurnExtractor() {
       }
       const sizeEl = isAnchor ? null : fileNode.querySelector(".file-size, .filesize, .size, [class*='file-size']");
       const size = parseFileSizeText(sizeEl ? cleanTextNoIcons(sizeEl) : "");
-      const dedupeKey = `${filename || displayName}|${fileType}|${upstreamUrl.slice(-64)}`.toLowerCase();
-      const nameKey = `${filename || displayName}|${fileType}`.toLowerCase();
-      if (seenGeneratedFileKeys.has(dedupeKey) || seenGeneratedFileKeys.has(nameKey)) return;
-      seenGeneratedFileKeys.add(dedupeKey);
-      seenGeneratedFileKeys.add(nameKey);
+      // Dedupe by upstream URL only (node identity already handled by
+      // visitedGeneratedFiles): two same-named files in one turn are
+      // distinct outputs and must both survive.
+      if (upstreamUrl) {
+        const dedupeKey = `${filename || displayName}|${fileType}|${upstreamUrl.slice(-64)}`.toLowerCase();
+        if (seenGeneratedFileKeys.has(dedupeKey)) return;
+        seenGeneratedFileKeys.add(dedupeKey);
+      }
 
       let previewTable = null;
       const sennaTbl = isAnchor
@@ -2205,7 +2230,7 @@ function __createBrowserTurnExtractor() {
         upstreamUrl,
         extractionState: upstreamUrl.startsWith("blob:")
           ? "unresolved"
-          : hasSpinner || downloadDisabled
+          : hasSpinner || downloadDisabled || (!upstreamUrl && !btnEl && !anchorEl)
             ? "pending"
             : "ready",
         ...(previewTable ? { previewTable } : {}),
@@ -3065,7 +3090,13 @@ function __createBrowserTurnExtractor() {
         !insideCanvas &&
         (tag === "generated-file" ||
           tag === "generated-file-chip" ||
-          String(node.getAttribute("data-test-id") || "").includes("generated-file"))
+          tag === "file-preview-chip" ||
+          tag === "file-download-chip" ||
+          (tag === "generated-file-senna-preview" &&
+            !(node.closest && node.closest("generated-file, generated-file-chip"))) ||
+          /generated-file|file-chip|download-file/.test(
+            String(node.getAttribute("data-test-id") || "")
+          ))
       ) {
         extractGeneratedFile(node);
         return "";
@@ -3505,9 +3536,39 @@ function __createBrowserTurnExtractor() {
       extractRichCard(extraCard);
     }
     for (const extraGenFile of rootEl.querySelectorAll(
-      "generated-file, generated-file-chip, [data-test-id*='generated-file']"
+      "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
     )) {
+      if (
+        safeLowerTag(extraGenFile) === "generated-file-senna-preview" &&
+        extraGenFile.closest &&
+        extraGenFile.closest("generated-file, generated-file-chip")
+      ) {
+        continue;
+      }
       extractGeneratedFile(extraGenFile);
+    }
+    // Click-only file cards: download button + visible filename label,
+    // no anchor and no generated-file tag.
+    for (const dlBtn of rootEl.querySelectorAll(
+      "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出']"
+    )) {
+      if (
+        dlBtn.closest &&
+        dlBtn.closest(
+          "generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources"
+        )
+      ) {
+        continue;
+      }
+      let card = dlBtn.parentElement;
+      for (let depth = 0; depth < 4 && card && card !== rootEl; depth += 1) {
+        const text = String(card.textContent || "");
+        if (/\S+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|md|json|html?)\b/i.test(text)) {
+          extractGeneratedFile(card);
+          break;
+        }
+        card = card.parentElement;
+      }
     }
     for (const extraAnchor of rootEl.querySelectorAll("a[download], a[href]")) {
       if (isGeneratedFileAnchor(extraAnchor)) extractGeneratedFile(extraAnchor);
@@ -3987,6 +4048,20 @@ function __createBrowserTurnExtractor() {
           unresolvedBlobMedia.file,
       },
       generatedFiles,
+      generatedFileStats: {
+        ...generatedFileStats,
+        pendingFile: pendingMedia.file,
+        unresolvedFile: unresolvedBlobMedia.file,
+        canvases: canvases.length,
+        richCards: richCards.length,
+        customTags: [
+          ...new Set(
+            Array.from(rootEl.querySelectorAll("*"))
+              .map((el) => safeLowerTag(el))
+              .filter((t) => t.includes("-") && /file|senna|artifact|immersive|preview|download|code|drive|card/.test(t))
+          ),
+        ].slice(0, 16),
+      },
       canvases,
       drafts: {
         activeIndex,
@@ -5378,6 +5453,20 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     pendingMedia,
     unresolvedBlobMedia,
     generatedFiles,
+    generatedFileStats:
+      role === "model" && src.generatedFileStats && typeof src.generatedFileStats === "object"
+        ? {
+            matched: Number(src.generatedFileStats.matched) || 0,
+            droppedNoName: Number(src.generatedFileStats.droppedNoName) || 0,
+            pendingFile: Number(src.generatedFileStats.pendingFile) || 0,
+            unresolvedFile: Number(src.generatedFileStats.unresolvedFile) || 0,
+            canvases: Number(src.generatedFileStats.canvases) || 0,
+            richCards: Number(src.generatedFileStats.richCards) || 0,
+            customTags: Array.isArray(src.generatedFileStats.customTags)
+              ? src.generatedFileStats.customTags.slice(0, 16).map(String)
+              : [],
+          }
+        : undefined,
     canvases,
     userAttachments,
     drafts: {

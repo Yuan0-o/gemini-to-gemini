@@ -212,6 +212,20 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         message = UI_COPY.feedback.upstreamBusy;
         showRetry = true;
         break;
+      case "TOOL_ACTIVATION_FAILED":
+      case "ATTACHMENT_EXPIRED":
+      case "CAPTCHA_REQUIRED":
+      case "QUOTA_EXHAUSTED": {
+        // Actionable server copy (which tool, re-upload, verify, quota
+        // reset) must reach non-admins instead of a generic failure.
+        const clean = redactDiagnosticText(rawMessage);
+        message =
+          clean && clean.length <= 240 && !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(clean)
+            ? clean
+            : UI_COPY.feedback.serviceUnavailable;
+        showRetry = code !== "QUOTA_EXHAUSTED";
+        break;
+      }
       case "UNSUPPORTED_FILE":
         message = UI_COPY.feedback.unsupportedFile;
         showRetry = false;
@@ -1059,7 +1073,7 @@ export function createApiClient({
 
             // Server/CDN closed early without done: if a server seq was received, switch to read-only GET resume (never replay the POST)
             if (!canAutoReconnect) {
-              if (canResumeReadOnly && lastSeq > 0 && resumeCount < 20) {
+              if (canResumeReadOnly && resumeCount < 20) {
                 resumeCount += 1;
                 activeMethod = "GET";
                 activeBody = undefined;
@@ -1101,7 +1115,7 @@ export function createApiClient({
             }
 
             // When a CDN (e.g. EdgeOne) cuts long streams at ~30s, never replay the POST; seamlessly switch to read-only GET /chat/stream/:requestId?afterSeq=N
-            if (canResumeReadOnly && lastSeq > 0 && resumeCount < 20 && !idleTimedOut) {
+            if (canResumeReadOnly && resumeCount < 20 && !idleTimedOut) {
               resumeCount += 1;
               activeMethod = "GET";
               activeBody = undefined;
@@ -1525,7 +1539,7 @@ export function createApiClient({
     };
   }
 
-  async function refreshMediaTokens({ cid = "", mediaIds = [] } = {}) {
+  async function refreshMediaTokens({ cid = "", mediaIds = [], shareToken = "" } = {}) {
     const normalizedIds = Array.isArray(mediaIds)
       ? mediaIds.map((id) => String(id ?? "").trim()).filter(Boolean)
       : [];
@@ -1534,6 +1548,7 @@ export function createApiClient({
       body: {
         cid: String(cid ?? "").trim(),
         mediaIds: normalizedIds,
+        ...(String(shareToken || "").trim() ? { shareToken: String(shareToken).trim() } : {}),
       },
       context: "media",
     });
@@ -1831,9 +1846,12 @@ export function createApiClient({
   // ===== Conversations and temporary chats =====
   const listConversations = ({ cursor = "", limit = 40, q = "", force = false } = {}) =>
     requestJson(`/api/gemini/conversations${buildQuery({ cursor, limit, q, ...(force ? { force: "1" } : {}) })}`);
-  const getConversation = (cid, { signal = null, force = false } = {}) =>
+  const getConversation = (cid, { signal = null, force = false, shareToken = "" } = {}) =>
     requestJson(
-      `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}${force ? "?force=1" : ""}`,
+      `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}${buildQuery({
+        ...(force ? { force: "1" } : {}),
+        ...(String(shareToken || "").trim() ? { shareToken: String(shareToken).trim() } : {}),
+      })}`,
       signal ? { signal } : undefined
     );
   const renameConversation = (cid, title) =>
@@ -1876,6 +1894,7 @@ export function createApiClient({
       uploads = [],
       gemId = null,
       temporary = false,
+      tempId = "",
       imageAspectRatio = "",
       imageFormat = "",
     } = {},
@@ -1899,6 +1918,7 @@ export function createApiClient({
         uploads: Array.isArray(uploads) ? uploads : [],
         gemId: gemId || null,
         temporary: Boolean(temporary),
+        ...(String(tempId || "").trim() ? { tempId: String(tempId).trim() } : {}),
         ...(imageAspectRatio ? { imageAspectRatio: String(imageAspectRatio) } : {}),
         ...(imageFormat ? { imageFormat: String(imageFormat) } : {}),
       },
@@ -2013,14 +2033,17 @@ export function createApiClient({
     streamOpts = {},
   ) => {
     const validAction = assertEnumValue(action, VALID_RESEARCH_ACTIONS, "research.action");
+    const resolvedReqId = String(requestId || generateRequestId());
     return openSseStream(
       `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/research/approve`,
       {
         ...streamOpts,
         method: "POST",
         allowReconnect: false,
+        resumeGetUrlBuilder: (afterSeq) =>
+          `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
         body: {
-          requestId: String(requestId || generateRequestId()),
+          requestId: resolvedReqId,
           action: validAction,
           ...(editedPlan !== undefined ? { editedPlan } : {}),
         },

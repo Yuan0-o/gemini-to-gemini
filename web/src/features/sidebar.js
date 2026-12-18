@@ -86,6 +86,9 @@ function normalizeConversationItem(raw, pinnedFallback = false) {
 
 function matchesConversationQuery(item, needle) {
   if (!needle) return true;
+  // Server full-text search already matched the body; re-filtering by
+  // title/snippet here silently dropped every body-text hit.
+  if (item.matchedQuery) return true;
   const hay = [
     item.title,
     item.snippet,
@@ -2249,6 +2252,7 @@ export function createSidebar(options = {}) {
       : "gem-ws-profile-avatar";
     if (avatarStreamUrl) {
       const avatarImg = doc.createElement("img");
+      avatarImg.draggable = false;
       avatarImg.className = "gem-ws-profile-avatar-img";
       avatarImg.src = avatarStreamUrl;
       avatarImg.alt = "";

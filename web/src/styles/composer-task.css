@@ -872,6 +872,14 @@ html.dark .gem-popover-thinking-btn.is-active {
 
 /* ---------- 7. Mobile (<= 959px) adaptation ---------- */
 @media (max-width: 959px) {
+  /* Mobile header carries the model picker at <=959px; the composer
+     trigger must hide at the same breakpoint (was 768px, duplicating
+     the picker between 769-959px). */
+  .gem-composer-main-row .gem-model-trigger,
+  .gem-images-mid-row .gem-model-trigger {
+    display: none !important;
+  }
+
   .gem-composer-pill {
     width: 100%;
     border-radius: 26px;

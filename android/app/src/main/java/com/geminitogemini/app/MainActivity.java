@@ -77,6 +77,7 @@ public class MainActivity extends Activity {
     private static final int MAX_SHARE_QUEUE_ITEMS = 10;
     private static final long MAX_SHARE_QUEUE_TOTAL_BYTES = 32L * 1024L * 1024L;
     private static final long MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L;
+    private Uri pendingCameraUri = null;
 
     private static final class QueuedShare {
         final String shareId;
@@ -188,6 +189,26 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        // Dismiss SPA overlays (menus, lightbox, dialogs) before history.
+        if (webView != null && webView.getVisibility() == View.VISIBLE) {
+            webView.evaluateJavascript(
+                "(function(){var el=document.querySelector('[data-overlay-id]');"
+                    + "if(el){document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));"
+                    + "window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return 'overlay';}"
+                    + "return '';})()",
+                value -> {
+                    if (value == null || !value.contains("overlay")) {
+                        runOnUiThread(() -> {
+                            if (webView != null && webView.canGoBack()) {
+                                webView.goBack();
+                            } else {
+                                MainActivity.super.onBackPressed();
+                            }
+                        });
+                    }
+                });
+            return;
+        }
         if (setupContainer.getVisibility() == View.VISIBLE && !getSavedServerUrl().isEmpty()) {
             setupContainer.setVisibility(View.GONE);
             webView.setVisibility(View.VISIBLE);
@@ -220,8 +241,9 @@ public class MainActivity extends Activity {
         settings.setAllowContentAccess(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        settings.setSupportZoom(false);
-        settings.setBuiltInZoomControls(false);
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
+        settings.setDisplayZoomControls(false);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
 
@@ -323,8 +345,29 @@ public class MainActivity extends Activity {
                         intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toArray(new String[0]));
                     }
                 }
+                Intent chooser = Intent.createChooser(intent, "选择文件");
+                // capture="environment" (Take a photo) must offer the camera.
+                if (params != null && params.isCaptureEnabled()) {
+                    try {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Images.Media.DISPLAY_NAME,
+                            "gemini-photo-" + System.currentTimeMillis() + ".jpg");
+                        values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                        pendingCameraUri = getContentResolver().insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                        Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                        if (pendingCameraUri != null) {
+                            camera.putExtra(MediaStore.EXTRA_OUTPUT, pendingCameraUri);
+                            camera.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        }
+                        chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{camera});
+                    } catch (Exception ignored) {
+                        pendingCameraUri = null;
+                    }
+                }
                 try {
-                    startActivityForResult(Intent.createChooser(intent, "选择文件"), REQ_FILE_CHOOSER);
+                    startActivityForResult(chooser, REQ_FILE_CHOOSER);
                     return true;
                 } catch (Exception e) {
                     filePathCallback = null;
@@ -1255,6 +1298,10 @@ public class MainActivity extends Activity {
                     results = new Uri[]{data.getData()};
                 }
             }
+            if (results == null && resultCode == RESULT_OK && pendingCameraUri != null) {
+                results = new Uri[]{pendingCameraUri};
+            }
+            pendingCameraUri = null;
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
         }

@@ -24,6 +24,10 @@ export const ERROR_CODES = Object.freeze([
   "UNSUPPORTED_FILE",
   "FORBIDDEN",
   "NOT_FOUND",
+  "TOOL_ACTIVATION_FAILED",
+  "ATTACHMENT_EXPIRED",
+  "CAPTCHA_REQUIRED",
+  "QUOTA_EXHAUSTED",
 ]);
 
 export const HIGH_RISK_ACTION_KEYS = Object.freeze([

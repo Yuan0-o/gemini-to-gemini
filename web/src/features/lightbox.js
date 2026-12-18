@@ -281,7 +281,8 @@ export function createLightbox({
       domRefs.copyBtnEl.disabled = copying || !isImage;
     }
     if (domRefs.remixBtnEl) {
-      domRefs.remixBtnEl.hidden = !isImage;
+      // Images Studio was removed: never surface the remix entry.
+      domRefs.remixBtnEl.hidden = true;
     }
     if (domRefs.jumpBtnEl) {
       const canJump =
@@ -611,7 +612,10 @@ export function createLightbox({
     downloadLinkEl.appendChild(downloadLabelEl);
     downloadLinkEl.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
-      if (!getCurrentDownloadUrl()) ev.preventDefault?.();
+      // Route through fetchMediaWithRecovery so an expired token renews
+      // instead of downloading a JSON 410 error file.
+      ev.preventDefault?.();
+      void downloadCurrentMedia();
     });
 
     const copyBtnEl = makeToolButton({
@@ -1100,6 +1104,59 @@ export function createLightbox({
     syncToolbarDom();
     renderInfoPanelDom();
     return showInfo;
+  }
+
+  async function downloadCurrentMedia() {
+    const active = getActiveItem();
+    if (!isOpened || !active || !active.streamUrl) return false;
+    try {
+      const fetched = await apiClient.fetchMediaWithRecovery({
+        url: active.streamUrl,
+        cid: active.cid || cid,
+        mediaId: active.mediaId,
+        refreshOnForbidden: true,
+        onRefreshing: () => {},
+      });
+      if (fetched?.url && fetched.url !== active.streamUrl) {
+        updateMediaUrl(active.mediaId || active.itemKey, { streamUrl: fetched.url });
+        callbacks.onMediaUpdated?.({
+          mediaId: active.mediaId,
+          streamUrl: fetched.url,
+          cid: active.cid || cid,
+        });
+      }
+      const blob = await fetched.response.blob();
+      const filename =
+        active.filename || active.name || `gemini-${active.kind || "media"}`;
+      const bridge =
+        globalThis.AndroidDownloadBridge || globalThis.__geminiAndroidDownload || null;
+      if (bridge && typeof bridge.saveBase64FileAsync === "function") {
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        let binary = "";
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+        }
+        await bridge.saveBase64FileAsync(filename, blob.type || "application/octet-stream", btoa(binary));
+        return true;
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      try {
+        const a = doc.createElement("a");
+        a.href = blobUrl;
+        a.download = filename;
+        doc.body?.appendChild?.(a);
+        a.click();
+        a.remove?.();
+      } finally {
+        setTimeout(() => {
+          try { URL.revokeObjectURL(blobUrl); } catch {}
+        }, 8000);
+      }
+      return true;
+    } catch {
+      overlayManager?.toast?.("Download failed. Please try again.", { type: "error" });
+      return false;
+    }
   }
 
   async function copyCurrentImage() {

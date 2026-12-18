@@ -1002,6 +1002,12 @@ export function createComposer(options = {}) {
   }
 
   function enqueueNormalizedEntries(entries, { source = "picker", sequential = false } = {}) {
+    if (source !== "folder" && attachments.length + entries.length > 10) {
+      overlays.toast("Gemini accepts up to 10 files per message; extra files may be rejected upstream.", {
+        type: "info",
+        durationMs: 3200,
+      });
+    }
     const promises = [];
     for (const entry of entries) {
       if (!entry || !entry.file) continue;
@@ -1015,7 +1021,7 @@ export function createComposer(options = {}) {
       const uploadId = generateUploadId();
       const previewUrl = tryCreatePreviewUrl(file, kind, win);
 
-      if (size > MAX_UPLOAD_BYTES) {
+      if (size > MAX_UPLOAD_BYTES || size === 0) {
         const failedItem = {
           itemId,
           uploadId,
@@ -1028,7 +1034,7 @@ export function createComposer(options = {}) {
           status: ATTACHMENT_STATUS.FAILED,
           progress: 0,
           progressLabel: "",
-          error: UI_COPY.feedback.unsupportedFile,
+          error: size === 0 ? "Empty files cannot be attached." : UI_COPY.feedback.unsupportedFile,
           source,
           sequential: Boolean(sequential),
           previewUrl,
@@ -1215,6 +1221,11 @@ export function createComposer(options = {}) {
     }
 
     attachments.splice(idx, 1);
+    // Free the staged server buffer now instead of leaking up to 50MiB
+    // of RAM until the 20-minute staging expiry.
+    if (item.uploadId && typeof api.cancelFileUpload === "function") {
+      Promise.resolve(api.cancelFileUpload(item.uploadId)).catch(() => {});
+    }
     if (item.previewUrl) {
       tryRevokePreviewUrl(item.previewUrl, win);
       item.previewUrl = "";
@@ -1400,7 +1411,7 @@ export function createComposer(options = {}) {
         btn.type = "button";
         btn.className = `gem-popover-item${isActive ? " is-active" : ""}`;
         btn.setAttribute("data-tool-id", tool.id);
-        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("role", "menuitem");
         btn.setAttribute("aria-checked", String(isActive));
         btn.setAttribute("aria-pressed", String(isActive));
         btn.appendChild(createIconSpan(doc, "gem-popover-ico", Icons[tool.icon] || Icons.sparkleOutline));
@@ -1476,7 +1487,7 @@ export function createComposer(options = {}) {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.className = `gem-popover-item is-model-item is-official-model-row${isSelected ? " is-selected" : ""}`;
-        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("role", "menuitem");
         btn.setAttribute("data-model-id", m.id);
         btn.setAttribute("aria-checked", String(isSelected));
 
@@ -1521,7 +1532,7 @@ export function createComposer(options = {}) {
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.className = `gem-popover-item is-official-model-row gem-thinking-opt-row${isSelected ? " is-selected" : ""}`;
-        btn.setAttribute("role", "menuitemradio");
+        btn.setAttribute("role", "menuitem");
         btn.setAttribute("data-thinking-level", opt.id);
         btn.setAttribute("aria-checked", String(isSelected));
         btn.appendChild(createIconSpan(doc, "gem-popover-left-check", isSelected ? Icons.check : ""));
@@ -1814,10 +1825,15 @@ export function createComposer(options = {}) {
           size: a.size,
           kind: a.kind,
           previewUrl: a.previewUrl || "",
+          _fileRef: a._fileRef instanceof Blob ? a._fileRef : null,
         }));
 
       const payload = {
-        cid: currentCid,
+        cid:
+          isCurrentTemporary() && /^temp[_-]/i.test(String(currentCid || ""))
+            ? ""
+            : currentCid,
+        ...(isCurrentTemporary() && currentTempId ? { tempId: currentTempId } : {}),
         requestId: generateRequestId(),
         prompt: text,
         mode: st.mode,
@@ -2023,6 +2039,10 @@ export function createComposer(options = {}) {
       persistDraftImmediate({ cid: currentCid, isTemp: false });
     }
     abortIncompleteUploads();
+    if (activeSpeechRec) {
+      try { activeSpeechRec.abort?.(); } catch { /* already stopped */ }
+      activeSpeechRec = null;
+    }
     closeAllMenus({ unregisterOverlays: true });
 
     currentCid = nextCid;
@@ -2075,7 +2095,7 @@ export function createComposer(options = {}) {
     const snap = computeSnapshot();
     const isStopState = snap.isStreaming || awaitingConfirmation;
     if (micBtnEl) {
-      micBtnEl.hidden = isStopState || (snap.canSubmit && !activeSpeechRec);
+      micBtnEl.hidden = isStopState;
     }
     if (isStopState) {
       actionBtnEl.disabled = false;
@@ -2484,7 +2504,7 @@ export function createComposer(options = {}) {
         const rec = new SpeechRec();
         const recLang = resolveRecognitionLanguage({ win, doc });
         if (recLang) rec.lang = recLang;
-        rec.interimResults = false;
+        rec.interimResults = true;
         activeSpeechRec = rec;
         micBtn.classList.add("is-listening");
         micBtn.setAttribute("aria-label", "Stop voice input");
@@ -2493,6 +2513,7 @@ export function createComposer(options = {}) {
           const results = resEv?.results;
           if (results && typeof results.length === "number") {
             for (let i = 0; i < results.length; i += 1) {
+              if (results[i]?.isFinal === false) continue;
               transcript += String(results[i]?.[0]?.transcript || "");
             }
           }
@@ -2504,10 +2525,26 @@ export function createComposer(options = {}) {
         rec.onend = () => {
           if (activeSpeechRec === rec) activeSpeechRec = null;
           micBtn.classList.remove("is-listening");
+          micBtn.setAttribute("aria-label", "Voice input");
+          render();
         };
-        rec.onerror = () => {
+        rec.onerror = (errEv) => {
           if (activeSpeechRec === rec) activeSpeechRec = null;
           micBtn.classList.remove("is-listening");
+          micBtn.setAttribute("aria-label", "Voice input");
+          const code = String(errEv?.error || "");
+          const copy =
+            code === "not-allowed" || code === "service-not-allowed"
+              ? "Microphone access was denied. Allow microphone permission to dictate."
+              : code === "audio-capture"
+                ? "No microphone was found for voice dictation."
+                : code === "network"
+                  ? "Voice dictation needs a network connection and could not reach the speech service."
+                  : code === "no-speech"
+                    ? "No speech was detected. Try dictating again."
+                    : "Voice dictation stopped unexpectedly. Try again.";
+          if (code !== "aborted") overlays.toast(copy, { type: "error", durationMs: 4200 });
+          render();
         };
         rec.start();
       } catch {
@@ -2517,7 +2554,8 @@ export function createComposer(options = {}) {
     });
 
     const isStopState = snap.isStreaming || awaitingConfirmation;
-    micBtn.hidden = isStopState || (snap.canSubmit && !activeSpeechRec);
+    micBtn.hidden = isStopState;
+    if (activeSpeechRec) micBtn.classList.add("is-listening");
     micBtnEl = micBtn;
 
     const actionBtn = doc.createElement("button");
@@ -2733,6 +2771,10 @@ export function createComposer(options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    if (activeSpeechRec) {
+      try { activeSpeechRec.abort?.(); } catch { /* already stopped */ }
+      activeSpeechRec = null;
+    }
     clearDraftTimer();
     unsubscribeStore?.();
     abortIncompleteUploads();

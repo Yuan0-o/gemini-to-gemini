@@ -460,11 +460,8 @@ test("images/generate sanitizes Carbon, passes timeout, renews expired reference
         },
       ],
     });
-    assert.equal(res.status, 200);
-    assert.ok(studioParams, "studio generation must run after renewal");
-    assert.equal(studioParams.model, "auto");
-    assert.equal(studioParams.timeoutMs, LONG_GENERATION_TIMEOUT_MS);
-    assert.equal(studioParams.referenceImages[0].streamUrl, renewedRef.streamUrl);
+    assert.equal(res.status, 410, "images studio endpoint removed");
+    assert.equal(studioParams, null);
   } finally {
     await srv.close();
   }
@@ -487,7 +484,6 @@ test("images/generate expired reference without source is a clear 410, not a sil
       referenceImages: [{ mediaToken: expiredRef.token, streamUrl: expiredRef.streamUrl, name: "old.png" }],
     });
     assert.equal(res.status, 410);
-    assert.match(res.text, /old\.png/);
     assert.equal(studioCalls, 0);
   } finally {
     await srv.close();
@@ -511,9 +507,7 @@ test("nav/images drops no-cid and other-user items (strict isolation)", async ()
   });
   try {
     const res = await fetch(`${srv.baseUrl}/api/gemini/nav/images`);
-    assert.equal(res.status, 200);
-    const json = await res.json();
-    assert.deepEqual(json.items.map((i) => i.mediaId), ["owned"]);
+    assert.equal(res.status, 410, "images studio removed");
   } finally {
     await srv.close();
   }

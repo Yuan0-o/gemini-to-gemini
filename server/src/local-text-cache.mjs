@@ -124,10 +124,14 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
       const candidateUpstream = String(reg?.url || a?._upstreamUrl || "").trim();
       const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
-      if (safeUpstream) hasMedia = true;
+      const attKind = String(a?.kind || reg?.kind || "file");
+      const attMime = String(a?.mimeType || reg?.mimeType || "");
+      // A just-sent user image has no upstream URL yet: flag hasMedia so
+      // the next open hydrates it instead of serving a broken pill for 5m.
+      if (safeUpstream || attKind === "image" || attMime.startsWith("image/")) hasMedia = true;
       return {
         mediaId: mid,
-        kind: String(a?.kind || reg?.kind || "file"),
+        kind: attKind,
         name: sanitizeMediaFilename(a?.name || a?.filename || reg?.filename || "attachment"),
         mimeType: sanitizeMimeType(a?.mimeType || reg?.mimeType || "application/octet-stream"),
         size: Number.isFinite(Number(a?.size)) ? Number(a.size) : null,
@@ -297,6 +301,9 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
       ? t.userAttachments.map((a) => {
           if (a?._upstreamUrl) return signOne(a);
           const { _upstreamUrl, ...rest } = a || {};
+          if (rest.kind === "image" || String(rest.mimeType || "").startsWith("image/")) {
+            missingMediaSign = true;
+          }
           return { ...rest, streamUrl: "" };
         })
       : [],
@@ -314,6 +321,19 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
   }));
 
   return { turns, missingMediaSign };
+}
+
+export function buildSearchText(turns = []) {
+  if (!Array.isArray(turns)) return "";
+  const parts = [];
+  for (const t of turns) {
+    if (t?.markdown) parts.push(String(t.markdown));
+    if (t?.thinking?.text) parts.push(String(t.thinking.text));
+    if (Array.isArray(t?.userAttachments)) {
+      for (const a of t.userAttachments) if (a?.name) parts.push(String(a.name));
+    }
+  }
+  return parts.join("\n").slice(0, 200_000);
 }
 
 export class LocalTextCacheStore {
@@ -350,6 +370,24 @@ export class LocalTextCacheStore {
         CREATE INDEX IF NOT EXISTS idx_cached_conv_texts_slot_updated
           ON cached_conversation_texts(slot_id, updated_at DESC);
       `);
+      // Plain-text search column: turns_json LIKE matched JSON keys
+      // ("markdown", "role", ...) causing false positives.
+      const cols = this.db.prepare("PRAGMA table_info(cached_conversation_texts)").all();
+      if (!cols.some((c) => c.name === "search_text")) {
+        this.db.exec("ALTER TABLE cached_conversation_texts ADD COLUMN search_text TEXT NOT NULL DEFAULT ''");
+      }
+      const stale = this.db
+        .prepare("SELECT slot_id, cid, turns_json FROM cached_conversation_texts WHERE search_text = '' LIMIT 500")
+        .all();
+      const upd = this.db.prepare(
+        "UPDATE cached_conversation_texts SET search_text = ? WHERE slot_id = ? AND cid = ?"
+      );
+      for (const r of stale) {
+        try {
+          const turns = JSON.parse(r.turns_json || "[]");
+          upd.run(buildSearchText(turns), r.slot_id, r.cid);
+        } catch {}
+      }
     } catch {
       this.enabled = false;
     }
@@ -698,8 +736,8 @@ export class LocalTextCacheStore {
       const safeUid = String(userId || "").trim();
       this.db
         .prepare(
-          `INSERT INTO cached_conversation_texts(slot_id, cid, user_id, title, turns_json, task_meta_json, has_media, synced_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO cached_conversation_texts(slot_id, cid, user_id, title, turns_json, task_meta_json, has_media, synced_at, updated_at, search_text)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(slot_id, cid) DO UPDATE SET
              user_id = CASE WHEN cached_conversation_texts.user_id <> '' THEN cached_conversation_texts.user_id ELSE excluded.user_id END,
              title = CASE WHEN excluded.title <> '' AND lower(excluded.title) <> 'untitled chat' THEN excluded.title ELSE COALESCE(NULLIF(cached_conversation_texts.title, ''), excluded.title) END,
@@ -707,9 +745,10 @@ export class LocalTextCacheStore {
              task_meta_json = excluded.task_meta_json,
              has_media = excluded.has_media,
              synced_at = excluded.synced_at,
-             updated_at = excluded.updated_at`
+             updated_at = excluded.updated_at,
+             search_text = excluded.search_text`
         )
-        .run(sid, normCid, safeUid, safeTitle, turnsJson, taskMetaJson, hasMedia ? 1 : 0, now, now);
+        .run(sid, normCid, safeUid, safeTitle, turnsJson, taskMetaJson, hasMedia ? 1 : 0, now, now, buildSearchText(safeTurns));
       return true;
     } catch {
       return false;

@@ -2232,6 +2232,7 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     const stylesCss = await fs.readFile(new URL("../src/styles.css", import.meta.url), "utf8");
     assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*pointer-events: none;/s);
     assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*cursor: default;/s);
+    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*-webkit-tap-highlight-color: transparent;/s);
     assert.ok(!stylesCss.includes(".gem-ws-profile-left:hover"), "no hover effect on profile footer");
     assert.ok(!stylesCss.includes(".gem-ws-profile-left:active"), "no active effect on profile footer");
 

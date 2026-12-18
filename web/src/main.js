@@ -10,7 +10,7 @@ import "./styles/beautify.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
-import { appStore, sanitizeModelId } from "./core/app-store.js";
+import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync } from "./core/app-store.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
@@ -53,9 +53,21 @@ import { createSidebar } from "./features/sidebar.js";
 import { RENDER_VENDORS_READY_EVENT } from "./render/render-vendors.js";
 
 // Secondary views (Images Studio / Daily Brief) load on first open, not first paint.
-const SECONDARY_VIEWS = Object.freeze(["images", "daily-brief"]);
+// Removed surfaces (Images Studio / Daily Brief / Gems / Saved Info /
+// Extensions): no route mounts them any more; hashes redirect to chat and
+// the backend answers 410. The view-host plumbing below stays inert.
+const SECONDARY_VIEWS = Object.freeze([]);
 
-const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions"]);
+const PERSONALIZATION_VIEWS = Object.freeze([]);
+
+const REMOVED_VIEWS = new Set([
+  "images",
+  "daily-brief",
+  "gems",
+  "saved-info",
+  "extensions",
+  "personalization",
+]);
 
 function parseRemoteLoginHash(rawHash = "") {
   const hash = String(rawHash || "").trim();
@@ -162,9 +174,20 @@ function parseAppHash(rawHash = "") {
   }
   const clean = hash.replace(/^#\/?/, "").trim();
   if (!clean) {
-    return { kind: "workspace", view: "chat", cid: "" };
+    return { kind: "workspace", view: "chat", cid: "", shareToken: "" };
   }
-  const [seg0, seg1] = clean.split("/");
+  const queryIdx = clean.indexOf("?");
+  const pathPart = queryIdx >= 0 ? clean.slice(0, queryIdx) : clean;
+  const queryPart = queryIdx >= 0 ? clean.slice(queryIdx + 1) : "";
+  let shareToken = "";
+  if (queryPart) {
+    try {
+      shareToken = String(new URLSearchParams(queryPart).get("shareToken") || "").trim();
+    } catch {
+      shareToken = "";
+    }
+  }
+  const [seg0, seg1] = pathPart.split("/");
   let head = "";
   try {
     head = decodeURIComponent(seg0 || "").trim();
@@ -180,20 +203,22 @@ function parseAppHash(rawHash = "") {
         cid = String(seg1).trim();
       }
     }
-    return { kind: "workspace", view: "chat", cid };
+    return { kind: "workspace", view: "chat", cid, shareToken };
   }
-  if (head === "personalization") {
-    return { kind: "workspace", view: "saved-info", cid: "" };
+  if (REMOVED_VIEWS.has(head)) {
+    return { kind: "workspace", view: "chat", cid: "", shareToken: "" };
   }
   if (ROUTE_VIEW_SET.has(head)) {
-    return { kind: "workspace", view: head, cid: "" };
+    return { kind: "workspace", view: head, cid: "", shareToken: "" };
   }
-  return { kind: "workspace", view: "chat", cid: "" };
+  return { kind: "workspace", view: "chat", cid: "", shareToken: "" };
 }
 
-function buildAppHash(view, cid = "") {
+function buildAppHash(view, cid = "", shareToken = "") {
   if (view === "chat") {
-    return cid ? `#/chat/${encodeURIComponent(cid)}` : "#/chat";
+    if (!cid) return "#/chat";
+    const base = `#/chat/${encodeURIComponent(cid)}`;
+    return shareToken ? `${base}?shareToken=${encodeURIComponent(shareToken)}` : base;
   }
   return `#/${encodeURIComponent(view)}`;
 }
@@ -332,6 +357,7 @@ function createAppController() {
   // entry into another home entry. If Back cannot move (stack bottom),
   // the fallback sanitizes the entry in place after a short grace period.
   let staleSkipFallbackTimer = null;
+  let staleSkipSteps = 0;
   function clearStaleSkipFallback() {
     if (staleSkipFallbackTimer) {
       clearTimeout(staleSkipFallbackTimer);
@@ -339,6 +365,13 @@ function createAppController() {
     }
   }
   function skipStaleEntryOrFallback(fallback) {
+    staleSkipSteps += 1;
+    if (staleSkipSteps > 50) {
+      staleSkipSteps = 0;
+      clearStaleSkipFallback();
+      fallback();
+      return;
+    }
     clearStaleSkipFallback();
     staleSkipFallbackTimer = setTimeout(() => {
       staleSkipFallbackTimer = null;
@@ -622,7 +655,12 @@ function createAppController() {
     // Under Chromium history IPC throttling, pushState/replaceState may silently no-op; verify and fallback!
     if (window.location.hash !== target) {
       expectedSilentHash = target;
-      window.location.hash = target;
+      if (push) {
+        window.location.hash = target;
+      } else {
+        // Replace, never push an extra entry the Back button must cross.
+        window.location.replace(targetUrl);
+      }
     } else {
       expectedSilentHash = "";
     }
@@ -786,6 +824,20 @@ function createAppController() {
     }
   }
 
+  const recentlySettledRequestIds = new Map();
+  function recordSettledRequest(requestId) {
+    const id = String(requestId || "").trim();
+    if (!id) return;
+    const now = Date.now();
+    recentlySettledRequestIds.set(id, now);
+    for (const [key, at] of recentlySettledRequestIds) {
+      if (now - at > 60_000) recentlySettledRequestIds.delete(key);
+    }
+    while (recentlySettledRequestIds.size > 64) {
+      recentlySettledRequestIds.delete(recentlySettledRequestIds.keys().next().value);
+    }
+  }
+
   function scheduleSilentCrossDeviceSync(ev = {}) {
     if (currentMode !== "workspace" || !dom) return;
     if (workspaceSyncDebounceTimer) clearTimeout(workspaceSyncDebounceTimer);
@@ -805,16 +857,21 @@ function createAppController() {
         return;
       }
       if (
-        st.view === "chat" &&
-        !st.isTemporary &&
-        targetCid &&
-        st.cid === targetCid &&
         !convLoading &&
-        (!activeChatStream || (eventReqId && activeChatStream.requestId !== eventReqId))
+        !activeChatStream &&
+        shouldReloadActiveConversationOnSync({
+          reason: ev?.reason || "",
+          eventCid: targetCid,
+          eventRequestId: eventReqId,
+          activeCid: st.cid,
+          view: st.view,
+          isTemporary: st.isTemporary,
+          activeRequestId: activeChatStream?.requestId || "",
+          watchRequestId: activeWatchStream?.requestId || "",
+          recentlySettled: recentlySettledRequestIds,
+        })
       ) {
-        if (!activeChatStream) {
-          void openConversation(st.cid, { fromHistory: true });
-        }
+        void openConversation(st.cid, { fromHistory: true, silent: true });
       }
     }, 220);
   }
@@ -1561,6 +1618,7 @@ function createAppController() {
     // Slot status warning banner (non-intrusive)
     const slotBannerEl = document.createElement("div");
     slotBannerEl.className = "gem-slot-banner";
+    slotBannerEl.setAttribute("role", "alert");
     slotBannerEl.hidden = true;
     mainStageEl.appendChild(slotBannerEl);
 
@@ -1614,6 +1672,7 @@ function createAppController() {
 
     const chatErrorBarEl = document.createElement("div");
     chatErrorBarEl.className = "gem-chat-error-bar";
+    chatErrorBarEl.setAttribute("role", "alert");
     chatErrorBarEl.hidden = true;
 
     threadInnerEl.appendChild(convLoadingEl);
@@ -2064,9 +2123,10 @@ function createAppController() {
   }
 
 
-  function remixMediaInImagesStudio(mediaItem) {
-    if (!mediaItem) return;
-    activateView("images", { referenceImage: mediaItem });
+  function remixMediaInImagesStudio() {
+    // Images Studio was removed; the lightbox remix entry is hidden and
+    // any stale callback lands back in chat instead of a removed view.
+    activateView("chat");
   }
 
   function startChatWithGem(arg) {
@@ -2102,6 +2162,43 @@ function createAppController() {
     }
   }
 
+  // Official shortcuts: Cmd/Ctrl+K search, Cmd/Ctrl+Shift+O new chat,
+  // Esc stops generation when no overlay is open.
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("keydown", (ev) => {
+      if (!ev || ev.defaultPrevented || ev.isComposing) return;
+      const mod = ev.metaKey || ev.ctrlKey;
+      const key = String(ev.key || "").toLowerCase();
+      if (mod && key === "k") {
+        ev.preventDefault?.();
+        const input = document.querySelector?.(".gem-ws-search-input");
+        if (input && input.offsetParent !== null) {
+          input.focus?.();
+          input.select?.();
+        } else {
+          document.querySelector?.(".gem-ws-search-toggle-btn")?.click?.();
+          setTimeout(() => {
+            const next = document.querySelector?.(".gem-ws-search-input");
+            next?.focus?.();
+            next?.select?.();
+          }, 60);
+        }
+      } else if (mod && ev.shiftKey && key === "o") {
+        ev.preventDefault?.();
+        resetToNewChat();
+      } else if (ev.key === "Escape") {
+        if (document.querySelector?.("[data-overlay-id]")) return;
+        const stopBtn = document.querySelector?.(
+          '[data-composer-action="primary-action"].stop-ready'
+        );
+        if (stopBtn) {
+          ev.preventDefault?.();
+          stopBtn.click?.();
+        }
+      }
+    });
+  }
+
   function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false, fromHistory = false } = {}) {
     const prevView = appStore.getState().view;
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
@@ -2119,13 +2216,16 @@ function createAppController() {
     }
     appStore.startNewConversation({ temporary: isTemporary, tempId });
     const effectiveTempId = appStore.getState().tempId;
+    // tempId is a client-side session handle, never a cid: passing it as
+    // cid made the server 403 non-admins, navigated upstream to a fake
+    // /app/temp_<uuid>, and dropped every SSE frame on triplet mismatch.
     turnRenderer?.setConversation?.({
-      cid: isTemporary ? (effectiveTempId || "") : "",
+      cid: "",
       isTemporary,
       turns: [],
     });
     composerCtrl?.syncFromConversation?.({
-      cid: isTemporary ? (effectiveTempId || "") : "",
+      cid: "",
       isTemporary,
       tempId: effectiveTempId,
     });
@@ -2138,7 +2238,11 @@ function createAppController() {
     }
   }
 
-  async function openConversation(cid, { fromHistory = false } = {}) {
+  let activeShareToken = "";
+  async function openConversation(cid, { fromHistory = false, shareToken = null, silent = false } = {}) {
+    if (shareToken !== null && shareToken !== undefined) {
+      activeShareToken = String(shareToken || "").trim();
+    }
     const cleanCid = String(cid || "").trim();
     if (!cleanCid) {
       resetToNewChat({ fromHistory });
@@ -2257,10 +2361,18 @@ function createAppController() {
     chatErrorState = null;
     lastFailedSubmitPayload = null;
 
+    const curSt0 = appStore.getState();
+    const isSilentInPlace = Boolean(
+      silent &&
+        curSt0.view === "chat" &&
+        curSt0.cid === cleanCid &&
+        !curSt0.isTemporary &&
+        (turnRenderer?.getTurns?.()?.length || 0) > 0,
+    );
     const myEpoch = ++convLoadEpoch;
     const ctrl = new AbortController();
     convLoadController = ctrl;
-    convLoading = true;
+    if (!isSilentInPlace) convLoading = true;
 
     const curSt = appStore.getState();
     const prevView = curSt.view;
@@ -2273,15 +2385,20 @@ function createAppController() {
     if (curSt.cid !== cleanCid || curSt.isTemporary) {
       appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
     }
-    updateHashSilently(buildAppHash("chat", cleanCid), { push: !fromHistory });
-    turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns: [] });
+    updateHashSilently(buildAppHash("chat", cleanCid, activeShareToken), { push: !fromHistory });
+    if (!isSilentInPlace) {
+      turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns: [] });
+      syncChatEmptyState([]);
+    }
     composerCtrl?.syncFromConversation?.({ cid: cleanCid, isTemporary: false, tempId: null });
     renderChatErrorBar();
-    syncChatEmptyState([]);
     syncViewVisibility(appStore.getState());
 
     try {
-      const data = await api.getConversation(cleanCid, { signal: ctrl.signal });
+      const data = await api.getConversation(cleanCid, {
+        signal: ctrl.signal,
+        shareToken: activeShareToken,
+      });
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted) return;
       const turns = Array.isArray(data?.turns) ? data.turns : [];
       const rawTaskMeta =
@@ -2351,10 +2468,14 @@ function createAppController() {
         appStore.setTools(appStore.getState().tools.filter((t) => t !== "image_gen"));
       }
       appStore.setActiveTurns(turns);
-      turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns });
+      if (isSilentInPlace) {
+        turnRenderer?.setTurns?.(turns, { cid: cleanCid });
+      } else {
+        turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns });
+      }
       syncChatEmptyState(turns);
       syncViewVisibility(appStore.getState());
-      scrollChatToBottom({ force: true });
+      scrollChatToBottom({ force: !isSilentInPlace });
 
       // If this session is still running on the server (e.g. browser closed/refreshed after publishing), auto-reconnect read-only SSE to keep receiving live progress.
       const resumeReqId = String(data?.activeRequestId || "").trim();
@@ -2391,6 +2512,10 @@ function createAppController() {
         resetToNewChat({ fromHistory: true });
         return;
       }
+      if (isSilentInPlace) {
+        // Transient sync failure: keep the rendered turns, no error bar.
+        return;
+      }
       const translated = translateError(err, { role: appStore.getState().role });
       chatErrorState = {
         message: translated.message,
@@ -2409,7 +2534,7 @@ function createAppController() {
   }
 
   function activateView(rawView, params = {}, { fromHistory = false } = {}) {
-    const view = rawView === "personalization" ? "saved-info" : rawView;
+    const view = REMOVED_VIEWS.has(rawView) ? "chat" : rawView;
     const st = appStore.getState();
     const prevView = st.view;
 
@@ -2914,12 +3039,12 @@ function createAppController() {
     const cleanCid = String(cid || appStore.getState().cid || "").trim();
     if (!cleanCid) return false;
     try {
-      const data = await api.getConversation(cleanCid, { force: true });
+      const data = await api.getConversation(cleanCid, { force: true, shareToken: activeShareToken });
       let turns = Array.isArray(data?.turns) ? data.turns : [];
       const ids = (Array.isArray(mediaIds) ? mediaIds : []).map((id) => String(id || "").trim()).filter(Boolean);
       if (ids.length > 0 && typeof api.refreshMediaTokens === "function") {
         try {
-          const refreshed = await api.refreshMediaTokens({ cid: cleanCid, mediaIds: ids });
+          const refreshed = await api.refreshMediaTokens({ cid: cleanCid, mediaIds: ids, shareToken: activeShareToken });
           const byId = new Map(
             (Array.isArray(refreshed?.items) ? refreshed.items : []).map((it) => [it.mediaId, it])
           );
@@ -3037,7 +3162,12 @@ function createAppController() {
     const userId = String(st.user?.id || "").trim();
     const requestId = String(payload.requestId || generateRequestId()).trim();
     const isTemporary = Boolean(payload.temporary || st.isTemporary);
-    const initialCid = String(payload.cid || st.cid || "").trim();
+    const rawInitialCid = String(payload.cid || st.cid || "").trim();
+    // A temp_<uuid> handle is not an upstream cid; the first temporary
+    // message goes out with cid "" (+ tempId) so stream validation and
+    // upstream navigation stay correct.
+    const initialCid = isTemporary && /^temp[_-]/i.test(rawInitialCid) ? "" : rawInitialCid;
+    const tempId = String(payload.tempId || st.tempId || "").trim();
 
     chatErrorState = null;
     renderChatErrorBar();
@@ -3077,6 +3207,7 @@ function createAppController() {
               size: Number(u.size) || null,
               streamUrl: "",
               previewUrl: previewMeta?.previewUrl || "",
+              ...(previewMeta?._fileRef ? { _fileRef: previewMeta._fileRef } : {}),
             };
           })
         : [],
@@ -3144,6 +3275,7 @@ function createAppController() {
               cid: initialCid,
               requestId,
               temporary: isTemporary,
+              ...(isTemporary && tempId ? { tempId } : {}),
               ...(chatImgAspectRatio ? { imageAspectRatio: chatImgAspectRatio } : {}),
               ...(chatImgFormat ? { imageFormat: chatImgFormat } : {}),
             },
@@ -3414,6 +3546,7 @@ function createAppController() {
   }
 
   function finishChatStream(requestId, cid, isTemporary) {
+    recordSettledRequest(requestId);
     detachedPendingJobs.delete(String(requestId || "").trim());
     const isCurrentlyAttached = activeChatStream?.requestId === requestId;
     const finishedPrompt = isCurrentlyAttached ? activeChatStream.prompt || "" : "";
@@ -3484,6 +3617,7 @@ function createAppController() {
   }
 
   function handleChatStreamFailure(requestId, modelTurnIndex, message, meta = {}) {
+    recordSettledRequest(requestId);
     detachedPendingJobs.delete(String(requestId || "").trim());
     const isCurrentlyAttached = activeChatStream?.requestId === requestId;
     if (!isCurrentlyAttached) {
@@ -3745,7 +3879,7 @@ function createAppController() {
     });
   }
 
-  async function mountWorkspaceShell({ initialView = "chat", initialCid = "", fromHistory = false } = {}) {
+  async function mountWorkspaceShell({ initialView = "chat", initialCid = "", initialShareToken = "", fromHistory = false } = {}) {
     destroyRemoteLoginMode({ stopRemote: false });
     if (currentMode !== "workspace" || !dom) {
       destroyWorkspaceShell();
@@ -4037,7 +4171,7 @@ function createAppController() {
     syncViewVisibility(appStore.getState());
 
     if (initialView === "chat" && initialCid) {
-      await openConversation(initialCid, { fromHistory });
+      await openConversation(initialCid, { fromHistory, shareToken: initialShareToken });
     } else if (initialView && initialView !== "chat") {
       activateView(initialView, {}, { fromHistory });
     } else {
@@ -4093,6 +4227,7 @@ function createAppController() {
     await mountWorkspaceShell({
       initialView: parsed.view,
       initialCid: parsed.cid,
+      initialShareToken: parsed.shareToken || "",
       fromHistory,
     });
   }
@@ -4173,6 +4308,9 @@ function createAppController() {
     writeSessionAuthEpoch(safeSessionStorage(), activeAuthEpoch);
     if (bootDecision.action === "stale") {
       rootEl.innerHTML = "";
+      try {
+        if (document.body) document.body.style.visibility = "hidden";
+      } catch {}
       pendingPostLoginHash = "";
       const replaceCleanLanding = async () => {
         let landingHash = "#/login";
@@ -4213,7 +4351,16 @@ function createAppController() {
       if (authTransitionInFlight) return;
       // A popstate means a pending skip-back actually moved; cancel its
       // stack-bottom fallback (a fresh one is armed below if still stale).
-      if (ev?.type === "popstate") clearStaleSkipFallback();
+      if (ev?.type === "popstate") {
+        clearStaleSkipFallback();
+        if (!isStaleHistoryEntry({
+          urlEpoch: getUrlAuthEpoch(window.location.search),
+          stateEpoch: ev?.state?.authEpoch || window.history.state?.authEpoch || "",
+          activeEpoch: activeAuthEpoch,
+        })) {
+          staleSkipSteps = 0;
+        }
+      }
       const liveHash = window.location.hash || "";
       if (ev?.type !== "popstate") {
         if (expectedSilentHash && liveHash === expectedSilentHash) {
@@ -4302,6 +4449,9 @@ function createAppController() {
       // account era (session epoch moved on) is wiped.
       if (ev?.persisted && !staleSnapshot && urlEpoch === activeAuthEpoch) return;
       rootEl.innerHTML = "";
+      try {
+        if (document.body) document.body.style.visibility = "hidden";
+      } catch {}
       abortActiveChatStreamOnly();
       abortConvLoad();
       closeSharedLightbox();
@@ -4376,7 +4526,7 @@ function createAppController() {
       if (now - lastVisibilitySyncAt < 4000) return;
       lastVisibilitySyncAt = now;
       void api
-        .getConversation(targetCid, { force: true })
+        .getConversation(targetCid, { force: true, shareToken: activeShareToken })
         .then((data) => {
           const cur = appStore.getState();
           if (currentMode !== "workspace" || cur.view !== "chat" || String(cur.cid || "") !== targetCid) return;

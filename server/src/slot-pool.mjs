@@ -111,6 +111,66 @@ export const MAX_TEMP_SESSION_IDS = 256;
 export const MAX_OWNERSHIP_ENTRIES = 2000;
 export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
 
+/**
+ * Outer slot-operation deadline that the running task can extend.
+ * Inner streaming loops lift their own deadline when plain chat turns
+ * into observed video/music/research (600s) or after pre-stream setup
+ * (navigation/attachment upload); without this hook the fixed outer
+ * 180s timer killed those generations mid-flight. extendTimeout(ms)
+ * guarantees at least `ms` remaining from now (capped at 65 minutes).
+ */
+export function createExtendableDeadline(timeoutMs, onTimeout) {
+  const base = Number(timeoutMs);
+  let timer = null;
+  let timedOut = false;
+  let cleared = false;
+  let deadlineAt = Number.isFinite(base) && base > 0 ? Date.now() + base : 0;
+  let rejectFn = null;
+  const promise = new Promise((_, reject) => {
+    rejectFn = reject;
+  });
+  // Avoid unhandled rejection when the task wins and nobody races us.
+  promise.catch(() => {});
+  const arm = () => {
+    if (cleared || timedOut || !deadlineAt) return;
+    if (timer) clearTimeout(timer);
+    const remaining = Math.max(0, deadlineAt - Date.now());
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        onTimeout?.();
+      } catch {}
+      const totalSec = Math.round((Number(timeoutMs) || remaining) / 1000);
+      rejectFn(
+        createSlotError(504, "UPSTREAM_TIMEOUT", `Slot operation timed out (${totalSec}s)`)
+      );
+    }, remaining);
+    timer.unref?.();
+  };
+  arm();
+  return {
+    promise,
+    get timedOut() {
+      return timedOut;
+    },
+    extendTimeout(ms) {
+      const want = Number(ms);
+      if (cleared || timedOut || !Number.isFinite(want) || want <= 0) return false;
+      const capped = Math.min(want, 65 * 60_000);
+      const candidate = Date.now() + capped;
+      if (candidate <= deadlineAt) return false;
+      deadlineAt = candidate;
+      arm();
+      return true;
+    },
+    clear() {
+      cleared = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 const KNOWN_ERROR_CODES = new Set(SLOT_ERROR_CODES);
 
 // Fallback menu before the upstream scrape lands. Unknown tier never
@@ -646,7 +706,7 @@ export function isGeneratedFileContentType(ct) {
   return GENERATED_FILE_MIME_RE.test(clean);
 }
 export function isGeneratedFileDownloadUrl(rawUrl) {
-  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl)\/|(?:contribution|drive)\.usercontent\.google\.com\//i.test(
+  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(
     String(rawUrl || "")
   );
 }
@@ -1156,11 +1216,26 @@ export class GeminiSlotRuntime {
         },
       });
       const timeoutMs = opts?.timeoutMs !== undefined ? Number(opts.timeoutMs) : 180_000;
-      let timer = null;
       let onAbort = null;
       let recycle = true;
       let taskSettled = false;
-      const taskPromise = Promise.resolve().then(() => taskFn(scopedRuntime));
+      const deadline = createExtendableDeadline(timeoutMs, () => {
+        recycle = false;
+        // Kill the orphaned polling loop: aborting the registered
+        // controller stops runPageStreamingLoop before this page is
+        // recycled to the next user.
+        const reqId = String(opts?.requestId || "").trim();
+        if (reqId) {
+          try {
+            const regCtrl = this._abortControllers.get(reqId);
+            if (regCtrl && typeof regCtrl.abort === "function" && !regCtrl.signal?.aborted) {
+              regCtrl.abort("SLOT_OP_TIMEOUT");
+            }
+          } catch {}
+        }
+      });
+      const taskControls = { extendTimeout: (ms) => deadline.extendTimeout(ms) };
+      const taskPromise = Promise.resolve().then(() => taskFn(scopedRuntime, taskControls));
       const settledPromise = taskPromise.then(
         () => {
           taskSettled = true;
@@ -1172,15 +1247,7 @@ export class GeminiSlotRuntime {
       try {
         const racers = [taskPromise];
         if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-          racers.push(
-            new Promise((_, reject) => {
-              timer = setTimeout(() => {
-                recycle = false;
-                reject(createSlotError(504, "UPSTREAM_TIMEOUT", `Slot operation timed out (${Math.round(timeoutMs / 1000)}s)`));
-              }, timeoutMs);
-              timer.unref?.();
-            })
-          );
+          racers.push(deadline.promise);
         }
         if (signal && typeof signal.addEventListener === "function") {
           racers.push(
@@ -1212,7 +1279,7 @@ export class GeminiSlotRuntime {
         }
         throw err;
       } finally {
-        if (timer) clearTimeout(timer);
+        deadline.clear();
         if (onAbort && signal && typeof signal.removeEventListener === "function") {
           try {
             signal.removeEventListener("abort", onAbort);
@@ -1879,28 +1946,16 @@ export class GeminiSlotRuntime {
     const execOnce = async () => {
       const timeoutMs = entry.timeoutMs;
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        return await entry.taskFn();
+        return await entry.taskFn({ extendTimeout: () => false });
       }
-      let timer = null;
-      let timedOut = false;
-      const fnPromise = Promise.resolve().then(() => entry.taskFn());
+      const deadline = createExtendableDeadline(timeoutMs, () => {});
+      const taskControls = { extendTimeout: (ms) => deadline.extendTimeout(ms) };
+      const fnPromise = Promise.resolve().then(() => entry.taskFn(taskControls));
       try {
-        return await Promise.race([
-          fnPromise,
-          new Promise((_, reject) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              reject(createSlotError(504, "UPSTREAM_TIMEOUT", `Slot operation timed out (${Math.round(timeoutMs / 1000)}s)`));
-            }, timeoutMs);
-            timer.unref?.();
-          }),
-        ]);
+        return await Promise.race([fnPromise, deadline.promise]);
       } finally {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (timedOut) {
+        deadline.clear();
+        if (deadline.timedOut) {
           if (entry.requestId) {
             try {
               const regCtrl = this._abortControllers.get(entry.requestId);
@@ -3728,6 +3783,37 @@ export class SlotPoolManager extends EventEmitter {
     };
   }
 
+  registerTempAlias(tempId, upstreamCid, slotId = "") {
+    const tid = normalizeCid(tempId);
+    const cid = normalizeCid(upstreamCid);
+    if (!tid || !cid || tid === cid) return false;
+    if (!this._tempAliases) this._tempAliases = new Map();
+    this._tempAliases.set(`${String(slotId || "").trim()}::${tid}`, cid);
+    while (this._tempAliases.size > 512) {
+      const oldest = this._tempAliases.keys().next().value;
+      if (oldest === undefined) break;
+      this._tempAliases.delete(oldest);
+    }
+    return true;
+  }
+
+  resolveTempAlias(tempId, slotId = "") {
+    const tid = normalizeCid(tempId);
+    if (!tid || !this._tempAliases) return "";
+    return (
+      this._tempAliases.get(`${String(slotId || "").trim()}::${tid}`) ||
+      this._tempAliases.get(`::${tid}`) ||
+      ""
+    );
+  }
+
+  clearTempAlias(tempId, slotId = "") {
+    const tid = normalizeCid(tempId);
+    if (!tid || !this._tempAliases) return;
+    this._tempAliases.delete(`${String(slotId || "").trim()}::${tid}`);
+    this._tempAliases.delete(`::${tid}`);
+  }
+
   registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false, title = "", isPinned = null, snippet = "", lastMessageAt = 0, localConvId = "", source = "" } = {}) {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
@@ -4142,8 +4228,19 @@ export class SlotPoolManager extends EventEmitter {
     if (q) {
       const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
       let hasCacheTable = false;
-      try { hasCacheTable = Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cached_conversation_texts'").get()); } catch {}
-      if (hasCacheTable) {
+      let hasSearchText = false;
+      try {
+        hasCacheTable = Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cached_conversation_texts'").get());
+        if (hasCacheTable) {
+          hasSearchText = this.db.prepare("PRAGMA table_info(cached_conversation_texts)").all()
+            .some((c) => c.name === "search_text");
+        }
+      } catch {}
+      if (hasCacheTable && hasSearchText) {
+        where.push(`(uc.title LIKE ? ESCAPE '\\' OR uc.snippet LIKE ? ESCAPE '\\' OR EXISTS (
+          SELECT 1 FROM cached_conversation_texts c WHERE c.slot_id = uc.slot_id AND c.cid = uc.cid AND c.search_text LIKE ? ESCAPE '\\'))`);
+        params.push(like, like, like);
+      } else if (hasCacheTable) {
         where.push(`(uc.title LIKE ? ESCAPE '\\' OR uc.snippet LIKE ? ESCAPE '\\' OR EXISTS (
           SELECT 1 FROM cached_conversation_texts c WHERE c.slot_id = uc.slot_id AND c.cid = uc.cid AND c.turns_json LIKE ? ESCAPE '\\'))`);
         params.push(like, like, like);
@@ -4168,6 +4265,7 @@ export class SlotPoolManager extends EventEmitter {
         pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
         updatedAt: Number(r.last_message_at || r.updated_at) || 0,
         snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
+        ...(q ? { matchedQuery: true } : {}),
         url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
         isTemp: false, isGenerating: false,
         ...(isAdmin ? { ownerUserId: String(r.user_id || ""), ownerUsername: String(r.owner_username || "") } : {}),
@@ -4180,7 +4278,7 @@ export class SlotPoolManager extends EventEmitter {
     } catch { return null; }
   }
 
-  updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0 } = {}) {
+  updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0, preserveOrder = false } = {}) {
     const sid = String(slotId || "").trim(), normCid = normalizeCid(cid);
     if (!sid || !normCid || !this.db?.prepare) return false;
     if (this.isConversationDeleted(sid, normCid)) return false;
@@ -4192,13 +4290,14 @@ export class SlotPoolManager extends EventEmitter {
            is_pinned = CASE WHEN ? IS NULL THEN is_pinned ELSE ? END,
            pinned_at = CASE WHEN ? IS NULL THEN pinned_at WHEN ? = 1 THEN ? ELSE NULL END,
            snippet = CASE WHEN ? IS NULL OR ? = '' THEN snippet ELSE ? END,
-           last_message_at = MAX(last_message_at, ?), updated_at = ?
+           last_message_at = MAX(last_message_at, ?),
+           updated_at = CASE WHEN ? = 1 THEN updated_at ELSE ? END
          WHERE slot_id = ? AND cid = ? AND deleted_at IS NULL`
       ).run(title, title, title ? String(title).slice(0, 200) : null,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0, now,
             snippet, snippet, snippet ? String(snippet).slice(0, 500) : null,
-            Number(lastMessageAt) || 0, now, sid, normCid);
+            Number(lastMessageAt) || 0, preserveOrder ? 1 : 0, now, sid, normCid);
       return Number(info?.changes || 0) > 0;
     } catch { return false; }
   }

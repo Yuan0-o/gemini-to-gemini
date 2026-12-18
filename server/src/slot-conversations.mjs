@@ -1879,7 +1879,7 @@ async function extractRawConversationFromUpstream(
                 }
                 if (
                   lastMr.querySelector(
-                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, immersive-entry-chip, inline-preview"
+                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, generated-file-chip, file-preview-chip, generated-file-senna-preview, immersive-entry-chip, inline-preview"
                   )
                 ) {
                   return true;
@@ -1923,7 +1923,7 @@ async function extractRawConversationFromUpstream(
             im.setAttribute("loading", "eager");
           });
           const targets = document.querySelectorAll(
-            ".svg-preview, genui-sandbox, generated-image, single-image, immersive-entry-chip, inline-preview, generated-file"
+            ".svg-preview, genui-sandbox, generated-image, single-image, immersive-entry-chip, inline-preview, generated-file, generated-file-chip, file-preview-chip, generated-file-senna-preview"
           );
           for (const el of targets) {
             try {
@@ -1979,8 +1979,9 @@ async function extractRawConversationFromUpstream(
 
       // Temporarily expand collapsed lazy thinking steps and ALWAYS collapse them back in finally
       let expandedIndices = [];
+      let expandedThoughtIndices = [];
       try {
-        expandedIndices = await raceWithSignal(
+        const expanded = await raceWithSignal(
           page
             .evaluate(() => {
               const clicked = [];
@@ -1993,13 +1994,27 @@ async function extractRawConversationFromUpstream(
                   clicked.push(i);
                 }
               });
-              return clicked;
+              // Collapsed <model-thoughts> (official thinking block) must
+              // expand too, or extraction returns empty thinking text.
+              const thoughtClicked = [];
+              const thoughtHeaders = document.querySelectorAll(
+                "model-thoughts .thinking-header, model-thoughts button[aria-expanded]"
+              );
+              thoughtHeaders.forEach((hdr, i) => {
+                if (hdr.getAttribute("aria-expanded") === "false") {
+                  hdr.click();
+                  thoughtClicked.push(i);
+                }
+              });
+              return { clicked, thoughtClicked };
             })
-            .catch(() => []),
+            .catch(() => ({ clicked: [], thoughtClicked: [] })),
           signal
         );
+        expandedIndices = expanded?.clicked || [];
+        expandedThoughtIndices = expanded?.thoughtClicked || [];
 
-        if (expandedIndices.length > 0 && typeof page.waitForTimeout === "function") {
+        if ((expandedIndices.length > 0 || expandedThoughtIndices.length > 0) && typeof page.waitForTimeout === "function") {
           await raceWithSignal(page.waitForTimeout(250), signal);
         }
 
@@ -2036,7 +2051,7 @@ async function extractRawConversationFromUpstream(
               document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
               Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                 const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                return /^(auto|hydrogen|neon)(\s|$)/i.test(t);
+                return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
               });
             const rawModelText = modeBtn
               ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -2044,7 +2059,8 @@ async function extractRawConversationFromUpstream(
                   .trim()
               : "";
             let activeModel = "";
-            if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+            if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+            else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
             else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
             else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
             const rawTitle = String(document.title || "")
@@ -2127,7 +2143,7 @@ async function extractRawConversationFromUpstream(
                 document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
                 Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                   const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                  return /^(auto|hydrogen|neon)(\s|$)/i.test(t);
+                  return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
                 });
               const rawModelText = modeBtn
                 ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -2135,7 +2151,8 @@ async function extractRawConversationFromUpstream(
                     .trim()
                 : "";
               let activeModel = "";
-              if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+              if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+            else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
               else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
               else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
               const rawTitle = String(document.title || "")
@@ -2225,16 +2242,24 @@ async function extractRawConversationFromUpstream(
           rawTurns,
         };
       } finally {
-        if (expandedIndices.length > 0) {
+        if (expandedIndices.length > 0 || expandedThoughtIndices.length > 0) {
           await page
-            .evaluate((indices) => {
+            .evaluate(({ indices, thoughtIndices }) => {
               const headers = document.querySelectorAll("spark-thinking-steps .thinking-header.clickable");
               for (const i of indices) {
                 if (headers[i] && headers[i].getAttribute("aria-expanded") === "true") {
                   headers[i].click();
                 }
               }
-            }, expandedIndices)
+              const thoughtHeaders = document.querySelectorAll(
+                "model-thoughts .thinking-header, model-thoughts button[aria-expanded]"
+              );
+              for (const i of thoughtIndices) {
+                if (thoughtHeaders[i] && thoughtHeaders[i].getAttribute("aria-expanded") === "true") {
+                  thoughtHeaders[i].click();
+                }
+              }
+            }, { indices: expandedIndices, thoughtIndices: expandedThoughtIndices })
             .catch(() => {});
         }
       }

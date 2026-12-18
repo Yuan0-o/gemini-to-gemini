@@ -265,14 +265,11 @@ test("images studio: 0-owned empty, strict filter, sourceCid check", async () =>
     { cid: "", streamUrl: "/api/gemini/media/fake2", title: "no cid" },
   ];
   assert.deepEqual(filterStudioGalleryItems(studioItems, { ownedCids: new Set() }), []);
-  const newbie = await call("newbie", "GET", "/api/gemini/nav/images");
-  assert.equal(newbie.status, 200);
-  assert.deepEqual(newbie.json.items, []);
-  const bobImgs = await call("bob", "GET", "/api/gemini/nav/images");
-  assert.deepEqual(bobImgs.json.items, [], "bob must not see alice/no-cid images");
-  const aliceImgs = await call("alice", "GET", "/api/gemini/nav/images");
-  assert.equal(aliceImgs.json.items.length, 1);
-  assert.equal(aliceImgs.json.items[0].cid, "cid_a_1");
+  // Images Studio is a removed feature: 410 for everyone.
+  for (const who of ["newbie", "bob", "alice", "admin"]) {
+    const r = await call(who, "GET", "/api/gemini/nav/images");
+    assert.equal(r.status, 410, `${who} nav/images removed`);
+  }
 
   // media assets recorded for alice only
   pool.recordMediaAssets("slot-1", "alice", "cid_a_1",
@@ -283,9 +280,8 @@ test("images studio: 0-owned empty, strict filter, sourceCid check", async () =>
   const gen = await call("bob", "POST", "/api/gemini/images/generate", {
     prompt: "x", referenceImages: [{ sourceCid: "cid_a_1", mediaId: "m1", streamUrl: "/api/gemini/media/expired", mediaToken: "bad" }],
   });
-  // sourceCid guard fires (403) before any refresh/generate for bob.
-  // (Expired-token path is only reached for owned source cids.)
-  assert.equal(gen.status, 403, gen.text.slice(0, 160));
+  // Removed feature gate fires before any refresh/generate.
+  assert.equal(gen.status, 410, gen.text.slice(0, 160));
   studioItems = [];
 });
 
@@ -329,13 +325,12 @@ test("shared-slot surfaces + status masking", async () => {
     ["POST", "/api/gemini/daily-brief/refresh", {}],
   ]) {
     const r = await call("alice", method, p, body);
-    assert.equal(r.status, 403, `${method} ${p} -> ${r.status}`);
-    assert.equal(r.json.code, "SHARED_SLOT_ADMIN_ONLY");
+    assert.equal(r.status, 410, `${method} ${p} -> ${r.status} (removed feature)`);
   }
   const adminSaved = await call("admin", "GET", "/api/gemini/saved-info");
-  assert.equal(adminSaved.status, 200);
+  assert.equal(adminSaved.status, 410, "removed even for admin");
   const gemsRead = await call("alice", "GET", "/api/gemini/gems");
-  assert.equal(gemsRead.status, 200, "read-only gems still usable");
+  assert.equal(gemsRead.status, 410, "gems removed");
 
   pool.getSlotStatus = async () => ({
     ready: true, googleAccount: "shared@gmail.com", googleDisplayName: "Shared",

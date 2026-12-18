@@ -1176,8 +1176,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       headers: authHeaders,
       body: JSON.stringify({ prompt: "cat", inlineFiles: ["data:image/png;base64,AAAA"] }),
     });
-    assert.equal(inlineImgRes.status, 400);
-    assert.equal((await inlineImgRes.json()).code, "UNSUPPORTED_FILE");
+    assert.equal(inlineImgRes.status, 410, "images studio endpoint removed");
 
     // 2. Retired legacy /api/relay/* endpoints return 404 NOT_FOUND
     for (const retiredPath of ["/api/relay/upload/init", "/api/relay/download/sign"]) {
@@ -1249,10 +1248,12 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
     ];
 
     const sharedSlotGated = new Set([
-      "POST /api/gemini/daily-brief/refresh", "POST /api/gemini/gems", "PATCH /api/gemini/gems/gem_1",
+      "GET /api/gemini/nav/images", "GET /api/gemini/daily-brief",
+      "POST /api/gemini/daily-brief/refresh", "GET /api/gemini/gems",
+      "POST /api/gemini/gems", "PATCH /api/gemini/gems/gem_1",
       "DELETE /api/gemini/gems/gem_1", "GET /api/gemini/saved-info", "POST /api/gemini/saved-info",
       "PATCH /api/gemini/saved-info/si_1", "DELETE /api/gemini/saved-info/si_1",
-      "PATCH /api/gemini/extensions/ext_youtube",
+      "GET /api/gemini/extensions", "PATCH /api/gemini/extensions/ext_youtube",
     ]);
     for (const [method, urlPath, body] of jsonChecks) {
       const res = await fetch(`${srv.baseUrl}${urlPath}`, {
@@ -1261,8 +1262,8 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       if (sharedSlotGated.has(`${method} ${urlPath}`)) {
-        assert.equal(res.status, 403, `${method} ${urlPath} shared-slot admin-only, got ${res.status}`);
-        assert.equal((await res.json()).code, "SHARED_SLOT_ADMIN_ONLY");
+        assert.equal(res.status, 410, `${method} ${urlPath} removed feature, got ${res.status}`);
+        await res.text();
         continue;
       }
       assert.equal(res.status, 200, `${method} ${urlPath} expected 200, got ${res.status}`);
@@ -1276,7 +1277,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["/api/gemini/conversations/cid_stream_1/turns/1/regenerate", { requestId: "req_regen" }],
       ["/api/gemini/conversations/cid_stream_1/turns/1/modify", { requestId: "req_mod", style: "shorter" }],
       ["/api/gemini/conversations/cid_stream_1/research/approve", { requestId: "req_res", action: "start" }],
-      ["/api/gemini/images/generate", { requestId: "req_img", prompt: "sunset mountain" }],
     ];
     for (const [urlPath, body] of sseChecks) {
       const res = await fetch(`${srv.baseUrl}${urlPath}`, {
@@ -1964,14 +1964,11 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
     assert.deepEqual(listB.pinnedItems, []);
     assert.deepEqual(listB.ownedCids, ["f9b8123400112233"]);
 
-    // 7. Images Studio also isolates per-account CIDs on the shared slot
-    const studioB = await (
-      await fetch(`${srv2.baseUrl}/api/gemini/nav/images`, {
+    // 7. Images Studio is removed (410) for every account.
+    const studioB = await fetch(`${srv2.baseUrl}/api/gemini/nav/images`, {
         headers: { Authorization: "Bearer tok-alice2" },
-      })
-    ).json();
-    assert.deepEqual(studioB.items.map((x) => x.mediaId), ["img_b"]);
-
+    });
+    assert.equal(studioB.status, 410);
     // 8. Alice2 attempting ANY read/write/stream on Alice's e3c4614557b430d2 OR unowned_google_99 -> 403 FORBIDDEN!
     for (const blockedReq of [
       ["GET", "/api/gemini/conversations/e3c4614557b430d2"],

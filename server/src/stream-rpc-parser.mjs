@@ -1705,9 +1705,32 @@ export class TurnDeltaTracker {
         const fp = stableJsonKey(fpObj);
         if (this._generatedFileFingerprints.get(key) === fp) continue;
         this._generatedFileFingerprints.set(key, fp);
-        const existingIdx = this._generatedFiles.findIndex(
+        let existingIdx = this._generatedFiles.findIndex(
           (item) => String(item.fileId || item.mediaId || item.filename || item.name || "").trim() === key
         );
+        if (existingIdx < 0) {
+          // cid "" -> "<id>" transition changes fileId; match the stale
+          // pre-cid row by (fileIndex, filename) when it had no URL yet.
+          existingIdx = this._generatedFiles.findIndex(
+            (item) =>
+              !item.downloadUrl &&
+              !item.streamUrl &&
+              Number(item.fileIndex ?? -1) === Number(gf.fileIndex ?? -2) &&
+              String(item.filename || item.name || "").trim().toLowerCase() ===
+                String(gf.filename || gf.name || "").trim().toLowerCase() &&
+              String(gf.filename || gf.name || "").trim() !== ""
+          );
+          if (existingIdx >= 0) {
+            const staleKey = String(
+              this._generatedFiles[existingIdx].fileId ||
+                this._generatedFiles[existingIdx].mediaId ||
+                this._generatedFiles[existingIdx].filename ||
+                this._generatedFiles[existingIdx].name ||
+                ""
+            ).trim();
+            if (staleKey && staleKey !== key) this._generatedFileFingerprints.delete(staleKey);
+          }
+        }
         if (existingIdx >= 0) this._generatedFiles[existingIdx] = clone;
         else this._generatedFiles.push(clone);
         updatedGeneratedFiles.push(clone);

@@ -376,6 +376,9 @@ export function openAttachmentPreview({
     dl.type = "button";
     dl.className = "gem-att-preview-download-btn";
     dl.textContent = "Download file";
+    const canDownload = Boolean(localBlob || streamUrl || localUrl);
+    dl.disabled = !canDownload;
+    if (!canDownload) dl.title = "Download is not available for this attachment.";
     dl.addEventListener("click", () => { void download(); });
     wrap.append(icon, msg, dl);
     bodyEl.appendChild(wrap);
@@ -432,6 +435,11 @@ export function openAttachmentPreview({
 
   async function render() {
     try {
+      if (!localBlob && !streamUrl && !localUrl) {
+        infoState("This attachment is no longer available. It may have expired upstream.");
+        downloadBtn.disabled = true;
+        return;
+      }
       if (type === "office" || type === "archive" || type === "unknown") {
         infoState(
           type === "office"

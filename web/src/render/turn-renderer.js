@@ -134,7 +134,8 @@ function formatThinkingHeaderText(thinking = {}) {
   if (thinking?.isThinking) {
     return UI_COPY.streaming.thinking;
   }
-  return UI_COPY.streaming.expandThinking;
+  const secs = Number(thinking?.durationSec) || 0;
+  return secs > 0 ? formatThinkingDuration(secs) : UI_COPY.streaming.expandThinking;
 }
 
 const THINKING_TICK_MS = 500;
@@ -620,6 +621,8 @@ export function partitionUserAttachments(userAttachments = [], attachmentsMeta =
         mimeType: String(raw.mimeType ?? "").trim(),
         size: Number.isFinite(Number(raw.size)) ? Math.max(0, Number(raw.size)) : 0,
         streamUrl: hasSafeStream ? streamUrl : "",
+        ...(raw._fileRef ? { _fileRef: raw._fileRef, blob: raw._fileRef } : {}),
+        ...(previewUrl ? { previewUrl } : {}),
       });
     }
   }
@@ -1007,6 +1010,20 @@ export function createTtsController({
 
     activeTurnKey = String(turnKey);
     notify();
+    // Watchdog: some engines drop utterance end events; if synthesis is
+    // idle while we still think we are speaking, reset the UI state.
+    const watchdog = setInterval(() => {
+      if (sessionToken !== currentToken) {
+        clearInterval(watchdog);
+        return;
+      }
+      if (speechSynthesisImpl && speechSynthesisImpl.speaking === false && speechSynthesisImpl.pending === false) {
+        clearInterval(watchdog);
+        activeTurnKey = null;
+        notify();
+      }
+    }, 1500);
+    watchdog?.unref?.();
 
     try {
       for (const chunk of chunks) {
@@ -1498,6 +1515,16 @@ export function createTurnRenderer(options = {}) {
       textarea.addEventListener("input", () => {
         editDraftValue = String(textarea.value ?? "");
       });
+      textarea.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault?.();
+          ev.stopPropagation?.();
+          cancelUserEdit(turnIdx);
+        } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+          ev.preventDefault?.();
+          submitUserEdit(turnIdx, textarea.value);
+        }
+      });
       record.editTextareaEl = textarea;
       editBox.appendChild(textarea);
 
@@ -1606,7 +1633,16 @@ export function createTurnRenderer(options = {}) {
       thinkContentEl.appendChild(list);
     } else {
       thinkContentEl.className = "gem-think-content gem-think-content--plain";
-      thinkContentEl.textContent = thinking?.text || "";
+      const thinkingText = thinking?.text || "";
+      const hasMarkdown = /(^|\n)\s*(#{1,6}\s|[-*>]\s|\d+\.\s)|[*_`]|\[[^\]]+\]\(/.test(thinkingText);
+      const rendered = hasMarkdown
+        ? renderMarkdownPipeline(thinkingText, { streaming: false })
+        : null;
+      if (rendered?.html) {
+        thinkContentEl.innerHTML = rendered.html;
+      } else {
+        thinkContentEl.textContent = thinking?.text || "";
+      }
     }
   }
 
@@ -1740,9 +1776,18 @@ export function createTurnRenderer(options = {}) {
 
       const dlBtn = doc.createElement("span");
       dlBtn.className = "gem-generated-file-dl";
-      dlBtn.setAttribute("aria-label", `Download ${file.filename}`);
-      dlBtn.setAttribute("title", `Download ${file.filename}`);
-      dlBtn.innerHTML = Icons.download;
+      const isPendingFile = !hasUrl && (file.extractionState === "pending" || file.extractionState === "unresolved");
+      dlBtn.setAttribute(
+        "aria-label",
+        isPendingFile ? `Preparing ${file.filename}` : `Download ${file.filename}`
+      );
+      dlBtn.setAttribute("title", isPendingFile ? "Preparing file…" : `Download ${file.filename}`);
+      dlBtn.innerHTML = isPendingFile ? Icons.spinnerRing : Icons.download;
+      if (isPendingFile) {
+        card.classList.add("is-pending");
+        card.setAttribute("aria-busy", "true");
+        typeEl.textContent = `${file.fileType || "FILE"} · Preparing…`;
+      }
       card.appendChild(dlBtn);
 
       if (hasUrl) {
@@ -2417,7 +2462,9 @@ export function createTurnRenderer(options = {}) {
       const ttsLabel = speaking ? UI_COPY.streaming.stopReading : UI_COPY.streaming.readAloud;
       const ttsBtn = doc.createElement("button");
       ttsBtn.type = "button";
-      ttsBtn.className = `gem-turn-action-btn is-overflow-hidden${speaking ? " is-active" : ""}`;
+      // While speaking the stop control must stay visible, not hidden
+      // inside the overflow menu.
+      ttsBtn.className = `gem-turn-action-btn${speaking ? " is-active is-tts-stop" : " is-overflow-hidden"}`;
       ttsBtn.setAttribute("data-turn-action", "listen");
       ttsBtn.setAttribute("aria-pressed", speaking ? "true" : "false");
       ttsBtn.setAttribute("aria-label", ttsLabel);
@@ -3088,7 +3135,9 @@ export function createTurnRenderer(options = {}) {
     if (destroyed) return;
     attachmentReadyClearTimer.cancelAll();
     if (cid !== undefined) {
-      currentCid = String(cid ?? "").trim();
+      const nextCid = String(cid ?? "").trim();
+      if (nextCid !== currentCid) tts.stop();
+      currentCid = nextCid;
     }
     turns = cloneTurnsSnapshot(nextTurns);
     renderAllTurns();

@@ -644,7 +644,7 @@ test("image_gen verifies via menu_checked with no companion chip (no UPSTREAM_BU
 test("assessObservedMediaWait holds for pending/unresolved file, settles ready file", () => {
   const pending = assessObservedMediaWait({ pendingFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 1000 });
   assert.equal(pending.hold, true);
-  assert.equal(pending.graceLimitMs, 20_000);
+  assert.equal(pending.graceLimitMs, 45_000);
   assert.equal(
     assessObservedMediaWait({ unresolvedFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 1000 }).hold,
     true
@@ -660,7 +660,7 @@ test("assessObservedMediaWait holds for pending/unresolved file, settles ready f
     }).reason,
     "generated_file_present"
   );
-  const expired = assessObservedMediaWait({ pendingFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 21_000 });
+  const expired = assessObservedMediaWait({ pendingFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 46_000 });
   assert.equal(expired.hold, false);
   assert.equal(expired.fail, false);
 });

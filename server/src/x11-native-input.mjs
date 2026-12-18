@@ -1342,7 +1342,8 @@ export async function x11SubmitPromptOnPage(
     await xdo(display, ["key", "Return"], signal);
 
     const lowModel = cleanModel.toLowerCase();
-    const isPreviewWebChannel = (mode === "chat" || mode === "images") && (lowModel === "neon" || !lowModel);
+    const isPreviewWebChannel =
+      (mode === "chat" || mode === "images") && (lowModel === "neon" || lowModel === "carbon" || !lowModel);
     // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s for Neon)
     const minVisibleHoldMs = isPreviewWebChannel ? 3000 : 600;
     const maxConfirmMs = isPreviewWebChannel ? 3400 : 1800;
