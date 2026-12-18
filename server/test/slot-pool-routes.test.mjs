@@ -1286,6 +1286,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
         body: JSON.stringify({ canvasId: "cv_1", content: "new" }),
       });
       assert.equal(res.status, 410, `canvas/${action} expected 410, got ${res.status}`);
+      await res.text();
     }
     for (const tools of [["canvas"], ["Canvas"], ["画布"], ["画布协作"], ["image_gen", "canvas"]]) {
       const res = await fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
@@ -1670,6 +1671,7 @@ test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportC
       body: JSON.stringify({ canvasId: "cv_spy", format: "markdown", content: "# Spy" }),
     });
     assert.equal(spyRes.status, 410);
+    await spyRes.text();
     assert.equal(capturedExportOpts, null, "exportCanvas must never be invoked after removal");
 
     // Owner (user-a) exporting with empty content triggers real M04 openCanvas fallback and SUCCEEDS
@@ -1679,6 +1681,7 @@ test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportC
       body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
     assert.equal(holderRes.status, 410);
+    await holderRes.text();
 
     // Another account on same slot (user-a2) exporting their OWN conversation also succeeds
     const nonHolderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_alice2_own/canvas/export`, {
@@ -1687,6 +1690,7 @@ test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportC
       body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
     assert.equal(nonHolderRes.status, 410);
+    await nonHolderRes.text();
   } finally {
     await spySrv.close();
     await realSrv.close();
