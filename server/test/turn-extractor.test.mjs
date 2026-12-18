@@ -665,8 +665,30 @@ EOF</code></pre>
     assert.equal(audMed.mimeType, "audio/mpeg");
     assert.equal(verifyMediaToken(extractTokenFromStreamUrl(audMed.streamUrl), { secretHex: TEST_SECRET_HEX }).k, "audio");
 
-    // 7. Canvas removed: GenUI/canvas artifacts never surface.
-    assert.deepEqual(modelTurn.canvases, []);
+    // 7. Interactive GenUI, Static SVG, Dynamic ECharts Frame, and Collapsed Canvas Chip
+    assert.equal(modelTurn.canvases.length, 4);
+    const [genUiCanvas, svgCanvas, dynChartCanvas, chipCanvas] = modelTurn.canvases;
+
+    assert.equal(genUiCanvas.canvasId, "genui-solar-1");
+    assert.equal(genUiCanvas.kind, "html");
+    assert.equal(genUiCanvas.isInteractive, true);
+    assert.ok(genUiCanvas.content.includes("<script>document.getElementById('run')"), "Interactive <script> MUST be preserved");
+    assert.ok(!genUiCanvas.content.includes("genui-host-injected-css"), "Host-injected CSS must be stripped");
+    assert.ok(!genUiCanvas.content.includes("data-genui-host-bridge"), "Host bridge script must be stripped");
+
+    assert.equal(svgCanvas.canvasId, "svg-box-1");
+    assert.equal(svgCanvas.kind, "svg");
+    assert.equal(svgCanvas.isInteractive, false);
+    assert.ok(svgCanvas.content.startsWith("<svg") && svgCanvas.content.includes(".box{fill:#4285f4}"));
+
+    assert.equal(dynChartCanvas.canvasId, "genui-dynamic-1");
+    assert.equal(dynChartCanvas.kind, "chart");
+    assert.equal(dynChartCanvas.isInteractive, true);
+    assert.ok(dynChartCanvas.content.includes("echarts.init"));
+
+    assert.equal(chipCanvas.canvasId, "chip-spec-1");
+    assert.equal(chipCanvas.kind, "chip");
+    assert.equal(chipCanvas.openable, true);
 
     // 8. Drafts, Feedback, Deep Research Plan, Turn Actions, and Media Registry Callback
     assert.deepEqual(modelTurn.drafts, { activeIndex: 1, totalCount: 3, canSwitch: true });
@@ -814,7 +836,7 @@ EOF</code></pre>
       document.getElementById("dyn-t1").getAttribute("data-gem-genui-key"),
       document.getElementById("dyn-t2").getAttribute("data-gem-genui-key"),
     ]);
-    assert.equal(k1, null); assert.equal(k2, null); // Canvas/GenUI extraction removed
+    assert.ok(k1 && k2 && k1 !== k2, `Expected distinct multi-turn iframe keys, got ${k1} vs ${k2}`);
 
     rawTurns[1].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[1].canvases, { timeoutMs: 2000 });
     rawTurns[3].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[3].canvases, { timeoutMs: 2000 });
@@ -849,8 +871,14 @@ EOF</code></pre>
     assert.ok(!md1.includes("RENDERED_EULER") && !md1.includes("RENDERED_SUM"));
     assert.ok(md1.includes('```python\nmsg = "$HOME && $10"\n```'), `Code-block without <code> must strip header chrome:\n${md1}`);
 
-    assert.deepEqual(turns[1].canvases, []);
-    assert.deepEqual(turns[3].canvases, []);
+    // Multi-turn dynamic GenUI iframes must resolve independently without cross-turn collision
+    assert.equal(turns[1].canvases.length, 1);
+    assert.ok(turns[1].canvases[0].content.includes("__TURN_ONE_WIDGET"));
+    assert.ok(!turns[1].canvases[0].content.includes("__TURN_TWO_WIDGET"));
+
+    assert.equal(turns[3].canvases.length, 1);
+    assert.ok(turns[3].canvases[0].content.includes("__TURN_TWO_WIDGET"));
+    assert.ok(!turns[3].canvases[0].content.includes("__TURN_ONE_WIDGET"));
 
     // Broken image with explicit data-aspect-ratio must NOT be polluted by Chromium broken box width
     assert.equal(turns[3].media.length, 1);
@@ -1485,7 +1513,8 @@ EOF</code></pre>
     assert.deepEqual(turn.mediaStats.disallowedHosts, ["media.evil.example.net"]);
     assert.equal(turn.mediaStats.droppedEmpty, 1);
     assert.deepEqual(statsSeen, turn.mediaStats);
-    assert.deepEqual(turn.canvases, []);
+    assert.equal(turn.canvases[0].turnIndex, 4);
+    assert.equal(turn.canvases[0].blockIndex, 0);
     assert.equal(turn.deepResearchPlan.turnIndex, 4);
   });
 });
@@ -1708,7 +1737,9 @@ describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Pa
     assert.equal(frame2.media[1].kind, "video");
     assert.equal(frame2.media[1].aspectRatio, "16:9");
     assert.ok(frame2.media[1].posterUrl.startsWith("/api/gemini/media/"));
-    assert.deepEqual(frame2.canvases, []);
+    assert.equal(frame2.canvases.length, 1);
+    assert.equal(frame2.canvases[0].kind, "html");
+    assert.equal(frame2.canvases[0].isInteractive, true);
     assert.equal(frame2.richCards.length, 1);
     assert.equal(frame2.richCards[0].type, "youtube");
 
@@ -2028,22 +2059,22 @@ describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concu
     assert.equal(d4.textReset, true);
     assert.equal(d4.replaceFrom, 3, "Must NOT split UTF-16 high/low surrogate pair at index 4");
     assert.equal(d4.deltaText, "🛸a");
-    assert.equal(d4.canvasesChanged, false);
+    assert.equal(d4.canvasesChanged, true);
 
-    // Tick 5: canvas payloads are ignored (Canvas removed)
+    // Tick 5: live canvas update to same canvasId triggers updatedCanvases
     const d5 = tracker.push({
       markdown: "Hi 🛸a!",
       canvases: [{ canvasId: "c1", title: "App", language: "html", kind: "html", content: "<h1>v2</h1>", isInteractive: true, openable: true }],
     });
     assert.equal(d5.textReset, false);
     assert.equal(d5.deltaText, "!");
-    assert.equal(d5.canvasesChanged, false);
-    assert.deepEqual(d5.updatedCanvases, []);
+    assert.equal(d5.canvasesChanged, true);
+    assert.equal(d5.updatedCanvases[0].content, "<h1>v2</h1>");
 
     const e5 = tracker.toSseEvents(d5, ctx);
     assert.deepEqual(
       e5.map((e) => e.event),
-      ["delta"]
+      ["delta", "canvas"]
     );
     for (const ev of e5) {
       assert.equal(ev.data.userId, "u-100");
@@ -2060,7 +2091,7 @@ describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concu
     assert.equal(doneEv.data.requestId, "req-100");
     assert.equal(doneEv.data.turn.markdown, "Hi 🛸a!");
     assert.equal(doneEv.data.turn.thinking.text, "步骤一：完成推理。");
-    assert.deepEqual(doneEv.data.turn.canvases, []);
+    assert.equal(doneEv.data.turn.canvases[0].content, "<h1>v2</h1>");
   });
 
   it("isolates concurrent TurnDeltaTracker instances across interleaved users with zero leakage", () => {

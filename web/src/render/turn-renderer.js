@@ -247,6 +247,23 @@ function normalizeFeedbackState(raw) {
   return VALID_FEEDBACK_RATINGS.includes(s) ? s : "none";
 }
 
+function normalizeCanvasItem(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const canvasId = String(raw.canvasId ?? raw.id ?? `canvas_${idx}`).trim();
+  if (!canvasId) return null;
+  return {
+    canvasId,
+    title: String(raw.title ?? "").trim() || UI_COPY.canvasMedia.openCanvas,
+    subtitle: String(raw.subtitle ?? "").trim(),
+    language: String(raw.language ?? "").trim(),
+    kind: String(raw.kind ?? "document").trim() || "document",
+    content: String(raw.content ?? ""),
+    isInteractive: Boolean(raw.isInteractive),
+    openable: raw.openable !== false,
+    inlinePreview: Boolean(raw.inlinePreview),
+  };
+}
+
 function normalizeGeneratedFileItem(raw, idx = 0) {
   if (!raw || typeof raw !== "object") return null;
   const name = String(raw.name ?? raw.filename ?? "").trim();
@@ -343,7 +360,9 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     generatedFiles: (Array.isArray(src.generatedFiles) ? src.generatedFiles : [])
       .map((f, idx) => normalizeGeneratedFileItem(f, idx))
       .filter(Boolean),
-    canvases: [], // Canvas removed
+    canvases: (Array.isArray(src.canvases) ? src.canvases : [])
+      .map((c, idx) => normalizeCanvasItem(c, idx))
+      .filter(Boolean),
     userAttachments: Array.isArray(src.userAttachments)
       ? src.userAttachments.map((a) => ({ ...(a || {}) }))
       : [],
@@ -712,6 +731,22 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     return next;
   }
 
+  if (ev === "canvas") {
+    if (Array.isArray(payload.canvases)) {
+      next.canvases = payload.canvases
+        .map((c, idx) => normalizeCanvasItem(c, idx))
+        .filter(Boolean);
+    } else if (Array.isArray(payload.updated)) {
+      const byId = new Map(next.canvases.map((c) => [c.canvasId, c]));
+      payload.updated.forEach((raw, idx) => {
+        const norm = normalizeCanvasItem(raw, idx);
+        if (norm) byId.set(norm.canvasId, norm);
+      });
+      next.canvases = Array.from(byId.values());
+    }
+    return next;
+  }
+
   if (ev === "research_plan") {
     next.deepResearchPlan = normalizeResearchPlan(payload.deepResearchPlan ?? payload.plan);
     return next;
@@ -927,6 +962,7 @@ export function createTurnRenderer(options = {}) {
     SpeechSynthesisUtteranceCtor = undefined,
     copyToClipboard = null,
     triggerDownload = null,
+    onOpenCanvas = null,
     onOpenLightbox = null,
     onRemixImage = null,
     onMediaUpdated = null,
@@ -1454,6 +1490,95 @@ export function createTurnRenderer(options = {}) {
     }
   }
 
+  function buildInlinePreviewCard(canvas, turnIdx, record) {
+    const card = doc.createElement("section");
+    card.className = "gem-inline-preview";
+    card.setAttribute("data-canvas-id", canvas.canvasId);
+
+    const hdr = doc.createElement("div");
+    hdr.className = "gem-inline-preview-header";
+
+    const titleWrap = doc.createElement("div");
+    titleWrap.className = "gem-inline-preview-title-wrap";
+
+    const titleSpan = doc.createElement("span");
+    titleSpan.className = "gem-inline-preview-title";
+    titleSpan.textContent = canvas.title;
+    titleWrap.appendChild(titleSpan);
+
+    const statusBtns = doc.createElement("div");
+    statusBtns.className = "gem-inline-preview-status-icons";
+    const savedIcon = doc.createElement("span");
+    savedIcon.className = "gem-inline-preview-icon-muted";
+    savedIcon.setAttribute("title", "Saved");
+    savedIcon.innerHTML = Icons.cloudDone;
+    statusBtns.appendChild(savedIcon);
+    titleWrap.appendChild(statusBtns);
+
+    const actionsWrap = doc.createElement("div");
+    actionsWrap.className = "gem-inline-preview-actions";
+
+    const exportBtn = doc.createElement("button");
+    exportBtn.type = "button";
+    exportBtn.className = "gem-inline-preview-export-btn";
+    exportBtn.innerHTML = `${Icons.docExport}<span>Export</span>${Icons.chevronDown}`;
+    exportBtn.addEventListener("click", () => {
+      openCanvasChip(turnIdx, canvas.canvasId);
+    });
+    actionsWrap.appendChild(exportBtn);
+
+    const copyDocBtn = doc.createElement("button");
+    copyDocBtn.type = "button";
+    copyDocBtn.className = "gem-inline-preview-icon-btn";
+    copyDocBtn.setAttribute("aria-label", UI_COPY.streaming.copy);
+    copyDocBtn.setAttribute("title", UI_COPY.streaming.copy);
+    copyDocBtn.innerHTML = Icons.copy;
+    copyDocBtn.addEventListener("click", () => {
+      void copyFn(canvas.content || "").then(() => {
+        overlays?.toast?.(UI_COPY.confirmToast.copied, { type: "success" });
+      });
+    });
+    actionsWrap.appendChild(copyDocBtn);
+
+    const fullBtn = doc.createElement("button");
+    fullBtn.type = "button";
+    fullBtn.className = "gem-inline-preview-icon-btn";
+    fullBtn.setAttribute("data-turn-action", "open-canvas");
+    fullBtn.setAttribute("data-canvas-id", canvas.canvasId);
+    fullBtn.setAttribute("aria-label", UI_COPY.canvasMedia.openCanvas);
+    fullBtn.setAttribute("title", UI_COPY.canvasMedia.openCanvas);
+    fullBtn.innerHTML = Icons.openInFull;
+    fullBtn.addEventListener("click", () => {
+      openCanvasChip(turnIdx, canvas.canvasId);
+    });
+    actionsWrap.appendChild(fullBtn);
+
+    hdr.appendChild(titleWrap);
+    hdr.appendChild(actionsWrap);
+    card.appendChild(hdr);
+
+    const body = doc.createElement("div");
+    body.className = "gem-inline-preview-body gem-turn-markdown";
+    const renderedDoc = renderMarkdownPipeline(canvas.content || "", {
+      streaming: false,
+      citations: [],
+      sanitizer,
+    });
+    body.innerHTML = renderedDoc.html;
+    const cleanup = bindMarkdownInteractions(body, {
+      doc,
+      win,
+      overlays,
+      copyToClipboard: copyFn,
+      triggerDownload,
+    });
+    if (cleanup) {
+      record.inlinePreviewCleanups.push(cleanup);
+    }
+    card.appendChild(body);
+    return card;
+  }
+
   function buildGeneratedFilesStrip(files = []) {
     const wrap = doc.createElement("div");
     wrap.className = "gem-generated-file-list";
@@ -1761,6 +1886,16 @@ export function createTurnRenderer(options = {}) {
       record.citationsDrawer = drawer;
     }
 
+    const inlinePreviewCanvases = (turn.canvases || []).filter(
+      (c) => Boolean(c.inlinePreview && c.content && (c.kind === "document" || c.kind === "code" || c.language === "markdown")),
+    );
+    const chipCanvases = (turn.canvases || []).filter((c) => !inlinePreviewCanvases.includes(c));
+
+    // 3.5 Inline document preview card (1:1 replica of the official inline-preview)
+    for (const inlineCanvas of inlinePreviewCanvases) {
+      bodyCol.appendChild(buildInlinePreviewCard(inlineCanvas, turnIdx, record));
+    }
+
     // 3.8 Downloadable generated-file card (1:1 replica of the official generated-file archive download card, e.g. a ZAgent-Windows-x64-Exe ZIP)
     if (Array.isArray(turn.generatedFiles) && turn.generatedFiles.length > 0) {
       bodyCol.appendChild(buildGeneratedFilesStrip(turn.generatedFiles));
@@ -1856,6 +1991,61 @@ export function createTurnRenderer(options = {}) {
       if (strip.element) {
         bodyCol.appendChild(strip.element);
       }
+    }
+
+    // 7. Collapsed Canvas chip card (raised strictly via the constructor-injected onOpenCanvas callback; never import M10)
+    if (chipCanvases.length > 0) {
+      const chipList = doc.createElement("div");
+      chipList.className = "gem-canvas-chip-list";
+      for (const canvas of chipCanvases) {
+        const chip = doc.createElement("div");
+        chip.className = "gem-canvas-chip";
+        chip.setAttribute("data-canvas-id", canvas.canvasId);
+
+        const info = doc.createElement("div");
+        info.className = "gem-canvas-chip-info";
+
+        const iconBox = doc.createElement("span");
+        iconBox.className = "gem-canvas-chip-icon";
+        iconBox.innerHTML = canvas.kind === "code" ? Icons.code : Icons.canvas;
+        info.appendChild(iconBox);
+
+        const meta = doc.createElement("div");
+        meta.className = "gem-canvas-chip-meta";
+        const titleEl = doc.createElement("div");
+        titleEl.className = "gem-canvas-chip-title";
+        titleEl.textContent = canvas.title;
+        meta.appendChild(titleEl);
+
+        const canvasSubLabel =
+          canvas.subtitle ||
+          (canvas.language && canvas.language !== "chip" ? canvas.language : "") ||
+          (canvas.kind === "code" ? "Code" : "Document");
+        if (canvasSubLabel) {
+          const langEl = doc.createElement("div");
+          langEl.className = "gem-canvas-chip-lang";
+          langEl.textContent = canvasSubLabel;
+          meta.appendChild(langEl);
+        }
+        info.appendChild(meta);
+        chip.appendChild(info);
+
+        if (canvas.openable !== false) {
+          const openBtn = doc.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "gem-canvas-chip-open-btn";
+          openBtn.setAttribute("data-turn-action", "open-canvas");
+          openBtn.setAttribute("data-canvas-id", canvas.canvasId);
+          openBtn.textContent = UI_COPY.canvasMedia.openCanvas;
+          openBtn.addEventListener("click", () => {
+            openCanvasChip(turnIdx, canvas.canvasId);
+          });
+          chip.appendChild(openBtn);
+        }
+
+        chipList.appendChild(chip);
+      }
+      bodyCol.appendChild(chipList);
     }
 
     // 8. Mount the "Sources (N)" drawer
@@ -3717,6 +3907,31 @@ export function createTurnRenderer(options = {}) {
     });
   }
 
+  /**
+   * Raise a Canvas chip: triggered strictly through the constructor-injected onOpenCanvas callback; never import M10 directly.
+   */
+  function openCanvasChip(turnIndex, canvasId) {
+    if (destroyed) return false;
+    const arrIdx = resolveTurnArrayIndex(turnIndex);
+    if (arrIdx < 0) return false;
+    const turn = turns[arrIdx];
+    const targetId = String(canvasId ?? "").trim();
+    const canvas = turn.canvases.find((c) => c.canvasId === targetId) || turn.canvases[0] || null;
+    if (!canvas) return false;
+    if (typeof onOpenCanvas === "function") {
+      onOpenCanvas(
+        { ...canvas },
+        {
+          cid: currentCid,
+          turnIndex: turn.turnIndex,
+          turn: cloneTurnSnapshot(turn),
+        },
+      );
+      return true;
+    }
+    return false;
+  }
+
   function getTurns() {
     return cloneTurnsSnapshot(turns);
   }
@@ -3791,6 +4006,7 @@ export function createTurnRenderer(options = {}) {
     confirmAction,
     triggerInteractiveAction,
     abortActiveMutation: abortActiveTurnMutation,
+    openCanvasChip,
     destroy,
   };
 }

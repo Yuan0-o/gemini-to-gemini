@@ -1301,7 +1301,7 @@ function highlightCodeSafe(code, lang) {
 /**
  * Build Luminous code-block HTML with a header language label, "Copy code" and "Enable word wrap / Disable word wrap".
  */
-export function buildCodeBlockHtml(block) {
+export function buildCodeBlockHtml(block, { allowCanvasAction = false } = {}) {
   const index = Number.isFinite(Number(block?.index)) ? Number(block.index) : 0;
   const rawLang = String(block?.lang ?? "").trim();
   const code = String(block?.code ?? "");
@@ -1315,6 +1315,9 @@ export function buildCodeBlockHtml(block) {
     ? `<span class="gem-code-streaming-pill" aria-hidden="true"></span>`
     : "";
 
+  const canvasBtnHtml = allowCanvasAction
+    ? `<button type="button" class="gem-code-btn" data-action="open-code-canvas" data-code-index="${index}" aria-label="${escapeHtml(UI_COPY.canvasMedia.openCanvas)}" title="${escapeHtml(UI_COPY.canvasMedia.openCanvas)}">${Icons.canvas}<span>${escapeHtml(UI_COPY.canvasMedia.openCanvas)}</span></button>`
+    : "";
 
   return [
     `<div class="gem-code-block${streamingCls}" data-code-index="${index}" data-lang="${escapeHtml(resolvedLang)}" data-wrap="false"${streamingAttr}>`,
@@ -1323,6 +1326,7 @@ export function buildCodeBlockHtml(block) {
     `<div class="gem-code-actions">`,
     `<button type="button" class="gem-code-btn" data-action="toggle-wrap" data-code-index="${index}" aria-pressed="false" aria-label="${escapeHtml(UI_COPY.streaming.enableWordWrap)}" title="${escapeHtml(UI_COPY.streaming.enableWordWrap)}">${WRAP_ICON_SVG}<span>${escapeHtml(UI_COPY.streaming.enableWordWrap)}</span></button>`,
     `<button type="button" class="gem-code-btn" data-action="copy-code" data-code-index="${index}" aria-label="${escapeHtml(UI_COPY.streaming.copyCode)}" title="${escapeHtml(UI_COPY.streaming.copyCode)}">${Icons.copy}<span>${escapeHtml(UI_COPY.streaming.copyCode)}</span></button>`,
+    canvasBtnHtml,
     `</div>`,
     `</div>`,
     `<pre class="gem-code-pre"><code class="hljs language-${escapeHtml(resolvedLang)}">${highlightedHtml}</code></pre>`,
@@ -1788,6 +1792,7 @@ export function renderMarkdownPipeline(markdown, options = {}) {
     sanitizer = null,
     domPurifyImpl = DOMPurify,
     katexImpl = undefined,
+    allowCanvasAction = false,
   } = options || {};
 
   const source = String(markdown ?? "");
@@ -1833,7 +1838,7 @@ export function renderMarkdownPipeline(markdown, options = {}) {
   for (const fb of stage1.fencedBlocks) {
     blockPlaceholders.set(
       fb.placeholder,
-      buildCodeBlockHtml(fb),
+      buildCodeBlockHtml(fb, { allowCanvasAction }),
     );
   }
   for (const fm of stage2.formulas) {
@@ -2144,6 +2149,7 @@ export function bindMarkdownInteractions(
     copyToClipboard = null,
     triggerDownload = null,
     onCitationClick = null,
+    onOpenCodeInCanvas = null,
   } = {},
 ) {
   if (!containerEl || typeof containerEl.addEventListener !== "function") {
@@ -2230,6 +2236,21 @@ export function bindMarkdownInteractions(
       } else {
         actionEl.textContent = nextLabel;
       }
+      return;
+    }
+
+    if (action === "open-code-canvas") {
+      const codeBlock = findClosest(
+        actionEl,
+        (el) => String(el?.className || "").includes("gem-code-block"),
+        containerEl,
+      );
+      const codeEl =
+        codeBlock?.querySelector?.("pre code") ||
+        findDescendant(codeBlock, (el) => String(el?.tagName || "").toUpperCase() === "CODE");
+      const code = codeEl ? String(codeEl.textContent ?? "") : "";
+      const language = codeBlock?.getAttribute?.("data-lang") || "plaintext";
+      onOpenCodeInCanvas?.({ code, language });
       return;
     }
 

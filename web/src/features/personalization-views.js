@@ -67,6 +67,12 @@ export const WORKSPACE_EMPTY_STATE_SPECS = Object.freeze({
     icon: "images",
     actionLabel: UI_COPY.composer.generateImage,
   }),
+  noCanvas: Object.freeze({
+    key: "noCanvas",
+    message: UI_COPY.emptyStates.noCanvas,
+    icon: "canvas",
+    actionLabel: UI_COPY.composer.canvasCollab,
+  }),
   noDailyBrief: Object.freeze({
     key: "noDailyBrief",
     message: UI_COPY.emptyStates.noDailyBrief,

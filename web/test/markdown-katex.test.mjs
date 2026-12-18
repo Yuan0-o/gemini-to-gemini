@@ -916,6 +916,7 @@ test("7. 用户/模型轮次渲染、M08 画廊缩略图、Canvas onOpenCanvas �
     win,
     speechSynthesisImpl: mockSpeech,
     SpeechSynthesisUtteranceCtor: MockUtterance,
+    onOpenCanvas: (canvas, ctx) => openedCanvases.push({ canvas, ctx }),
     turns: [
       {
         turnIndex: 0,
@@ -987,9 +988,12 @@ test("7. 用户/模型轮次渲染、M08 画廊缩略图、Canvas onOpenCanvas �
   // 校验思考秒表已启动，且结束后清零
   assert.equal(renderer.getState().activeThinkingTimersCount, 1);
 
-  // Canvas removed: historical canvas payloads render no chip/button.
-  assert.equal(container.querySelector('[data-turn-action="open-canvas"]'), null);
-  assert.deepEqual(renderer.getTurns()[1].canvases, []);
+  // Canvas 芯片仅经 onOpenCanvas 回调解耦触发
+  const openCanvasBtn = container.querySelector('[data-turn-action="open-canvas"]');
+  openCanvasBtn.click();
+  assert.equal(openedCanvases.length, 1);
+  assert.equal(openedCanvases[0].canvas.canvasId, "cv1");
+  assert.equal(openedCanvases[0].ctx.cid, "c1");
 
   // Web Speech TTS 朗读 -> 停止切换
   const startTts = renderer.toggleReadAloud(1);

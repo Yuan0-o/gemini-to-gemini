@@ -25,7 +25,7 @@ test("heavy render vendors stay out of the first-paint bundle", () => {
   // ALL CSS is eager: workspace-views.css contains the sidebar/drawer layout,
   // so lazy CSS breaks mobile layout (regression 2026-12-18). Never lazy-load CSS.
   for (const css of ["katex/dist/katex.min.css", "highlight.js/styles/github-dark.min.css",
-    "./styles.css", "./styles/media.css", "./styles/render.css",
+    "./styles.css", "./styles/media.css", "./styles/render.css", "./styles/canvas.css",
     "./styles/composer-task.css", "./styles/workspace-views.css", "./styles/admin.css",
     "./styles/beautify.css"]) {
     assert.match(main, new RegExp(`import\\s+["']${css.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']`));

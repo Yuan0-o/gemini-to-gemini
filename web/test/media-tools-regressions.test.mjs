@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -141,16 +140,4 @@ test("SSE tool/media failures and empty media done are surfaced, not success", (
     "",
   );
   assert.equal(mediaToolFailureMessage(["canvas"], { media: [] }), "");
-});
-
-test("one-shot tools: cleared on accepted send, retry payload keeps original tool", () => {
-  const main = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
-  assert.match(main, /Tools are one-shot: clear the composer chip as soon as the send is/);
-  assert.match(main, /appStore\.setTools\(\[\]\)/);
-  // Retry re-sends the stored payload (with its tools), not the cleared chip.
-  assert.match(main, /lastFailedSubmitPayload = \{ \.\.\.payload/);
-  const composer = fs.readFileSync(new URL("../src/features/composer.js", import.meta.url), "utf8");
-  assert.match(composer, /Tools are one-shot: after sending, clear every tool chip/);
-  // Fresh store (refresh) starts with no tool selected.
-  assert.deepEqual(createAppStore({ storage: null }).getState().tools, []);
 });

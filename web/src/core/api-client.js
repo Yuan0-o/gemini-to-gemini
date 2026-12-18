@@ -74,9 +74,6 @@ export function normalizeErrorCode({ status = 0, code = "", message = "", contex
   const httpStatus = Number(status) || 0;
   const msg = String(message ?? "").toLowerCase();
 
-  if (msg.includes("tool_activation_failed") || msg.includes("could not enable the requested")) {
-    return "TOOL_ACTIVATION_FAILED";
-  }
   if (httpStatus === 410 || msg.includes("media_token_expired") || msg.includes("token expired")) {
     return "MEDIA_TOKEN_EXPIRED";
   }
@@ -122,9 +119,7 @@ export function normalizeErrorCode({ status = 0, code = "", message = "", contex
   if (httpStatus === 0 && (msg.includes("failed to fetch") || msg.includes("network"))) {
     return "PROXY_10808_ERROR";
   }
-  // Unknown errors are not evidence upstream is busy; busy copy requires
-  // an explicit busy code/status above.
-  return "PROXY_10808_ERROR";
+  return "UPSTREAM_BUSY";
 }
 
 export function redactDiagnosticText(raw) {
@@ -215,10 +210,6 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         break;
       case "UPSTREAM_BUSY":
         message = UI_COPY.feedback.upstreamBusy;
-        showRetry = true;
-        break;
-      case "TOOL_ACTIVATION_FAILED":
-        message = UI_COPY.feedback.toolActivationFailed;
         showRetry = true;
         break;
       case "UNSUPPORTED_FILE":
@@ -2053,6 +2044,31 @@ export function createApiClient({
     );
   };
 
+  // ===== Canvas API =====
+  const openCanvas = (cid, payload = {}, { signal = null } = {}) =>
+    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/open`, {
+      method: "POST",
+      body: payload,
+      ...(signal ? { signal } : {}),
+      context: "mutation",
+    });
+  const syncCanvas = (cid, payload = {}, streamOpts = {}) =>
+    openSseStream(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/sync`, {
+      ...streamOpts,
+      method: "POST",
+      allowReconnect: false,
+      body: {
+        requestId: generateRequestId(),
+        ...payload,
+      },
+    });
+  const exportCanvas = (cid, payload = {}) =>
+    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/export`, {
+      method: "POST",
+      body: payload,
+      context: "mutation",
+    });
+
   // ===== Secondary workspace feature API =====
   const getImagesStudio = () => requestJson("/api/gemini/nav/images");
   const generateStudioImage = (payload = {}, streamOpts = {}) => {
@@ -2334,6 +2350,9 @@ export function createApiClient({
     approveResearchPlan,
     confirmTurnAction,
     triggerInteractiveCardAction,
+    openCanvas,
+    syncCanvas,
+    exportCanvas,
     getImagesStudio,
     generateStudioImage,
     getDailyBrief,

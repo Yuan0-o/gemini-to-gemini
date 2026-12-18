@@ -4,7 +4,7 @@
  *   with no in-memory transcoding or external relay dependency.
  * - Cancelling a single upload immediately calls DELETE /api/gemini/upload/:uploadId and removes only that attachment,
  *   fully preserving the typed text and other finished attachments; single-file failures retry independently (fresh uploadId).
- * - Two-way sync with the M07 draft-store (temporary chats are never persisted); submitting clears only the input draft.
+ * - Two-way sync with the M07 draft-store (temporary chats are never persisted); submitting clears only the input draft and keeps unsynced canvas edits.
  * - All popup menus are managed solely by the M07 overlay-manager; no global keyboard/leave interception or native dialogs.
  */
 
@@ -69,6 +69,7 @@ export function attachmentStageLabel(item) {
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
   Object.freeze({ id: "deep_research", label: UI_COPY.composer.deepResearch, icon: "deepResearch" }),
+  Object.freeze({ id: "canvas", label: UI_COPY.composer.canvasCollab, icon: "canvas" }),
   Object.freeze({ id: "image_gen", label: UI_COPY.composer.generateImage, icon: "images" }),
   Object.freeze({ id: "video_gen", label: UI_COPY.composer.generateVideo, icon: "video" }),
   Object.freeze({ id: "music_gen", label: UI_COPY.composer.generateMusic, icon: "music" }),
@@ -1838,7 +1839,7 @@ export function createComposer(options = {}) {
         }
       }
 
-      // On successful submit: clear input text and attachments, keep blob previewUrls for user-bubble thumbnails,
+      // On successful submit: clear input text and attachments, keep blob previewUrls for user-bubble thumbnails, and fully preserve same-session canvasEdits
       clearDraftTimer();
       text = "";
       attachments = [];
@@ -1848,11 +1849,14 @@ export function createComposer(options = {}) {
       if (!isCurrentTemporary()) {
         drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
       }
-      // Tools are one-shot: after sending, clear every tool chip so the
-      // next message is plain chat unless the user re-selects a tool.
-      // (Payload already captured the tools; retry carries them itself.)
-      if (st.tools.length > 0) {
-        store.setTools([]);
+      // After sending an image message on mobile, auto-collapse to the official single-line compact pill (desktop keeps the compact three-row image card; 1:1 with both official clients)
+      if (
+        st.tools.includes("image_gen") &&
+        typeof win !== "undefined" &&
+        Number(win?.innerWidth) > 0 &&
+        Number(win?.innerWidth) <= 768
+      ) {
+        store.setTools(st.tools.filter((t) => t !== "image_gen"));
       }
       closeAllMenus({ unregisterOverlays: true });
       render();

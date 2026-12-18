@@ -702,7 +702,8 @@ describe("M03 slot-conversations engine", () => {
       assert.ok(modelTurnA.markdown.includes("$E=mc^2$"));
       assert.ok(modelTurnA.thinking.text.includes("Verified formula"));
       assert.equal(modelTurnA.media.length, 3, "Must extract image + video + audio");
-      assert.deepEqual(modelTurnA.canvases, []);
+      assert.equal(modelTurnA.canvases.length, 1);
+      assert.ok(modelTurnA.canvases[0].content.includes("Count: 0"), "Dynamic GenUI iframe must be resolved via M02");
 
       // Verify EVERY signed token in resA belongs strictly to user-alpha & slot-rich-01
       const tokensA = [

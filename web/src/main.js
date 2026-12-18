@@ -3,6 +3,7 @@ import "highlight.js/styles/github-dark.min.css";
 import "./styles.css";
 import "./styles/media.css";
 import "./styles/render.css";
+import "./styles/canvas.css";
 import "./styles/composer-task.css";
 import "./styles/workspace-views.css";
 import "./styles/admin.css";
@@ -92,6 +93,7 @@ const AUTH_COPY = Object.freeze({
   quickPrompts: Object.freeze([
     { label: "Derive formulas and code", prompt: "Explain the core principles of the Fast Fourier Transform (FFT) using math formulas and Python code, comparing the two." },
     { label: "In-depth research plan", prompt: "Create a structured technical proposal comparing the pros and cons of common streaming architectures, with a table." },
+    { label: "Interactive canvas prototype", prompt: "Use Canvas to create an interactive Pomodoro timer and task list web prototype." },
     { label: "Creative image concept", prompt: "Come up with a high-quality image prompt for a cyberpunk cafe on a rainy night." },
   ]),
 });
@@ -212,6 +214,7 @@ function createAppController() {
   // Workspace controller instances
   let sidebarCtrl = null;
   let turnRenderer = null;
+  let canvasDrawer = null;
   let composerCtrl = null;
   let secondaryViewsCtrl = null;
   let personalizationViewsCtrl = null;
@@ -586,6 +589,7 @@ function createAppController() {
       unsubscribeWorkspaceStore = null;
     }
     try {
+      canvasDrawer?.destroy?.();
     } catch {}
     try {
       composerCtrl?.destroy?.();
@@ -609,6 +613,7 @@ function createAppController() {
     lastVisibleTopView = "";
     sidebarCtrl = null;
     turnRenderer = null;
+    canvasDrawer = null;
     composerCtrl = null;
     secondaryViewsCtrl = null;
     personalizationViewsCtrl = null;
@@ -955,6 +960,28 @@ function createAppController() {
         submitBtn.textContent = AUTH_COPY.submit;
       }
     });
+  }
+
+  async function ensureCanvasDrawer() {
+    if (canvasDrawer) return canvasDrawer;
+    const mod = await import("./features/canvas-drawer.js");
+    canvasDrawer = mod.createCanvasDrawer({
+      store: appStore,
+      drafts: draftStore,
+      overlays: overlayManager,
+      api,
+      renderMarkdown: (md, opts) => renderMarkdownPipeline(md, { streaming: false, ...opts }).html,
+      onSynced: (syncPayload) => {
+        handleCanvasSynced(syncPayload);
+      },
+      onClose: () => {
+        syncPanelHostVisibility();
+      },
+    });
+    if (dom?.canvasHostEl && dom?.workspaceSplitEl) {
+      canvasDrawer.mount(dom.canvasHostEl, dom.workspaceSplitEl);
+    }
+    return canvasDrawer;
   }
 
   async function ensureSecondaryViews() {
@@ -1406,8 +1433,12 @@ function createAppController() {
     chatPaneEl.appendChild(composerHostEl);
 
     // Split panel hosts (Canvas & Task Panel are strictly mutually exclusive)
+    const canvasHostEl = document.createElement("div");
+    canvasHostEl.className = "gem-split-panel-slot gem-canvas-host";
+    canvasHostEl.hidden = true;
 
     workspaceSplitEl.appendChild(chatPaneEl);
+    workspaceSplitEl.appendChild(canvasHostEl);
     mainStageEl.appendChild(workspaceSplitEl);
 
     // Full-page view hosts for Secondary Views, Personalization Views, and Admin Console
@@ -1497,6 +1528,7 @@ function createAppController() {
       chatErrorBarEl,
       composerHostEl,
       composerMountEl,
+      canvasHostEl,
       secondaryHostEl,
       personalizationHostEl,
       adminHostEl,
@@ -1607,6 +1639,9 @@ function createAppController() {
   function syncPanelHostVisibility() {
     if (!dom) return;
     const st = appStore.getState();
+    const canvasOpen = Boolean(st.canvasState?.open);
+    dom.canvasHostEl.hidden = !canvasOpen;
+    dom.workspaceSplitEl.classList.toggle("has-canvas", canvasOpen);
   }
 
   function computeAwaitingConfirmation(turnsList = []) {
@@ -1799,6 +1834,18 @@ function createAppController() {
 
     renderActiveGemBadge(state);
     renderSlotStatusBanner(state);
+    syncPanelHostVisibility();
+  }
+
+
+  async function openCanvasInDrawer(canvasPayload = {}) {
+    const drawer = await ensureCanvasDrawer();
+    if (!drawer) return;
+    const st = appStore.getState();
+    await drawer.open(canvasPayload, {
+      cid: canvasPayload?.cid || st.cid || "",
+      isTemporary: Boolean(st.isTemporary),
+    });
     syncPanelHostVisibility();
   }
 
@@ -2675,13 +2722,6 @@ function createAppController() {
     };
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
-    // Tools are one-shot: clear the composer chip as soon as the send is
-    // accepted (success or failure). The payload copy below and
-    // lastFailedSubmitPayload retain the tools, so retry re-sends with
-    // the original tool without a residual chip.
-    if (Array.isArray(payload.tools) && payload.tools.length > 0) {
-      appStore.setTools([]);
-    }
 
     // Cancel any in-flight conversation load or background watch so it can never overwrite the newly submitted turn
     abortActiveWatchStream();
@@ -3101,7 +3141,7 @@ function createAppController() {
       finalTurns.some(
         (t) =>
           t?.role === "model" &&
-          ((Array.isArray(t?.media) && t.media.length > 0)),
+          ((Array.isArray(t?.media) && t.media.length > 0) || (Array.isArray(t?.canvases) && t.canvases.length > 0)),
       );
     if (producedRichArtifacts) {
       secondaryViewsCtrl?.invalidateCaches?.({ images: true });
@@ -3359,6 +3399,23 @@ function createAppController() {
     };
   }
 
+  function handleCanvasSynced(payload = {}) {
+    if (!payload || !turnRenderer) return;
+    const canvas = payload.canvas || payload;
+    const targetId = canvas?.canvasId || payload?.canvasId;
+    if (!targetId) return;
+    const turns = turnRenderer.getTurns();
+    for (const t of turns) {
+      if (t.role !== "model" || !Array.isArray(t.canvases)) continue;
+      const idx = t.canvases.findIndex((c) => c.canvasId === targetId);
+      if (idx >= 0) {
+        const nextCanvases = t.canvases.map((c, i) => (i === idx ? { ...c, ...canvas } : c));
+        turnRenderer.updateTurn(t.turnIndex, { canvases: nextCanvases });
+        break;
+      }
+    }
+  }
+
   function handleLogoutComplete() {
     activeGemName = "";
     destroyWorkspaceShell();
@@ -3428,6 +3485,9 @@ function createAppController() {
         overlays: overlayManager,
         api,
         lightbox: sharedLightbox,
+        onOpenCanvas: (canvasPayload) => {
+          openCanvasInDrawer(canvasPayload);
+        },
         onRemixImage: (mediaItem) => {
           remixMediaInImagesStudio(mediaItem);
         },
@@ -3524,7 +3584,7 @@ function createAppController() {
       });
 
 
-      // Lazy-load personalizationViewsCtrl / adminConsoleCtrl on demand for faster first paint
+      // Lazy-load canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl on demand for faster first paint
       if (!appStore.getState().model) {
         appStore.setModel("auto");
       }

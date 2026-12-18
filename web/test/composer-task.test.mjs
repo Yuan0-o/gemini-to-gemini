@@ -800,6 +800,13 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   const drafts = createDraftStore({ storage });
   const overlays = createOverlayManager({ doc, win, autoAttach: true });
 
+  // 预存同会话画布未同步编辑，验证输入提交不会误删 canvasEdits
+  drafts.saveCanvasDraft("conv-draft", {
+    canvasId: "cv-1",
+    title: "示例画布",
+    content: "new-code",
+    upstreamContent: "old-code",
+  });
 
   const glowEl = doc.createElement("div");
   glowEl.className = "lm-glow";
@@ -846,7 +853,7 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
 
   // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 4);
-  assert.equal(COMPOSER_TOOL_ITEMS.length, 5);
+  assert.equal(COMPOSER_TOOL_ITEMS.length, 6);
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);
   composer.setMode("task");
   assert.equal(glowEl.classList.contains("mode-task"), false);
@@ -892,18 +899,8 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   assert.equal(submittedPayloads[0].thinkingLevel, "deep");
   assert.deepEqual(submittedPayloads[0].imageOptions, { aspectRatio: "16:9", format: "gif" });
   assert.equal("inlineFiles" in submittedPayloads[0], false);
-    assert.equal(drafts.loadDraft("conv-draft").text, "");
-  // Tools are one-shot: payload carried image_gen, chip cleared after send.
-  assert.deepEqual(submittedPayloads[0].tools, ["image_gen"]);
-  assert.deepEqual(store.getState().tools, []);
-  // Same for Music: next send carries it once, then plain chat default.
-  composer.toggleTool("music_gen");
-  composer.setText("make a song");
-  const subRes2 = await composer.submit();
-  assert.equal(subRes2.submitted, true);
-  assert.deepEqual(submittedPayloads[1].tools, ["music_gen"]);
-  assert.deepEqual(store.getState().tools, []);
-  assert.equal("tools" in drafts.loadDraft("conv-draft"), false);
+  assert.equal(drafts.hasUnsyncedCanvasEdit("conv-draft", "cv-1"), true);
+  assert.equal(drafts.loadDraft("conv-draft").text, "");
 
   // 5) 多用户共享槽位排队提示条与“取消排队” + 流式回复“停止生成”
   const streamMeta = store.beginStream({ userId: "u4", cid: "conv-draft", requestId: "req-queue-1" });

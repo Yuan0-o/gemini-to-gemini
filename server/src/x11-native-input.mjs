@@ -17,7 +17,6 @@ import {
   INSERT_COMPOSER_TEXT_FN,
   promptPresentInEditor,
 } from "./composer-prompt.mjs";
-import { pickToolMenuItem } from "./tool-menu-match.mjs";
 
 function logAttach(event, fields = {}) {
   try { console.info(`[attach] ${event}`, fields); } catch {}
@@ -212,32 +211,35 @@ const PASTEABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "
 export const X11_TOOL_SPECS = Object.freeze({
   image_gen: Object.freeze({
     label: "Create image",
-    words: Object.freeze(["create image", "create images", "generate image", "generate images", "image generation", "make image", "draw image", "images", "image", "生成图像", "生成图片", "创建图片", "创建图像", "图片生成", "图像生成", "生成图", "绘图", "作图", "画图"]),
     itemRe:
       "(?:create\\s+images?|generate\\s+images?|^images?$|^image$|生成图像|生成图片|创建图片|创建图像|图片生成|图像生成|画图)",
     excludeRe: "(?:upload|drive|photos|notebook|canvas|video|music|deep\\s+research|上传|画布|视频|音乐|深度研究)",
     chipWords: Object.freeze(["image", "images", "图片", "图像"]),
-    chipPhrases: Object.freeze(["create image", "create images", "images", "image", "创建图片", "创建图像", "图片", "图像", "生成图像", "生成图片"]),
+    chipPhrases: Object.freeze(["images", "image", "图片", "图像", "生成图像", "生成图片"]),
   }),
   video_gen: Object.freeze({
     label: "Create video",
-    words: Object.freeze(["create video", "create videos", "generate video", "generate videos", "video generation", "videos", "video", "生成视频", "创建视频", "制作视频", "视频生成"]),
     itemRe: "(?:create\\s+videos?|generate\\s+videos?|^videos?$|^video$|生成视频|创建视频|视频生成)",
     excludeRe: "(?:upload|template|drive|photos|image|music|canvas|上传|模板|图片|图像|音乐|画布)",
     chipWords: Object.freeze(["video", "videos", "视频"]),
-    chipPhrases: Object.freeze(["create video", "video", "videos", "创建视频", "视频", "生成视频"]),
+    chipPhrases: Object.freeze(["video", "videos", "视频", "生成视频"]),
   }),
   music_gen: Object.freeze({
     label: "Create music",
-    words: Object.freeze(["create music", "generate music", "music generation", "music", "生成音乐", "创建音乐", "制作音乐", "音乐生成"]),
     itemRe: "(?:create\\s+music|generate\\s+music|^music$|生成音乐|创建音乐|音乐生成)",
     excludeRe: "(?:upload|template|drive|photos|image|video|canvas|上传|模板|图片|图像|视频|画布)",
     chipWords: Object.freeze(["music", "音乐"]),
-    chipPhrases: Object.freeze(["create music", "music", "创建音乐", "音乐", "生成音乐"]),
+    chipPhrases: Object.freeze(["music", "音乐", "生成音乐"]),
+  }),
+  canvas: Object.freeze({
+    label: "Canvas",
+    itemRe: "(?:^canvas$|canvas\\b|画布协作|画布)",
+    excludeRe: "(?:upload|drive|photos|上传)",
+    chipWords: Object.freeze(["canvas", "画布"]),
+    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
   }),
   deep_research: Object.freeze({
     label: "Deep Research",
-    words: Object.freeze(["deep research", "深度研究", "深入研究"]),
     itemRe: "(?:deep\\s+research|深度研究|深入研究)",
     excludeRe: "(?:upload|drive|photos|上传)",
     chipWords: Object.freeze(["deep research", "research", "深度研究", "深入研究"]),
@@ -245,21 +247,10 @@ export const X11_TOOL_SPECS = Object.freeze({
   }),
   guided_learning: Object.freeze({
     label: "Guided Learning",
-    words: Object.freeze(["guided learning", "引导式学习", "指导式学习"]),
     itemRe: "(?:guided\\s+learning|引导式学习|指导式学习)",
     excludeRe: "(?:upload|drive|photos|上传)",
     chipWords: Object.freeze(["guided learning", "learning", "引导式学习", "指导式学习"]),
     chipPhrases: Object.freeze(["guided learning", "引导式学习", "指导式学习"]),
-  }),
-});
-
-// Canvas was removed as a tool; this spec exists ONLY so a leftover
-// upstream Canvas chip is detected and removed before plain sends.
-export const X11_STALE_ONLY_TOOL_SPECS = Object.freeze({
-  canvas: Object.freeze({
-    label: "Canvas",
-    chipWords: Object.freeze(["canvas", "画布"]),
-    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
   }),
 });
 
@@ -273,25 +264,12 @@ function logX11ToolOutcome(event, fields = {}) {
   } catch {}
 }
 
-/**
- * Tools still missing after mutual-exclusion re-verification. A tool
- * counts as present when its chip is readable OR its re-enable call
- * verified it (chip or checked menu entry) — menu_checked activation
- * means the chip reader cannot see it, not that it is off.
- */
-export function resolveMissingTools(requestedTools = [], activeAfter = [], reverified = new Set()) {
-  const active = new Set(activeAfter || []);
-  const reverifiedSet = reverified instanceof Set ? reverified : new Set(reverified || []);
-  return (requestedTools || []).filter((t) => !active.has(t) && !reverifiedSet.has(t));
-}
-
 function toolActivationError(toolId, reason) {
   const spec = X11_TOOL_SPECS[toolId];
   const err = new Error(
     `Could not enable the requested ${spec?.label || toolId} tool upstream (${reason}); the message was not sent as plain chat`
   );
   err.code = "TOOL_ACTIVATION_FAILED";
-  err.status = 502;
   err.toolId = toolId;
   err.reason = reason;
   return err;
@@ -304,7 +282,7 @@ function toolActivationError(toolId, reason) {
  */
 export async function x11ReadActiveToolsOnPage(page) {
   if (!page || typeof page.evaluate !== "function") return [];
-  const specs = Object.entries({ ...X11_TOOL_SPECS, ...X11_STALE_ONLY_TOOL_SPECS }).map(([id, s]) => ({
+  const specs = Object.entries(X11_TOOL_SPECS).map(([id, s]) => ({
     id,
     chipWords: [...s.chipWords],
     chipPhrases: [...s.chipPhrases],
@@ -321,42 +299,17 @@ export async function x11ReadActiveToolsOnPage(page) {
       const inTurnOrNav = (el) =>
         Boolean(
           el.closest?.(
-            "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav, .cdk-overlay-container, [role='menu']"
+            "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
           )
         );
-      // Never a bare first <form>: an unrelated form earlier in the DOM
-      // would scope chip search away from the real composer.
       const root =
-        document.querySelector("input-area-v2, .input-area-container") ||
-        document.querySelector("rich-textarea")?.closest("form, div.input-area, div[class*='input']") ||
+        document.querySelector("input-area-v2, .input-area-container, form") ||
+        document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
         document.body;
-      const norm = (v) => String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const fileRe = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|mov|mp3|wav|pdf|docx?|xlsx?|pptx?|txt|md|csv|zip)\b/i;
-      const phraseHit = (hay, phrase) => {
-        const p = String(phrase || "").toLowerCase();
-        if (!hay || !p) return 0;
-        if (hay === p) return 100 + p.length;
-        if (hay.startsWith(p + " ") || hay.startsWith(p + "·")) return 85 + p.length;
-        if (/[\u3400-\u9fff]/.test(p)) return hay.includes(p) ? 70 + p.length : 0;
-        const idx = hay.indexOf(p);
-        if (idx < 0) return 0;
-        const before = idx === 0 ? " " : hay[idx - 1];
-        const after = hay[idx + p.length] || " ";
-        return /[\s·|•\-–—:：,，()（）/]/.test(before) && /[\s·|•\-–—:：,，()（）/]/.test(after)
-          ? 60 + p.length
-          : 0;
-      };
-      const chipSel = "input-companion-chip, .input-companion-chip, [class*='companion-chip'], [data-test-id*='companion-chip']";
-      const collect = (scope) => ({
-        buttons: Array.from(scope.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)),
-        chips: Array.from(scope.querySelectorAll(chipSel)).filter((c) => isVis(c) && !inTurnOrNav(c)),
-      });
-      let { buttons, chips } = collect(root);
-      if (root !== document.body && chips.length === 0) {
-        // Composer root guess missed the chips; fall back to document scope
-        // (turns/nav/menus still excluded).
-        ({ buttons, chips } = collect(document.body));
-      }
+      const buttons = Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b));
+      const chips = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip")).filter(
+        (c) => isVis(c) && !inTurnOrNav(c)
+      );
       const active = [];
       for (const spec of toolSpecs) {
         const direct = document.querySelector(`button[data-tool="${spec.id}"], [data-test-id="tool-${spec.id}"]`);
@@ -368,26 +321,13 @@ export async function x11ReadActiveToolsOnPage(page) {
               direct.getAttribute("data-active") === "true")
         );
         const deselectBtn = buttons.find((b) => {
-          const aria = norm(b.getAttribute("aria-label"));
-          if (!/(deselect|remove|clear|close|取消选择|移除|清除|关闭)/.test(aria)) return false;
-          if (fileRe.test(aria)) return false;
+          const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+          if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
           return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
         });
         const chipLabel = chips.some((c) => {
-          const hays = [norm(c.textContent), norm(c.getAttribute("aria-label"))].filter(Boolean);
-          return hays.some((hay) => {
-            if (fileRe.test(hay)) return false;
-            let score = 0;
-            for (const phrase of spec.chipPhrases) score = Math.max(score, phraseHit(hay, phrase));
-            if (score === 0) return false;
-            for (const other of toolSpecs) {
-              if (other.id === spec.id) continue;
-              for (const phrase of other.chipPhrases) {
-                if (String(phrase).length >= 4 && phraseHit(hay, phrase) > score) return false;
-              }
-            }
-            return true;
-          });
+          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(`${p.toLowerCase()} `));
         });
         // The aspect-ratio companion only exists while the image tool is on.
         const imageRatioBtn =
@@ -724,73 +664,6 @@ async function dismissOverlayIfOpen(page, display, signal = null) {
 }
 
 /**
- * Collects visible "+"-menu candidates (labels only) and picks the best
- * match for a tool in Node via tool-menu-match scoring. Returns the click
- * point, checked state, and labels seen for diagnostics.
- */
-export async function queryToolMenuItemPoint(page, toolId) {
-  const spec = X11_TOOL_SPECS[toolId];
-  if (!page || !spec) return null;
-  const candidates = await page
-    .evaluate(() => {
-      const isVis = (el) => {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-        const r = el.getBoundingClientRect();
-        return r && r.width >= 2 && r.height >= 2;
-      };
-      const inTurnOrNav = (el) =>
-        Boolean(
-          el.closest?.(
-            "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
-          )
-        );
-      const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
-      const sel =
-        '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitemradio"], ' +
-        '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, ' +
-        '.cdk-overlay-container .mat-mdc-menu-item, [role="menu"] [role="menuitemcheckbox"], ' +
-        '[role="menu"] [role="menuitemradio"], [role="menu"] [role="menuitem"], [role="menu"] gem-menu-item, ' +
-        'gem-menu-item, button[data-tool]';
-      const nodes = Array.from(document.querySelectorAll(sel)).filter((el) => isVis(el) && !inTurnOrNav(el));
-      return nodes.slice(0, 40).map((el) => {
-        const r = el.getBoundingClientRect();
-        return {
-          text: String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120),
-          aria: String(el.getAttribute("aria-label") || "").trim().slice(0, 120),
-          title: String(el.getAttribute("title") || "").trim().slice(0, 80),
-          dataTool: String(el.getAttribute("data-tool") || ""),
-          checked:
-            el.getAttribute("aria-checked") === "true" ||
-            el.getAttribute("aria-pressed") === "true" ||
-            el.getAttribute("data-active") === "true" ||
-            Boolean(el.querySelector?.('[aria-checked="true"]')),
-          x: Math.round((window.screenX || 0) + r.left + Math.min(r.width / 2, 80)),
-          y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
-          inViewport: r.top >= 0 && r.bottom <= (window.innerHeight || 713) && r.left >= 0,
-        };
-      });
-    })
-    .catch(() => []);
-  const labelsSeen = (candidates || [])
-    .map((c) => (c.text || c.aria || "").slice(0, 40))
-    .filter(Boolean)
-    .slice(0, 12);
-  const otherSpecs = Object.entries(X11_TOOL_SPECS)
-    .filter(([id]) => id !== toolId)
-    .map(([id, s]) => ({ id, words: [...s.words] }));
-  const picked = pickToolMenuItem(candidates || [], { id: toolId, words: [...spec.words] }, otherSpecs);
-  if (!picked) return { point: null, labelsSeen };
-  return {
-    point: { x: picked.candidate.x, y: picked.candidate.y, checked: picked.candidate.checked, inViewport: picked.candidate.inViewport },
-    score: picked.score,
-    label: (picked.candidate.text || picked.candidate.aria || "").slice(0, 60),
-    labelsSeen,
-  };
-}
-
-/**
  * Enables one Gemini composer tool (image/video/music/canvas/research/
  * guided learning) via genuine OS X11 clicks, then VERIFIES that tool's
  * specific chip is active. Returns {ok:false, reason} instead of silently
@@ -807,19 +680,10 @@ export async function x11EnableToolOnPage(
   }
   const maxAttempts = Math.max(1, Math.min(3, Number(attempts) || 1));
   let lastReason = "tool_not_verified";
-  const overlaySel =
-    '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button, [role="menu"] [role="menuitemcheckbox"], [role="menu"] [role="menuitem"], [role="menu"] gem-menu-item, [role="menu"] button, gem-menu-item';
-  const waitChip = async (ticks = 12) => {
-    for (let i = 0; i < ticks; i += 1) {
-      await sleep(250, signal);
-      if ((await x11ReadActiveToolsOnPage(page)).includes(toolId)) return true;
-    }
-    return false;
-  };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if ((await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
-      logX11ToolOutcome("tool_activation", { tool: toolId, ok: true, signal: "chip", alreadyActive: true, attempt });
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: true, alreadyActive: true, attempt });
       return { ok: true, changed: false, cursor, toolId, verified: true };
     }
 
@@ -835,59 +699,38 @@ export async function x11EnableToolOnPage(
     await xdo(display, ["click", "1"], signal);
     await sleep(450, signal);
 
-    let found = null;
-    for (let i = 0; i < 10 && !found?.point; i += 1) {
-      found = await queryToolMenuItemPoint(page, toolId);
-      if (!found?.point) await sleep(150, signal);
+    const overlaySel =
+      '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button';
+    let itemPt = null;
+    for (let i = 0; i < 6; i += 1) {
+      itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+        excludeRegexSource: spec.excludeRe,
+      });
+      if (itemPt) break;
+      await sleep(120, signal);
     }
-    if (!found?.point) {
+    if (!itemPt) {
       const morePt = await queryScreenPointByRegex(page, overlaySel, "(?:more\\s+tools|更多工具)");
       if (morePt) {
         await smoothMouseMove(display, cursor.x, cursor.y, morePt.x, morePt.y, { steps: 4, signal });
         cursor = { x: morePt.x, y: morePt.y };
-        await sleep(420, signal); // hover may open the submenu
-        for (let i = 0; i < 4 && !found?.point; i += 1) {
-          found = await queryToolMenuItemPoint(page, toolId);
-          if (!found?.point) await sleep(150, signal);
-        }
-        if (!found?.point) {
-          await xdo(display, ["click", "1"], signal);
-          await sleep(420, signal);
-          for (let i = 0; i < 6 && !found?.point; i += 1) {
-            found = await queryToolMenuItemPoint(page, toolId);
-            if (!found?.point) {
-              await xdo(display, ["click", "5"], signal).catch(() => {}); // wheel down
-              await sleep(160, signal);
-            }
-          }
-        }
-      } else {
-        // No More-tools entry: item may be below the fold in the main menu.
-        for (let i = 0; i < 4 && !found?.point; i += 1) {
-          await xdo(display, ["click", "5"], signal).catch(() => {});
-          await sleep(160, signal);
-          found = await queryToolMenuItemPoint(page, toolId);
+        await sleep(90, signal);
+        await xdo(display, ["click", "1"], signal);
+        await sleep(360, signal);
+        for (let i = 0; i < 5; i += 1) {
+          itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+            excludeRegexSource: spec.excludeRe,
+          });
+          if (itemPt) break;
+          await sleep(120, signal);
         }
       }
     }
-    if (!found?.point) {
+    if (!itemPt) {
       lastReason = "tool_item_not_found";
       await dismissOverlayIfOpen(page, display, signal);
-      logX11ToolOutcome("tool_activation", {
-        tool: toolId, ok: false, reason: lastReason, attempt, menuLabels: found?.labelsSeen || [],
-      });
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: false, reason: lastReason, attempt });
       continue;
-    }
-
-    const itemPt = found.point;
-    if (itemPt.checked) {
-      // Already on upstream; clicking would toggle it OFF. The chip signal
-      // was simply missed by the reader — checked menu entry verifies it.
-      await dismissOverlayIfOpen(page, display, signal);
-      logX11ToolOutcome("tool_activation", {
-        tool: toolId, ok: true, signal: "menu_checked", label: found.label, attempt,
-      });
-      return { ok: true, changed: false, cursor, toolId, verified: true };
     }
 
     await smoothMouseMove(display, cursor.x, cursor.y, itemPt.x, itemPt.y, { steps: 5, signal });
@@ -895,52 +738,22 @@ export async function x11EnableToolOnPage(
     await sleep(100, signal);
     await xdo(display, ["click", "1"], signal);
 
-    if (await waitChip()) {
-      await dismissOverlayIfOpen(page, display, signal);
-      logX11ToolOutcome("tool_activation", {
-        tool: toolId, ok: true, signal: "chip", label: found.label, changed: true, attempt,
-      });
-      return { ok: true, changed: true, cursor, toolId, verified: true };
+    // Verify the specific chip actually appeared before claiming success.
+    let verified = false;
+    for (let i = 0; i < 9; i += 1) {
+      await sleep(220, signal);
+      if ((await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
+        verified = true;
+        break;
+      }
     }
     await dismissOverlayIfOpen(page, display, signal);
-
-    // Chip never appeared: reopen the menu once. A checked entry proves the
-    // tool is on (chip rendering differs); an unchecked entry gets one
-    // more genuine click before giving up this attempt.
-    const plusPt2 = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
-    if (plusPt2) {
-      await smoothMouseMove(display, cursor.x, cursor.y, plusPt2.x, plusPt2.y, { steps: 4, signal });
-      cursor = { x: plusPt2.x, y: plusPt2.y };
-      await sleep(100, signal);
-      await xdo(display, ["click", "1"], signal);
-      await sleep(450, signal);
-      const recheck = await queryToolMenuItemPoint(page, toolId);
-      if (recheck?.point?.checked) {
-        await dismissOverlayIfOpen(page, display, signal);
-        logX11ToolOutcome("tool_activation", {
-          tool: toolId, ok: true, signal: "menu_checked_reopen", label: recheck.label, attempt,
-        });
-        return { ok: true, changed: true, cursor, toolId, verified: true };
-      }
-      if (recheck?.point) {
-        await smoothMouseMove(display, cursor.x, cursor.y, recheck.point.x, recheck.point.y, { steps: 4, signal });
-        cursor = { x: recheck.point.x, y: recheck.point.y };
-        await sleep(100, signal);
-        await xdo(display, ["click", "1"], signal);
-        if (await waitChip(8)) {
-          await dismissOverlayIfOpen(page, display, signal);
-          logX11ToolOutcome("tool_activation", {
-            tool: toolId, ok: true, signal: "chip_after_reclick", label: recheck.label, attempt,
-          });
-          return { ok: true, changed: true, cursor, toolId, verified: true };
-        }
-      }
-      await dismissOverlayIfOpen(page, display, signal);
+    if (verified) {
+      logX11ToolOutcome("tool_activation", { tool: toolId, ok: true, changed: true, attempt });
+      return { ok: true, changed: true, cursor, toolId, verified: true };
     }
     lastReason = "tool_not_verified";
-    logX11ToolOutcome("tool_activation", {
-      tool: toolId, ok: false, reason: lastReason, label: found.label, menuLabels: found.labelsSeen, attempt,
-    });
+    logX11ToolOutcome("tool_activation", { tool: toolId, ok: false, reason: lastReason, attempt });
   }
   return { ok: false, changed: false, cursor, toolId, reason: lastReason };
 }
@@ -953,7 +766,7 @@ export async function x11DisableToolOnPage(
   page,
   { display, toolId = "", cursor = { x: 240, y: 260 }, signal = null } = {}
 ) {
-  const spec = X11_TOOL_SPECS[toolId] || X11_STALE_ONLY_TOOL_SPECS[toolId];
+  const spec = X11_TOOL_SPECS[toolId];
   if (!display || !spec) return { ok: false, changed: false, cursor, toolId, reason: "unknown_tool" };
   if (!(await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
     return { ok: true, changed: false, cursor, toolId };
@@ -1367,49 +1180,28 @@ export async function x11SubmitPromptOnPage(
         if (disRes?.cursor) cursor = disRes.cursor;
         if (!disRes?.ok) throw toolActivationError(staleId, `stale_tool_not_removed:${disRes?.reason || "unknown"}`);
       }
-      const verifiedTools = new Set();
       for (const toolId of requestedTools) {
         const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 2 });
         if (toolRes?.cursor) cursor = toolRes.cursor;
         if (!toolRes?.ok) throw toolActivationError(toolId, toolRes?.reason || "tool_not_verified");
-        verifiedTools.add(toolId);
       }
       // Mutual exclusion: upstream may drop an earlier tool when a later one
-      // is enabled. Only relevant with >1 requested tool. The chip reader
-      // alone must NOT decide missing: activation often verifies via the
-      // checked menu entry (menu_checked_reopen) precisely because the
-      // chip is not readable, so a chip-only recheck declared every such
-      // tool "missing", threw mutual_exclusion before typing, and the
-      // prompt never reached Gemini (masked as UPSTREAM_BUSY). A missing
-      // tool is re-enabled once; that call's own verification (chip OR
-      // checked menu entry) is the verdict.
+      // is enabled. Re-verify the full set; retry the dropped ones once.
       let activeAfter = await x11ReadActiveToolsOnPage(page);
-      if (requestedTools.length > 1) {
-        let missing = requestedTools.filter((t) => !activeAfter.includes(t));
+      let missing = requestedTools.filter((t) => !activeAfter.includes(t));
+      if (missing.length > 0) {
+        for (const toolId of missing) {
+          const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 1 });
+          if (toolRes?.cursor) cursor = toolRes.cursor;
+        }
+        activeAfter = await x11ReadActiveToolsOnPage(page);
+        missing = requestedTools.filter((t) => !activeAfter.includes(t));
         if (missing.length > 0) {
-          const reverified = new Set();
-          for (const toolId of missing) {
-            const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 1 });
-            if (toolRes?.cursor) cursor = toolRes.cursor;
-            if (toolRes?.ok) reverified.add(toolId);
-          }
-          activeAfter = await x11ReadActiveToolsOnPage(page);
-          missing = resolveMissingTools(requestedTools, activeAfter, reverified);
-          if (missing.length > 0) {
-            throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
-          }
+          throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
         }
       }
-      const staleAfter = activeAfter.filter((t) => !requestedTools.includes(t));
-      if (staleAfter.length > 0) {
-        throw toolActivationError(staleAfter[0], `stale_tool_still_active:${staleAfter.join(",")}`);
-      }
       if (requestedTools.length > 0) {
-        logX11ToolOutcome("tools_ready", {
-          tools: requestedTools,
-          active: activeAfter,
-          verified: [...verifiedTools],
-        });
+        logX11ToolOutcome("tools_ready", { tools: requestedTools, active: activeAfter });
       }
     }
 
@@ -1512,7 +1304,6 @@ export async function x11SubmitPromptOnPage(
           "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
         );
         err.code = "PROMPT_NOT_IN_COMPOSER";
-        err.status = 502;
         throw err;
       }
       logAttach("prompt_verified", {
@@ -1543,7 +1334,6 @@ export async function x11SubmitPromptOnPage(
         "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
       );
       err.code = "PROMPT_NOT_IN_COMPOSER";
-      err.status = 502;
       throw err;
     }
     const hadTextBeforeEnter = preEditorText.length > 0;

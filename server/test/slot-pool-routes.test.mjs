@@ -853,10 +853,10 @@ test("strict cross-user & cross-slot isolation returns 403 FORBIDDEN across conv
 });
 
 // ============================================================================
-// TEST 7: All 9 Error Enum Classifications & Stack/Credential Redaction
+// TEST 7: All 8 Error Enum Classifications & Stack/Credential Redaction
 // ============================================================================
 
-test("unified error classifier maps all 9 enum codes accurately and strips stacks, paths, and credentials", () => {
+test("unified error classifier maps all 8 enum codes accurately and strips stacks, paths, and credentials", () => {
   const cases = [
     { err: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:10808"), { code: "ECONNREFUSED" }), code: "PROXY_10808_ERROR", status: 502 },
     { err: Object.assign(new Error("Redirected to accounts.google.com"), { status: 401 }), code: "SLOT_AUTH_EXPIRED", status: 401 },
@@ -866,7 +866,6 @@ test("unified error classifier maps all 9 enum codes accurately and strips stack
     { err: Object.assign(new Error("inlineFiles rejected"), { status: 400 }), code: "UNSUPPORTED_FILE", status: 400 },
     { err: Object.assign(new Error("Cross-slot forbidden"), { status: 403 }), code: "FORBIDDEN", status: 403 },
     { err: Object.assign(new Error("Resource not found"), { status: 404 }), code: "NOT_FOUND", status: 404 },
-    { err: Object.assign(new Error("Could not enable the requested image_gen tool upstream (tool_not_verified)"), { code: "TOOL_ACTIVATION_FAILED", status: 502 }), code: "TOOL_ACTIVATION_FAILED", status: 502 },
   ];
 
   const seenCodes = new Set();
@@ -1233,6 +1232,8 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["POST", "/api/gemini/conversations/cid_stream_1/turns/0/draft", { draftIndex: 1 }],
       ["POST", "/api/gemini/conversations/cid_stream_1/turns/1/feedback", { rating: "up" }],
       ["POST", "/api/gemini/conversations/cid_stream_1/share", { mode: "internal_link" }],
+      ["POST", "/api/gemini/conversations/cid_stream_1/canvas/open", { canvasId: "cv_1" }],
+      ["POST", "/api/gemini/conversations/cid_stream_1/canvas/export", { format: "markdown", content: "# Hi" }],
       ["GET", "/api/gemini/nav/images"],
       ["GET", "/api/gemini/daily-brief"],
       ["POST", "/api/gemini/daily-brief/refresh", {}],
@@ -1265,6 +1266,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["/api/gemini/conversations/cid_stream_1/turns/1/regenerate", { requestId: "req_regen" }],
       ["/api/gemini/conversations/cid_stream_1/turns/1/modify", { requestId: "req_mod", style: "shorter" }],
       ["/api/gemini/conversations/cid_stream_1/research/approve", { requestId: "req_res", action: "start" }],
+      ["/api/gemini/conversations/cid_stream_1/canvas/sync", { requestId: "req_cv", canvasId: "cv_1", content: "new" }],
       ["/api/gemini/images/generate", { requestId: "req_img", prompt: "sunset mountain" }],
     ];
     for (const [urlPath, body] of sseChecks) {
@@ -1405,13 +1407,21 @@ test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/creat
     assert.equal(stopRes.status, 200);
     assert.equal((await stopRes.json()).stopped, true);
 
-    // Canvas removed: explicit 410.
+    // Real M04 exportCanvas (markdown format with direct content)
     const expRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_real_1/canvas/export`, {
       method: "POST",
       headers: aliceHeaders,
-      body: JSON.stringify({ canvasId: "cv_real_1", format: "markdown", content: "# Architecture" }),
+      body: JSON.stringify({
+        canvasId: "cv_real_1",
+        title: "Architecture",
+        format: "markdown",
+        content: "# Architecture\n\nPure 10808 streaming.",
+      }),
     });
-    assert.equal(expRes.status, 410);
+    assert.equal(expRes.status, 200);
+    const expJson = await expRes.json();
+    assert.equal(expJson.ok, true);
+    assert.match(expJson.content || "", /Pure 10808 streaming/);
 
     // Real M04 createShareLink (internal_link)
     const shareRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_real_1/share`, {
@@ -1560,6 +1570,122 @@ test("60s cookie snapshot deduplicates concurrent refreshes (single-flight), cov
 });
 
 // ============================================================================
+// TEST 12 (G1): canvas/export Forwards userId (Including Real M04 Empty-Content Fallback)
+// ============================================================================
+
+test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-content fallback", async () => {
+  seedIsolatedFixture();
+  const fakeBrowser = createFakeBrowserContext();
+
+  // Stub page.evaluate so real M04 openCanvas clickCanvasChipIfNeeded + extractOpenCanvasPanel succeed cleanly.
+  // Dispatch on the evaluate argument shape, not call order: exporting a
+  // different cid first runs an SPA-navigation evaluate (string cid arg),
+  // which must not consume the click/extract steps.
+  let fakePageUrl = "https://gemini.google.com/app/cid_export_fallback";
+  fakeBrowser.page.url = () => fakePageUrl;
+  fakeBrowser.page.goto = async (url) => {
+    fakePageUrl = String(url);
+  };
+  fakeBrowser.page.waitForFunction = async () => {};
+  fakeBrowser.page.evaluate = async (_fn, arg) => {
+    if (typeof arg === "string") {
+      // SPA conversation-link navigation probe: no link in the fake DOM,
+      // so navigatePageIfNeeded falls through to page.goto.
+      return false;
+    }
+    if (arg && typeof arg === "object" && "wantedId" in arg) {
+      return { ok: true, alreadyOpen: true };
+    }
+    return {
+      canvasId: "cv_export_1",
+      title: "Fallback Export Doc",
+      language: "markdown",
+      kind: "document",
+      content: "# Exported Via Fallback\n\nVerified userId forwarding.",
+      isInteractive: false,
+    };
+  };
+
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => fakeBrowser.context,
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  const rt = pool.getSlotRuntime("slot-alpha");
+  await rt.ensureReady();
+  pool.registerConversationOwner("cid_export_spy", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+  pool.registerConversationOwner("cid_export_fallback", { slotId: "slot-alpha", userId: "user-a", isTemp: false });
+  pool.registerConversationOwner("cid_alice2_own", { slotId: "slot-alpha", userId: "user-a2", isTemp: false });
+
+  // First verify spy-based userId forwarding
+  let capturedExportOpts = null;
+  const spyApp = express();
+  spyApp.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+      chatActionsMod: {
+        exportCanvas: async (_rt, opts) => {
+          capturedExportOpts = opts;
+          return { cid: opts.cid, format: opts.format, filename: "doc.md", content: "# Spy" };
+        },
+      },
+    })
+  );
+
+  // Second verify real unmocked M04 exportCanvas empty-content fallback
+  const realApp = express();
+  realApp.use(
+    createWorkspaceRouter({
+      db,
+      slotPool: pool,
+      requireAuth: makeTestAuthMiddleware(),
+    })
+  );
+
+  const spySrv = await startTestServer(spyApp);
+  const realSrv = await startTestServer(realApp);
+
+  try {
+    const spyRes = await fetch(`${spySrv.baseUrl}/api/gemini/conversations/cid_export_spy/canvas/export`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ canvasId: "cv_spy", format: "markdown", content: "# Spy" }),
+    });
+    assert.equal(spyRes.status, 200);
+    assert.equal(capturedExportOpts?.userId, "user-a", "exportCanvas must receive userId: ctx.userId");
+
+    // Owner (user-a) exporting with empty content triggers real M04 openCanvas fallback and SUCCEEDS
+    const holderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_export_fallback/canvas/export`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
+      body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
+    });
+    assert.equal(holderRes.status, 200, "Owner must be allowed to exportCanvas via openCanvas fallback");
+    const holderJson = await holderRes.json();
+    assert.equal(holderJson.ok, true);
+    assert.match(holderJson.content || "", /Verified userId forwarding/);
+
+    // Another account on same slot (user-a2) exporting their OWN conversation also succeeds
+    const nonHolderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_alice2_own/canvas/export`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
+      body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
+    });
+    assert.equal(nonHolderRes.status, 200, "Same-slot account exporting its own conversation must succeed");
+    assert.equal((await nonHolderRes.json()).ok, true);
+  } finally {
+    await spySrv.close();
+    await realSrv.close();
+    await pool.shutdownAll();
+  }
+});
+
+// ============================================================================
+// TEST 13 (G3a + G3b): Standalone Auto-Mounted uploadStreamRelay & Pre-JSON Cross-Slot 403
 // ============================================================================
 
 test("standalone createWorkspaceRouter auto-mounts uploadStreamRelay before 2mb JSON parser and rejects cross-slot overrides on upload/media routes", async () => {

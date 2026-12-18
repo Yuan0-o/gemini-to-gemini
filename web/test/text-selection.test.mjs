@@ -27,6 +27,7 @@ test("app chrome disables text selection, message content stays copyable", async
     ".gem-turn-markdown",
     ".gem-user-bubble",
     ".gem-think-content",
+    ".gem-canvas-body",
     ".gem-att-preview-markdown",
     ".gem-att-preview-code",
     ".gem-att-preview-table-wrap",

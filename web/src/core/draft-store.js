@@ -1,6 +1,6 @@
 /**
  * Non-blocking automatic draft store (M07 Frontend-Core).
- * - Stores unsent text and pending-attachment metadata in sessionStorage, keyed by cid.
+ * - Stores unsent text, pending-attachment metadata, and unsynced canvas edits in sessionStorage, keyed by cid.
  * - Temporary chats are strictly excluded: never persisted, cleared on leave.
  * - Attachment fields are allowlist-sanitized: no file contents, Blobs, Base64, or dataUrls ever enter browser storage.
  * - Never registers any page-leave interception listener.
@@ -31,6 +31,7 @@ export function createEmptyDraft(cid = "") {
     cid: String(cid ?? "").trim(),
     text: "",
     attachments: [],
+    canvasEdits: {},
     updatedAt: 0,
   };
 }
@@ -68,11 +69,45 @@ function sanitizeAttachmentsList(list) {
   return out;
 }
 
+function sanitizeCanvasEditEntry(canvasId, raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.canvasId ?? canvasId ?? "").trim();
+  if (!id) return null;
+  const content = String(raw.content ?? "");
+  const upstreamContent = String(raw.upstreamContent ?? "");
+  if (content === upstreamContent) return null;
+  return {
+    canvasId: id,
+    title: String(raw.title ?? ""),
+    language: String(raw.language ?? ""),
+    kind: String(raw.kind ?? "document"),
+    content,
+    upstreamContent,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now(),
+  };
+}
+
+function sanitizeCanvasEditsMap(map) {
+  const out = {};
+  if (!map || typeof map !== "object" || Array.isArray(map)) return out;
+  for (const key of Object.keys(map)) {
+    const clean = sanitizeCanvasEditEntry(key, map[key]);
+    if (clean) {
+      out[clean.canvasId] = clean;
+    }
+  }
+  return out;
+}
+
 function isDraftEmpty(draft) {
   if (!draft) return true;
   const hasText = typeof draft.text === "string" && draft.text.length > 0;
   const hasAttachments = Array.isArray(draft.attachments) && draft.attachments.length > 0;
-  return !hasText && !hasAttachments;
+  const hasCanvas =
+    draft.canvasEdits &&
+    typeof draft.canvasEdits === "object" &&
+    Object.keys(draft.canvasEdits).length > 0;
+  return !hasText && !hasAttachments && !hasCanvas;
 }
 
 function createMemoryStorageAdapter() {
@@ -253,6 +288,7 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
         cid: normalized,
         text: typeof parsed.text === "string" ? parsed.text : "",
         attachments: sanitizeAttachmentsList(parsed.attachments),
+        canvasEdits: sanitizeCanvasEditsMap(parsed.canvasEdits),
         updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0,
       };
     } catch {
@@ -285,6 +321,10 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
         safePatch.attachments !== undefined
           ? sanitizeAttachmentsList(safePatch.attachments)
           : current.attachments,
+      canvasEdits:
+        safePatch.canvasEdits !== undefined
+          ? sanitizeCanvasEditsMap(safePatch.canvasEdits)
+          : current.canvasEdits,
       updatedAt: Date.now(),
     };
 
@@ -313,6 +353,83 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
 
   function saveAttachments(cid, attachments, opts = {}) {
     return saveDraft(cid, { attachments: Array.isArray(attachments) ? attachments : [] }, opts);
+  }
+
+  function saveCanvasDraft(cid, canvasEdit, opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (checkTemporary(normalized, opts)) {
+      safeRemoveItem(getStorageKey(normalized));
+      return {
+        saved: false,
+        skippedTemporary: true,
+        removedEmpty: false,
+        draft: createEmptyDraft(normalized),
+      };
+    }
+    if (!canvasEdit || typeof canvasEdit !== "object") {
+      return {
+        saved: false,
+        skippedTemporary: false,
+        removedEmpty: false,
+        draft: loadDraft(normalized, opts),
+      };
+    }
+    const canvasId = String(canvasEdit.canvasId ?? "").trim();
+    if (!canvasId) {
+      return {
+        saved: false,
+        skippedTemporary: false,
+        removedEmpty: false,
+        draft: loadDraft(normalized, opts),
+      };
+    }
+    const current = loadDraft(normalized, opts);
+    const nextCanvasEdits = { ...current.canvasEdits };
+    const sanitized = sanitizeCanvasEditEntry(canvasId, canvasEdit);
+    if (sanitized) {
+      nextCanvasEdits[canvasId] = sanitized;
+    } else {
+      delete nextCanvasEdits[canvasId];
+    }
+    return saveDraft(normalized, { canvasEdits: nextCanvasEdits }, opts);
+  }
+
+  function getCanvasDraft(cid, canvasId, opts = {}) {
+    const id = String(canvasId ?? "").trim();
+    if (!id) return null;
+    const draft = loadDraft(cid, opts);
+    return draft.canvasEdits[id] ? { ...draft.canvasEdits[id] } : null;
+  }
+
+  function hasUnsyncedCanvasEdit(cid, canvasId = null, opts = {}) {
+    const draft = loadDraft(cid, opts);
+    if (canvasId !== null && canvasId !== undefined && String(canvasId).trim() !== "") {
+      return Boolean(draft.canvasEdits[String(canvasId).trim()]);
+    }
+    return Object.keys(draft.canvasEdits).length > 0;
+  }
+
+  function discardCanvasDraft(cid, canvasId = null, opts = {}) {
+    const normalized = normalizeCid(cid);
+    if (checkTemporary(normalized, opts)) {
+      safeRemoveItem(getStorageKey(normalized));
+      return { discarded: false, draft: createEmptyDraft(normalized) };
+    }
+    const current = loadDraft(normalized, opts);
+    const nextCanvasEdits = { ...current.canvasEdits };
+    let discarded = false;
+    if (canvasId !== null && canvasId !== undefined && String(canvasId).trim() !== "") {
+      const targetId = String(canvasId).trim();
+      if (Object.prototype.hasOwnProperty.call(nextCanvasEdits, targetId)) {
+        delete nextCanvasEdits[targetId];
+        discarded = true;
+      }
+    } else if (Object.keys(nextCanvasEdits).length > 0) {
+      for (const k of Object.keys(nextCanvasEdits)) delete nextCanvasEdits[k];
+      discarded = true;
+    }
+    const res = saveDraft(normalized, { canvasEdits: nextCanvasEdits }, opts);
+    return { discarded, draft: res.draft };
   }
 
   function discardDraft(cid, opts = {}) {
@@ -346,6 +463,7 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     const res = saveDraft(targetCid, {
       text: existingNew.text,
       attachments: existingNew.attachments,
+      canvasEdits: existingNew.canvasEdits,
     });
     return res.draft;
   }
@@ -384,6 +502,10 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     saveDraft,
     saveInputText,
     saveAttachments,
+    saveCanvasDraft,
+    getCanvasDraft,
+    hasUnsyncedCanvasEdit,
+    discardCanvasDraft,
     discardDraft,
     clearTemporaryDraft,
     migrateNewDraftToCid,

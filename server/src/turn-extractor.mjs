@@ -2225,7 +2225,6 @@ function __createBrowserTurnExtractor() {
     };
 
     const extractCanvasOrGenUi = (node) => {
-      return; // Canvas removed: no canvas/GenUI extraction.
       if (!node || visitedCanvases.has(node)) return;
       const tag = safeLowerTag(node);
       const cls = safeClassName(node);
@@ -5068,8 +5067,19 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   const generatedFiles =
     role === "model" ? normalizeGeneratedFiles(src.generatedFiles, { ...options, turnIndex }, turnSeed) : [];
 
-  // Canvas removed: never surface canvas artifacts.
-  const canvases = [];
+  const combinedRawCanvases = [
+    ...(Array.isArray(src.canvases) ? src.canvases : []),
+    ...(Array.isArray(src.canvasBlocks) ? src.canvasBlocks : []),
+  ];
+  const canvases =
+    role === "model"
+      ? normalizeCanvases(
+          combinedRawCanvases,
+          turnSeed,
+          options.maxContentBytes || MAX_CANVAS_CONTENT_BYTES,
+          turnIndex
+        )
+      : [];
 
   const rawUserAtts = Array.isArray(src.userAttachments)
     ? src.userAttachments
