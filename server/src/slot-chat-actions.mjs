@@ -310,6 +310,13 @@ export function assessExpectedMediaWait({
 }
 
 export const OBSERVED_MEDIA_GRACE_MS = 20_000;
+// Video/music generation + blob binding is minute-scale (explicit tool
+// grace is 90s); plain-chat observed video/audio gets the same window.
+export const OBSERVED_MEDIA_GRACE_BY_KIND_MS = Object.freeze({
+  image: OBSERVED_MEDIA_GRACE_MS,
+  video: 90_000,
+  audio: 90_000,
+});
 
 /**
  * Plain-chat (tools=[]) counterpart: Gemini may generate media autonomously
@@ -323,7 +330,8 @@ export function assessObservedMediaWait({
   unresolvedBlobMedia = 0,
   hasActiveGenerationSignal = false,
   graceElapsedMs = 0,
-  graceMs = OBSERVED_MEDIA_GRACE_MS,
+  graceMs = undefined,
+  observedKinds = [],
   awaitingConfirmation = false,
 } = {}) {
   if (awaitingConfirmation) return { hold: false, fail: false, reason: "awaiting_confirmation" };
@@ -339,9 +347,16 @@ export function assessObservedMediaWait({
   if (pending && hasActiveGenerationSignal) {
     return { hold: true, fail: false, reason: "observed_pending_media" };
   }
-  const graceLimit = Math.max(Number(graceMs) || OBSERVED_MEDIA_GRACE_MS, 0);
+  const kindGrace = (Array.isArray(observedKinds) ? observedKinds : []).reduce(
+    (max, k) => Math.max(max, OBSERVED_MEDIA_GRACE_BY_KIND_MS[String(k || "").toLowerCase()] || 0),
+    0
+  );
+  const graceLimit = Math.max(
+    Number(graceMs) > 0 ? Number(graceMs) : kindGrace || OBSERVED_MEDIA_GRACE_MS,
+    0
+  );
   if (Number(graceElapsedMs) < graceLimit) {
-    return { hold: true, fail: false, reason: "observed_media_grace" };
+    return { hold: true, fail: false, reason: "observed_media_grace", graceLimitMs: graceLimit };
   }
   return { hold: false, fail: false, reason: "observed_media_grace_expired" };
 }
@@ -1597,7 +1612,7 @@ export async function runPageStreamingLoop({
   // until matching media is extracted, instead of done with media=[].
   expectMediaKinds = [],
   mediaGraceMs = 0,
-  observedMediaGraceMs = OBSERVED_MEDIA_GRACE_MS,
+  observedMediaGraceMs = undefined,
   requestedTools = [],
 }) {
   const loopStartedAt = Date.now();
@@ -1714,6 +1729,9 @@ export async function runPageStreamingLoop({
         hasObservedActivity = true;
       }
 
+      if (snap.rawTurn.deepResearchPlan?.status === "running") {
+        deadline = Math.max(deadline, loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
+      }
       if (hasObservedActivity) {
         if (Number.isInteger(snap.turnIndex) && snap.turnIndex >= 0) {
           lastTurnIndex = snap.turnIndex;
@@ -1887,6 +1905,12 @@ export async function runPageStreamingLoop({
           !snap.awaitingConfirmation
         ) {
           const mediaNow = normalized?.media || activeRecord.latestTurn?.media || [];
+          const observedKinds = [
+            ...(snap.hasPendingGenImage || Number(snap.rawTurn.pendingMedia?.image) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.image) > 0 ? ["image"] : []),
+            ...(snap.hasPendingGenVideo || Number(snap.rawTurn.pendingMedia?.video) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.video) > 0 ? ["video"] : []),
+            ...(snap.hasPendingGenAudio || Number(snap.rawTurn.pendingMedia?.audio) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.audio) > 0 ? ["audio"] : []),
+            ...(Array.isArray(snap.rawTurn.media) ? snap.rawTurn.media.map((m) => String(m?.kind || "").toLowerCase()) : []),
+          ];
           const assessment = assessObservedMediaWait({
             media: mediaNow,
             hasPendingGenMedia: Boolean(
@@ -1903,9 +1927,16 @@ export async function runPageStreamingLoop({
             hasActiveGenerationSignal: Boolean(snap.hasActiveGenerationSignal),
             graceElapsedMs: observedMediaWaitSince ? Date.now() - observedMediaWaitSince : 0,
             graceMs: observedMediaGraceMs,
+            observedKinds,
             awaitingConfirmation: Boolean(snap.awaitingConfirmation),
           });
           if (assessment.hold) {
+            // Observed video/music/research is minute-scale like the
+            // explicit tools: lift the plain-chat deadline once so the
+            // 180s chat timeout cannot truncate generation mid-flight.
+            if (observedKinds.some((k) => k === "video" || k === "audio")) {
+              deadline = Math.max(deadline, loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
+            }
             if (assessment.reason === "observed_pending_media") observedMediaWaitSince = null;
             else if (!observedMediaWaitSince) observedMediaWaitSince = Date.now();
             mediaHold = true;
@@ -2313,7 +2344,7 @@ async function readModelTurnSnapshotFromPage(
           ).filter((el) => {
             if (
               el.closest(
-                "generated-image, single-image, generated-video, generated-audio, music-card, .generated-video, .video-card, .audio-player"
+                "generated-image, single-image, generated-video, generated-audio, music-card, generated-music, .generated-video, .video-card, .generated-audio, .music-card, .audio-player, .music-player"
               ) ||
               !isVis(el)
             )
@@ -2385,7 +2416,7 @@ async function readModelTurnSnapshotFromPage(
           el.querySelector?.("video, audio")?.getAttribute?.("src"),
           el.querySelector?.("video, audio")?.currentSrc,
           el.querySelector?.("source")?.getAttribute?.("src"),
-          el.querySelector?.("a[href]")?.getAttribute?.("href"),
+          el.querySelector?.("a[download]")?.getAttribute?.("href"),
         ];
         return candidates.some((u) => /^(?:https?:|blob:)/i.test(String(u || "")));
       };
@@ -2401,13 +2432,13 @@ async function readModelTurnSnapshotFromPage(
       let hasPendingGenVideo = Boolean(
         targetEl &&
           Array.from(
-            targetEl.querySelectorAll("generated-video, .generated-video, .video-card, video")
+            targetEl.querySelectorAll("generated-video, single-video, .generated-video, .video-card, video")
           ).some(isPendingGenCard)
       );
       let hasPendingGenAudio = Boolean(
         targetEl &&
           Array.from(
-            targetEl.querySelectorAll("generated-audio, music-card, .generated-audio, .audio-player, audio")
+            targetEl.querySelectorAll("generated-audio, music-card, generated-music, .generated-audio, .music-card, .audio-player, .music-player, audio")
           ).some(isPendingGenCard)
       );
       const rawTurn = targetEl ? extractor.extractModelTurnElement(targetEl) : null;

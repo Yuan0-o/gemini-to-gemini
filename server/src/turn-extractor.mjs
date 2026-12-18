@@ -2469,14 +2469,14 @@ function __createBrowserTurnExtractor() {
       // and extract it only once via its outermost media host.
       const mediaHost =
         node.closest &&
-        node.closest("generated-video, generated-audio, music-card, generated-image, single-image");
+        node.closest("generated-video, single-video, generated-audio, music-card, generated-music, generated-image, single-image");
       if (mediaHost && mediaHost !== node && visitedMediaNodes.has(mediaHost)) return;
       visitedMediaNodes.add(node);
       const tag = safeLowerTag(node);
       const cls = safeClassName(node).toLowerCase();
 
       // Video
-      if (tag === "video" || tag === "generated-video" || cls.includes("generated-video") || cls.includes("video-card")) {
+      if (tag === "video" || tag === "generated-video" || tag === "single-video" || cls.includes("generated-video") || cls.includes("video-card")) {
         const videoEl = tag === "video" ? node : node.querySelector("video") || node;
         visitedMediaNodes.add(videoEl);
         const dlAnchor = node.querySelector("a[download], a[href]");
@@ -2550,9 +2550,12 @@ function __createBrowserTurnExtractor() {
         tag === "audio" ||
         tag === "generated-audio" ||
         tag === "music-card" ||
+        tag === "generated-music" ||
         cls.includes("generated-audio") ||
         cls.includes("music-card") ||
-        cls.includes("audio-player")
+        cls.includes("generated-music") ||
+        cls.includes("audio-player") ||
+        cls.includes("music-player")
       ) {
         const audioEl = tag === "audio" ? node : node.querySelector("audio") || node;
         visitedMediaNodes.add(audioEl);
@@ -3344,7 +3347,7 @@ function __createBrowserTurnExtractor() {
       extractGeneratedFile(extraGenFile);
     }
     for (const extraMedia of rootEl.querySelectorAll(
-      "generated-image, single-image, generated-video, video, generated-audio, music-card, audio, .generated-video, .video-card, .generated-audio, .music-card, .audio-player"
+      "generated-image, single-image, generated-video, single-video, video, generated-audio, music-card, generated-music, audio, .generated-video, .video-card, .generated-audio, .music-card, .audio-player, .music-player"
     )) {
       if (
         extraMedia.closest(

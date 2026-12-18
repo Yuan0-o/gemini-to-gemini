@@ -164,6 +164,53 @@ test("plain chat unresolved blob grace expiry settles with text, plain text sett
   assert.ok(Date.now() - t1 < 500, "text-only must not wait media grace");
 });
 
+
+test("assessObservedMediaWait kind-aware grace: video/audio 90s, image 20s", () => {
+  for (const kind of ["video", "audio"]) {
+    assert.equal(assessObservedMediaWait({ hasPendingGenMedia: true, observedKinds: [kind], graceElapsedMs: 60_000 }).hold, true, kind);
+    assert.equal(assessObservedMediaWait({ unresolvedBlobMedia: 1, observedKinds: [kind], graceElapsedMs: 89_000 }).hold, true, kind);
+    const expired = assessObservedMediaWait({ hasPendingGenMedia: true, observedKinds: [kind], graceElapsedMs: 91_000 });
+    assert.deepEqual([expired.hold, expired.fail], [false, false], kind);
+  }
+  assert.equal(assessObservedMediaWait({ hasPendingGenMedia: true, observedKinds: ["image"], graceElapsedMs: 21_000 }).hold, false);
+  // Explicit grace override still wins (test harness / callers).
+  assert.equal(assessObservedMediaWait({ hasPendingGenMedia: true, observedKinds: ["video"], graceMs: 120, graceElapsedMs: 200 }).hold, false);
+});
+
+test("plain chat holds for pending video/audio/music after text+action bar, returns media", async () => {
+  for (const kind of ["video", "audio"]) {
+    const t0 = Date.now();
+    const pending = { image: 0, video: 0, audio: 0, total: 1 }; pending[kind] = 1;
+    const { run, emitted } = plainLoopHarness(async () => {
+      if (Date.now() - t0 < 150) return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false,
+        hasPendingGenVideo: kind === "video", hasPendingGenAudio: kind === "audio", hasPendingGenMedia: true,
+        hasActiveGenerationSignal: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+        rawTurn: { role: "model", markdown: "Here you go:", media: [], pendingMedia: pending } };
+      return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasPendingGenMedia: false,
+        hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+        rawTurn: { role: "model", markdown: "Here you go:", media: [{ kind, upstreamUrl: "https://lh3.googleusercontent.com/rd-gg/m1", url: "https://lh3.googleusercontent.com/rd-gg/m1", mimeType: kind === "video" ? "video/mp4" : "audio/mpeg" }] } };
+    });
+    const res = await run();
+    assert.ok(Date.now() - t0 >= 150, kind);
+    assert.ok(res.turn.media.some((m) => m.kind === kind), kind + JSON.stringify(res.turn.media));
+    assert.ok(emitted.some((e) => e.event === "status" && /generating_(video|music)/.test(e.data.stage || "")), kind);
+  }
+});
+
+test("plain chat delayed blob binding returns video and audio", async () => {
+  for (const kind of ["video", "audio"]) {
+    const t0 = Date.now();
+    const unresolved = { image: 0, video: 0, audio: 0, total: 1 }; unresolved[kind] = 1;
+    const { run } = plainLoopHarness(async () => ({
+      found: true, turnIndex: 1, cid: "cid-plain", isGenerating: Date.now() - t0 < 200, hasPendingGenMedia: false,
+      hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+      rawTurn: { role: "model", markdown: "Done:", media: [{ kind, upstreamUrl: "blob:https://gemini.google.com/m", url: "blob:https://gemini.google.com/m", mimeType: kind === "video" ? "video/mp4" : "audio/mpeg" }], unresolvedBlobMedia: unresolved },
+    }), { resolveBlobMediaMeta: () => (Date.now() - t0 < 150 ? null : { url: "https://lh3.googleusercontent.com/gg/bound-m", mimeType: kind === "video" ? "video/mp4" : "audio/mpeg" }) });
+    const res = await run();
+    assert.ok(res.turn.media.some((m) => m.kind === kind), kind + JSON.stringify(res.turn.media));
+  }
+});
+
 test("chooseConfirmationButtonIndex prefers one-time Allow over Always allow", () => {
   assert.equal(chooseConfirmationButtonIndex(["Always allow", "Allow once", "Deny"]), 1);
   assert.equal(chooseConfirmationButtonIndex(["始终允许", "本次允许", "拒绝"]), 1);
