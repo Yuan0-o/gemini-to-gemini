@@ -119,6 +119,11 @@ public class MainActivity extends Activity {
     private long pendingShareQueueBytes = 0L;
     private PendingSafExport activeSafExport = null;
     private volatile boolean pageLoaded = false;
+    // Set by the JS onLogout bridge: the next committed page (post-logout
+    // #/login or post-login #/chat) must have its back stack cleared once
+    // it finishes loading, because clearHistory() only drops entries
+    // before the current committed page.
+    private volatile boolean clearHistoryOnNextPageFinished = false;
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
 
@@ -267,6 +272,10 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 pageLoaded = true;
                 progressBar.setVisibility(View.GONE);
+                if (clearHistoryOnNextPageFinished) {
+                    clearHistoryOnNextPageFinished = false;
+                    view.clearHistory();
+                }
                 dispatchPendingShareToWeb();
             }
 
@@ -1166,6 +1175,31 @@ public class MainActivity extends Activity {
                 pendingShareQueueBytes = Math.max(0L, pendingShareQueueBytes - head.byteSize);
                 return head.payloadJson;
             }
+        }
+
+        /**
+         * Platform logout / account switch from the web layer. Drops the
+         * WebView back stack, HTTP cache and form data, and any shares
+         * queued by the previous account, so Back can never re-enter the
+         * previous account's pages and its files never reach the next
+         * account's composer. The replacement document's onPageFinished
+         * clears history once more (see clearHistoryOnNextPageFinished).
+         */
+        @JavascriptInterface
+        public void onLogout() {
+            synchronized (shareQueueLock) {
+                pendingShareQueue.clear();
+                pendingShareQueueBytes = 0L;
+            }
+            clearHistoryOnNextPageFinished = true;
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.clearHistory();
+                    webView.clearCache(true);
+                    webView.clearFormData();
+                }
+                CookieManager.getInstance().flush();
+            });
         }
 
         @JavascriptInterface

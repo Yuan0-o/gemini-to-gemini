@@ -48,6 +48,7 @@ export const RELAY_ERROR_CODES = Object.freeze([
   "UNSUPPORTED_FILE",
   "FORBIDDEN",
   "NOT_FOUND",
+  "SHARED_SLOT_ADMIN_ONLY",
 ]);
 
 const DEFAULT_USER_AGENT =

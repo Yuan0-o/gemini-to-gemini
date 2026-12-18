@@ -15,7 +15,29 @@ import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
 import { createApiClient, generateRequestId, translateError } from "./core/api-client.js";
-import { registerDefaultLightbox } from "./features/media-gallery.js";
+import { registerDefaultLightbox, revokeAllTrackedBlobUrls } from "./features/media-gallery.js";
+import {
+  AUTH_BROADCAST_CHANNEL,
+  AUTH_EPOCH_SYNC_KEY,
+  LOGIN_NOTICE_KEY,
+  buildAuthEpochUrl,
+  decideBootAuthEpoch,
+  decideRemoteAuthTransition,
+  generateAuthEpoch,
+  getUrlAuthEpoch,
+  isStaleHistoryEntry,
+  parseAuthSyncMessage,
+  readAuthSync,
+  readSessionAuthEpoch,
+  resolvePostLoginHash,
+  writeAuthSync,
+  writeSessionAuthEpoch,
+} from "./core/auth-session.js";
+import {
+  purgeAllMediaCaches,
+  purgeUserMediaCache,
+  setActiveMediaCacheUser,
+} from "./core/media-cache.js";
 import { renderMarkdownPipeline } from "./render/markdown-katex.js";
 import {
   createTurnRenderer,
@@ -202,6 +224,10 @@ function createAppController() {
   let currentMode = "boot"; // boot | login | remote-login | workspace | slave-admin
   let serverNodeType = "master"; // master | slave
   let pendingPostLoginHash = "";
+  let activeAuthEpoch = "";
+  let authTransitionInFlight = false;
+  let authBroadcastChannel = null;
+  let lastKnownUserId = "";
   let expectedSilentHash = "";
   let lastSilentHash = "";
   let lastSilentHashAt = 0;
@@ -278,24 +304,61 @@ function createAppController() {
 
   const DRAFT_OWNER_STORAGE_KEY = "gem_draft_owner_uid";
 
+  function safeSessionStorage() {
+    try {
+      return window.sessionStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function safeLocalStorage() {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function epochUrl(hash = "#/chat") {
+    return buildAuthEpochUrl(activeAuthEpoch, hash);
+  }
+
+  function broadcastAuthTransition(type, epoch, userId = "") {
+    const message = { type, epoch, userId: String(userId || ""), at: Date.now() };
+    writeAuthSync(safeLocalStorage(), message);
+    try {
+      if (!authBroadcastChannel && typeof BroadcastChannel === "function") {
+        authBroadcastChannel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+      }
+      authBroadcastChannel?.postMessage?.(message);
+    } catch {}
+    return message;
+  }
+
+  // Bind per-account browser stores (drafts + media cache) to the signed-in
+  // platform user. Scoping isolates accounts; logout additionally purges.
   function syncDraftOwnerUser(user) {
     const nextUid = String(user?.id || "").trim();
+    lastKnownUserId = nextUid;
+    draftStore.setActiveUser?.(nextUid);
+    void setActiveMediaCacheUser(nextUid).catch(() => {});
     try {
-      const prevUid = String(window.sessionStorage?.getItem?.(DRAFT_OWNER_STORAGE_KEY) || "").trim();
-      if (!nextUid) {
-        draftStore.clearAllDrafts();
-        window.sessionStorage?.removeItem?.(DRAFT_OWNER_STORAGE_KEY);
-        return;
-      }
-      if (prevUid && prevUid !== nextUid) {
-        draftStore.clearAllDrafts();
-      }
-      window.sessionStorage?.setItem?.(DRAFT_OWNER_STORAGE_KEY, nextUid);
-    } catch {
-      if (!nextUid) {
-        draftStore.clearAllDrafts();
-      }
-    }
+      window.sessionStorage?.removeItem?.(DRAFT_OWNER_STORAGE_KEY);
+    } catch {}
+  }
+
+  function closeSharedLightbox() {
+    if (!sharedLightbox) return;
+    const lightbox = sharedLightbox;
+    sharedLightbox = null;
+    registerDefaultLightbox(null);
+    try {
+      void lightbox.close?.("logout");
+    } catch {}
+    try {
+      void lightbox.destroy?.();
+    } catch {}
   }
 
   async function ensureLightboxReady() {
@@ -506,13 +569,23 @@ function createAppController() {
     const target = String(nextHash || "#/chat");
     lastSilentHash = target;
     lastSilentHashAt = Date.now();
-    if (window.location.hash === target) return;
+    const targetUrl = epochUrl(target);
+    const alreadyThere =
+      window.location.hash === target &&
+      getUrlAuthEpoch(window.location.search) === activeAuthEpoch;
+    if (alreadyThere) return;
     expectedSilentHash = target;
+    const parsed = parseAppHash(target);
+    const historyState = {
+      authEpoch: activeAuthEpoch,
+      view: parsed.kind === "workspace" ? parsed.view : parsed.kind,
+      cid: parsed.kind === "workspace" ? parsed.cid || "" : "",
+    };
     try {
       if (push) {
-        window.history.pushState(null, "", target);
+        window.history.pushState(historyState, "", targetUrl);
       } else {
-        window.history.replaceState(null, "", target);
+        window.history.replaceState(historyState, "", targetUrl);
       }
     } catch {
       // Fall through to location.hash below
@@ -583,6 +656,8 @@ function createAppController() {
     detachedPendingJobs.clear();
     abortActiveChatStreamOnly();
     abortConvLoad();
+    closeSharedLightbox();
+    revokeAllTrackedBlobUrls();
     if (unsubscribeWorkspaceStore) {
       unsubscribeWorkspaceStore();
       unsubscribeWorkspaceStore = null;
@@ -796,16 +871,127 @@ function createAppController() {
   }
 
   function handleSessionExpired() {
-    if (currentMode === "login") return;
-    const currentHash = window.location.hash || "";
-    if (currentHash) {
-      pendingPostLoginHash = currentHash;
+    if (currentMode === "login" || currentMode === "boot" || authTransitionInFlight) return;
+    void performLogout({
+      callServer: false,
+      force: true,
+      notice: AUTH_COPY.sessionExpired,
+    });
+  }
+
+  /**
+   * Full account teardown + hard document replace. Used for explicit
+   * logout (sidebar already POSTed, or callServer here), session expiry,
+   * and cross-tab transitions (epochOverride/targetHash, no broadcast).
+   * The replace destroys every JS closure/DOM/blob of the previous
+   * account and rotates the auth epoch so Back can never re-enter it.
+   */
+  async function performLogout({
+    callServer = false,
+    force = false,
+    prevUserId = "",
+    notice = "",
+    targetHash = "#/login",
+    epochOverride = "",
+    broadcast = true,
+    purgeAll = true,
+  } = {}) {
+    if (authTransitionInFlight) return { ok: false, inFlight: true };
+    authTransitionInFlight = true;
+    const prevUid =
+      String(prevUserId || "").trim() ||
+      lastKnownUserId ||
+      String(appStore.getState().user?.id || "").trim();
+    try {
+      // Sever everything in flight first: chat/watch streams, conversation
+      // loads, lightbox, and every tracked api-client request/upload.
+      abortActiveChatStreamOnly();
+      abortConvLoad();
+      closeSharedLightbox();
+      api.resetSessionState?.("LOGOUT");
+
+      if (callServer) {
+        try {
+          await api.logout();
+        } catch (err) {
+          if (Number(err?.status || 0) !== 401 && !force) {
+            overlayManager.toast(
+              "Log out did not reach the server, so this session may still be active. Check your connection and try again.",
+              { type: "error", durationMs: 4200 },
+            );
+            authTransitionInFlight = false;
+            return { ok: false, error: err };
+          }
+        }
+      }
+
+      pendingPostLoginHash = "";
+      destroyRemoteLoginMode({ stopRemote: false });
+      destroyWorkspaceShell();
+      rootEl.innerHTML = "";
+      try {
+        if (document.body) document.body.style.visibility = "hidden";
+      } catch {}
+      appStore.clearSession();
+      syncDraftOwnerUser(null);
+
+      // Purge per-account browser stores on this device. Cross-tab login
+      // transitions purge only the previous account, never the new
+      // account's freshly written stores in the sibling tab.
+      if (purgeAll) {
+        draftStore.purgeAllDrafts?.();
+        appStore.purgeAllUserLocalStorage?.();
+      } else {
+        draftStore.purgeUserDrafts?.(prevUid);
+        appStore.purgeUserLocalStorage?.(prevUid);
+      }
+      revokeAllTrackedBlobUrls();
+      try {
+        window.__geminiPendingNativeShares = [];
+        window.__geminiPendingNativeShare = null;
+      } catch {}
+      await Promise.race([
+        Promise.resolve(
+          purgeAll ? purgeAllMediaCaches() : purgeUserMediaCache(prevUid),
+        ).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+      try {
+        const registrations = await navigator.serviceWorker?.getRegistrations?.();
+        await Promise.all((registrations || []).map((reg) => reg.unregister?.().catch(() => {})));
+      } catch {}
+
+      const nextEpoch = String(epochOverride || "").trim() || generateAuthEpoch();
+      activeAuthEpoch = nextEpoch;
+      writeSessionAuthEpoch(safeSessionStorage(), nextEpoch);
+      if (notice) {
+        try {
+          safeSessionStorage()?.setItem?.(LOGIN_NOTICE_KEY, String(notice));
+        } catch {}
+      }
+      if (broadcast) {
+        broadcastAuthTransition(
+          targetHash === "#/login" ? "logout" : "login",
+          nextEpoch,
+          prevUid,
+        );
+      }
+      try {
+        window.GeminiAndroidBridge?.onLogout?.();
+      } catch {}
+      window.location.replace(buildAuthEpochUrl(nextEpoch, targetHash));
+      return { ok: true, epoch: nextEpoch };
+    } catch {
+      // Teardown must never strand the previous account's DOM: fall back
+      // to a plain login render if the hard replace itself failed.
+      authTransitionInFlight = false;
+      try {
+        if (document.body) document.body.style.visibility = "";
+      } catch {}
+      pendingPostLoginHash = "";
+      renderLoginScreen();
+      return { ok: false };
     }
-    destroyRemoteLoginMode({ stopRemote: false });
-    destroyWorkspaceShell();
-    syncDraftOwnerUser(null);
-    appStore.clearSession();
-    renderLoginScreen({ notice: AUTH_COPY.sessionExpired });
   }
 
   // ==================== LOGIN SCREEN ====================
@@ -936,12 +1122,23 @@ function createAppController() {
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
-        const targetHash =
-          pendingPostLoginHash ||
-          window.location.hash ||
-          (serverNodeType === "slave" ? "#/admin" : "#/chat");
+        // Always land clean: a pending hash may belong to a previous
+        // account and is never honored. Rotating the epoch + replacing
+        // the document also drops the login entry from Back history.
+        const targetHash = resolvePostLoginHash(pendingPostLoginHash, {
+          nodeType: serverNodeType,
+        });
         pendingPostLoginHash = "";
-        await routeCurrentHash(targetHash, { fromHistory: true });
+        const loginEpoch = generateAuthEpoch();
+        activeAuthEpoch = loginEpoch;
+        writeSessionAuthEpoch(safeSessionStorage(), loginEpoch);
+        broadcastAuthTransition("login", loginEpoch, me.user.id);
+        try {
+          // Native history/cache/share-queue clear for the epoch change.
+          window.GeminiAndroidBridge?.onLogout?.();
+        } catch {}
+        window.location.replace(buildAuthEpochUrl(loginEpoch, targetHash));
+        return;
       } catch (err) {
         const status = Number(err?.status || 0);
         if (status === 401) {
@@ -1044,7 +1241,7 @@ function createAppController() {
       },
       onUnauthorized: () => {
         if (serverNodeType === "slave") {
-          handleLogoutComplete();
+          void performLogout({ callServer: false, force: true });
         } else {
           activateView("chat");
         }
@@ -1055,21 +1252,7 @@ function createAppController() {
         }
       },
       onLogout: () => {
-        void api
-          .logout()
-          .then(() => {
-            handleLogoutComplete();
-          })
-          .catch((err) => {
-            if (Number(err?.status || 0) === 401) {
-              handleLogoutComplete();
-              return;
-            }
-            overlayManager.toast("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
-              type: "error",
-              durationMs: 4200,
-            });
-          });
+        void performLogout({ callServer: true });
       },
     });
     return adminConsoleCtrl;
@@ -1085,7 +1268,7 @@ function createAppController() {
     const cleanNodeId = String(nodeId || "").trim();
     const user = appStore.getState().user;
     if (!user) {
-      pendingPostLoginHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName, cleanNodeId);
+      pendingPostLoginHash = "";
       renderLoginScreen();
       return;
     }
@@ -1128,8 +1311,7 @@ function createAppController() {
     const user = appStore.getState().user;
     if (!user || user.role !== "admin") {
       overlayManager.toast("This is the slave node admin. Administrators only.", { type: "error" });
-      await api.logout().catch(() => {});
-      handleLogoutComplete();
+      await performLogout({ callServer: true, force: true });
       return;
     }
     if (currentMode === "slave-admin" && adminConsoleCtrl) {
@@ -1698,9 +1880,9 @@ function createAppController() {
         "",
     ).trim();
     const displayName = String(
-      state?.slotStatus?.googleDisplayName ||
+      state?.user?.username ||
+        state?.slotStatus?.googleDisplayName ||
         state?.slotStatus?.health?.googleDisplayName ||
-        state?.user?.username ||
         "G",
     ).trim();
     const initial = (displayName[0] || "G").toUpperCase();
@@ -1872,7 +2054,7 @@ function createAppController() {
     const cleanSlotName = String(slotName || "").trim();
     const cleanNodeId = String(nodeId || "").trim();
     const targetHash = buildRemoteLoginHash(cleanSlotId, cleanSlotName, cleanNodeId);
-    const url = `${window.location.origin}${window.location.pathname}${targetHash}`;
+    const url = `${window.location.origin}${window.location.pathname}?s=${encodeURIComponent(activeAuthEpoch)}${targetHash}`;
     const popup = window.open(
       url,
       `gemini_remote_login_${cleanNodeId ? `${cleanNodeId}_` : ""}${cleanSlotId}`,
@@ -3514,13 +3696,12 @@ function createAppController() {
     }
   }
 
-  function handleLogoutComplete() {
-    activeGemName = "";
-    destroyWorkspaceShell();
-    appStore.clearSession();
-    syncDraftOwnerUser(null);
-    updateHashSilently("#/chat", { push: false });
-    renderLoginScreen();
+  function handleLogoutComplete(opts = {}) {
+    void performLogout({
+      callServer: false,
+      force: true,
+      prevUserId: String(opts?.userId || "").trim(),
+    });
   }
 
   async function mountWorkspaceShell({ initialView = "chat", initialCid = "", fromHistory = false } = {}) {
@@ -3573,8 +3754,8 @@ function createAppController() {
             });
           }
         },
-        onLogout: () => {
-          handleLogoutComplete();
+        onLogout: (opts) => {
+          handleLogoutComplete(opts);
         },
       });
 
@@ -3934,7 +4115,48 @@ function createAppController() {
     setThemeMetaColor(appStore.getState().resolvedTheme);
     appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
 
+    // ---- Auth-epoch boot gate (before rendering or fetching anything) ----
+    // A stale ?s= means Back crossed a logout/login document boundary into
+    // a previous account's entry: replace clean without ever routing,
+    // rendering, or fetching that entry's cid. getMe only decides whether
+    // the clean landing is chat or login.
+    const bootDecision = decideBootAuthEpoch({
+      urlEpoch: getUrlAuthEpoch(window.location.search),
+      sessionEpoch: readSessionAuthEpoch(safeSessionStorage()),
+      syncEpoch: readAuthSync(safeLocalStorage())?.epoch || "",
+    });
+    activeAuthEpoch = bootDecision.epoch;
+    writeSessionAuthEpoch(safeSessionStorage(), activeAuthEpoch);
+    if (bootDecision.action === "stale") {
+      rootEl.innerHTML = "";
+      pendingPostLoginHash = "";
+      let landingHash = "#/login";
+      try {
+        const me = await api.getMe();
+        if (me?.nodeType) {
+          serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+        }
+        if (me?.user) {
+          landingHash = resolvePostLoginHash("", { nodeType: serverNodeType });
+        }
+      } catch {
+        landingHash = "#/login";
+      }
+      window.location.replace(buildAuthEpochUrl(activeAuthEpoch, landingHash));
+      return;
+    }
+    if (getUrlAuthEpoch(window.location.search) !== activeAuthEpoch) {
+      try {
+        window.history.replaceState(
+          { authEpoch: activeAuthEpoch, view: "chat", cid: "" },
+          "",
+          epochUrl(window.location.hash || "#/chat"),
+        );
+      } catch {}
+    }
+
     const handleBrowserHistoryNavigation = (ev) => {
+      if (authTransitionInFlight) return;
       const liveHash = window.location.hash || "";
       if (ev?.type !== "popstate") {
         if (expectedSilentHash && liveHash === expectedSilentHash) {
@@ -3949,8 +4171,37 @@ function createAppController() {
         expectedSilentHash = "";
       }
       const st = appStore.getState();
-      if (!st.user) {
-        pendingPostLoginHash = liveHash;
+      // Epoch gate: a popped entry from a previous account era (or any
+      // entry while signed out) is replaced clean in place and NEVER
+      // routed — its cid is neither rendered nor fetched.
+      const staleEntry = isStaleHistoryEntry({
+        urlEpoch: getUrlAuthEpoch(window.location.search),
+        stateEpoch: ev?.state?.authEpoch || window.history.state?.authEpoch || "",
+        activeEpoch: activeAuthEpoch,
+      });
+      if (staleEntry || !st.user) {
+        pendingPostLoginHash = "";
+        const safeHash = st.user
+          ? resolvePostLoginHash("", { nodeType: serverNodeType })
+          : "#/login";
+        expectedSilentHash = safeHash;
+        try {
+          window.history.replaceState(
+            { authEpoch: activeAuthEpoch, view: "chat", cid: "" },
+            "",
+            epochUrl(safeHash),
+          );
+        } catch {}
+        if (!st.user) {
+          if (currentMode !== "login") {
+            destroyWorkspaceShell();
+            renderLoginScreen();
+          }
+        } else if (currentMode === "workspace" && serverNodeType !== "slave") {
+          resetToNewChat({ fromHistory: true });
+        } else if (st.user) {
+          void routeCurrentHash(safeHash, { fromHistory: true });
+        }
         return;
       }
       // Idempotent guard: if workspace is already on the exact view+cid represented by the hash, skip redundant re-open!
@@ -3968,6 +4219,61 @@ function createAppController() {
     };
     window.addEventListener("hashchange", handleBrowserHistoryNavigation);
     window.addEventListener("popstate", handleBrowserHistoryNavigation);
+
+    // bfcache guard: a persisted restore (or epoch mismatch) must never
+    // resurrect a previous account's DOM snapshot.
+    window.addEventListener("pageshow", (ev) => {
+      if (authTransitionInFlight) return;
+      if (!ev?.persisted && getUrlAuthEpoch(window.location.search) === activeAuthEpoch) return;
+      rootEl.innerHTML = "";
+      abortActiveChatStreamOnly();
+      abortConvLoad();
+      closeSharedLightbox();
+      const hasUser = Boolean(appStore.getState().user);
+      window.location.replace(
+        epochUrl(
+          hasUser
+            ? resolvePostLoginHash("", { nodeType: serverNodeType })
+            : "#/login",
+        ),
+      );
+    });
+    window.addEventListener("pagehide", () => {
+      if (!authTransitionInFlight) return;
+      try {
+        if (document.body) document.body.style.visibility = "hidden";
+      } catch {}
+    });
+
+    // Cross-tab sync: another tab logging out / switching accounts wipes
+    // this tab immediately, even though its DOM still shows the old user.
+    const handleRemoteAuthMessage = (rawMessage) => {
+      if (authTransitionInFlight) return;
+      const decision = decideRemoteAuthTransition(rawMessage, {
+        activeEpoch: activeAuthEpoch,
+      });
+      if (decision.action !== "replace") return;
+      void performLogout({
+        callServer: false,
+        force: true,
+        targetHash: decision.hash,
+        epochOverride: decision.epoch,
+        broadcast: false,
+        purgeAll: decision.hash === "#/login",
+      });
+    };
+    if (typeof BroadcastChannel === "function") {
+      try {
+        authBroadcastChannel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+        authBroadcastChannel.onmessage = (ev) => handleRemoteAuthMessage(ev?.data ?? ev);
+      } catch {
+        authBroadcastChannel = null;
+      }
+    }
+    window.addEventListener("storage", (ev) => {
+      if (ev?.key !== AUTH_EPOCH_SYNC_KEY) return;
+      handleRemoteAuthMessage(parseAuthSyncMessage(ev.newValue));
+    });
 
     // Zero-cost tab-return sync: if user completed verification in another window/official Gemini tab
     // and switches back to an open Task conversation, gently sync latest turns and attach watch if still running.
@@ -4038,15 +4344,29 @@ function createAppController() {
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
         }
-        await routeCurrentHash(window.location.hash, { fromHistory: true });
+        const bootHash = String(window.location.hash || "");
+        if (/^#\/?login\b/i.test(bootHash)) {
+          // Signed in but sitting on the login entry: land clean.
+          const cleanHash = resolvePostLoginHash("", { nodeType: serverNodeType });
+          updateHashSilently(cleanHash, { push: false });
+          await routeCurrentHash(cleanHash, { fromHistory: true });
+        } else {
+          await routeCurrentHash(bootHash, { fromHistory: true });
+        }
         return;
       }
     } catch {
       // Not signed in or session expired
     }
 
-    pendingPostLoginHash = window.location.hash || "";
-    renderLoginScreen();
+    pendingPostLoginHash = "";
+    updateHashSilently("#/login", { push: false });
+    let loginNotice = "";
+    try {
+      loginNotice = String(safeSessionStorage()?.getItem?.(LOGIN_NOTICE_KEY) || "");
+      safeSessionStorage()?.removeItem?.(LOGIN_NOTICE_KEY);
+    } catch {}
+    renderLoginScreen({ notice: loginNotice });
   }
 
   return { start };

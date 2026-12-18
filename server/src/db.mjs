@@ -175,6 +175,63 @@ db.exec(`
   }
 }
 
+
+export function ensureIsolationSchema(targetDb) {
+  if (!targetDb || typeof targetDb.exec !== "function") return;
+  try {
+    targetDb.exec(`
+      CREATE TABLE IF NOT EXISTS user_conversations (
+        slot_id TEXT NOT NULL, cid TEXT NOT NULL, user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (slot_id, cid));
+      CREATE TABLE IF NOT EXISTS shared_internal_conversations (
+        slot_id TEXT NOT NULL, cid TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL, PRIMARY KEY (slot_id, cid));
+      CREATE TABLE IF NOT EXISTS user_media_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, slot_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        cid TEXT NOT NULL DEFAULT '', media_id TEXT NOT NULL DEFAULT '',
+        url_hash TEXT NOT NULL, upstream_url TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'image', prompt TEXT NOT NULL DEFAULT '',
+        mime_type TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+        UNIQUE(slot_id, user_id, url_hash));
+      CREATE INDEX IF NOT EXISTS idx_user_media_assets_owner ON user_media_assets(slot_id, user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_media_assets_cid ON user_media_assets(slot_id, cid);
+    `);
+    const addCols=(table,cols)=>{
+      const have=new Set(targetDb.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
+      if(!have.size) return;
+      for(const [n,d] of cols) if(!have.has(n)) targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${n} ${d};`);
+    };
+    addCols("user_conversations",[["title","TEXT NOT NULL DEFAULT ''"],["is_pinned","INTEGER NOT NULL DEFAULT 0"],["pinned_at","INTEGER"],["last_message_at","INTEGER NOT NULL DEFAULT 0"],["snippet","TEXT NOT NULL DEFAULT ''"],["deleted_at","INTEGER"],["source","TEXT NOT NULL DEFAULT 'platform'"],["local_conv_id","TEXT NOT NULL DEFAULT ''"]]);
+    addCols("shared_internal_conversations",[["share_token","TEXT NOT NULL DEFAULT ''"],["revoked_at","INTEGER"]]);
+    targetDb.exec(`
+      CREATE INDEX IF NOT EXISTS idx_user_conversations_user_list ON user_conversations(slot_id, user_id, deleted_at, is_pinned DESC, last_message_at DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_conversations_slot_list ON user_conversations(slot_id, deleted_at, is_pinned DESC, last_message_at DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_conversations_local_conv ON user_conversations(local_conv_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_internal_token ON shared_internal_conversations(share_token) WHERE share_token <> '';
+    `);
+    // Backfill share tokens for legacy rows (raw cid alone must never grant access).
+    try {
+      const rows=targetDb.prepare("SELECT slot_id,cid FROM shared_internal_conversations WHERE share_token=''").all();
+      const upd=targetDb.prepare("UPDATE shared_internal_conversations SET share_token=? WHERE slot_id=? AND cid=? AND share_token=''");
+      for(const r of rows) upd.run(crypto.randomBytes(24).toString("base64url"),r.slot_id,r.cid);
+    } catch {}
+    // Idempotent meta backfill where source tables already exist.
+    try { targetDb.exec(`UPDATE user_conversations SET
+      title=CASE WHEN title='' THEN COALESCE((SELECT title FROM cached_conversation_texts c WHERE c.slot_id=user_conversations.slot_id AND c.cid=user_conversations.cid),'') ELSE title END,
+      last_message_at=CASE WHEN last_message_at=0 THEN updated_at ELSE last_message_at END
+      WHERE title='' OR last_message_at=0;`); } catch {}
+    try { targetDb.exec(`UPDATE user_conversations SET
+      title=CASE WHEN title='' THEN COALESCE((SELECT title FROM logical_conversations l WHERE l.active_slot_id=user_conversations.slot_id AND l.upstream_conv_id=user_conversations.cid),'') ELSE title END,
+      is_pinned=CASE WHEN is_pinned=0 THEN COALESCE((SELECT pinned FROM logical_conversations l WHERE l.active_slot_id=user_conversations.slot_id AND l.upstream_conv_id=user_conversations.cid),0) ELSE is_pinned END
+      WHERE title='' OR is_pinned=0;`); } catch {}
+  } catch {}
+}
+export function getUserByUsernameCaseInsensitive(username, targetDb=db) {
+  const name=String(username??"").trim(); if(!name||!targetDb?.prepare) return null;
+  try { return targetDb.prepare("SELECT * FROM users WHERE lower(username)=lower(?) LIMIT 1").get(name)||null; } catch { return null; }
+}
+
 export function ensureMigrationSchema(targetDb) {
   if (!targetDb || typeof targetDb.exec !== "function") return;
   targetDb.exec(`
@@ -250,6 +307,7 @@ export function ensureMigrationSchema(targetDb) {
   } catch {}
 
 
+  ensureIsolationSchema(targetDb);
   try {
     const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
     if (uCols.size > 0 && !uCols.has("preferences_json")) {

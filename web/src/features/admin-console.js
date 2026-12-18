@@ -1323,7 +1323,9 @@ export function createAdminConsole({
         win?.location?.origin && win.location.origin !== "null"
           ? `${win.location.origin}${win.location.pathname || "/"}`
           : "/";
-      const popupUrl = `${baseOrigin}${hash}`;
+      const epochSearch =
+        win?.location?.search && /[?&]s=/.test(win.location.search) ? win.location.search : "";
+      const popupUrl = `${baseOrigin}${epochSearch}${hash}`;
 
       if (typeof onOpenRemoteLogin === "function") {
         onOpenRemoteLogin({

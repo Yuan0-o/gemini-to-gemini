@@ -856,7 +856,7 @@ test("strict cross-user & cross-slot isolation returns 403 FORBIDDEN across conv
 // TEST 7: All 8 Error Enum Classifications & Stack/Credential Redaction
 // ============================================================================
 
-test("unified error classifier maps all 8 enum codes accurately and strips stacks, paths, and credentials", () => {
+test("unified error classifier maps all 9 enum codes accurately and strips stacks, paths, and credentials", () => {
   const cases = [
     { err: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:10808"), { code: "ECONNREFUSED" }), code: "PROXY_10808_ERROR", status: 502 },
     { err: Object.assign(new Error("Redirected to accounts.google.com"), { status: 401 }), code: "SLOT_AUTH_EXPIRED", status: 401 },
@@ -866,6 +866,7 @@ test("unified error classifier maps all 8 enum codes accurately and strips stack
     { err: Object.assign(new Error("inlineFiles rejected"), { status: 400 }), code: "UNSUPPORTED_FILE", status: 400 },
     { err: Object.assign(new Error("Cross-slot forbidden"), { status: 403 }), code: "FORBIDDEN", status: 403 },
     { err: Object.assign(new Error("Resource not found"), { status: 404 }), code: "NOT_FOUND", status: 404 },
+    { err: Object.assign(new Error("shared slot"), { status: 403, code: "SHARED_SLOT_ADMIN_ONLY" }), code: "SHARED_SLOT_ADMIN_ONLY", status: 403 },
   ];
 
   const seenCodes = new Set();
@@ -1247,12 +1248,23 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["PATCH", "/api/gemini/extensions/ext_youtube", { enabled: true }],
     ];
 
+    const sharedSlotGated = new Set([
+      "POST /api/gemini/daily-brief/refresh", "POST /api/gemini/gems", "PATCH /api/gemini/gems/gem_1",
+      "DELETE /api/gemini/gems/gem_1", "GET /api/gemini/saved-info", "POST /api/gemini/saved-info",
+      "PATCH /api/gemini/saved-info/si_1", "DELETE /api/gemini/saved-info/si_1",
+      "PATCH /api/gemini/extensions/ext_youtube",
+    ]);
     for (const [method, urlPath, body] of jsonChecks) {
       const res = await fetch(`${srv.baseUrl}${urlPath}`, {
         method,
         headers: authHeaders,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
+      if (sharedSlotGated.has(`${method} ${urlPath}`)) {
+        assert.equal(res.status, 403, `${method} ${urlPath} shared-slot admin-only, got ${res.status}`);
+        assert.equal((await res.json()).code, "SHARED_SLOT_ADMIN_ONLY");
+        continue;
+      }
       assert.equal(res.status, 200, `${method} ${urlPath} expected 200, got ${res.status}`);
       const json = await res.json();
       assert.equal(json.ok, true, `${method} ${urlPath} expected ok:true`);
@@ -1939,7 +1951,7 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
         headers: { Authorization: "Bearer tok-alice" },
       })
     ).json();
-    assert.deepEqual(listA.items.map((x) => x.cid), ["e3c4614557b430d2"]);
+    assert.deepEqual(listA.items.map((x) => x.cid), []); // pinned chats live in pinnedItems only
     assert.deepEqual(listA.pinnedItems.map((x) => x.cid), ["e3c4614557b430d2"]);
     assert.deepEqual(listA.ownedCids, ["e3c4614557b430d2"]);
 
@@ -2250,9 +2262,15 @@ test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行
       body: JSON.stringify({ mode: "internal_link" }),
     });
     assert.equal(shareRes.status, 200);
+    const shareBody = await shareRes.json();
+    assert.ok(shareBody.shareToken, "internal share must return a share token");
+    const noTokenRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      headers: { Authorization: "Bearer tok-alice2" },
+    });
+    assert.equal(noTokenRes.status, 403, "raw cid without shareToken must be denied");
 
     for (const tok of ["tok-alice2", "tok-bob"]) {
-      const afterShare = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
+      const afterShare = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10?shareToken=${encodeURIComponent(shareBody.shareToken)}`, {
         headers: { Authorization: `Bearer ${tok}` },
       });
       assert.equal(afterShare.status, 200, `生成站内分享后，站内成员 (${tok}) 应可只读查看`);
@@ -2263,7 +2281,7 @@ test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行
       const mediaRefreshRes = await fetch(`${srv.baseUrl}/api/gemini/media/refresh`, {
         method: "POST",
         headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ cid: "cid_shared_10", mediaIds: ["m_shared"] }),
+        body: JSON.stringify({ cid: "cid_shared_10", mediaIds: ["m_shared"], shareToken: shareBody.shareToken }),
       });
       assert.equal(mediaRefreshRes.status, 200, `站内分享查看者 (${tok}) 应能刷新该会话媒体令牌`);
 

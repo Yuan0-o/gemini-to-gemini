@@ -58,9 +58,44 @@ const GALLERY_ICONS = Object.freeze({
 
 let defaultLightboxProvider = null;
 
+// Blob URLs minted from cached/fetched media are tracked so logout and
+// account switch can revoke every one of them; a blob: URL left alive
+// would keep the previous account's image bytes reachable in memory.
+const activeBlobUrls = new Set();
+
+export function trackBlobUrl(blob, { urlApi = globalThis.URL, registry = null } = {}) {
+  const url = urlApi.createObjectURL(blob);
+  activeBlobUrls.add(url);
+  if (registry && typeof registry.add === "function") registry.add(url);
+  return url;
+}
+
+export function revokeTrackedBlobUrls(registry, { urlApi = globalThis.URL } = {}) {
+  let revoked = 0;
+  for (const url of Array.from(registry || [])) {
+    try {
+      urlApi?.revokeObjectURL?.(url);
+      revoked += 1;
+    } catch {}
+    activeBlobUrls.delete(url);
+    registry?.delete?.(url);
+  }
+  return revoked;
+}
+
+export function revokeAllTrackedBlobUrls({ urlApi = globalThis.URL } = {}) {
+  return revokeTrackedBlobUrls(activeBlobUrls, { urlApi });
+}
+
+export function getTrackedBlobUrlCount() {
+  return activeBlobUrls.size;
+}
+
 export function registerDefaultLightbox(instance) {
   if (instance && typeof instance.open === "function") {
     defaultLightboxProvider = instance;
+  } else if (!instance) {
+    defaultLightboxProvider = null;
   }
 }
 
@@ -1409,6 +1444,8 @@ export function createMediaGallery({
   // and no token expiry. Images fetch through fetchMediaWithRecovery on a
   // miss (expired tokens renew silently, then the blob is cached);
   // video/audio keep streaming immediately and cache in the background.
+  const galleryBlobUrls = new Set();
+
   function assignMediaSrc(el, item) {
     if (!el || !item?.streamUrl) return;
     const streaming = item.kind === MEDIA_KINDS.VIDEO || item.kind === MEDIA_KINDS.AUDIO;
@@ -1431,11 +1468,11 @@ export function createMediaGallery({
         .then(({ blob, fromCache }) => {
           if (destroyed || !blob) return;
           if (fromCache) {
-            el.src = URL.createObjectURL(blob);
+            el.src = trackBlobUrl(blob, { registry: galleryBlobUrls });
             el.load?.();
           }
           const refs = tileDomMap.get(item.itemKey);
-          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = URL.createObjectURL(blob);
+          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = trackBlobUrl(blob, { registry: galleryBlobUrls });
         })
         .catch(() => {});
       return;
@@ -1444,9 +1481,9 @@ export function createMediaGallery({
       .then(({ blob }) => {
         if (destroyed) return;
         if (blob) {
-          el.src = URL.createObjectURL(blob);
+          el.src = trackBlobUrl(blob, { registry: galleryBlobUrls });
           const refs = tileDomMap.get(item.itemKey);
-          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = URL.createObjectURL(blob);
+          if (refs?.downloadLinkEl) refs.downloadLinkEl.href = trackBlobUrl(blob, { registry: galleryBlobUrls });
         } else {
           el.src = item.streamUrl;
         }
@@ -2186,6 +2223,7 @@ export function createMediaGallery({
     activeCopyControllers.clear();
     activeCopyLocks.clear();
     recovery.destroy();
+    revokeTrackedBlobUrls(galleryBlobUrls);
     releaseMediaElements();
     tileDomMap.clear();
     if (rootEl && "innerHTML" in rootEl) {

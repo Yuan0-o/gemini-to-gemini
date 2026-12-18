@@ -775,8 +775,9 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   assert.equal(persNav.allowed, true);
   assert.equal(h.store.getState().view, "saved-info");
 
-  // 切换为管理员角色后显现并放行管理控制台
-  h.store.setUser({ id: "u_admin", username: "root_admin", role: "admin" });
+  // 同一账号切换为管理员角色后显现并放行管理控制台
+  // (a different user id is an account switch and resets all slices)
+  h.store.setUser({ id: "u_101", username: "root_admin", role: "admin" });
   assert.ok(h.container.querySelector('[data-nav-key="admin"]'));
   const allowed = await sidebar.navigateToView("admin");
   assert.equal(allowed.allowed, true);
@@ -2187,11 +2188,12 @@ test("M12-15: CSS 变量零未定义、移动折叠抽屉恢复规则与隔离 V
 });
 
 // ============================================================================
-// 17. 退出登录仅管理员可见（普通用户 DOM 中不存在 logout 按钮与悬空分隔线）
+// 17. 头像弹层：所有平台用户均可退出登录（用户名头部 + 主题 + 底部 Log out）
 // ============================================================================
-test("M12-17: logout is absent from DOM for ordinary users and present for admin", async () => {
+test("M12-17: avatar popover shows platform username, theme picker and bottom Log out for ALL users", async () => {
   for (const role of ["user", "admin"]) {
     const h = createHarness({ role });
+    let logoutCalls = 0;
     const sidebar = createSidebar({
       container: h.container,
       bannerContainer: h.bannerContainer,
@@ -2203,6 +2205,7 @@ test("M12-17: logout is absent from DOM for ordinary users and present for admin
           return { pinnedItems: [], items: [], nextCursor: null, hasMore: false };
         },
         async logout() {
+          logoutCalls += 1;
           return { ok: true };
         },
       },
@@ -2215,13 +2218,43 @@ test("M12-17: logout is absent from DOM for ordinary users and present for admin
     const footerLogouts = h.container.querySelectorAll('[data-sidebar-action="logout"]');
     assert.equal(footerLogouts.length, role === "admin" ? 1 : 0, `${role} footer logout count`);
 
-    sidebar.openSettingsMenu();
+    // Top-right avatar popover (includeTheme: true).
+    sidebar.openSettingsMenu(null, { includeTheme: true });
     const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
-    assert.ok(menu, `${role} settings menu should open`);
-    const menuLogouts = menu.querySelectorAll('[data-sidebar-action="logout"]');
-    assert.equal(menuLogouts.length, role === "admin" ? 1 : 0, `${role} settings-menu logout count`);
+    assert.ok(menu, `${role} avatar popover should open`);
+    assert.equal(menu.getAttribute("data-settings-source"), "header");
+
+    // Platform username header + role badge at the top.
+    const header = menu.querySelector("[data-account-header]");
+    assert.ok(header, `${role} account header present`);
+    assert.equal(menu.children[0], header, `${role} account header is first`);
+    assert.equal(
+      menu.querySelector("[data-account-username]").textContent,
+      role === "admin" ? "admin_u" : "member_u",
+      `${role} platform username header`,
+    );
+    assert.equal(menu.querySelector("[data-account-role]").textContent, role);
+
+    // Theme picker present for everyone; Admin Console stays admin-only.
+    assert.equal(menu.querySelectorAll("[data-theme-mode]").length, 3, `${role} theme options`);
+    const menuText = menu.textContent;
+    assert.equal(
+      menuText.includes("Admin console") || menuText.includes("Admin Console"),
+      role === "admin",
+      `${role} admin console visibility`,
+    );
+
+    // Log out at the BOTTOM for ordinary users and admins alike.
+    const menuLogouts = menu.querySelectorAll('[data-action="logout"]');
+    assert.equal(menuLogouts.length, 1, `${role} avatar popover logout count`);
+    assert.equal(
+      menu.children[menu.children.length - 1],
+      menuLogouts[0],
+      `${role} logout is the bottom item`,
+    );
+    assert.equal(menuLogouts[0].getAttribute("aria-label"), "Log out of this account");
     const seps = menu.querySelectorAll(".gem-ws-popover-sep");
-    assert.equal(seps.length, role === "admin" ? 2 : 0, `${role} settings-menu separator count`);
+    assert.equal(seps.length, role === "admin" ? 3 : 2, `${role} avatar popover separator count`);
     sidebar.closeSettingsMenu();
 
     // Sidebar-footer popover carries no theme options; ordinary users get no
@@ -2245,6 +2278,7 @@ test("M12-17: logout is absent from DOM for ordinary users and present for admin
     }
     assert.equal(h.container.querySelector(".gem-ws-theme-segment"), null);
     assert.equal(h.container.querySelectorAll("[data-theme-mode]").length, 0);
+    assert.equal(logoutCalls, 0, "opening menus must not log out");
 
     sidebar.destroy();
     h.overlays.destroy();

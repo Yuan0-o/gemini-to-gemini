@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createAppStore, COMPOSER_PREFS_STORAGE_KEY } from "../src/core/app-store.js";
+import { createAppStore, composerPrefsStorageKeyForUser } from "../src/core/app-store.js";
 import { createDraftStore } from "../src/core/draft-store.js";
 import { createOverlayManager } from "../src/core/overlay-manager.js";
 import { createApiClient, translateError } from "../src/core/api-client.js";
@@ -259,7 +259,8 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 
   store1.setMode("task");
   store1.setModel("neon");
   store1.recordConversationPrefs("conv-neon-1", { mode: "task", model: "neon" });
-  assert.ok(storage.getItem(COMPOSER_PREFS_STORAGE_KEY), "mode/model 偏好必须持久化");
+  assert.ok(storage.getItem(composerPrefsStorageKeyForUser("u1")), "mode/model 偏好必须按账号持久化");
+  assert.equal(storage.getItem("gem_ui_composer_prefs_v1"), null, "旧全局偏好键不得再写入");
   store1.destroy();
 
   // 模拟 F5 刷新后重建 appStore

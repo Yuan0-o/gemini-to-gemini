@@ -572,6 +572,41 @@ export function createApiClient({
 } = {}) {
   const normalizedBase = String(baseUrl ?? "").replace(/\/+$/, "");
   const pendingMediaRefreshes = new Map();
+  // Every in-flight request/stream/upload registers its AbortController so
+  // logout / account switch can sever them all at once; nothing from the
+  // previous account may complete into the next account's UI.
+  const trackedControllers = new Set();
+
+  function trackController(controller) {
+    if (controller) trackedControllers.add(controller);
+    return controller;
+  }
+
+  function untrackController(controller) {
+    if (controller) trackedControllers.delete(controller);
+  }
+
+  /**
+   * Abort all tracked in-flight work and drop deduped media refreshes.
+   * Callers that still need the network afterwards (e.g. the logout POST
+   * itself) simply issue a fresh request after resetting.
+   */
+  function resetSessionState(reason = "SESSION_RESET") {
+    const controllers = Array.from(trackedControllers);
+    trackedControllers.clear();
+    let aborted = 0;
+    for (const controller of controllers) {
+      try {
+        if (!controller.signal.aborted) {
+          controller.abort(new Error(String(reason || "SESSION_RESET")));
+          aborted += 1;
+        }
+      } catch {}
+    }
+    const droppedRefreshes = pendingMediaRefreshes.size;
+    pendingMediaRefreshes.clear();
+    return { aborted, droppedRefreshes };
+  }
 
   function resolveUrl(path) {
     const p = String(path ?? "");
@@ -685,6 +720,7 @@ export function createApiClient({
   ) {
     const fetchFn = resolveFetch();
     const { controller, cleanup } = createCombinedController(signal);
+    trackController(controller);
     let timedOut = false;
     let timer = null;
 
@@ -795,6 +831,7 @@ export function createApiClient({
     } finally {
       if (timer) clearTimeout(timer);
       cleanup();
+      untrackController(controller);
     }
   }
 
@@ -827,6 +864,7 @@ export function createApiClient({
     const canResumeReadOnly = typeof resumeGetUrlBuilder === "function";
 
     const { controller: masterController, cleanup: cleanupExternal } = createCombinedController(signal);
+    trackController(masterController);
     let currentAttemptController = null;
     let attemptCount = 0;
     let reconnectCount = 0;
@@ -1117,6 +1155,7 @@ export function createApiClient({
         }
       } finally {
         cleanupExternal();
+        untrackController(masterController);
         onStatus?.("closed", { attempt: attemptCount, reconnectCount, finishedCleanly });
       }
     })();
@@ -1172,6 +1211,7 @@ export function createApiClient({
     let cancelled = false;
     let activeXhr = null;
     const { controller, cleanup } = createCombinedController(signal);
+    trackController(controller);
 
     const emitProgress = (loaded, total) => {
       if (typeof onProgress !== "function") return;
@@ -1455,6 +1495,7 @@ export function createApiClient({
         });
       } finally {
         cleanup();
+        untrackController(controller);
       }
     })();
 
@@ -2323,6 +2364,7 @@ export function createApiClient({
 
   return {
     requestJson,
+    resetSessionState,
     openSseStream,
     uploadFileStream,
     cancelFileUpload,

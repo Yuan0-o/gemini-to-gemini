@@ -1,0 +1,386 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import {
+  buildAuthEpochUrl,
+  decideBootAuthEpoch,
+  decideRemoteAuthTransition,
+  getUrlAuthEpoch,
+  isStaleHistoryEntry,
+  parseAuthSyncMessage,
+  resolvePostLoginHash,
+} from "../src/core/auth-session.js";
+import { createAppStore, composerPrefsStorageKeyForUser } from "../src/core/app-store.js";
+import { createDraftStore, buildDraftStorageKey } from "../src/core/draft-store.js";
+import { createMediaCache, mediaCacheKey } from "../src/core/media-cache.js";
+import { createApiClient } from "../src/core/api-client.js";
+import {
+  trackBlobUrl,
+  revokeAllTrackedBlobUrls,
+  getTrackedBlobUrlCount,
+} from "../src/features/media-gallery.js";
+
+function memoryStorage() {
+  const mem = new Map();
+  return {
+    mem,
+    get length() {
+      return mem.size;
+    },
+    key: (i) => Array.from(mem.keys())[i] ?? null,
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+}
+
+function fakeCaches() {
+  const buckets = new Map();
+  return {
+    buckets,
+    async open(name) {
+      if (!buckets.has(name)) buckets.set(name, new Map());
+      const store = buckets.get(name);
+      return {
+        match: async (key) => (store.has(key) ? new Response(store.get(key)) : undefined),
+        put: async (key, res) => store.set(key, await res.blob()),
+        delete: async (key) => store.delete(key),
+      };
+    },
+    keys: async () => Array.from(buckets.keys()),
+    delete: async (name) => buckets.delete(name),
+  };
+}
+
+test("boot epoch gate: stale ?s replaces clean and never fetches previous cid", async () => {
+  const fetched = [];
+  const api = {
+    async getConversation(cid) {
+      fetched.push(cid);
+      return { cid, turns: [] };
+    },
+  };
+  // Mirrors main.js start(): stale decision returns before routing/fetching.
+  async function simulateBoot({ urlEpoch, sessionEpoch, syncEpoch, hash }) {
+    const decision = decideBootAuthEpoch({ urlEpoch, sessionEpoch, syncEpoch });
+    if (decision.action === "stale") {
+      return { replacedTo: buildAuthEpochUrl(decision.epoch, "#/chat"), renderedHash: "" };
+    }
+    const cid = hash.replace("#/chat/", "");
+    if (cid && cid !== "#/chat") await api.getConversation(cid);
+    return { replacedTo: "", renderedHash: hash };
+  }
+
+  // User A era epochA, logout+login rotated to epochB; Back lands on A's entry.
+  const back = await simulateBoot({
+    urlEpoch: "epochA",
+    sessionEpoch: "epochB",
+    syncEpoch: "epochB",
+    hash: "#/chat/cidA1",
+  });
+  assert.equal(back.replacedTo, "/?s=epochB#/chat");
+  assert.deepEqual(fetched, [], "getConversation(cidA1) must never be called for stale boot");
+
+  // Fresh tab (no session epoch) opening A's bookmark after B logged in.
+  const freshTab = await simulateBoot({
+    urlEpoch: "epochA",
+    sessionEpoch: "",
+    syncEpoch: "epochB",
+    hash: "#/chat/cidA1",
+  });
+  assert.equal(freshTab.replacedTo, "/?s=epochB#/chat");
+  assert.deepEqual(fetched, []);
+
+  // Missing ?s while a sync mirror exists is stale too.
+  assert.equal(
+    decideBootAuthEpoch({ urlEpoch: "", sessionEpoch: "", syncEpoch: "epochB" }).action,
+    "stale",
+  );
+  // Same-era entry and first-ever visit proceed normally.
+  assert.equal(
+    decideBootAuthEpoch({ urlEpoch: "epochB", sessionEpoch: "epochB", syncEpoch: "epochB" }).action,
+    "ok",
+  );
+  const firstVisit = decideBootAuthEpoch({
+    urlEpoch: "",
+    sessionEpoch: "",
+    syncEpoch: "",
+    generate: () => "epochNew",
+  });
+  assert.deepEqual(firstVisit, { action: "generate", epoch: "epochNew", preserveHash: true });
+  assert.equal(getUrlAuthEpoch("?s=epochB"), "epochB");
+  assert.equal(buildAuthEpochUrl("epochB", "#/login"), "/?s=epochB#/login");
+});
+
+test("popstate/hashchange gate: stale state epoch or signed-out entry never routes", () => {
+  assert.equal(
+    isStaleHistoryEntry({ urlEpoch: "epochA", stateEpoch: "epochA", activeEpoch: "epochB" }),
+    true,
+  );
+  assert.equal(
+    isStaleHistoryEntry({ urlEpoch: "epochB", stateEpoch: "epochA", activeEpoch: "epochB" }),
+    true,
+    "history.state from previous account is stale even if URL was rewritten",
+  );
+  assert.equal(
+    isStaleHistoryEntry({ urlEpoch: "", stateEpoch: "", activeEpoch: "epochB" }),
+    true,
+    "missing URL epoch is stale once an epoch is active",
+  );
+  assert.equal(
+    isStaleHistoryEntry({ urlEpoch: "epochB", stateEpoch: "epochB", activeEpoch: "epochB" }),
+    false,
+  );
+  assert.equal(
+    isStaleHistoryEntry({ urlEpoch: "epochB", stateEpoch: "", activeEpoch: "epochB" }),
+    false,
+    "hash-only navigation keeps current entry state",
+  );
+});
+
+test("login always lands clean; stale pending hash is never honored", () => {
+  assert.equal(resolvePostLoginHash("#/chat/cidA2"), "#/chat");
+  assert.equal(resolvePostLoginHash("#/admin"), "#/chat");
+  assert.equal(resolvePostLoginHash(""), "#/chat");
+  assert.equal(resolvePostLoginHash("#/chat/cidA2", { nodeType: "slave" }), "#/admin");
+});
+
+test("cross-tab logout/login transitions replace sibling tabs; echoes ignored", () => {
+  assert.deepEqual(
+    decideRemoteAuthTransition(
+      { type: "logout", epoch: "epochB", userId: "user_a" },
+      { activeEpoch: "epochA" },
+    ),
+    { action: "replace", epoch: "epochB", hash: "#/login", type: "logout", userId: "user_a" },
+  );
+  assert.equal(
+    decideRemoteAuthTransition(
+      JSON.stringify({ type: "login", epoch: "epochC", userId: "user_b" }),
+      { activeEpoch: "epochB" },
+    ).hash,
+    "#/chat",
+  );
+  assert.equal(
+    decideRemoteAuthTransition({ type: "logout", epoch: "epochB" }, { activeEpoch: "epochB" }).action,
+    "ignore",
+  );
+  assert.equal(parseAuthSyncMessage("not json"), null);
+  assert.equal(parseAuthSyncMessage({ type: "login" }), null);
+});
+
+test("logout purge: drafts, composer prefs, owned cids, media cache and blob URLs all wiped", async () => {
+  const local = memoryStorage();
+  const session = memoryStorage();
+  const cachesImpl = fakeCaches();
+  local.setItem("gem_ui_theme_mode", "dark");
+  local.setItem("gem_ui_composer_prefs_v1", JSON.stringify({ byCid: { cidA1: { model: "neon" } } }));
+  session.setItem("gem_draft_v1:cid:cidA1", JSON.stringify({ text: "legacy A draft" }));
+
+  const store = createAppStore({
+    doc: null,
+    win: null,
+    themeStorage: local,
+    initialState: { user: { id: "user_a", username: "ERA", role: "user" } },
+  });
+  const drafts = createDraftStore({ storage: session });
+  drafts.setActiveUser("user_a");
+  const mediaCache = createMediaCache({ cachesImpl, storage: local });
+  await mediaCache.setActiveUser("user_a");
+
+  // User A session: chats, drafts, prefs, owned cids, cached media, blob URL.
+  store.setConversations({ items: [{ cid: "cidA1", title: "A chat" }], pinnedItems: [] });
+  store.recordOwnedCid("cidA1");
+  store.recordConversationPrefs("cidA1", { mode: "chat", model: "neon" });
+  drafts.saveInputText("cidA1", "A unsent draft");
+  drafts.saveInputText("", "A new-chat draft");
+  assert.equal(
+    session.getItem(buildDraftStorageKey("user_a", "cidA1")) !== null,
+    true,
+    "draft key is account-scoped",
+  );
+  await mediaCache.putBlob(
+    mediaCacheKey({ cid: "cidA1", mediaId: "medA" }),
+    new Blob(["a-image"], { type: "image/png" }),
+  );
+  const revoked = [];
+  const fakeUrlApi = {
+    createObjectURL: () => "blob:fake-a",
+    revokeObjectURL: (url) => revoked.push(url),
+  };
+  trackBlobUrl(new Blob(["a"]), { urlApi: fakeUrlApi });
+  assert.equal(getTrackedBlobUrlCount(), 1);
+
+  // Logout teardown purge sequence (mirrors main.js performLogout).
+  drafts.purgeAllDrafts();
+  store.purgeAllUserLocalStorage();
+  revokeAllTrackedBlobUrls({ urlApi: fakeUrlApi });
+  await mediaCache.purgeAll();
+  store.clearSession();
+
+  assert.deepEqual(Array.from(session.mem.keys()), [], "all draft keys purged incl. legacy");
+  assert.equal(local.getItem(composerPrefsStorageKeyForUser("user_a")), null);
+  assert.equal(local.getItem("gem_owned_cids_v1:user_a"), null);
+  assert.equal(local.getItem("gem_ui_composer_prefs_v1"), null, "legacy global prefs deleted");
+  assert.equal(local.getItem("gem_ui_theme_mode"), "dark", "device theme preference kept");
+  assert.deepEqual(Array.from(cachesImpl.buckets.keys()), [], "media buckets purged");
+  assert.deepEqual(revoked, ["blob:fake-a"]);
+  assert.equal(getTrackedBlobUrlCount(), 0);
+  assert.equal(store.getState().user, null);
+  assert.deepEqual(store.getState().conversations, []);
+
+  // User B signs in on the same device: nothing of A is visible, and B's
+  // drafts/prefs/media start empty under B's own scope.
+  store.setUser({ id: "user_b", username: "B", role: "user" });
+  drafts.setActiveUser("user_b");
+  await mediaCache.setActiveUser("user_b");
+  assert.equal(drafts.loadDraft("cidA1").text, "");
+  assert.equal(store.getConversationPrefs("cidA1"), null);
+  assert.deepEqual(store.getOwnedCids(), []);
+  assert.equal(
+    await mediaCache.getBlob(mediaCacheKey({ cid: "cidA1", mediaId: "medA" })),
+    null,
+  );
+  store.destroy();
+});
+
+test("setUser account switch resets conversation/search/admin slices before render", () => {
+  const local = memoryStorage();
+  const store = createAppStore({
+    doc: null,
+    win: null,
+    themeStorage: local,
+    initialState: { user: { id: "user_a", username: "ERA", role: "admin" } },
+  });
+  store.setConversations({ items: [{ cid: "cidA1", title: "A" }], pinnedItems: [{ cid: "cidA2" }] });
+  store.setConversationsQuery("secret A search");
+  store.setActiveConversation("cidA1", { turns: [{ role: "user", markdown: "hi" }] });
+  store.setView("admin");
+  store.setSlotStatus({ googleDisplayName: "Shared Google", googleAvatarStreamUrl: "/avatar" });
+  store.setTools(["image_gen"]);
+
+  store.setUser({ id: "user_b", username: "B", role: "user" });
+  const st = store.getState();
+  assert.equal(st.user.id, "user_b");
+  assert.deepEqual(st.conversations, []);
+  assert.deepEqual(st.pinnedConversations, []);
+  assert.equal(st.conversationsQuery, "");
+  assert.deepEqual(st.activeTurns, []);
+  assert.equal(st.cid, "");
+  assert.equal(st.view, "chat");
+  assert.equal(st.slotStatus, null);
+  assert.deepEqual(st.tools, []);
+  assert.equal(st.updateInfo, null);
+  store.destroy();
+});
+
+test("draft store scopes by account and purgeAll removes every account", () => {
+  const session = memoryStorage();
+  const drafts = createDraftStore({ storage: session });
+  drafts.setActiveUser("user_a");
+  drafts.saveInputText("cid1", "A draft");
+  drafts.setActiveUser("user_b");
+  assert.equal(drafts.loadDraft("cid1").text, "", "B cannot read A draft for same cid");
+  drafts.saveInputText("cid1", "B draft");
+  assert.equal(drafts.loadDraft("cid1").text, "B draft");
+  drafts.setActiveUser("user_a");
+  assert.equal(drafts.loadDraft("cid1").text, "A draft");
+  assert.deepEqual(drafts.listDraftCids(), ["cid1"]);
+  drafts.purgeAllDrafts();
+  assert.deepEqual(Array.from(session.mem.keys()), []);
+});
+
+test("api resetSessionState aborts in-flight requests and streams", async () => {
+  const hangingFetch = (url, opts = {}) =>
+    new Promise((_, reject) => {
+      opts.signal?.addEventListener?.("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      });
+    });
+  const api = createApiClient({ fetchImpl: hangingFetch });
+  const request = api.requestJson("/api/gemini/conversations/cidA1");
+  const stream = api.openSseStream("/api/gemini/chat/stream/reqA", { method: "GET" });
+  const settled = Promise.allSettled([request, stream.done]);
+  const result = api.resetSessionState("LOGOUT");
+  assert.ok(result.aborted >= 2, `expected tracked controllers aborted, got ${result.aborted}`);
+  const [requestResult] = await settled;
+  assert.equal(requestResult.status, "rejected");
+});
+
+test("main.js wiring: logout teardown, epoch gates, cross-tab and pageshow", async () => {
+  const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
+  const apiClient = await readFile(new URL("../src/core/api-client.js", import.meta.url), "utf8");
+
+  // Platform-only logout endpoint.
+  assert.match(apiClient, /requestJson\("\/api\/auth\/logout", \{ method: "POST" \}\)/);
+
+  // performLogout teardown steps.
+  for (const needle of [
+    "abortActiveChatStreamOnly()",
+    "closeSharedLightbox()",
+    "api.resetSessionState",
+    "pendingPostLoginHash = \"\"",
+    "destroyWorkspaceShell()",
+    "draftStore.purgeAllDrafts",
+    "appStore.purgeAllUserLocalStorage",
+    "revokeAllTrackedBlobUrls()",
+    "purgeAllMediaCaches()",
+    "generateAuthEpoch()",
+    "broadcastAuthTransition(",
+    "window.GeminiAndroidBridge?.onLogout?.()",
+    "window.location.replace(buildAuthEpochUrl(nextEpoch, targetHash))",
+  ]) {
+    assert.ok(main.includes(needle), `main.js logout teardown missing: ${needle}`);
+  }
+
+  // Login lands clean via replace; pending hash resolved, never honored raw.
+  assert.ok(main.includes("resolvePostLoginHash(pendingPostLoginHash"));
+  assert.ok(main.includes("window.location.replace(buildAuthEpochUrl(loginEpoch, targetHash))"));
+
+  // Boot gate runs before any routing of the live hash.
+  const startBody = main.slice(main.indexOf("async function start()"));
+  assert.ok(
+    startBody.indexOf("decideBootAuthEpoch") < startBody.indexOf("routeCurrentHash(bootHash"),
+    "boot epoch gate must precede routing",
+  );
+  assert.ok(startBody.includes("isStaleHistoryEntry"), "popstate/hashchange epoch gate present");
+  assert.ok(startBody.includes('"pageshow"'), "pageshow guard present");
+  assert.ok(startBody.includes("ev?.persisted"), "pageshow persisted guard present");
+  assert.ok(startBody.includes("AUTH_BROADCAST_CHANNEL"), "BroadcastChannel cross-tab sync present");
+  assert.ok(startBody.includes("AUTH_EPOCH_SYNC_KEY"), "storage cross-tab sync present");
+  assert.ok(
+    !main.includes("pendingPostLoginHash = liveHash") &&
+      !main.includes("pendingPostLoginHash = window.location.hash"),
+    "pending post-login hash is never populated from a previous session",
+  );
+  // History entries carry the epoch.
+  assert.ok(main.includes("authEpoch: activeAuthEpoch"));
+});
+
+test("Android bridge clears history/cache/form data/share queue on logout", async () => {
+  const java = await readFile(
+    new URL(
+      "../../android/app/src/main/java/com/geminitogemini/app/MainActivity.java",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  assert.match(java, /@JavascriptInterface\s+public void onLogout\(\)/);
+  for (const needle of [
+    "pendingShareQueue.clear()",
+    "webView.clearHistory()",
+    "webView.clearCache(true)",
+    "webView.clearFormData()",
+    "clearHistoryOnNextPageFinished = true",
+    "view.clearHistory()",
+  ]) {
+    assert.ok(java.includes(needle), `MainActivity missing: ${needle}`);
+  }
+  const onPageFinished = java.slice(java.indexOf("public void onPageFinished"));
+  assert.ok(
+    onPageFinished.indexOf("clearHistoryOnNextPageFinished") <
+      onPageFinished.indexOf("dispatchPendingShareToWeb()"),
+    "history cleared on page finished before share dispatch",
+  );
+});

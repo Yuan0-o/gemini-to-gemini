@@ -165,25 +165,20 @@ function countTurnMedia(result) {
 }
 
 /**
- * Studio gallery ownership filter.
- * - Item with a cid owned by the user: keep.
- * - Item with a cid known to belong to someone else (owned set non-empty and
- *   cid not in it): drop — that is the cross-talk guard on a shared slot.
- * - Item without a cid (the common /images scrape shape), or when the
- *   ownership registry has no entries for this user yet: keep iff its media
- *   token is otherwise valid for this user+slot (verifyItem). Previously these
- *   were all discarded on shared slots, leaving the gallery/reference picker
- *   empty for the shared user.
+ * Studio gallery ownership filter (strict): an item is kept only when its
+ * cid is owned by the caller. Items without a cid, and every item when the
+ * caller owns 0 conversations, are dropped — media tokens are signed for
+ * the caller during scrape, so token validity proves nothing about owner.
+ * Admin callers pass ownedCids=null (see all).
  */
-export function filterStudioGalleryItems(items, { ownedCids = null, verifyItem = null } = {}) {
+export function filterStudioGalleryItems(items, { ownedCids = null } = {}) {
   const list = Array.isArray(items) ? items : [];
   if (!ownedCids) return [...list];
   const ownedSet = ownedCids instanceof Set ? ownedCids : new Set(ownedCids);
+  if (ownedSet.size === 0) return [];
   return list.filter((item) => {
     const itemCid = normalizeCid(item?.cid || item?.conversationId || item?.sourceCid || "");
-    if (itemCid && ownedSet.has(itemCid)) return true;
-    if (itemCid && ownedSet.size > 0) return false;
-    return typeof verifyItem === "function" ? Boolean(verifyItem(item)) : false;
+    return Boolean(itemCid && ownedSet.has(itemCid));
   });
 }
 
@@ -1007,8 +1002,10 @@ export function createWorkspaceRouter({
     let effectiveSlotId = boundSlotId;
     let isSharedRead = false;
     let sharedOwnerUserId = "";
+    const isAdmin = isAdminUser(req.user);
+    const shareToken = String(req.query?.shareToken || req.headers?.["x-share-token"] || req.body?.shareToken || "").trim();
 
-    if (cleanCid && allowInternalSharedRead) {
+    if (cleanCid && allowInternalSharedRead && !isAdmin) {
       const ownOwner =
         boundSlotId && typeof slotPool.getConversationOwner === "function"
           ? slotPool.getConversationOwner(cleanCid, boundSlotId)
@@ -1016,7 +1013,9 @@ export function createWorkspaceRouter({
       const isSelfOwned = Boolean(ownOwner && ownOwner.userId === userId);
       if (!isSelfOwned && typeof slotPool.getInternalShare === "function") {
         const shareRec = slotPool.getInternalShare(cleanCid);
-        if (shareRec && shareRec.slotId) {
+        // Raw cid alone NEVER grants cross-user access: valid unrevoked token required.
+        if (shareRec && shareRec.slotId && typeof slotPool.isInternallyShared === "function" &&
+            slotPool.isInternallyShared(cleanCid, shareRec.slotId, shareToken)) {
           effectiveSlotId = shareRec.slotId;
           isSharedRead = true;
           sharedOwnerUserId = String(shareRec.ownerUserId || "").trim();
@@ -1039,10 +1038,20 @@ export function createWorkspaceRouter({
     }
 
     const logicalConv = cleanCid && migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
-    if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !allowInternalSharedRead) {
+    if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !isAdmin && !isSharedRead) {
       throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat");
     }
     const isLogicalOwner = Boolean(logicalConv && logicalConv.ownerUserId === userId);
+    const ownerInfo = cleanCid && typeof slotPool.getConversationOwner === "function"
+      ? slotPool.getConversationOwner(cleanCid, effectiveSlotId) : null;
+    const isOwner = Boolean(ownerInfo?.userId === userId || isLogicalOwner);
+    const isAdminRead = Boolean(isAdmin && cleanCid && !isOwner);
+    // Writes triggered by a read must keep the ORIGINAL owner, never the reader.
+    const effectiveOwnerUserId = isSharedRead
+      ? sharedOwnerUserId || ownerInfo?.userId || ""
+      : isAdminRead
+        ? ownerInfo?.userId || logicalConv?.ownerUserId || ""
+        : userId;
 
     if (cleanCid && typeof slotPool.assertConversationAccess === "function") {
       const targetCheckCid =
@@ -1055,7 +1064,9 @@ export function createWorkspaceRouter({
           slotId: effectiveSlotId,
           cid: targetCheckCid,
           allowUnownedTemp,
-          allowInternalSharedRead,
+          allowInternalSharedRead: isSharedRead,
+          shareToken,
+          userRole: req.user?.role || "",
         });
       }
     }
@@ -1073,10 +1084,50 @@ export function createWorkspaceRouter({
       isSharedRead,
       sharedOwnerUserId,
       logicalConv,
+      isAdmin,
+      isAdminRead,
+      isOwner,
+      ownerUserId: ownerInfo?.userId || logicalConv?.ownerUserId || "",
+      ownerUsername: ownerInfo?.username || "",
+      effectiveOwnerUserId,
+      shareToken,
     };
   }
 
   const resolveUpstreamCid = (ctx) => normalizeCid(ctx?.logicalConv?.upstreamConvId || ctx?.cid || "");
+
+  const isSharedSlotFor = (slotId) =>
+    typeof slotPool.isSharedSlot === "function" ? slotPool.isSharedSlot(slotId) : false;
+  // Shared Google-account surfaces: mutations (and saved-info reads) admin-only on shared slots.
+  const assertSharedSlotAdmin = (req, ctx) => {
+    if (!isAdminUser(req.user) && isSharedSlotFor(ctx.slotId)) {
+      throw createSlotError(403, "SHARED_SLOT_ADMIN_ONLY", "This shared-account setting can only be changed by an administrator");
+    }
+  };
+  const recordTurnMediaAssets = (ctx, cid, turn, prompt = "") => {
+    try {
+      if (typeof slotPool.recordMediaAssets !== "function" || !turn) return;
+      const owner = ctx.effectiveOwnerUserId || ctx.userId;
+      const urlMap = extractMediaUrlMapFromTurn(turn, ctx.runtime, cid);
+      const media = [...(Array.isArray(turn.media) ? turn.media : []),
+                     ...(Array.isArray(turn.generatedFiles) ? turn.generatedFiles : [])]
+        .map((m) => {
+          const reg = urlMap?.get?.(String(m?.mediaId || m?.id || m?.fileId || ""));
+          return reg?.url && !m._upstreamUrl ? { ...m, _upstreamUrl: reg.url, mimeType: m.mimeType || reg.mimeType } : m;
+        });
+      if (media.length) slotPool.recordMediaAssets(ctx.slotId, owner, cid, media, { prompt });
+    } catch {}
+  };
+  const assertUploadEntriesOwned = (userId, entries) => {
+    if (typeof resolvedUploadRelay?.assertUploadPathOwner !== "function") return;
+    for (const e of entries || []) {
+      const uploadPath = String(e?.uploadPath || e?.remoteFileId || "").trim();
+      if (uploadPath && !uploadPath.startsWith("staged://") &&
+          !resolvedUploadRelay.assertUploadPathOwner(userId, uploadPath)) {
+        throw createSlotError(403, "FORBIDDEN", "This attachment does not belong to your account. Please re-attach it.");
+      }
+    }
+  };
 
   const hasMigratedAlias = (ctx) =>
     Boolean(
@@ -1372,9 +1423,22 @@ export function createWorkspaceRouter({
       const { userId, slotId, runtime } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const force = req.query?.force === "1" || req.query?.force === "true";
       const status = await slotPool.getSlotStatus(slotId, { force, signal: tracker.signal });
-      const { googleAvatarUpstreamUrl, ...safeStatus } = status || {};
+      const { googleAvatarUpstreamUrl, ...rawSafeStatus } = status || {};
+      const safeStatus = { ...rawSafeStatus };
+      if (!isAdminUser(req.user)) {
+        // Never expose the shared Google account identity to platform users.
+        delete safeStatus.googleAccount;
+        delete safeStatus.googleDisplayName;
+        delete safeStatus.googleEmail;
+        if (safeStatus.health && typeof safeStatus.health === "object") {
+          safeStatus.health = { ...safeStatus.health };
+          delete safeStatus.health.googleAccount;
+          delete safeStatus.health.googleDisplayName;
+          delete safeStatus.health.googleEmail;
+        }
+      }
       let googleAvatarStreamUrl = "";
-      if (googleAvatarUpstreamUrl && typeof runtime?.signMediaToken === "function") {
+      if (isAdminUser(req.user) && googleAvatarUpstreamUrl && typeof runtime?.signMediaToken === "function") {
         try {
           const signed = runtime.signMediaToken(userId, {
             slotId,
@@ -1391,6 +1455,8 @@ export function createWorkspaceRouter({
         ok: true,
         slotId,
         ...safeStatus,
+        platformUser: { id: userId, username: req.user?.username || "", role: req.user?.role || "user" },
+        isSharedSlot: isSharedSlotFor(slotId),
         ...(googleAvatarStreamUrl ? { googleAvatarStreamUrl } : {}),
       });
     } catch (err) {
@@ -1423,82 +1489,79 @@ export function createWorkspaceRouter({
   geminiSubRouter.get("/conversations", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { userId, slotId, runtime } = resolveIsolatedSlotContext(req);
+      const ctx = resolveIsolatedSlotContext(req);
+      const { userId, slotId, runtime } = ctx;
       const cursor = String(req.query?.cursor ?? "").trim();
       const limit = req.query?.limit !== undefined ? Number(req.query.limit) : undefined;
       const q = String(req.query?.q ?? req.query?.query ?? "").trim();
-      const force = req.query?.force === "1" || req.query?.force === "true";
-
+      const force = req.query?.force === "1" || req.query?.force === "true" || req.query?.refresh === "1";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
-      const canUseSwr = useProdListSwr && !cursor && !q && !force;
-      let result = null;
-      if (canUseSwr) {
-        const cached = slotListSwrCache.get(slotId);
-        const now = Date.now();
-        if (cached && cached.data) {
-          result = cached.data;
-          if (now - cached.ts >= LIST_SWR_TTL_MS && !cached.inFlight) {
-            const bg = convApi
-              .listConversations(runtime, { cursor: "", limit: limit || 40, q: "", query: "", force: false })
-              .then((fresh) => {
-                if (fresh && Array.isArray(fresh.items)) {
-                  slotListSwrCache.set(slotId, { ts: Date.now(), data: fresh, inFlight: null });
-                  localCache?.saveConversationList(slotId, fresh);
-                }
-              })
-              .catch(() => {
-                const cur = slotListSwrCache.get(slotId);
-                if (cur && cur.inFlight === bg) cur.inFlight = null;
-              });
-            cached.inFlight = bg;
-          }
-        } else if (localCache) {
-          // Instant <5ms cold-RAM serve from Ubuntu local SQLite list cache, with silent background refresh!
-          const diskList = localCache.getConversationList(slotId);
-          if (diskList && (diskList.items.length > 0 || diskList.pinnedItems.length > 0)) {
-            result = diskList;
-            const entry = { ts: diskList.syncedAt || 0, data: diskList, inFlight: null };
-            slotListSwrCache.set(slotId, entry);
-            if (now - entry.ts >= LIST_SWR_TTL_MS) {
-              const bg = convApi
-                .listConversations(runtime, { cursor: "", limit: limit || 40, q: "", query: "", force: false })
-                .then((fresh) => {
-                  if (fresh && Array.isArray(fresh.items)) {
-                    slotListSwrCache.set(slotId, { ts: Date.now(), data: fresh, inFlight: null });
-                    localCache.saveConversationList(slotId, fresh);
-                  }
-                })
-                .catch(() => {
-                  const cur = slotListSwrCache.get(slotId);
-                  if (cur && cur.inFlight === bg) cur.inFlight = null;
-                });
-              entry.inFlight = bg;
-            }
-          }
-        }
-      }
+      const isAdmin = isAdminUser(req.user);
+      const scope = String(req.query?.scope || "").trim().toLowerCase();
+      const ownerFilterUserId = !isAdmin ? ""
+        : scope === "mine" ? userId
+        : String(req.query?.ownerUserId || req.query?.owner || "").trim();
+      const offset = /^\d+$/.test(cursor) ? Number(cursor) : 0;
+      const dbBacked = typeof slotPool.listConversationsFromDb === "function" && slotPool.strictCidIsolation !== false;
 
-      if (!result) {
-        result = await convApi.listConversations(runtime, {
-          cursor,
-          limit,
-          q,
-          query: q,
-          force,
-          signal: tracker.signal,
-        });
-        if (!cursor && !q && result && Array.isArray(result.items)) {
-          if (useProdListSwr) {
-            slotListSwrCache.set(slotId, { ts: Date.now(), data: result, inFlight: null });
-          }
-          localCache?.saveConversationList(slotId, result);
+      let result = null;
+      let enrichByCid = new Map();
+      const collectEnrichment = (list) => {
+        for (const it of [...(list?.pinnedItems || []), ...(list?.items || [])]) {
+          const c = normalizeCid(it?.cid || it?.id);
+          if (c && !enrichByCid.has(c)) enrichByCid.set(c, it);
         }
+      };
+      if (localCache) collectEnrichment(localCache.getConversationList(slotId));
+
+      if (dbBacked) {
+        // Optional upstream reconciliation: titles/pinned for KNOWN rows only;
+        // membership never comes from the slot-wide upstream list.
+        if (force || !useProdListSwr) {
+          try {
+            const fresh = await convApi.listConversations(runtime, {
+              cursor: "", limit: limit || 40, q: "", query: "", force, signal: tracker.signal,
+            });
+            if (fresh && Array.isArray(fresh.items)) {
+              collectEnrichment(fresh);
+              if (!q) localCache?.saveConversationList(slotId, fresh);
+              for (const it of [...fresh.items, ...(fresh.pinnedItems || [])]) {
+                slotPool.updateConversationMeta?.(slotId, it?.cid, {
+                  title: it?.title || null, isPinned: Boolean(it?.pinned),
+                });
+              }
+            }
+          } catch (err) {
+            if (!useProdListSwr) throw err;
+          }
+        }
+        result = slotPool.listConversationsFromDb({
+          slotId, userId, isAdmin, ownerFilterUserId, query: q,
+          pinnedOnly: req.query?.pinnedOnly === "1" || req.query?.pinnedOnly === "true",
+          limit: limit || 40, offset,
+        }) || { items: [], pinnedItems: [], hasMore: false, nextCursor: null };
+        const enrich = (it) => {
+          const src = enrichByCid.get(normalizeCid(it.cid));
+          const betterTitle = src && !isGenericConversationTitle(src.title) ? src.title : it.title;
+          return { ...it, title: betterTitle };
+        };
+        result = { ...result, items: result.items.map(enrich), pinnedItems: result.pinnedItems.map(enrich) };
+      } else {
+        result = await convApi.listConversations(runtime, {
+          cursor, limit, q, query: q, force, signal: tracker.signal,
+        });
+        if (!cursor && !q && result && Array.isArray(result.items)) localCache?.saveConversationList(slotId, result);
       }
 
       const enforceCidFilter =
         typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
-      const ownedCids = enforceCidFilter ? slotPool.listUserConversationIds(userId, slotId) : [];
-      const ownedSet = enforceCidFilter ? new Set(ownedCids.map((c) => normalizeCid(c)).filter(Boolean)) : null;
+      const ownedCids = enforceCidFilter
+        ? (dbBacked && isAdmin
+            ? [...(result.pinnedItems || []), ...(result.items || [])].map((i) => normalizeCid(i.cid)).filter(Boolean)
+            : slotPool.listUserConversationIds(userId, slotId))
+        : [];
+      const ownedSet = dbBacked ? null
+        : enforceCidFilter ? new Set(ownedCids.map((c) => normalizeCid(c)).filter(Boolean)) : null;
 
       const rawItems = Array.isArray(result?.items) ? result.items : [];
       const rawPinned = Array.isArray(result?.pinnedItems) ? result.pinnedItems : [];
@@ -1697,10 +1760,11 @@ export function createWorkspaceRouter({
   geminiSubRouter.get("/conversations/:cid", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId, logicalConv } = resolveIsolatedSlotContext(req, {
+      const ctx = resolveIsolatedSlotContext(req, {
         cid: req.params.cid,
         allowInternalSharedRead: true,
       });
+      const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId, logicalConv } = ctx;
       const pendingLazyMigration = Boolean(
         logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId
       );
@@ -1740,7 +1804,7 @@ export function createWorkspaceRouter({
       }
 
       const upstreamCid = logicalConv?.upstreamConvId || cid;
-      const cacheOwnerUserId = isSharedRead ? sharedOwnerUserId || userId : userId;
+      const cacheOwnerUserId = ctx.effectiveOwnerUserId || userId;
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
       const activeJob = Array.from(streamJobs.values()).find(
@@ -1757,6 +1821,7 @@ export function createWorkspaceRouter({
           userId,
           runtime,
           allowSharedRead: Boolean(isSharedRead),
+          isAdmin: ctx.isAdmin,
         });
         if (cachedConv) {
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
@@ -1803,7 +1868,7 @@ export function createWorkspaceRouter({
             ) {
               bgConvRefreshBySlot.add(slotId);
               void convApi
-                .getConversation(runtime, { userId, cid: upstreamCid, force: false, allowInternalSharedRead: Boolean(isSharedRead) })
+                .getConversation(runtime, { userId, cid: upstreamCid, force: false, allowInternalSharedRead: Boolean(isSharedRead), shareToken: ctx.shareToken, userRole: req.user?.role || "" })
                 .then((fresh) => {
                   if (
                     fresh &&
@@ -1830,11 +1895,11 @@ export function createWorkspaceRouter({
                   bgConvRefreshBySlot.delete(slotId);
                 });
             }
-            if (!isSharedRead && migrationManager && !logicalConv && Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0) {
+            if (!isSharedRead && !ctx.isAdminRead && migrationManager && !logicalConv && Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0) {
               try {
                 migrationManager.ensureLogicalConversation({
                   localConvId: cid,
-                  ownerUserId: userId,
+                  ownerUserId: cacheOwnerUserId,
                   title: cachedConv.title || "New chat",
                   activeSlotId: slotId,
                   upstreamConvId: upstreamCid,
@@ -1882,7 +1947,13 @@ export function createWorkspaceRouter({
         force,
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
+        shareToken: ctx.shareToken,
+        userRole: req.user?.role || "",
       });
+      if (result && Array.isArray(result.turns)) {
+        for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
+        slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result.title || null, lastMessageAt: Date.now() });
+      }
       if (result && Array.isArray(result.turns)) {
         result.turns = ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, result.turns), activeJob);
       }
@@ -1921,11 +1992,11 @@ export function createWorkspaceRouter({
           mediaUrlMap: mediaUrls,
         });
       }
-      if (!isSharedRead && migrationManager && !result?.isTemporary && Array.isArray(result?.turns) && result.turns.length > 0) {
+      if (!isSharedRead && !ctx.isAdminRead && migrationManager && !result?.isTemporary && Array.isArray(result?.turns) && result.turns.length > 0) {
         try {
           migrationManager.ensureLogicalConversation({
             localConvId: cid,
-            ownerUserId: userId,
+            ownerUserId: cacheOwnerUserId,
             title: result.title || "New chat",
             activeSlotId: slotId,
             upstreamConvId: upstreamCid,
@@ -1998,6 +2069,7 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(slotId);
+      slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result?.title || title });
       slotPool?.localTextCache?.updateTitle?.(slotId, upstreamCid, result?.title || title);
       migrationManager?.updateLogicalConversationMeta(cid, { title: result?.title || title });
       emitUserWorkspaceEvent(userId, { reason: "conversation_renamed", cid });
@@ -2028,6 +2100,7 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(slotId);
+      slotPool.updateConversationMeta?.(slotId, upstreamCid, { isPinned: pinned });
       slotPool?.localTextCache?.updatePinned?.(slotId, upstreamCid, pinned);
       migrationManager?.updateLogicalConversationMeta(cid, { pinned });
       emitUserWorkspaceEvent(userId, { reason: "conversation_pinned", cid });
@@ -2056,11 +2129,12 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(slotId);
+      const deleteOwnerUserId = slotPool.getConversationOwner?.(upstreamCid, slotId)?.userId || userId;
       slotPool?.localTextCache?.deleteConversation?.(slotId, upstreamCid);
       if (typeof slotPool.clearConversationOwner === "function") {
         slotPool.clearConversationOwner(upstreamCid, slotId);
       }
-      migrationManager?.deleteLogicalConversation(cid, userId, { isAdmin: isAdminUser(req.user) });
+      migrationManager?.deleteLogicalConversation(cid, deleteOwnerUserId, { isAdmin: isAdminUser(req.user) });
       emitUserWorkspaceEvent(userId, { reason: "conversation_deleted", cid });
       res.json({
         ok: true,
@@ -2125,6 +2199,8 @@ export function createWorkspaceRouter({
         actorUserId: userId,
         signal: tracker.signal,
         allowInternalSharedRead: Boolean(isSharedRead),
+        shareToken: ctx.shareToken,
+        userRole: req.user?.role || "",
       });
 
       // Post-validate by identity: an item returned for a requested mediaId
@@ -2275,6 +2351,12 @@ export function createWorkspaceRouter({
       );
       return;
     }
+    try {
+      assertUploadEntriesOwned(ctx.userId, uploadPlan.entries);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
     const dedupedUploads = [];
     {
       const seenUploadKeys = new Set();
@@ -2291,7 +2373,7 @@ export function createWorkspaceRouter({
     if (isTemporary && ctx.cid && typeof slotPool.registerConversationOwner === "function") {
       slotPool.registerConversationOwner(ctx.cid, {
         slotId: ctx.slotId,
-        userId: ctx.userId,
+        userId: ctx.effectiveOwnerUserId || ctx.userId,
         isTemp: true,
       });
     }
@@ -2370,7 +2452,7 @@ export function createWorkspaceRouter({
           if (typeof slotPool.registerConversationOwner === "function") {
             slotPool.registerConversationOwner(nextCid, {
               slotId: ctx.slotId,
-              userId: ctx.userId,
+              userId: ctx.effectiveOwnerUserId || ctx.userId,
               isTemp: isTemporary,
             });
           }
@@ -2506,7 +2588,7 @@ export function createWorkspaceRouter({
         const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
         const migOutcome = await migrationManager.executeLazyMigrationOrSend({
           localConvId: resolvedLocalCid,
-          ownerUserId: ctx.userId,
+          ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
           targetSlotId: ctx.slotId,
           latestUserMessage: body.prompt,
           latestAttachmentsMeta: turnAttachmentsMeta,
@@ -2599,7 +2681,7 @@ export function createWorkspaceRouter({
             try {
               migrationManager.ensureLogicalConversation({
                 localConvId: resolvedLocalCid,
-                ownerUserId: ctx.userId,
+                ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
                 title: provisionalTitle || "New chat",
                 activeSlotId: ctx.slotId,
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
@@ -2645,11 +2727,16 @@ export function createWorkspaceRouter({
       if (ownerRegisterCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(ownerRegisterCid, {
           slotId: activeSlotIdAfterSend,
-          userId: ctx.userId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: isTemporary,
         });
       }
       if (!isTemporary && ownerRegisterCid && result?.turn) {
+        recordTurnMediaAssets({ ...ctx, slotId: activeSlotIdAfterSend }, ownerRegisterCid, result.turn, body.prompt);
+        slotPool.updateConversationMeta?.(activeSlotIdAfterSend, ownerRegisterCid, {
+          title: provisionalTitle || null, lastMessageAt: Date.now(),
+          snippet: String(result.turn.markdown || "").slice(0, 200) || null,
+        });
       }
       invalidateSlotListSwr(activeSlotIdAfterSend);
       const hasTurnContent = Boolean(
@@ -2664,7 +2751,7 @@ export function createWorkspaceRouter({
         if (result?.turn && (!result?.stopped || hasTurnContent)) {
           const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, activeRuntimeAfterSend, ownerRegisterCid);
           slotPool.localTextCache.appendChatTurnText(activeSlotIdAfterSend, ownerRegisterCid, {
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             prompt: body.prompt,
             modelTurn: result.turn,
             model: requestedModel || "",
@@ -2798,7 +2885,7 @@ export function createWorkspaceRouter({
         sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "The streaming session has ended or does not exist"));
         return;
       }
-      if (job.userId && job.userId !== ctx.userId) {
+      if (job.userId && job.userId !== ctx.userId && !isAdminUser(req.user)) {
         sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "You do not have permission to access another user's streaming task"));
         return;
       }
@@ -2828,6 +2915,12 @@ export function createWorkspaceRouter({
         }
       }
 
+      if (requestId && streamJobs.has(requestId)) {
+        const j = streamJobs.get(requestId);
+        if (j.userId && j.userId !== ctx.userId && !isAdminUser(req.user)) {
+          throw createSlotError(403, "FORBIDDEN", "You do not have permission to stop another user's generation request");
+        }
+      }
       // Collect matching stream jobs by requestId AND/OR by cid+userId so stopping works even after refresh or stale requestId
       const matchedJobs = [];
       if (requestId && streamJobs.has(requestId)) {
@@ -2867,6 +2960,8 @@ export function createWorkspaceRouter({
       const result = await chatApi.stopGeneration(ctx.runtime, {
         requestId,
         cid: upstreamCid,
+        userId: ctx.userId,
+        isAdmin: isAdminUser(req.user),
       });
 
       const resolvedCid = normalizeCid(result?.cid || upstreamCid);
@@ -2921,7 +3016,7 @@ export function createWorkspaceRouter({
         if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
@@ -3002,7 +3097,7 @@ export function createWorkspaceRouter({
         if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
@@ -3109,7 +3204,7 @@ export function createWorkspaceRouter({
         if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
@@ -3244,17 +3339,37 @@ export function createWorkspaceRouter({
         baseUrl,
         signal: tracker.signal,
       });
+      let shareRec = null;
       if (mode === "internal_link" && typeof slotPool.registerInternalShare === "function") {
-        slotPool.registerInternalShare(ctx.cid, { slotId: ctx.slotId, userId: ctx.userId });
+        shareRec = slotPool.registerInternalShare(ctx.cid, {
+          slotId: ctx.slotId, userId: ctx.effectiveOwnerUserId || ctx.userId,
+        });
       }
+      const shareToken = shareRec?.shareToken || "";
       res.json({
         ok: true,
         ...result,
+        ...(shareToken ? {
+          shareToken,
+          shareUrl: `${baseUrl.replace(/\/$/, "")}/#/chat/${encodeURIComponent(ctx.cid)}?shareToken=${encodeURIComponent(shareToken)}`,
+          url: `${baseUrl.replace(/\/$/, "")}/#/chat/${encodeURIComponent(ctx.cid)}?shareToken=${encodeURIComponent(shareToken)}`,
+        } : {}),
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     } finally {
       tracker.cleanup();
+    }
+  });
+
+  geminiSubRouter.delete("/conversations/:cid/share", async (req, res) => {
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const revoked = typeof slotPool.revokeInternalShare === "function"
+        ? slotPool.revokeInternalShare(ctx.cid, ctx.slotId) : false;
+      res.json({ ok: true, cid: ctx.cid, revoked: Boolean(revoked) });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
     }
   });
 
@@ -3285,7 +3400,7 @@ export function createWorkspaceRouter({
         if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
@@ -3349,7 +3464,7 @@ export function createWorkspaceRouter({
         if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
           slotPool.registerConversationOwner(resolvedCid, {
             slotId: ctx.slotId,
-            userId: ctx.userId,
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
             isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
           });
         }
@@ -3466,7 +3581,7 @@ export function createWorkspaceRouter({
       if (ownerCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(ownerCid, {
           slotId: ctx.slotId,
-          userId: ctx.userId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: false,
         });
       }
@@ -3596,51 +3711,55 @@ export function createWorkspaceRouter({
     try {
       const ctx = resolveIsolatedSlotContext(req);
       const force = req.query?.force === "1" || req.query?.force === "true";
+      const isAdmin = isAdminUser(req.user);
+      const enforceCidFilter =
+        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
+      const ownedSet = !enforceCidFilter || isAdmin
+        ? null
+        : new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean));
+      // DB media assets are the authoritative gallery for non-admins; the
+      // upstream scrape is only merged through the strict cid filter.
+      const assetItems = typeof slotPool.listMediaAssets === "function"
+        ? slotPool.listMediaAssets(ctx.slotId, { userId: ctx.userId, isAdmin }).map((a) => {
+            let streamUrl = "";
+            try {
+              const signed = ctx.runtime?.signMediaToken?.(ctx.userId, {
+                slotId: ctx.slotId, url: a.upstreamUrl, kind: a.kind || "image",
+                filename: "image.png", mimeType: a.mimeType || "image/png",
+              });
+              streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
+            } catch {}
+            return { ...a, streamUrl, title: a.prompt || "Generated image", source: "media_assets" };
+          }).filter((a) => a.streamUrl || a.upstreamUrl)
+        : [];
+      if (ownedSet && ownedSet.size === 0 && assetItems.length === 0) {
+        res.json({ ok: true, items: [], total: 0, templates: [] });
+        return;
+      }
       const result = await featureApi.getImagesStudio(ctx.runtime, {
         userId: ctx.userId,
         force,
         signal: tracker.signal,
         store: slotPool.configStore,
+        isAdmin,
+        allowedCids: ownedSet,
       });
-      const enforceCidFilter =
-        typeof slotPool.listUserConversationIds === "function" && slotPool.strictCidIsolation !== false;
-      const ownedSet = enforceCidFilter
-        ? new Set(slotPool.listUserConversationIds(ctx.userId, ctx.slotId).map((c) => normalizeCid(c)).filter(Boolean))
-        : null;
-      // An item is "otherwise valid for this user" when its streamUrl carries
-      // a media token bound to this user+slot. Such items are kept even when
-      // the /images scrape produced no cid (previously discarded wholesale on
-      // shared slots, emptying the gallery and reference picker); items whose
-      // cid is known to belong to another user are still dropped.
-      const verifyGalleryItem = (item) => {
-        const match = String(item?.streamUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
-        if (!match) return false;
-        try {
-          const payload = verifyMediaToken(decodeURIComponent(match[1]), { store: slotPool.configStore });
-          return (
-            String(payload?.u || "") === ctx.userId &&
-            (!ctx.slotId || String(payload?.s || "") === String(ctx.slotId)) &&
-            String(payload?.k || "image") === "image"
-          );
-        } catch {
-          return false;
-        }
-      };
-      const filteredStudioItems = Array.isArray(result?.items)
-        ? filterStudioGalleryItems(result.items, { ownedCids: ownedSet, verifyItem: verifyGalleryItem })
-        : undefined;
-      const filteredResult =
-        result && typeof result === "object"
-          ? {
-              ...result,
-              ...(filteredStudioItems !== undefined
-                ? { items: filteredStudioItems, total: filteredStudioItems.length }
-                : {}),
-            }
-          : result;
+      const scrapedItems = Array.isArray(result?.items)
+        ? filterStudioGalleryItems(result.items, { ownedCids: ownedSet })
+        : [];
+      const seenKeys = new Set();
+      const items = [];
+      for (const it of [...assetItems, ...scrapedItems]) {
+        const key = String(it.mediaId || it.streamUrl || it.upstreamUrl || "");
+        if (key && seenKeys.has(key)) continue;
+        if (key) seenKeys.add(key);
+        items.push(it);
+      }
       res.json({
         ok: true,
-        ...filteredResult,
+        ...(result && typeof result === "object" ? result : {}),
+        items,
+        total: items.length,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -3696,6 +3815,12 @@ export function createWorkspaceRouter({
         return;
       }
     }
+    try {
+      assertUploadEntriesOwned(ctx.userId, studioPlan.entries);
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+      return;
+    }
     let effectiveReferenceImages = Array.isArray(body.referenceImages) ? body.referenceImages : [];
     {
       const refreshedRefs = [];
@@ -3703,6 +3828,18 @@ export function createWorkspaceRouter({
         if (!ref || typeof ref !== "object") {
           refreshedRefs.push(ref);
           continue;
+        }
+        const refSourceCid = normalizeCid(ref.sourceCid || ref.cid || "");
+        if (refSourceCid && typeof slotPool.assertConversationAccess === "function") {
+          try {
+            slotPool.assertConversationAccess({
+              userId: ctx.userId, slotId: ctx.slotId, cid: refSourceCid,
+              userRole: req.user?.role || "",
+            });
+          } catch (err) {
+            sendWorkspaceError(req, res, err);
+            return;
+          }
         }
         const tokenMatch = String(ref.streamUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
         const token = String(ref.mediaToken || "").trim() || (tokenMatch ? decodeURIComponent(tokenMatch[1]) : "");
@@ -3722,7 +3859,7 @@ export function createWorkspaceRouter({
           refreshedRefs.push(ref);
           continue;
         }
-        const sourceCid = normalizeCid(ref.sourceCid || ref.cid || "");
+        const sourceCid = refSourceCid;
         const mediaId = String(ref.mediaId || "").trim();
         const refName = String(ref.name || ref.filename || "reference image").trim().slice(0, 60);
         let renewed = null;
@@ -3730,6 +3867,7 @@ export function createWorkspaceRouter({
           try {
             const refreshResult = await convApi.refreshMediaTokens(ctx.runtime, {
               userId: ctx.userId,
+              userRole: req.user?.role || "",
               cid: sourceCid,
               mediaIds: mediaId ? [mediaId] : [],
               mediaDescriptors: mediaId ? [{ mediaId, kind: "image", turnIndex: -1, itemIndex: -1, filename: "" }] : [],
@@ -3825,7 +3963,7 @@ export function createWorkspaceRouter({
           if (typeof slotPool.registerConversationOwner === "function") {
             slotPool.registerConversationOwner(nextCid, {
               slotId: ctx.slotId,
-              userId: ctx.userId,
+              userId: ctx.effectiveOwnerUserId || ctx.userId,
               isTemp: false,
             });
           }
@@ -3911,10 +4049,13 @@ export function createWorkspaceRouter({
       if (finalCid && typeof slotPool.registerConversationOwner === "function") {
         slotPool.registerConversationOwner(finalCid, {
           slotId: ctx.slotId,
-          userId: ctx.userId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: false,
+          title: provisionalTitle,
+          lastMessageAt: Date.now(),
         });
       }
+      if (finalCid && result?.turn) recordTurnMediaAssets(ctx, finalCid, result.turn, body.prompt);
       invalidateSlotListSwr(ctx.slotId);
       const hasTurnContent = Boolean(
         result?.turn &&
@@ -4030,6 +4171,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.refreshDailyBrief(ctx.runtime, {
         userId: ctx.userId,
         signal: tracker.signal,
@@ -4064,6 +4206,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const result = await featureApi.createGem(ctx.runtime, {
         ...body,
@@ -4082,6 +4225,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.updateGem(ctx.runtime, {
         userId: ctx.userId,
         id: req.params.id,
@@ -4100,6 +4244,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.deleteGem(ctx.runtime, {
         userId: ctx.userId,
         id: req.params.id,
@@ -4118,6 +4263,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.listSavedInfo(ctx.runtime, {
         userId: ctx.userId,
         signal: tracker.signal,
@@ -4134,6 +4280,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const result = await featureApi.createSavedInfo(ctx.runtime, {
         ...body,
@@ -4152,6 +4299,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.updateSavedInfo(ctx.runtime, {
         userId: ctx.userId,
         id: req.params.id,
@@ -4170,6 +4318,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.deleteSavedInfo(ctx.runtime, {
         userId: ctx.userId,
         id: req.params.id,
@@ -4205,6 +4354,7 @@ export function createWorkspaceRouter({
     const tracker = createRequestAbortTracker(req, res);
     try {
       const ctx = resolveIsolatedSlotContext(req);
+      assertSharedSlotAdmin(req, ctx);
       const result = await featureApi.toggleExtension(ctx.runtime, {
         userId: ctx.userId,
         id: req.params.id,

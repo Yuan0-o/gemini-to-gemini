@@ -1073,10 +1073,16 @@ async function resolveGgCapabilityUrl(runtime, page, rawUrl) {
 
 export async function getImagesStudio(
   runtime,
-  { userId, signal = null, force = false, verifyMediaTokenFn = null, secretHex, store, nowMs } = {}
+  { userId, signal = null, force = false, verifyMediaTokenFn = null, secretHex, store, nowMs, isAdmin = false, allowedCids = null } = {}
 ) {
   const uid = requireUserId(userId);
   assertWorkspaceNavigationAllowed(runtime, { userId: uid });
+  // Non-admin with zero owned conversations: empty gallery, never scrape the
+  // shared Google /images page (cross-user IDOR).
+  if (!isAdmin && allowedCids != null) {
+    const set = allowedCids instanceof Set ? allowedCids : new Set(allowedCids);
+    if (set.size === 0) return { items: [], total: 0, templates: [] };
+  }
 
   return runInWorkspaceQueue(
     runtime,
@@ -1225,6 +1231,7 @@ export async function getImagesStudio(
           for (const [cachedCid, cachedConv] of activeRt.convCache.entries()) {
             const normCid = normalizeCid(cachedCid || cachedConv?.cid || "");
             if (!normCid) continue;
+            if (!isAdmin && allowedCids != null && !(allowedCids instanceof Set ? allowedCids : new Set(allowedCids)).has(normCid)) continue;
             if (typeof activeRt.isTempSession === "function" && activeRt.isTempSession(normCid)) {
               continue;
             }
@@ -1301,6 +1308,7 @@ export async function getImagesStudio(
         let droppedOther = 0;
         for (const raw of [...rawItems, ...convCachedRaw]) {
           const cidCandidate = normalizeCid(raw?.cid || "");
+          if (!isAdmin && allowedCids != null && !(allowedCids instanceof Set ? allowedCids : new Set(allowedCids)).has(cidCandidate)) continue;
           if (cidCandidate && typeof activeRt.isTempSession === "function" && activeRt.isTempSession(cidCandidate)) {
             continue;
           }

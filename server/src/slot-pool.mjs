@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFile, spawn } from "node:child_process";
 import { chromium } from "playwright";
 import { createX11FocusLock } from "./x11-native-input.mjs";
-import { db as defaultDb, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
+import { db as defaultDb, ensureIsolationSchema, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
 import {
   isDirectProxy,
   maskProxyUrl,
@@ -148,6 +148,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   UNSUPPORTED_FILE: 400,
   FORBIDDEN: 403,
   NOT_FOUND: 404,
+  SHARED_SLOT_ADMIN_ONLY: 403,
 });
 
 const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -159,6 +160,7 @@ const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",
   FORBIDDEN: "This account does not have permission to perform this action.",
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
+  SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
 });
 
 const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -170,6 +172,7 @@ const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",
   FORBIDDEN: "This account does not have permission to perform this action.",
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
+  SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
 });
 
 function createAbortError(reason = "REQUEST_ABORTED") {
@@ -742,10 +745,12 @@ export function matchRecentGoogleMediaForBlob(
   const exact = (item) => kindMatches(item) && ctMatches(item) && lengthMatches(item);
 
   if (cl > 0 || total > 0) {
+    // Strict page isolation: when the caller's page is known, never bind a
+    // blob to media recorded on another tab/user's page.
+    const pageOk = (item) => !page || item.page === page;
     const matched =
-      fresh.find((item) => item.usedCount === 0 && page && item.page === page && exact(item)) ||
-      fresh.find((item) => item.usedCount === 0 && exact(item)) ||
-      fresh.find((item) => exact(item)) ||
+      fresh.find((item) => item.usedCount === 0 && pageOk(item) && exact(item)) ||
+      fresh.find((item) => pageOk(item) && exact(item)) ||
       null;
     if (matched) return matched;
   }
@@ -759,7 +764,7 @@ export function matchRecentGoogleMediaForBlob(
     if (item.usedCount > 0) continue;
     if (!kindMatches(item)) continue;
     if (kind === "image" && !item.isGenPath) continue;
-    if (page && item.page && item.page !== page) continue;
+    if (page && item.page !== page) continue;
     return item;
   }
   return null;
@@ -978,7 +983,7 @@ export class GeminiSlotRuntime {
     return null;
   }
 
-  async _acquirePooledPage({ signal = null } = {}) {
+  async _acquirePooledPage({ signal = null, userId = "", onQueuePosition = null } = {}) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
     }
@@ -1041,6 +1046,8 @@ export class GeminiSlotRuntime {
         settled: false,
         signal,
         onAbort: null,
+        userId: String(userId || ""),
+        onQueuePosition: typeof onQueuePosition === "function" ? onQueuePosition : null,
       };
       if (signal && typeof signal.addEventListener === "function") {
         waiter.onAbort = () => {
@@ -1053,12 +1060,14 @@ export class GeminiSlotRuntime {
         signal.addEventListener("abort", waiter.onAbort, { once: true });
       }
       this._tabPoolWaiters.push(waiter);
+      try { waiter.onQueuePosition?.({ position: this._tabPoolWaiters.length, totalWaiting: this._tabPoolWaiters.length, maxConcurrentTabs: maxTabs }); } catch {}
     });
   }
 
   _releasePooledPage(page, { recycle = true } = {}) {
     if (!page) return;
     this._checkedOutPages.delete(page);
+    try { page._lastOwnerUserId = page._ownerUserId || page._lastOwnerUserId || ""; page._ownerUserId = ""; page._activeCid = ""; } catch {}
     if (page === this.page) {
       this._primaryPageInUse = false;
     }
@@ -1075,7 +1084,12 @@ export class GeminiSlotRuntime {
     }
     if (pageUsable && recycle) {
       while (this._tabPoolWaiters.length > 0) {
-        const waiter = this._tabPoolWaiters.shift();
+        // Fairness: prefer a waiter whose user holds no tab over one already holding a tab.
+        const activeByUser = new Map();
+        for (const pg of this._checkedOutPages) if (pg?._ownerUserId) activeByUser.set(pg._ownerUserId, (activeByUser.get(pg._ownerUserId) || 0) + 1);
+        let pickIdx = this._tabPoolWaiters.findIndex((w) => !w.settled && !(w.userId && activeByUser.get(w.userId) > 0));
+        if (pickIdx < 0) pickIdx = 0;
+        const waiter = this._tabPoolWaiters.splice(pickIdx, 1)[0];
         if (!waiter || waiter.settled) continue;
         waiter.settled = true;
         if (waiter.onAbort && waiter.signal) {
@@ -1085,6 +1099,8 @@ export class GeminiSlotRuntime {
         }
         if (page === this.page) this._primaryPageInUse = true;
         this._checkedOutPages.add(page);
+        try { page._ownerUserId = waiter.userId || ""; } catch {}
+        this._tabPoolWaiters.forEach((w, i) => { try { w.onQueuePosition?.({ position: i + 1, totalWaiting: this._tabPoolWaiters.length, maxConcurrentTabs: Math.max(1, Number(this.pool?.maxConcurrentTabs) || 1) }); } catch {} });
         waiter.resolve(page);
         return;
       }
@@ -1092,6 +1108,8 @@ export class GeminiSlotRuntime {
 
     if (page !== this.page) {
       if (pageUsable && recycle && this._extraIdlePages.length < 2) {
+        // Sanitize recycled extra tab so prior user's DOM is not resident.
+        try { void page.goto?.("about:blank", { timeout: 3000 }).catch?.(() => {}); } catch {}
         this._extraIdlePages.push(page);
       } else {
         try {
@@ -1126,7 +1144,8 @@ export class GeminiSlotRuntime {
       if (signal?.aborted) {
         throw createAbortError(signal.reason || "QUEUE_CANCELLED");
       }
-      const page = await this._acquirePooledPage({ signal });
+      const page = await this._acquirePooledPage({ signal, userId: opts?.userId || "", onQueuePosition: opts?.onQueuePosition || null });
+      try { page._ownerUserId = String(opts?.userId || ""); page._activeCid = normCid || ""; } catch {}
       if (normCid) this.bindCidPage(normCid, page);
       const scopedRuntime = new Proxy(this, {
         get(target, prop) {
@@ -3455,31 +3474,7 @@ export class SlotPoolManager extends EventEmitter {
 
   _ensureOwnershipSchema() {
     if (!this.db || typeof this.db.exec !== "function") return;
-    try {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS user_conversations (
-          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
-          cid TEXT NOT NULL,
-          user_id TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL,
-          PRIMARY KEY (slot_id, cid)
-        );
-        CREATE INDEX IF NOT EXISTS idx_user_conversations_user_slot
-          ON user_conversations(user_id, slot_id, updated_at DESC);
-        CREATE TABLE IF NOT EXISTS shared_internal_conversations (
-          slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
-          cid TEXT NOT NULL,
-          owner_user_id TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          PRIMARY KEY (slot_id, cid)
-        );
-        CREATE INDEX IF NOT EXISTS idx_shared_internal_cid
-          ON shared_internal_conversations(cid);
-      `);
-    } catch {
-      // Read-only or mock DB handles fall back cleanly to in-memory map
-    }
+    try { ensureIsolationSchema(this.db); } catch {}
   }
 
   withX11InputLock(fn, opts = {}) {
@@ -3591,7 +3586,7 @@ export class SlotPoolManager extends EventEmitter {
     }
   }
 
-  registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false } = {}) {
+  registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false, title = "", isPinned = null, snippet = "", lastMessageAt = 0, localConvId = "", source = "" } = {}) {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
     const uid = String(userId ?? "").trim();
@@ -3618,14 +3613,28 @@ export class SlotPoolManager extends EventEmitter {
 
     if (!resolvedTemp && resolvedUserId && this.db && typeof this.db.prepare === "function") {
       try {
+        const cleanTitle = String(title || "").trim().slice(0, 200);
+        const ts = Number(lastMessageAt) > 0 ? Number(lastMessageAt) : now;
         this.db
           .prepare(
-            `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(slot_id, cid) DO UPDATE SET updated_at = excluded.updated_at
+            `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, title, is_pinned, pinned_at, last_message_at, snippet, local_conv_id, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(slot_id, cid) DO UPDATE SET
+               updated_at = excluded.updated_at,
+               deleted_at = NULL,
+               title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE user_conversations.title END,
+               is_pinned = CASE WHEN ? IS NULL THEN user_conversations.is_pinned ELSE excluded.is_pinned END,
+               pinned_at = CASE WHEN ? IS NULL THEN user_conversations.pinned_at ELSE excluded.pinned_at END,
+               last_message_at = MAX(user_conversations.last_message_at, excluded.last_message_at),
+               snippet = CASE WHEN excluded.snippet <> '' THEN excluded.snippet ELSE user_conversations.snippet END,
+               local_conv_id = CASE WHEN excluded.local_conv_id <> '' THEN excluded.local_conv_id ELSE user_conversations.local_conv_id END
              WHERE user_conversations.user_id = excluded.user_id`
           )
-          .run(sid, normCid, resolvedUserId, now, now);
+          .run(sid, normCid, resolvedUserId, now, now, cleanTitle, isPinned ? 1 : 0,
+               isPinned ? ts : null, ts, String(snippet || "").slice(0, 500),
+               String(localConvId || ""), String(source || "platform"),
+               isPinned === null ? null : (isPinned ? 1 : 0),
+               isPinned === null ? null : (isPinned ? 1 : 0));
       } catch {
         // Ignore if userId is synthetic in unit tests without a matching users FK row
       }
@@ -3693,15 +3702,18 @@ export class SlotPoolManager extends EventEmitter {
       try {
         const row = sid
           ? this.db
-              .prepare("SELECT slot_id, user_id, updated_at FROM user_conversations WHERE slot_id = ? AND cid = ?")
+              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.slot_id = ? AND uc.cid = ?")
               .get(sid, normCid)
           : this.db
-              .prepare("SELECT slot_id, user_id, updated_at FROM user_conversations WHERE cid = ? LIMIT 1")
+              .prepare("SELECT uc.slot_id, uc.user_id, uc.updated_at, uc.source, uc.local_conv_id, u.username FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id WHERE uc.cid = ? LIMIT 1")
               .get(normCid);
         if (row && row.user_id) {
           const hydrated = {
             slotId: String(row.slot_id || sid).trim(),
             userId: String(row.user_id).trim(),
+            username: String(row.username || ""),
+            source: String(row.source || ""),
+            localConvId: String(row.local_conv_id || ""),
             isTemp: false,
             updatedAt: Number(row.updated_at) || this.nowFn(),
           };
@@ -3734,8 +3746,10 @@ export class SlotPoolManager extends EventEmitter {
         removedDb = Number(info?.changes || 0) > 0;
         if (sid) {
           this.db.prepare("DELETE FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?").run(sid, normCid);
+          try { this.db.prepare("DELETE FROM user_media_assets WHERE slot_id = ? AND cid = ?").run(sid, normCid); } catch {}
         } else {
           this.db.prepare("DELETE FROM shared_internal_conversations WHERE cid = ?").run(normCid);
+          try { this.db.prepare("DELETE FROM user_media_assets WHERE cid = ?").run(normCid); } catch {}
         }
       } catch {}
     }
@@ -3768,7 +3782,10 @@ export class SlotPoolManager extends EventEmitter {
     const uid = String(userId ?? "").trim();
     if (!normCid || !sid || !uid) return null;
     const now = this.nowFn();
-    const record = { slotId: sid, cid: normCid, ownerUserId: uid, createdAt: now };
+    const existingShare = this.getInternalShare(normCid, sid);
+    const shareToken = existingShare?.shareToken && !existingShare.revokedAt
+      ? existingShare.shareToken : crypto.randomBytes(24).toString("base64url");
+    const record = { slotId: sid, cid: normCid, ownerUserId: uid, createdAt: now, shareToken, revokedAt: null };
     this._internalShares.delete(normCid);
     this._internalShares.set(normCid, record);
     this._pruneBoundedMap(this._internalShares);
@@ -3776,13 +3793,15 @@ export class SlotPoolManager extends EventEmitter {
       try {
         this.db
           .prepare(
-            `INSERT INTO shared_internal_conversations (slot_id, cid, owner_user_id, created_at)
-             VALUES (?, ?, ?, ?)
+            `INSERT INTO shared_internal_conversations (slot_id, cid, owner_user_id, created_at, share_token, revoked_at)
+             VALUES (?, ?, ?, ?, ?, NULL)
              ON CONFLICT(slot_id, cid) DO UPDATE SET
                owner_user_id = excluded.owner_user_id,
-               created_at = excluded.created_at`
+               created_at = excluded.created_at,
+               share_token = excluded.share_token,
+               revoked_at = NULL`
           )
-          .run(sid, normCid, uid, now);
+          .run(sid, normCid, uid, now, shareToken);
       } catch {}
     }
     return { ...record };
@@ -3800,10 +3819,10 @@ export class SlotPoolManager extends EventEmitter {
       try {
         const row = sid
           ? this.db
-              .prepare("SELECT slot_id, cid, owner_user_id, created_at FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?")
+              .prepare("SELECT slot_id, cid, owner_user_id, created_at, share_token, revoked_at FROM shared_internal_conversations WHERE slot_id = ? AND cid = ?")
               .get(sid, normCid)
           : this.db
-              .prepare("SELECT slot_id, cid, owner_user_id, created_at FROM shared_internal_conversations WHERE cid = ? ORDER BY created_at DESC LIMIT 1")
+              .prepare("SELECT slot_id, cid, owner_user_id, created_at, share_token, revoked_at FROM shared_internal_conversations WHERE cid = ? ORDER BY created_at DESC LIMIT 1")
               .get(normCid);
         if (row && row.slot_id && row.cid) {
           const hydrated = {
@@ -3811,6 +3830,8 @@ export class SlotPoolManager extends EventEmitter {
             cid: normalizeCid(row.cid),
             ownerUserId: String(row.owner_user_id || "").trim(),
             createdAt: Number(row.created_at) || this.nowFn(),
+            shareToken: String(row.share_token || ""),
+            revokedAt: row.revoked_at ? Number(row.revoked_at) : null,
           };
           this._internalShares.delete(normCid);
           this._internalShares.set(normCid, hydrated);
@@ -3822,8 +3843,31 @@ export class SlotPoolManager extends EventEmitter {
     return null;
   }
 
-  isInternallyShared(cid, slotId = "") {
-    return Boolean(this.getInternalShare(cid, slotId));
+  isInternallyShared(cid, slotId = "", shareToken = "") {
+    const rec = this.getInternalShare(cid, slotId);
+    if (!rec || rec.revokedAt) return false;
+    const token = String(shareToken || "").trim();
+    if (!token || !rec.shareToken) return false;
+    const a = Buffer.from(token), b = Buffer.from(rec.shareToken);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  revokeInternalShare(cid, slotId = "") {
+    const normCid = normalizeCid(cid);
+    const sid = String(slotId ?? "").trim();
+    if (!normCid) return false;
+    const mem = this._internalShares.get(normCid);
+    if (mem && (!sid || mem.slotId === sid)) mem.revokedAt = this.nowFn();
+    let changed = Boolean(mem);
+    if (this.db?.prepare) {
+      try {
+        const info = sid
+          ? this.db.prepare("UPDATE shared_internal_conversations SET revoked_at = ? WHERE slot_id = ? AND cid = ?").run(this.nowFn(), sid, normCid)
+          : this.db.prepare("UPDATE shared_internal_conversations SET revoked_at = ? WHERE cid = ?").run(this.nowFn(), normCid);
+        changed = changed || Number(info?.changes || 0) > 0;
+      } catch {}
+    }
+    return changed;
   }
 
   clearInternalShare(cid, slotId = "") {
@@ -3869,24 +3913,30 @@ export class SlotPoolManager extends EventEmitter {
     return this._requestOwners.delete(reqId);
   }
 
-  isUserAuthorizedForSlot(userId, slotId, cid = "", { allowInternalSharedRead = false } = {}) {
+  isUserAuthorizedForSlot(userId, slotId, cid = "", { allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}) {
     const uid = String(userId ?? "").trim();
     const sid = String(slotId ?? "").trim();
     if (!uid || !sid) return false;
 
     const normCid = normalizeCid(cid);
-    const internalSharedAllowed = Boolean(allowInternalSharedRead && normCid && this.isInternallyShared(normCid, sid));
+    const internalSharedAllowed = Boolean(allowInternalSharedRead && normCid && this.isInternallyShared(normCid, sid, shareToken));
+    let role = String(userRole || "").trim().toLowerCase();
 
     try {
       const userRow = this.db.prepare("SELECT id, role, enabled, slot_id FROM users WHERE id = ?").get(uid);
       if (userRow) {
         if (!userRow.enabled) return false;
+        role = role || String(userRow.role || "").toLowerCase();
+        // Admin sees all on the slot; ownership is never mutated by a read.
+        if (role === "admin") return true;
         if (!internalSharedAllowed && String(userRow.slot_id || "").trim() !== sid) {
           return false;
         }
+      } else if (role === "admin") {
+        return true; // cluster-forwarded admin (no local users row)
       }
     } catch {
-      return false;
+      if (role !== "admin") return false;
     }
 
     if (internalSharedAllowed) {
@@ -3912,6 +3962,145 @@ export class SlotPoolManager extends EventEmitter {
     return true;
   }
 
+  /** DB-backed per-user list/search: pagination can never be starved by other users. */
+  listConversationsFromDb({ slotId, userId, isAdmin = false, ownerFilterUserId = "", query = "", pinnedOnly = false, limit = 40, offset = 0 } = {}) {
+    const sid = String(slotId || "").trim();
+    const uid = String(userId || "").trim();
+    if (!sid || !this.db?.prepare) return null;
+    const lim = Math.min(200, Math.max(1, Number(limit) || 40));
+    const off = Math.max(0, Number(offset) || 0);
+    const where = ["uc.slot_id = ?", "uc.deleted_at IS NULL"];
+    const params = [sid];
+    if (!isAdmin) { where.push("uc.user_id = ?"); params.push(uid); }
+    else if (ownerFilterUserId === "__unowned__") { where.push("(uc.user_id = '' OR uc.user_id IS NULL)"); }
+    else if (ownerFilterUserId) { where.push("uc.user_id = ?"); params.push(String(ownerFilterUserId)); }
+    if (pinnedOnly) where.push("uc.is_pinned = 1");
+    const q = String(query || "").trim();
+    if (q) {
+      const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
+      let hasCacheTable = false;
+      try { hasCacheTable = Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cached_conversation_texts'").get()); } catch {}
+      if (hasCacheTable) {
+        where.push(`(uc.title LIKE ? ESCAPE '\\' OR uc.snippet LIKE ? ESCAPE '\\' OR EXISTS (
+          SELECT 1 FROM cached_conversation_texts c WHERE c.slot_id = uc.slot_id AND c.cid = uc.cid AND c.turns_json LIKE ? ESCAPE '\\'))`);
+        params.push(like, like, like);
+      } else {
+        where.push("(uc.title LIKE ? ESCAPE '\\' OR uc.snippet LIKE ? ESCAPE '\\')");
+        params.push(like, like);
+      }
+    }
+    try {
+      const rows = this.db.prepare(
+        `SELECT uc.cid, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
+                uc.snippet, uc.local_conv_id, uc.source, u.username AS owner_username
+           FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id
+          WHERE ${where.join(" AND ")}
+          ORDER BY uc.is_pinned DESC, MAX(uc.last_message_at, uc.updated_at) DESC
+          LIMIT ? OFFSET ?`
+      ).all(...params, lim + 1, off);
+      const hasMore = rows.length > lim;
+      const items = rows.slice(0, lim).map((r) => ({
+        cid: normalizeCid(r.cid), id: normalizeCid(r.cid),
+        title: String(r.title || "") || "New chat",
+        pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
+        updatedAt: Number(r.last_message_at || r.updated_at) || 0,
+        snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
+        url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
+        isTemp: false, isGenerating: false,
+        ...(isAdmin ? { ownerUserId: String(r.user_id || ""), ownerUsername: String(r.owner_username || "") } : {}),
+      }));
+      return {
+        items: items.filter((i) => !i.pinned),
+        pinnedItems: items.filter((i) => i.pinned),
+        allItems: items, hasMore, nextCursor: hasMore ? String(off + lim) : null,
+      };
+    } catch { return null; }
+  }
+
+  updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0 } = {}) {
+    const sid = String(slotId || "").trim(), normCid = normalizeCid(cid);
+    if (!sid || !normCid || !this.db?.prepare) return false;
+    try {
+      const now = this.nowFn();
+      const info = this.db.prepare(
+        `UPDATE user_conversations SET
+           title = CASE WHEN ? IS NULL OR ? = '' THEN title ELSE ? END,
+           is_pinned = CASE WHEN ? IS NULL THEN is_pinned ELSE ? END,
+           pinned_at = CASE WHEN ? IS NULL THEN pinned_at WHEN ? = 1 THEN ? ELSE NULL END,
+           snippet = CASE WHEN ? IS NULL OR ? = '' THEN snippet ELSE ? END,
+           last_message_at = MAX(last_message_at, ?), updated_at = ?
+         WHERE slot_id = ? AND cid = ?`
+      ).run(title, title, title ? String(title).slice(0, 200) : null,
+            isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0,
+            isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0, now,
+            snippet, snippet, snippet ? String(snippet).slice(0, 500) : null,
+            Number(lastMessageAt) || 0, now, sid, normCid);
+      return Number(info?.changes || 0) > 0;
+    } catch { return false; }
+  }
+
+  recordMediaAssets(slotId, userId, cid, media = [], { prompt = "" } = {}) {
+    const sid = String(slotId || "").trim(), uid = String(userId || "").trim();
+    if (!sid || !uid || !Array.isArray(media) || !this.db?.prepare) return 0;
+    let n = 0;
+    for (const m of media) {
+      const url = String(m?._upstreamUrl || m?.upstreamUrl || m?.url || "").trim();
+      if (!url || !/^https:\/\//i.test(url)) continue;
+      const hash = crypto.createHash("sha256").update(url).digest("hex");
+      try {
+        const info = this.db.prepare(
+          `INSERT OR IGNORE INTO user_media_assets(slot_id, user_id, cid, media_id, url_hash, upstream_url, kind, prompt, mime_type, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(sid, uid, normalizeCid(cid), String(m?.mediaId || m?.id || ""), hash, url,
+              String(m?.kind || "image"), String(m?.prompt || prompt || "").slice(0, 500),
+              String(m?.mimeType || ""), this.nowFn());
+        n += Number(info?.changes || 0);
+      } catch {}
+    }
+    return n;
+  }
+
+  listMediaAssets(slotId, { userId = "", isAdmin = false, limit = 200 } = {}) {
+    const sid = String(slotId || "").trim();
+    if (!sid || !this.db?.prepare) return [];
+    try {
+      const rows = isAdmin
+        ? this.db.prepare(`SELECT a.*, u.username AS owner_username FROM user_media_assets a LEFT JOIN users u ON u.id=a.user_id
+             WHERE a.slot_id=? ORDER BY a.created_at DESC LIMIT ?`).all(sid, limit)
+        : this.db.prepare(`SELECT a.*, '' AS owner_username FROM user_media_assets a
+             WHERE a.slot_id=? AND a.user_id=? ORDER BY a.created_at DESC LIMIT ?`).all(sid, String(userId || ""), limit);
+      return rows.map((r) => ({
+        cid: normalizeCid(r.cid), mediaId: String(r.media_id || ""), kind: String(r.kind || "image"),
+        upstreamUrl: String(r.upstream_url || ""), prompt: String(r.prompt || ""),
+        mimeType: String(r.mime_type || ""), createdAt: Number(r.created_at) || 0,
+        ...(isAdmin ? { ownerUserId: String(r.user_id || ""), ownerUsername: String(r.owner_username || "") } : {}),
+      }));
+    } catch { return []; }
+  }
+
+  /** Admin-only ownership transfer (the ONLY path that mutates user_id). */
+  reassignConversationOwner(slotId, cid, newUserId) {
+    const sid = String(slotId || "").trim(), normCid = normalizeCid(cid), uid = String(newUserId || "").trim();
+    if (!sid || !normCid || !uid || !this.db?.prepare) return false;
+    const now = this.nowFn();
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const info = this.db.prepare(
+          `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, source)
+           VALUES (?, ?, ?, ?, ?, 'admin_assigned')
+           ON CONFLICT(slot_id, cid) DO UPDATE SET user_id = excluded.user_id, source = 'admin_assigned', deleted_at = NULL, updated_at = excluded.updated_at`
+        ).run(sid, normCid, uid, now, now);
+        try { this.db.prepare("UPDATE cached_conversation_texts SET user_id=? WHERE slot_id=? AND cid=?").run(uid, sid, normCid); } catch {}
+        try { this.db.prepare("UPDATE logical_conversations SET owner_user_id=? WHERE active_slot_id=? AND upstream_conv_id=?").run(uid, sid, normCid); } catch {}
+        try { this.db.prepare("UPDATE user_media_assets SET user_id=? WHERE slot_id=? AND cid=?").run(uid, sid, normCid); } catch {}
+        this.db.exec("COMMIT");
+        this._cidOwners.set(normCid, { slotId: sid, userId: uid, isTemp: false, updatedAt: now });
+        return Number(info?.changes || 0) > 0;
+      } catch (e) { try { this.db.exec("ROLLBACK"); } catch {} throw e; }
+    } catch { return false; }
+  }
+
   isSharedSlot(slotId) {
     const sid = String(slotId ?? "").trim();
     if (!sid || !this.db || typeof this.db.prepare !== "function") return false;
@@ -3930,7 +4119,7 @@ export class SlotPoolManager extends EventEmitter {
     }
   }
 
-  assertConversationAccess({ userId, slotId, cid, allowUnownedTemp = false, allowInternalSharedRead = false }) {
+  assertConversationAccess({ userId, slotId, cid, allowUnownedTemp = false, allowInternalSharedRead = false, shareToken = "", userRole = "", allowAdmin = true }) {
     const uid = String(userId ?? "").trim();
     const sid = String(slotId ?? "").trim();
     const normCid = normalizeCid(cid);
@@ -3939,8 +4128,12 @@ export class SlotPoolManager extends EventEmitter {
     }
     if (!normCid) return;
 
-    if (allowInternalSharedRead && this.isInternallyShared(normCid, sid)) {
-      return;
+    if (allowAdmin && String(userRole || "").toLowerCase() === "admin") {
+      const owner = this.getConversationOwner(normCid, sid);
+      return { allowed: true, isAdminAccess: true, ownerUserId: owner?.userId || "" };
+    }
+    if (allowInternalSharedRead && this.isInternallyShared(normCid, sid, shareToken)) {
+      return { allowed: true, isSharedRead: true };
     }
 
     const owner = this.getConversationOwner(normCid, sid) || this.getConversationOwner(normCid);
@@ -4365,7 +4558,7 @@ export class SlotPoolManager extends EventEmitter {
     if (!rt || rt.disposed || !rt.context || !rt.page || rt._isPageClosed()) {
       return { ok: false, skipped: true };
     }
-    if (!rt.lastHealth?.googleSignedIn || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked()) {
+    if (!rt.lastHealth?.googleSignedIn || rt.busy || rt.queueDepth > 0 || rt.isLoginLocked() || (rt._checkedOutPages?.size || 0) > 0) {
       return { ok: false, skipped: true };
     }
 
@@ -4377,6 +4570,9 @@ export class SlotPoolManager extends EventEmitter {
         listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
         if (listRes && Array.isArray(listRes.items)) {
           this.localTextCache.saveConversationList(sid, listRes);
+          for (const it of [...listRes.items, ...(listRes.pinnedItems || [])]) {
+            this.updateConversationMeta(sid, it?.cid, { title: it?.title || null, isPinned: Boolean(it?.pinned) });
+          }
           if (typeof this.onLocalListSynced === "function") {
             try {
               this.onLocalListSynced(sid);

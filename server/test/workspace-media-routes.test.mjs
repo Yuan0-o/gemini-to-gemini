@@ -83,7 +83,7 @@ test("resolveChatTimeoutMs gives long-generation tools a bounded 600s base", () 
   assert.equal(sanitizeRequestedModel("neon"), "neon");
 });
 
-test("filterStudioGalleryItems keeps token-valid no-cid items, drops known-other cid", () => {
+test("filterStudioGalleryItems strict: only owned cid kept, no-cid dropped, 0-owned empty", () => {
   const items = [
     { mediaId: "owned", cid: "cid-owned", streamUrl: "/api/gemini/media/bad" },
     { mediaId: "nocid-valid", cid: "", streamUrl: "/api/gemini/media/good" },
@@ -92,10 +92,10 @@ test("filterStudioGalleryItems keeps token-valid no-cid items, drops known-other
   ];
   const verifyItem = (item) => item.streamUrl.endsWith("/good");
   const kept = filterStudioGalleryItems(items, { ownedCids: new Set(["cid-owned"]), verifyItem });
-  assert.deepEqual(kept.map((i) => i.mediaId), ["owned", "nocid-valid"]);
-  // Empty ownership registry: token-valid items survive instead of all dropping.
+  assert.deepEqual(kept.map((i) => i.mediaId), ["owned"]);
+  // Empty ownership registry: nothing survives (IDOR regression guard).
   const keptEmpty = filterStudioGalleryItems(items, { ownedCids: new Set(), verifyItem });
-  assert.deepEqual(keptEmpty.map((i) => i.mediaId), ["nocid-valid", "other"]);
+  assert.deepEqual(keptEmpty.map((i) => i.mediaId), []);
   // No isolation enforcement: everything passes.
   assert.equal(filterStudioGalleryItems(items, { ownedCids: null }).length, 4);
 });
@@ -494,7 +494,7 @@ test("images/generate expired reference without source is a clear 410, not a sil
   }
 });
 
-test("nav/images keeps token-valid no-cid items for the shared user", async () => {
+test("nav/images drops no-cid and other-user items (strict isolation)", async () => {
   const valid = signFor("user-a");
   const srv = await startRouter({
     features: {
@@ -513,7 +513,7 @@ test("nav/images keeps token-valid no-cid items for the shared user", async () =
     const res = await fetch(`${srv.baseUrl}/api/gemini/nav/images`);
     assert.equal(res.status, 200);
     const json = await res.json();
-    assert.deepEqual(json.items.map((i) => i.mediaId), ["nocid", "owned"]);
+    assert.deepEqual(json.items.map((i) => i.mediaId), ["owned"]);
   } finally {
     await srv.close();
   }

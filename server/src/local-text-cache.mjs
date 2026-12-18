@@ -671,7 +671,7 @@ export class LocalTextCacheStore {
           `INSERT INTO cached_conversation_texts(slot_id, cid, user_id, title, turns_json, task_meta_json, has_media, synced_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(slot_id, cid) DO UPDATE SET
-             user_id = CASE WHEN excluded.user_id <> '' THEN excluded.user_id ELSE cached_conversation_texts.user_id END,
+             user_id = CASE WHEN cached_conversation_texts.user_id <> '' THEN cached_conversation_texts.user_id ELSE excluded.user_id END,
              title = CASE WHEN excluded.title <> '' AND lower(excluded.title) <> 'untitled chat' THEN excluded.title ELSE COALESCE(NULLIF(cached_conversation_texts.title, ''), excluded.title) END,
              turns_json = excluded.turns_json,
              task_meta_json = excluded.task_meta_json,
@@ -910,11 +910,11 @@ export class LocalTextCacheStore {
     }
   }
 
-  getConversationForUser(slotId, cid, { userId = "", runtime = null, allowSharedRead = false } = {}) {
+  getConversationForUser(slotId, cid, { userId = "", runtime = null, allowSharedRead = false, isAdmin = false } = {}) {
     const rec = this.getRawConversationRecord(slotId, cid);
     if (!rec || !Array.isArray(rec.turns) || rec.turns.length === 0) return null;
     const uid = String(userId || "").trim();
-    if (!allowSharedRead && rec.userId && uid && rec.userId !== uid) {
+    if (!isAdmin && !allowSharedRead && rec.userId && uid && rec.userId !== uid) {
       return null;
     }
     const { turns, missingMediaSign } = rehydrateCachedTurns(rec.turns, {
@@ -956,6 +956,7 @@ export class LocalTextCacheStore {
         ...(cachedMode ? { mode: cachedMode } : {}),
       },
       turns,
+      ownerUserId: rec.userId || "",
       hasMedia: Boolean(rec.hasMedia),
       syncedAt: rec.syncedAt,
       fromLocalTextCache: true,

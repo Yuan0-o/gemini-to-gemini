@@ -14,7 +14,18 @@ import {
 export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
 export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
-export const COMPOSER_PREFS_STORAGE_KEY = "gem_ui_composer_prefs_v1";
+// Composer prefs are scoped per platform account; the legacy global key is
+// deleted on sight, never migrated (its byCid map may belong to a previous
+// account on a shared device).
+export const COMPOSER_PREFS_STORAGE_PREFIX = "gem_ui_composer_prefs_v2:";
+export const LEGACY_COMPOSER_PREFS_STORAGE_KEY = "gem_ui_composer_prefs_v1";
+// Back-compat alias for the legacy global key.
+export const COMPOSER_PREFS_STORAGE_KEY = LEGACY_COMPOSER_PREFS_STORAGE_KEY;
+
+export function composerPrefsStorageKeyForUser(userId) {
+  const uid = String(userId ?? "").trim();
+  return uid ? `${COMPOSER_PREFS_STORAGE_PREFIX}${uid}` : "";
+}
 export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const CHAT_MODES = Object.freeze(["chat"]);
 export const SUPPORTED_TOOLS = Object.freeze([
@@ -270,9 +281,24 @@ export function createAppStore(options = {}) {
     return detectSystemDark() ? "dark" : "light";
   }
 
-  function readComposerPrefs() {
+  let activeComposerUserId = normalizeId(
+    (options.initialState && typeof options.initialState === "object"
+      ? options.initialState.user
+      : null)?.id,
+  );
+
+  function deleteLegacyComposerPrefs() {
     try {
-      const raw = themeStorage?.getItem?.(COMPOSER_PREFS_STORAGE_KEY);
+      themeStorage?.removeItem?.(LEGACY_COMPOSER_PREFS_STORAGE_KEY);
+    } catch {}
+  }
+
+  function readComposerPrefs() {
+    deleteLegacyComposerPrefs();
+    const key = composerPrefsStorageKeyForUser(activeComposerUserId);
+    if (!key) return { mode: "", model: "", byCid: {} };
+    try {
+      const raw = themeStorage?.getItem?.(key);
       if (!raw) return { mode: "", model: "", byCid: {} };
       const parsed = JSON.parse(raw);
       const rawByCid = parsed?.byCid && typeof parsed.byCid === "object" ? parsed.byCid : {};
@@ -295,9 +321,56 @@ export function createAppStore(options = {}) {
   }
 
   function writeComposerPrefs(prefs) {
+    deleteLegacyComposerPrefs();
+    const key = composerPrefsStorageKeyForUser(activeComposerUserId);
+    if (!key) return;
     try {
-      themeStorage?.setItem?.(COMPOSER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+      themeStorage?.setItem?.(key, JSON.stringify(prefs));
     } catch {}
+  }
+
+  function listThemeStorageKeys() {
+    const keys = [];
+    try {
+      if (themeStorage && typeof themeStorage.length === "number" && typeof themeStorage.key === "function") {
+        for (let i = 0; i < themeStorage.length; i += 1) {
+          const k = themeStorage.key(i);
+          if (typeof k === "string") keys.push(k);
+        }
+      }
+    } catch {}
+    return keys;
+  }
+
+  function removeThemeStorageKey(key) {
+    if (!key) return;
+    try {
+      themeStorage?.removeItem?.(key);
+    } catch {}
+  }
+
+  /** Remove one account's owned-cid list + composer prefs (theme is kept). */
+  function purgeUserLocalStorage(userId = activeComposerUserId) {
+    const uid = normalizeId(userId);
+    if (uid) {
+      removeThemeStorageKey(`${OWNED_CIDS_STORAGE_PREFIX}${uid}`);
+      removeThemeStorageKey(composerPrefsStorageKeyForUser(uid));
+    }
+    deleteLegacyComposerPrefs();
+  }
+
+  /** Remove every account's owned-cid lists + composer prefs (logout). */
+  function purgeAllUserLocalStorage() {
+    for (const key of listThemeStorageKeys()) {
+      if (
+        key.startsWith(OWNED_CIDS_STORAGE_PREFIX) ||
+        key.startsWith(COMPOSER_PREFS_STORAGE_PREFIX)
+      ) {
+        removeThemeStorageKey(key);
+      }
+    }
+    if (activeComposerUserId) purgeUserLocalStorage(activeComposerUserId);
+    deleteLegacyComposerPrefs();
   }
 
   function recordConversationPrefs(cid, { mode = "", model = "" } = {}) {
@@ -511,27 +584,45 @@ export function createAppStore(options = {}) {
     const nextRole = normalizeRole(nextUser);
     const prevUserId = normalizeId(state.user?.id);
     const nextUserId = normalizeId(nextUser?.id);
+    const accountChanged = prevUserId !== nextUserId;
+    activeComposerUserId = nextUserId;
     const patch = {
       user: nextUser,
       role: nextRole,
       ownedCids: nextUserId ? safeReadOwnedCidsStorage(themeStorage, nextUserId) : [],
       ownedCidsSynced: false,
     };
-    if (!nextUserId) {
+    if (accountChanged) {
+      // Never render the previous account's slices under a new identity:
+      // conversations, turns, search, studio/admin params, slot identity,
+      // model/tool/gem selections all reset before the next render. The
+      // new account's own composer prefs (mode/model) are restored.
       streamEpoch += 1;
+      const prefs = readComposerPrefs();
       patch.activeStream = createIdleStream(streamEpoch);
       patch.queueState = null;
       patch.conversations = [];
       patch.pinnedConversations = [];
+      patch.conversationsCursor = null;
+      patch.conversationsHasMore = false;
+      patch.conversationsQuery = "";
+      patch.conversationsLoading = false;
+      patch.conversationsError = null;
       patch.activeTurns = [];
       patch.cid = "";
-      patch.updateInfo = null;
-    } else if (prevUserId && prevUserId !== nextUserId) {
-      streamEpoch += 1;
-      patch.activeStream = createIdleStream(streamEpoch);
-      patch.queueState = null;
-      patch.activeTurns = [];
-      patch.cid = "";
+      patch.isTemporary = false;
+      patch.tempId = null;
+      patch.view = "chat";
+      patch.viewParams = {};
+      patch.mobileDrawerOpen = false;
+      patch.slotStatus = null;
+      patch.models = [];
+      patch.mode = prefs.mode || "chat";
+      patch.model = prefs.model || "";
+      patch.tools = [];
+      patch.activeGemId = null;
+      patch.activePanel = PANEL_MODES.NONE;
+      patch.canvasState = createInitialCanvasState();
       patch.updateInfo = null;
     } else if (nextRole !== "admin") {
       patch.updateInfo = null;
@@ -648,6 +739,7 @@ export function createAppStore(options = {}) {
 
   function clearSession() {
     closeCanvasPanel({ reason: "logout" });
+    activeComposerUserId = "";
     streamEpoch += 1;
     commit({
       user: null,
@@ -671,6 +763,10 @@ export function createAppStore(options = {}) {
       conversationsError: null,
       activeStream: createIdleStream(streamEpoch),
       queueState: null,
+      mode: "chat",
+      model: "",
+      models: [],
+      tools: [],
       activeGemId: null,
       activePanel: PANEL_MODES.NONE,
       canvasState: createInitialCanvasState(),
@@ -1131,6 +1227,8 @@ export function createAppStore(options = {}) {
     setSlotStatus,
     setUpdateInfo,
     setRelayMeta,
+    purgeUserLocalStorage,
+    purgeAllUserLocalStorage,
     clearSession,
     setThemeMode,
     applyTheme,

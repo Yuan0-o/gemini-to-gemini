@@ -20,6 +20,11 @@ import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
 import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
+  runLegacyOwnershipMigration,
+  resolveLegacyOwnerUser,
+  crawlAndMigrateUpstreamUnowned,
+} from "./conversation-ownership-migration.mjs";
+import {
   CLUSTER_KEY_HEADER,
   CLUSTER_SLOT_ID_HEADER,
   CLUSTER_USER_ID_HEADER,
@@ -239,6 +244,10 @@ export function createServerRuntime({
   });
   if (startClusterSync && resolvedNodeType === "master") {
     clusterManager.startBackgroundSync();
+  }
+  // ERA legacy ownership: assign cached unowned chats before first request.
+  try { runLegacyOwnershipMigration(dbInstance); } catch (e) {
+    console.warn("[legacy-migration] startup migration failed:", e?.message || e);
   }
 
   // --- Auth Middlewares ---
@@ -743,6 +752,10 @@ export function createServerRuntime({
       "Set-Cookie",
       `g_session=; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=0`
     );
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    if (isHttps) res.setHeader("Clear-Site-Data", '"cache"');
     res.json({ ok: true });
   });
 
@@ -865,7 +878,10 @@ export function createServerRuntime({
       express.static(resolvedWebDistDir, {
         setHeaders: (res, filePath) => {
           if (filePath.endsWith(".html")) {
-            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+            res.setHeader("Pragma", "no-cache");
+            res.setHeader("Expires", "0");
+            res.setHeader("Vary", "Cookie");
           } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
             res.removeHeader("Pragma");
@@ -879,7 +895,10 @@ export function createServerRuntime({
       if (req.path.startsWith("/api/")) {
         return res.status(404).json({ ok: false, code: "NOT_FOUND", error: "The requested endpoint was not found." });
       }
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      res.setHeader("Vary", "Cookie");
       res.sendFile(path.join(resolvedWebDistDir, "index.html"));
     });
   }
@@ -977,9 +996,32 @@ export async function boot({
 
   // Warm up enabled Gemini browser slots in background right after proxy guard completes
   if (!skipSlotWarmup) {
-    runtime.slotPool.warmUpEnabledSlots().catch((e) => {
-      console.error("[SlotPool] Warm-up error:", e?.message || e);
-    });
+    runtime.slotPool.warmUpEnabledSlots()
+      .then(async () => {
+        // One-time upstream crawl for ERA legacy chats (system_config gated).
+        try {
+          const slots = db.prepare("SELECT id FROM gemini_slots WHERE enabled = 1").all();
+          for (const { id: slotId } of slots) {
+            const owner = resolveLegacyOwnerUser(db, slotId);
+            if (!owner || (owner.slot_id && String(owner.slot_id) !== String(slotId))) continue;
+            const rt = runtime.slotPool.getSlotRuntime(slotId, { createIfMissing: false });
+            if (!rt) continue;
+            const listFn = runtime.slotPool.modules?.conversations?.listConversations;
+            if (typeof listFn !== "function") continue;
+            const out = await crawlAndMigrateUpstreamUnowned(db, slotId, owner.id, (cursor) =>
+              listFn(rt, { cursor, limit: 40 })
+            );
+            if (out.migratedCount > 0) {
+              console.log(`[legacy-migration] upstream crawl slot ${slotId}: assigned ${out.migratedCount} chats to ${owner.username}`);
+            }
+          }
+        } catch (e) {
+          console.warn("[legacy-migration] upstream crawl failed:", e?.message || e);
+        }
+      })
+      .catch((e) => {
+        console.error("[SlotPool] Warm-up error:", e?.message || e);
+      });
   }
 
   let shuttingDown = false;

@@ -27,6 +27,11 @@ import {
   parseCompositeSlotTarget,
 } from "./cluster-manager.mjs";
 import { createVersionChecker } from "./version-checker.mjs";
+import {
+  resolveLegacyOwnerUser,
+  migrateCachedUnownedConversations,
+  crawlAndMigrateUpstreamUnowned,
+} from "./conversation-ownership-migration.mjs";
 
 const SERVICE_NAME = "gemini-native-relay-platform";
 const STORAGE_POLICY = "zero-business-data-on-disk";
@@ -645,6 +650,53 @@ export function createAdminRouter({
 
   // 3. Route-scoped JSON parser (2mb limit) for all other admin endpoints
   adminSubRouter.use(express.json({ limit: "2mb" }));
+
+  // Legacy ownership migration (ERA) + admin reassign (isolation plan §3.10)
+  adminSubRouter.post("/slots/:slotId/migrate-legacy-ownership", async (req, res) => {
+    try {
+      const slotId = String(req.params.slotId || "").trim();
+      const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
+      if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
+      const owner = resolveLegacyOwnerUser(dbHandle, slotId, {
+        targetUsername: String(req.body?.targetUsername || ""),
+        targetUserId: String(req.body?.targetUserId || ""),
+      });
+      if (!owner) throw createRouteError(404, "NOT_FOUND", "Legacy owner user not found");
+      const cached = migrateCachedUnownedConversations(dbHandle, slotId, owner.id);
+      let crawl = null;
+      if (req.body?.crawlUpstream) {
+        const rt = slotPool?.getSlotRuntime?.(slotId, { createIfMissing: false });
+        const listFn = slotPool?.modules?.conversations?.listConversations;
+        if (rt && typeof listFn === "function") {
+          crawl = await crawlAndMigrateUpstreamUnowned(dbHandle, slotId, owner.id,
+            (cursor) => listFn(rt, { cursor, limit: 40 }), { force: Boolean(req.body?.force) });
+        }
+      }
+      res.json({
+        ok: true, slotId, targetUserId: owner.id, targetUsername: owner.username,
+        migratedCount: cached.migratedCount + (crawl?.migratedCount || 0),
+        cached, crawl,
+      });
+    } catch (err) { sendError(res, err); }
+  });
+
+  adminSubRouter.patch("/conversations/:cid/owner", (req, res) => {
+    try {
+      const cid = String(req.params.cid || "").trim().replace(/^c_/, "");
+      const slotId = String(req.body?.slotId || "").trim();
+      const newUserId = String(req.body?.userId || req.body?.ownerUserId || "").trim();
+      if (!cid || !slotId || !newUserId) {
+        throw createRouteError(400, "FORBIDDEN", "slotId, cid and userId are required");
+      }
+      const user = dbHandle.prepare("SELECT id, username FROM users WHERE id = ?").get(newUserId);
+      if (!user) throw createRouteError(404, "NOT_FOUND", "Target user not found");
+      if (typeof slotPool?.reassignConversationOwner !== "function" ||
+          !slotPool.reassignConversationOwner(slotId, cid, newUserId)) {
+        throw createRouteError(500, "UPSTREAM_BUSY", "Reassign failed");
+      }
+      res.json({ ok: true, slotId, cid, ownerUserId: newUserId, ownerUsername: user.username });
+    } catch (err) { sendError(res, err); }
+  });
   adminSubRouter.use((err, req, res, next) => {
     if (err && (err.type === "entity.parse.failed" || err instanceof SyntaxError)) {
       res.status(400).json({

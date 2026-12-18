@@ -1,14 +1,31 @@
 /**
  * Non-blocking automatic draft store (M07 Frontend-Core).
- * - Stores unsent text, pending-attachment metadata, and unsynced canvas edits in sessionStorage, keyed by cid.
+ * - Stores unsent text, pending-attachment metadata, and unsynced canvas edits in sessionStorage,
+ *   keyed by platform account + cid (`gem_draft_v2:<userId>:new` /
+ *   `gem_draft_v2:<userId>:cid:<cid>`), so drafts never cross accounts on a
+ *   shared device. Legacy unscoped `gem_draft_v1:*` keys are deleted, never
+ *   migrated (they may belong to a previous account).
  * - Temporary chats are strictly excluded: never persisted, cleared on leave.
  * - Attachment fields are allowlist-sanitized: no file contents, Blobs, Base64, or dataUrls ever enter browser storage.
  * - Never registers any page-leave interception listener.
  */
 
-export const DRAFT_STORAGE_PREFIX = "gem_draft_v1:";
+export const DRAFT_STORAGE_PREFIX = "gem_draft_v2:";
+export const LEGACY_DRAFT_STORAGE_PREFIX = "gem_draft_v1:";
 export const NEW_CHAT_DRAFT_SUFFIX = "new";
-export const DRAFT_SCHEMA_VERSION = 1;
+export const DRAFT_SCHEMA_VERSION = 2;
+// Bucket used only before an account is bound (unit tests / pre-auth);
+// the workspace always binds the signed-in user first, and logout purges
+// every bucket including this one.
+export const LOCAL_DRAFT_USER_ID = "__local__";
+
+export function buildDraftStorageKey(userId, cid = "") {
+  const uid = encodeURIComponent(String(userId ?? "").trim() || LOCAL_DRAFT_USER_ID);
+  const normalized = String(cid ?? "").trim();
+  return normalized
+    ? `${DRAFT_STORAGE_PREFIX}${uid}:cid:${encodeURIComponent(normalized)}`
+    : `${DRAFT_STORAGE_PREFIX}${uid}:${NEW_CHAT_DRAFT_SUFFIX}`;
+}
 
 const TEMP_CID_RE = /^temp[:_-]/i;
 
@@ -152,7 +169,8 @@ function resolveSessionStorage(injectedStorage) {
   return createMemoryStorageAdapter();
 }
 
-export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PREFIX } = {}) {
+export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PREFIX, userId = "" } = {}) {
+  let activeUserId = String(userId ?? "").trim();
   const primaryStorage = resolveSessionStorage(storage);
   const fallbackStorage = createMemoryStorageAdapter();
   const deletedKeys = new Set();
@@ -214,19 +232,20 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     }
   }
 
-  function listMatchingKeys() {
+  function listMatchingKeys(prefixes = [keyPrefix]) {
+    const wanted = (Array.isArray(prefixes) ? prefixes : [prefixes]).filter(Boolean);
+    const matches = (k) =>
+      typeof k === "string" && wanted.some((prefix) => k.startsWith(prefix)) && !deletedKeys.has(k);
     const seen = new Set();
     try {
       if (typeof primaryStorage.length === "number" && typeof primaryStorage.key === "function") {
         for (let i = 0; i < primaryStorage.length; i += 1) {
           const k = primaryStorage.key(i);
-          if (typeof k === "string" && k.startsWith(keyPrefix) && !deletedKeys.has(k)) {
-            seen.add(k);
-          }
+          if (matches(k)) seen.add(k);
         }
       } else if (typeof Object.keys === "function") {
         for (const k of Object.keys(primaryStorage)) {
-          if (k.startsWith(keyPrefix) && !deletedKeys.has(k)) seen.add(k);
+          if (matches(k)) seen.add(k);
         }
       }
     } catch {
@@ -234,11 +253,31 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     }
     for (let i = 0; i < fallbackStorage.length; i += 1) {
       const k = fallbackStorage.key(i);
-      if (typeof k === "string" && k.startsWith(keyPrefix) && !deletedKeys.has(k)) {
-        seen.add(k);
-      }
+      if (matches(k)) seen.add(k);
     }
     return Array.from(seen);
+  }
+
+  function activeUserKeyPrefix() {
+    const uid = encodeURIComponent(activeUserId || LOCAL_DRAFT_USER_ID);
+    return `${keyPrefix}${uid}:`;
+  }
+
+  function purgeLegacyDraftKeys() {
+    for (const k of listMatchingKeys([LEGACY_DRAFT_STORAGE_PREFIX])) {
+      safeRemoveItem(k);
+    }
+  }
+
+  /** Bind drafts to a platform account; legacy unscoped drafts are deleted. */
+  function setActiveUser(nextUserId) {
+    activeUserId = String(nextUserId ?? "").trim();
+    purgeLegacyDraftKeys();
+    return activeUserId;
+  }
+
+  function getActiveUser() {
+    return activeUserId;
   }
 
   function normalizeCid(cid) {
@@ -248,9 +287,9 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
   function getStorageKey(cid = "") {
     const normalized = normalizeCid(cid);
     if (!normalized) {
-      return `${keyPrefix}${NEW_CHAT_DRAFT_SUFFIX}`;
+      return `${activeUserKeyPrefix()}${NEW_CHAT_DRAFT_SUFFIX}`;
     }
-    return `${keyPrefix}cid:${encodeURIComponent(normalized)}`;
+    return `${activeUserKeyPrefix()}cid:${encodeURIComponent(normalized)}`;
   }
 
   function checkTemporary(cid, opts = {}) {
@@ -469,10 +508,11 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
   }
 
   function listDraftCids() {
-    const keys = listMatchingKeys();
+    const userPrefix = activeUserKeyPrefix();
+    const keys = listMatchingKeys([userPrefix]);
     const out = [];
     for (const k of keys) {
-      const suffix = k.slice(keyPrefix.length);
+      const suffix = k.slice(userPrefix.length);
       if (suffix === NEW_CHAT_DRAFT_SUFFIX) {
         out.push("");
       } else if (suffix.startsWith("cid:")) {
@@ -486,8 +526,17 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     return out;
   }
 
-  function clearAllDrafts() {
-    const keys = listMatchingKeys();
+  /** Remove one account's drafts plus legacy unscoped keys. */
+  function purgeUserDrafts(userId) {
+    const uid = encodeURIComponent(String(userId ?? "").trim() || LOCAL_DRAFT_USER_ID);
+    const keys = listMatchingKeys([`${keyPrefix}${uid}:`, LEGACY_DRAFT_STORAGE_PREFIX]);
+    for (const k of keys) safeRemoveItem(k);
+    return keys.length;
+  }
+
+  /** Remove every account's drafts plus legacy unscoped keys (logout). */
+  function purgeAllDrafts() {
+    const keys = listMatchingKeys([keyPrefix, LEGACY_DRAFT_STORAGE_PREFIX]);
     for (const k of keys) {
       safeRemoveItem(k);
     }
@@ -495,7 +544,13 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     return keys.length;
   }
 
+  function clearAllDrafts() {
+    return purgeAllDrafts();
+  }
+
   return {
+    setActiveUser,
+    getActiveUser,
     markTemporary,
     getStorageKey,
     loadDraft,
@@ -511,6 +566,8 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     migrateNewDraftToCid,
     listDraftCids,
     clearAllDrafts,
+    purgeUserDrafts,
+    purgeAllDrafts,
   };
 }
 

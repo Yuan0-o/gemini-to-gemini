@@ -528,8 +528,40 @@ export function createUploadStreamRelay({
 
   // Ephemeral bounded in-memory attachment staging (zero disk writes) so small/medium files (<=25MB)
   // can be attached directly via Google Gemini's native browser composer for 100% multimodal & Task parity.
-  const stagedFiles = new Map(); // uploadId -> { uploadId, userId, name, mimeType, size, buffer, createdAt }
+  const stagedFiles = new Map(); // `${userId}:${uploadId}` -> { uploadId, userId, name, mimeType, size, buffer, createdAt }
   let stagedTotalBytes = 0;
+  const stagedKey = (userId, uploadId) => `${String(userId ?? "").trim()}:${String(uploadId ?? "").trim()}`;
+  const activeKey = stagedKey;
+  // uploadPath -> { userId, slotId, createdAt } (bounded, 2h TTL): a leaked
+  // Google uploadPath must not be replayable by another account.
+  const uploadedPathOwners = new Map();
+  function prunePathOwners(now = Date.now()) {
+    for (const [k, v] of uploadedPathOwners.entries()) if (now - v.createdAt > 2 * 3600_000) uploadedPathOwners.delete(k);
+    while (uploadedPathOwners.size > 2000) uploadedPathOwners.delete(uploadedPathOwners.keys().next().value);
+  }
+  function registerUploadPath(userId, uploadPath, slotId = "") {
+    const path = String(uploadPath || "").trim();
+    if (!path || path.startsWith("staged://") || !String(userId || "").trim()) return false;
+    prunePathOwners();
+    uploadedPathOwners.delete(path);
+    uploadedPathOwners.set(path, { userId: String(userId).trim(), slotId: String(slotId || ""), createdAt: Date.now() });
+    return true;
+  }
+  function assertUploadPathOwner(userId, uploadPath) {
+    const path = String(uploadPath || "").trim();
+    if (!path || path.startsWith("staged://")) return true;
+    prunePathOwners();
+    const rec = uploadedPathOwners.get(path);
+    if (!rec) return false; // unknown provenance: never attach
+    return rec.userId === String(userId || "").trim();
+  }
+  function assertUploadOwnership(userId, entry = {}) {
+    const uploadPath = String(entry.uploadPath || entry.remoteFileId || "").trim();
+    if (uploadPath && !uploadPath.startsWith("staged://")) return assertUploadPathOwner(userId, uploadPath);
+    const uploadId = String(entry.uploadId || (uploadPath.startsWith("staged://") ? uploadPath.slice(9) : "")).trim();
+    if (uploadId) return Boolean(peekStagedFile(userId, uploadId));
+    return true;
+  }
 
   function pruneStagedFiles(now = Date.now()) {
     for (const [id, item] of stagedFiles.entries()) {
@@ -552,13 +584,14 @@ export function createUploadStreamRelay({
       return false;
     }
     pruneStagedFiles();
-    if (stagedFiles.has(uploadId)) {
-      const prev = stagedFiles.get(uploadId);
-      stagedFiles.delete(uploadId);
+    const key = stagedKey(userId, uploadId);
+    if (stagedFiles.has(key)) {
+      const prev = stagedFiles.get(key);
+      stagedFiles.delete(key);
       stagedTotalBytes = Math.max(0, stagedTotalBytes - (prev?.size || 0));
     }
     const created = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Number(createdAt) : Date.now();
-    stagedFiles.set(uploadId, {
+    stagedFiles.set(key, {
       uploadId,
       userId: String(userId),
       name: String(name || "upload.bin"),
@@ -569,7 +602,7 @@ export function createUploadStreamRelay({
     });
     stagedTotalBytes += buffer.length;
     pruneStagedFiles();
-    return stagedFiles.has(uploadId);
+    return stagedFiles.has(key);
   }
 
   // Non-destructive staged lookup: metadata only (never the buffer), so callers
@@ -578,11 +611,10 @@ export function createUploadStreamRelay({
   function peekStagedFile(userId, uploadId) {
     pruneStagedFiles();
     const id = String(uploadId ?? "").trim();
-    if (!id || !stagedFiles.has(id)) return null;
-    const item = stagedFiles.get(id);
-    if (String(userId ?? "").trim() && item.userId !== String(userId).trim()) {
-      return null;
-    }
+    const key = stagedKey(userId, id);
+    if (!id || !stagedFiles.has(key)) return null;
+    const item = stagedFiles.get(key);
+    if (item.userId !== String(userId ?? "").trim()) return null;
     return {
       uploadId: item.uploadId,
       name: item.name,
@@ -643,7 +675,7 @@ export function createUploadStreamRelay({
   function restoreStagedFile(userId, staged) {
     if (!staged || typeof staged !== "object") return false;
     const id = String(staged.uploadId ?? "").trim();
-    if (!id || stagedFiles.has(id)) return false;
+    if (!id || stagedFiles.has(stagedKey(userId, id))) return false;
     return storeStagedFile({
       uploadId: id,
       userId,
@@ -657,12 +689,11 @@ export function createUploadStreamRelay({
   function consumeStagedFile(userId, uploadId) {
     pruneStagedFiles();
     const id = String(uploadId ?? "").trim();
-    if (!id || !stagedFiles.has(id)) return null;
-    const item = stagedFiles.get(id);
-    if (String(userId ?? "").trim() && item.userId !== String(userId).trim()) {
-      return null;
-    }
-    stagedFiles.delete(id);
+    const key = stagedKey(userId, id);
+    if (!id || !stagedFiles.has(key)) return null;
+    const item = stagedFiles.get(key);
+    if (item.userId !== String(userId ?? "").trim()) return null;
+    stagedFiles.delete(key);
     stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
     return {
       uploadId: item.uploadId,
@@ -677,12 +708,17 @@ export function createUploadStreamRelay({
 
   function deleteStagedFile(userId, uploadId, { role = "user" } = {}) {
     const id = String(uploadId ?? "").trim();
-    if (!id || !stagedFiles.has(id)) return false;
-    const item = stagedFiles.get(id);
+    if (!id) return false;
+    let key = stagedKey(userId, id);
+    if (!stagedFiles.has(key) && role === "admin") {
+      for (const [k, v] of stagedFiles.entries()) if (v.uploadId === id) { key = k; break; }
+    }
+    if (!stagedFiles.has(key)) return false;
+    const item = stagedFiles.get(key);
     if (userId !== null && role !== "admin" && item.userId !== String(userId).trim()) {
       return false;
     }
-    stagedFiles.delete(id);
+    stagedFiles.delete(key);
     stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
     return true;
   }
@@ -690,14 +726,25 @@ export function createUploadStreamRelay({
   function abortUpload(uploadId, { userId = null, role = "user", reason = "UPLOAD_CANCELLED" } = {}) {
     const id = String(uploadId ?? "").trim();
     deleteStagedFile(userId, id, { role });
-    if (!id || !activeUploads.has(id)) {
+    let aKey = activeKey(userId, id);
+    if (id && !activeUploads.has(aKey) && role === "admin") {
+      for (const [k, v] of activeUploads.entries()) if (v.uploadId === id) { aKey = k; break; }
+    }
+    if (!id || !activeUploads.has(aKey)) {
+      if (id && userId !== null && role !== "admin") {
+        for (const v of activeUploads.values()) {
+          if (v.uploadId === id && v.userId !== String(userId).trim()) {
+            throw createRelayError(403, "FORBIDDEN", "Cross-user upload cancellation is not allowed");
+          }
+        }
+      }
       throw createRelayError(404, "NOT_FOUND", "No in-progress upload task was found");
     }
-    const entry = activeUploads.get(id);
+    const entry = activeUploads.get(aKey);
     if (userId !== null && role !== "admin" && entry.userId !== String(userId).trim()) {
       throw createRelayError(403, "FORBIDDEN", "Cross-user upload cancellation is not allowed");
     }
-    activeUploads.delete(id);
+    activeUploads.delete(aKey);
     entry.abort(reason);
     return { ok: true, uploadId: id, cancelled: true };
   }
@@ -719,8 +766,11 @@ export function createUploadStreamRelay({
     return activeUploads.size;
   }
 
-  function hasActiveUpload(uploadId) {
-    return activeUploads.has(String(uploadId ?? "").trim());
+  function hasActiveUpload(uploadId, userId = "") {
+    const id = String(uploadId ?? "").trim();
+    if (userId) return activeUploads.has(activeKey(userId, id));
+    for (const v of activeUploads.values()) if (v.uploadId === id) return true;
+    return false;
   }
 
   async function handleUploadStream(req, res) {
@@ -749,7 +799,7 @@ export function createUploadStreamRelay({
 
     const { uploadId, filename, mimeType, size } = meta;
 
-    if (activeUploads.has(uploadId)) {
+    if (activeUploads.has(activeKey(userId, uploadId))) {
       sendJson(res, 409, { ok: false, code: "UPSTREAM_BUSY", error: "A task with the same upload identifier is already in progress" });
       return;
     }
@@ -778,7 +828,7 @@ export function createUploadStreamRelay({
     };
 
     // Register BEFORE any async I/O so DELETE /api/gemini/upload/:uploadId works immediately.
-    activeUploads.set(uploadId, entry);
+    activeUploads.set(activeKey(userId, uploadId), entry);
 
     const onClientDisconnect = () => {
       clientDisconnected = true;
@@ -952,6 +1002,7 @@ export function createUploadStreamRelay({
         });
       }
 
+      registerUploadPath(userId, putResult.uploadPath, slotId);
       sendJson(res, 200, {
         ok: true,
         stage: "google",
@@ -996,8 +1047,8 @@ export function createUploadStreamRelay({
       req.off("aborted", onClientDisconnect);
       req.off("close", onReqClose);
       res.off("close", onResClose);
-      if (activeUploads.get(uploadId) === entry) {
-        activeUploads.delete(uploadId);
+      if (activeUploads.get(activeKey(userId, uploadId)) === entry) {
+        activeUploads.delete(activeKey(userId, uploadId));
       }
     }
   }
@@ -1047,6 +1098,9 @@ export function createUploadStreamRelay({
     restoreStagedFile,
     storeStagedFile,
     deleteStagedFile,
+    registerUploadPath,
+    assertUploadPathOwner,
+    assertUploadOwnership,
     registerUploadRoutes,
   };
 }

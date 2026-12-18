@@ -693,6 +693,34 @@ html.dark .gem-ws-temp-banner {
   background: var(--red-bg);
 }
 
+.gem-ws-popover-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 6px;
+  min-width: 0;
+}
+
+.gem-ws-popover-account-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-popover-account-role {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--outline-low);
+  color: var(--on-surface-variant, var(--on-surface));
+  text-transform: capitalize;
+}
+
 .gem-ws-popover-sep {
   height: 1px;
   margin: 4px 6px;

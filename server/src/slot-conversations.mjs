@@ -172,24 +172,24 @@ function assertSlotNotLoginLocked(runtime) {
   }
 }
 
-async function assertUserAuthorizedForRuntime(runtime, userId, cid = "", { allowInternalSharedRead = false } = {}) {
+async function assertUserAuthorizedForRuntime(runtime, userId, cid = "", { allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}) {
   const normUserId = String(userId ?? "").trim();
   if (!normUserId) {
     throw createRelayError(403, "FORBIDDEN", "The request is missing a valid user identifier");
   }
   if (typeof runtime?.isUserAuthorized === "function") {
-    const allowed = await runtime.isUserAuthorized(normUserId, cid, { allowInternalSharedRead });
+    const allowed = await runtime.isUserAuthorized(normUserId, cid, { allowInternalSharedRead, shareToken, userRole });
     if (!allowed) {
       throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
     }
   }
-  if (typeof runtime?.userId === "string" && runtime.userId.trim() && runtime.userId.trim() !== normUserId) {
+  if (String(userRole).toLowerCase() !== "admin" && typeof runtime?.userId === "string" && runtime.userId.trim() && runtime.userId.trim() !== normUserId) {
     throw createRelayError(403, "FORBIDDEN", "You do not have permission to access slot chat resources across users");
   }
-  if (runtime?.allowedUserIds instanceof Set && !runtime.allowedUserIds.has(normUserId)) {
+  if (String(userRole).toLowerCase() !== "admin" && runtime?.allowedUserIds instanceof Set && !runtime.allowedUserIds.has(normUserId)) {
     throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
   }
-  if (Array.isArray(runtime?.allowedUserIds) && !runtime.allowedUserIds.map(String).includes(normUserId)) {
+  if (String(userRole).toLowerCase() !== "admin" && Array.isArray(runtime?.allowedUserIds) && !runtime.allowedUserIds.map(String).includes(normUserId)) {
     throw createRelayError(403, "FORBIDDEN", "The current user does not have permission to access this slot's chat resources");
   }
   return normUserId;
@@ -2193,10 +2193,10 @@ async function extractRawConversationFromUpstream(
 
 export async function getConversation(
   runtime,
-  { userId, cid, force = false, signal = null, allowInternalSharedRead = false } = {}
+  { userId, cid, force = false, signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}
 ) {
   const state = getSlotState(runtime);
-  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead });
+  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead, shareToken, userRole });
   const normCid = assertValidCid(cid);
   assertSlotNotLoginLocked(runtime);
   throwIfAborted(signal);
@@ -3109,10 +3109,10 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
 
 export async function refreshMediaTokens(
   runtime,
-  { userId, cid, mediaIds = [], actorUserId = "", signal = null, allowInternalSharedRead = false } = {}
+  { userId, cid, mediaIds = [], actorUserId = "", signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}
 ) {
   const state = getSlotState(runtime);
-  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead });
+  const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead, shareToken, userRole });
   const normActor = String(actorUserId ?? "").trim();
   if (normActor && normActor !== normUserId) {
     throw createRelayError(403, "FORBIDDEN", "Issuing media tokens on behalf of another user is not allowed");
@@ -3143,7 +3143,7 @@ export async function refreshMediaTokens(
         if (existing.cid !== normCid) {
           throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew a media token across chats");
         }
-        if (existing.authorizedUsers.size > 0 && !existing.authorizedUsers.has(normUserId)) {
+        if (!allowInternalSharedRead && String(userRole).toLowerCase() !== "admin" && existing.authorizedUsers.size > 0 && !existing.authorizedUsers.has(normUserId)) {
           throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew another user's media token");
         }
       }
@@ -3157,7 +3157,7 @@ export async function refreshMediaTokens(
       cidRegisteredCount += 1;
       if (entry.authorizedUsers.has(normUserId)) userAuthorizedCount += 1;
     }
-    if (cidRegisteredCount > 0 && userAuthorizedCount === 0) {
+    if (!allowInternalSharedRead && String(userRole).toLowerCase() !== "admin" && cidRegisteredCount > 0 && userAuthorizedCount === 0) {
       throw createRelayError(403, "FORBIDDEN", "You do not have permission to renew another user's media token");
     }
   }

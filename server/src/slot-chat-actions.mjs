@@ -970,7 +970,8 @@ async function navigatePageIfNeeded(
   } else if (gemId) {
     needsGoto = !currentUrl.includes(`/gem/${gemId}`) && !currentUrl.includes(`/gem/${encodeURIComponent(gemId)}`);
   } else if (forceNewChat) {
-    needsGoto = !currentUrl.startsWith(`${origin}/app`) || /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl);
+    const ownerSwitched = Boolean(page._lastOwnerUserId && page._ownerUserId && page._lastOwnerUserId !== page._ownerUserId);
+    needsGoto = ownerSwitched || !currentUrl.startsWith(`${origin}/app`) || /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl);
     if (!needsGoto && typeof page.evaluate === "function") {
       // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns or a Stop button on screen.
       const hasStaleChatDom = await awaitWithAbort(
@@ -1012,6 +1013,7 @@ async function navigatePageIfNeeded(
     // Fast SPA navigation when already on gemini.google.com (disabled in native X11 Chrome to avoid synthetic DOM clicks)
     let spaNavigated = false;
     const isAlreadyOnGemini =
+      !(page._lastOwnerUserId && page._ownerUserId && page._lastOwnerUserId !== page._ownerUserId) &&
       !runtime?.nativeX11Display &&
       /^https:\/\/gemini\.google\.com\//i.test(currentUrl) &&
       typeof page.evaluate === "function";
@@ -4768,10 +4770,20 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 // 2. stopGeneration (Strictly Idempotent Bidirectional Stop)
 // ============================================================================
 
-export async function stopGeneration(runtime, { requestId = "", cid = "" } = {}) {
+export async function stopGeneration(runtime, { requestId = "", cid = "", userId = "", isAdmin = false } = {}) {
   const state = getRuntimeState(runtime);
   let reqId = String(requestId || "").trim();
   const fallbackCid = normalizeCid(cid);
+  const cidBoundPage = () => {
+    if (!fallbackCid) return null;
+    const pg = runtime.getPageForCid?.(fallbackCid) || null;
+    if (!pg) return null;
+    try {
+      const url = String(pg.url?.() || "");
+      if (url && !url.includes(fallbackCid)) return null;
+    } catch {}
+    return pg;
+  };
 
   // If requestId is missing or stale (e.g. after refresh or clicking stop from another tab), locate active stream by cid!
   if ((!reqId || !state.activeStreams.has(reqId)) && fallbackCid) {
@@ -4786,8 +4798,8 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
 
   if (!reqId) {
     if (fallbackCid) {
-      const targetPage = runtime.getPageForCid?.(fallbackCid) || runtime.page;
-      await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
+      const targetPage = cidBoundPage();
+      if (targetPage) await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
       safeInvalidateConvCache(runtime, fallbackCid);
     }
     return {
@@ -4834,8 +4846,8 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
 
     if (!externallyAborted) {
       if (fallbackCid) {
-        const targetPage = runtime.getPageForCid?.(fallbackCid) || runtime.page;
-        await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
+        const targetPage = cidBoundPage();
+        if (targetPage) await clickUpstreamStopButton(targetPage, 1200, runtime).catch(() => false);
         safeInvalidateConvCache(runtime, fallbackCid);
       }
       return {
@@ -4847,11 +4859,8 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
       };
     }
 
-    await clickUpstreamStopButton(
-      (fallbackCid && runtime.getPageForCid?.(fallbackCid)) || runtime.page,
-      1200,
-      runtime
-    ).catch(() => false);
+    const extTargetPage = cidBoundPage();
+    if (extTargetPage) await clickUpstreamStopButton(extTargetPage, 1200, runtime).catch(() => false);
     if (fallbackCid) safeInvalidateConvCache(runtime, fallbackCid);
     try {
       runtime.clearAbort?.(reqId);
@@ -4880,8 +4889,8 @@ export async function stopGeneration(runtime, { requestId = "", cid = "" } = {})
     } catch {}
 
     // 2. Click upstream Stop button on page ONLY when this request actually started running on page
-    if (record.usesPage && record.startedOnPage) {
-      await clickUpstreamStopButton(record.page || runtime.page, 1500, runtime).catch(() => false);
+    if (record.usesPage && record.startedOnPage && record.page) {
+      await clickUpstreamStopButton(record.page, 1500, runtime).catch(() => false);
     }
 
     // 3. Await stream settlement (bounded so stopGeneration never hangs)

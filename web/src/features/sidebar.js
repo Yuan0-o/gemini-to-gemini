@@ -1505,6 +1505,25 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const sections = [];
+      if (includeTheme && currentState.user) {
+        // Platform account header: who is signed in on THIS platform
+        // (never the shared Google slot identity).
+        const accountHeader = doc.createElement("div");
+        accountHeader.className = "gem-ws-popover-account";
+        accountHeader.setAttribute("data-account-header", "true");
+        const accountName = doc.createElement("span");
+        accountName.className = "gem-ws-popover-account-name";
+        accountName.setAttribute("data-account-username", "true");
+        accountName.textContent =
+          normalizeText(currentState.user.username) || "Account";
+        const accountRole = doc.createElement("span");
+        accountRole.className = "gem-ws-popover-account-role";
+        accountRole.setAttribute("data-account-role", "true");
+        accountRole.textContent = isAdminRole(currentState.user) ? "admin" : "user";
+        accountHeader.appendChild(accountName);
+        accountHeader.appendChild(accountRole);
+        sections.push([accountHeader]);
+      }
       const navSection = [];
       const quickNavSpecs = [
         ...(isAdminRole(currentState.user)
@@ -1567,12 +1586,19 @@ export function createSidebar(options = {}) {
       }
       if (themeSection.length > 0) sections.push(themeSection);
 
-      if (isAdminRole(currentState.user)) {
+      // Avatar popover (includeTheme): Log out at the bottom for ALL
+      // authenticated platform users. Sidebar-footer popover keeps its
+      // admin-only shape. This signs out of the platform account only;
+      // the shared Google slot session is untouched.
+      if (includeTheme ? Boolean(currentState.user) : isAdminRole(currentState.user)) {
         const logoutBtn = doc.createElement("button");
         logoutBtn.type = "button";
         logoutBtn.className = "gem-ws-popover-item gem-ws-popover-item--danger";
         logoutBtn.setAttribute("role", "menuitem");
         logoutBtn.setAttribute("data-sidebar-action", "logout");
+        logoutBtn.setAttribute("data-action", "logout");
+        logoutBtn.setAttribute("title", "Log out of this account");
+        logoutBtn.setAttribute("aria-label", "Log out of this account");
         const logoutIcon = doc.createElement("span");
         logoutIcon.className = "gem-ws-icon";
         setIconHtml(logoutIcon, Icons.logout);
@@ -1644,10 +1670,13 @@ export function createSidebar(options = {}) {
         };
       }
     }
-    drafts?.clearAllDrafts?.();
+    const prevUserId = normalizeText(store.getState().user?.id);
+    if (typeof drafts?.purgeAllDrafts === "function") drafts.purgeAllDrafts();
+    else drafts?.clearAllDrafts?.();
+    store.purgeUserLocalStorage?.(prevUserId);
     store.clearSession();
     try {
-      onLogout?.();
+      onLogout?.({ userId: prevUserId });
     } catch {
       // Ignore callback errors
     }
@@ -2196,9 +2225,9 @@ export function createSidebar(options = {}) {
     footerRow.className = "gem-ws-footer-actions";
 
     const displayName =
+      normalizeText(state.user?.username) ||
       normalizeText(state.slotStatus?.googleDisplayName) ||
       normalizeText(state.slotStatus?.health?.googleDisplayName) ||
-      normalizeText(state.user?.username) ||
       "Gemini User";
     // Detected account tier only; never default to Ultra.
     const tierText =
