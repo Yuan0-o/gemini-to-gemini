@@ -34,6 +34,7 @@ class MockEl {
       },
       contains(cls) { return self.classes.has(cls); },
       add(cls) { self.classes.add(cls); },
+      remove(cls) { self.classes.delete(cls); },
     };
   }
   set className(v) {
@@ -43,7 +44,8 @@ class MockEl {
   get className() { return this._className; }
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
-  appendChild(child) { this.children.push(child); return child; }
+  appendChild(child) { this.children.push(child); child.parent = this; return child; }
+  contains(node) { for (let n = node; n; n = n.parent) if (n === this) return true; return false; }
   addEventListener(type, fn) {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type).add(fn);
@@ -74,8 +76,13 @@ function mockDoc() {
       colorScheme: "",
     },
   };
+  const docListeners = new Map();
   return {
     createElement: (tag) => new MockEl(tag),
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, new Set()); docListeners.get(type).add(fn); },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+    dispatch(type, ev = {}) { for (const fn of [...(docListeners.get(type) ?? [])]) fn(ev); },
+    _docListeners: docListeners,
     documentElement: root,
     querySelector(sel) {
       if (sel === 'meta[name="theme-color"]') {
@@ -111,7 +118,7 @@ function harness({ systemDark = false } = {}) {
   return { doc, storage, store };
 }
 
-test("login theme picker renders 5 options in canonical order as radiogroup", () => {
+test("login theme picker: corner button expands menu with 5 options in canonical order", () => {
   assert.deepEqual(THEME_OPTIONS.map((o) => o.mode), ["system", "light", "rose", "dark", "jade"]);
   assert.deepEqual(THEME_OPTIONS.map((o) => o.label), ["System", "Light", "Rose Blush", "Dark", "Jade Ink"]);
   assert.deepEqual(THEME_OPTIONS.map((o) => o.shortLabel), ["System", "Light", "Rose", "Dark", "Jade"]);
@@ -119,16 +126,29 @@ test("login theme picker renders 5 options in canonical order as radiogroup", ()
 
   const { doc, store } = harness();
   const picker = createLoginThemePicker({ doc, store });
-  assert.equal(picker.element.className, "gem-login-theme-bar");
-  assert.equal(picker.element.getAttribute("role"), "radiogroup");
-  const btns = picker.element.children;
+  assert.equal(picker.element.className, "gem-login-theme");
+  assert.equal(picker.trigger.className, "gem-login-theme-trigger");
+  assert.equal(picker.trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(picker.menu.hidden, true);
+  assert.equal(picker.menu.getAttribute("role"), "radiogroup");
+  const btns = picker.buttons;
+  assert.equal(picker.menu.children.length, 5);
+  // Click trigger expands, click again collapses.
+  picker.trigger.click();
+  assert.equal(picker.menu.hidden, false);
+  assert.equal(picker.trigger.getAttribute("aria-expanded"), "true");
+  picker.trigger.click();
+  assert.equal(picker.menu.hidden, true);
+  // Outside pointerdown closes an open menu.
+  picker.trigger.click();
+  doc.dispatch("pointerdown", { target: new MockEl("div") });
+  assert.equal(picker.menu.hidden, true);
   assert.equal(btns.length, 5);
   for (const [i, opt] of THEME_OPTIONS.entries()) {
     assert.equal(btns[i].dataset.themeMode, opt.mode);
     assert.equal(btns[i].getAttribute("role"), "radio");
     assert.equal(btns[i].getAttribute("aria-label"), opt.label);
-    assert.equal(btns[i].getAttribute("title"), opt.label);
-    assert.equal(btns[i].children[1].textContent, opt.shortLabel);
+    assert.equal(btns[i].children[1].textContent, opt.label);
     assert.ok(btns[i].children[0].innerHTML.includes("<svg"), `${opt.mode} icon svg`);
   }
   // Default system is checked and the sole tab stop.
@@ -149,7 +169,7 @@ test("clicking each option updates store, storage, html attrs, boot-bg, colorSch
     jade: { dark: true, skin: "jade", color: "#071410", scheme: "dark" },
     system: { dark: false, skin: "default", color: "#f8f9fb", scheme: "light" },
   };
-  for (const btn of picker.element.children) {
+  for (const btn of picker.buttons) {
     const mode = btn.dataset.themeMode;
     btn.click();
     const e = expect[mode];
@@ -164,6 +184,8 @@ test("clicking each option updates store, storage, html attrs, boot-bg, colorSch
     assert.equal(btn.getAttribute("aria-checked"), "true");
     assert.equal(btn.classList.contains("is-active"), true);
     assert.equal(btn.tabIndex, 0);
+    assert.equal(picker.menu.hidden, true, "selecting closes menu");
+    assert.equal(picker.trigger.getAttribute("aria-label"), `Theme: ${btn.getAttribute("aria-label")}`);
   }
   picker.destroy();
   store.destroy();
@@ -172,12 +194,13 @@ test("clicking each option updates store, storage, html attrs, boot-bg, colorSch
 test("keyboard arrows/Home/End move selection and focus (roving tabindex)", () => {
   const { doc, store } = harness();
   const picker = createLoginThemePicker({ doc, store });
-  const bar = picker.element;
+  picker.trigger.click();
+  const bar = picker.menu;
   const key = (k) => bar.dispatch("keydown", { key: k, preventDefault() {} });
 
   key("ArrowRight");
   assert.equal(store.getState().themeMode, "light");
-  assert.equal(bar.children[1].focused, true);
+  assert.equal(picker.buttons[1].focused, true);
   key("ArrowRight"); key("ArrowRight"); key("ArrowRight");
   assert.equal(store.getState().themeMode, "jade");
   key("ArrowRight"); // wraps
@@ -188,9 +211,13 @@ test("keyboard arrows/Home/End move selection and focus (roving tabindex)", () =
   assert.equal(store.getState().themeMode, "system");
   key("End");
   assert.equal(store.getState().themeMode, "jade");
-  assert.equal(bar.children[4].focused, true);
-  assert.equal(bar.children[4].tabIndex, 0);
-  assert.ok(bar.children.slice(0, 4).every((b) => b.tabIndex === -1));
+  assert.equal(picker.buttons[4].focused, true);
+  assert.equal(picker.buttons[4].tabIndex, 0);
+  assert.ok(picker.buttons.slice(0, 4).every((b) => b.tabIndex === -1));
+  assert.equal(picker.menu.hidden, false, "arrow preview keeps menu open");
+  key("Escape");
+  assert.equal(picker.menu.hidden, true);
+  assert.equal(picker.trigger.focused, true);
   picker.destroy();
   store.destroy();
 });
@@ -202,8 +229,8 @@ test("destroy unsubscribes: later store changes do not touch picker", () => {
   assert.equal(picker.element.removed, true);
   store.setThemeMode("jade");
   // Picker still shows system checked (no leaked subscription).
-  assert.equal(picker.element.children[0].getAttribute("aria-checked"), "true");
-  assert.equal(picker.element.children[4].getAttribute("aria-checked"), "false");
+  assert.equal(picker.buttons[0].getAttribute("aria-checked"), "true");
+  assert.equal(picker.buttons[4].getAttribute("aria-checked"), "false");
   picker.destroy(); // idempotent
   store.destroy();
 });
@@ -220,7 +247,7 @@ test("syncThemeFromStorage adopts cross-tab write without re-writing storage", (
   store.syncThemeFromStorage();
   assert.equal(store.getState().themeMode, "rose");
   assert.equal(doc._attrs.get("data-skin"), "rose");
-  assert.equal(picker.element.children[2].getAttribute("aria-checked"), "true");
+  assert.equal(picker.buttons[2].getAttribute("aria-checked"), "true");
   assert.equal(writes, 0, "sync must not re-write storage");
 
   storage._map.set(THEME_STORAGE_KEY, "ink"); // legacy migrates
@@ -239,15 +266,20 @@ test("index.html FOUC: colorScheme + inline html,body boot-bg style before </hea
   assert.ok(html.indexOf("html,body{margin:0") < html.indexOf("/src/main.js"));
 });
 
-test("login picker CSS: top-right pill in styles.css, glass/glow color-only in beautify.css", () => {
+test("login picker CSS: card-corner button + expanding menu, no top pill", () => {
   const styles = fs.readFileSync(path.join(WEB_ROOT, "src/styles.css"), "utf8");
-  assert.match(styles, /\.gem-login-theme-bar \{[^}]*position: fixed;[^}]*env\(safe-area-inset-top\)[^}]*env\(safe-area-inset-right\)/s);
-  assert.match(styles, /@media \(max-width: 519px\) \{[^}]*\.gem-login-theme-label \{ display: none; \}/s);
+  assert.match(styles, /\.gem-login-theme \{[^}]*position: absolute;[^}]*top: 14px;[^}]*right: 14px;/s);
+  assert.match(styles, /\.gem-login-theme-trigger \{[^}]*width: 34px;[^}]*height: 34px;[^}]*border-radius: 9999px;/s);
+  assert.match(styles, /\.gem-login-theme-menu \{[^}]*position: absolute;[^}]*top: calc\(100% \+ 8px\);[^}]*right: 0;/s);
+  assert.ok(!styles.includes("gem-login-theme-bar"), "old top pill removed");
   const beautify = fs.readFileSync(path.join(WEB_ROOT, "src/styles/beautify.css"), "utf8");
-  assert.match(beautify, /\.gem-login-theme-bar \{\s*background: var\(--menu-bg-glass\);/);
+  assert.match(beautify, /\.gem-login-theme-menu \{\s*background: var\(--menu-bg-glass\);/);
+  assert.ok(!beautify.includes("gem-login-theme-bar"));
   assert.match(beautify, /html\[data-skin="rose"\] \.lm-glow \{[^}]*--lm-glow-base: rgba\(255, 135, 175, 0\.56\)/s);
   assert.match(beautify, /html\.dark\[data-skin="jade"\] \.lm-glow \{[^}]*--lm-glow-base: rgba\(32, 201, 151, 0\.24\)/s);
   const main = fs.readFileSync(path.join(WEB_ROOT, "src/main.js"), "utf8");
   assert.match(main, /createLoginThemePicker\(\{ doc: document, store: appStore \}\)/);
+  assert.match(main, /card\.appendChild\(themePicker\.element\)/);
+  assert.ok(!main.includes("shell.appendChild(themePicker.element)"));
   assert.match(main, /ev\?\.key === THEME_STORAGE_KEY/);
 });

@@ -1147,14 +1147,14 @@ function createAppController() {
     glow.className = "lm-glow";
     shell.appendChild(glow);
 
-    // Top-right theme pill, outside the card (card stays symmetric,
-    // control stays above the mobile keyboard).
-    const themePicker = createLoginThemePicker({ doc: document, store: appStore });
-    shell.appendChild(themePicker.element);
-    cleanupLoginScreen = () => themePicker.destroy();
-
     const card = document.createElement("div");
     card.className = "login-card";
+
+    // Small theme button in the card's top-right corner; click
+    // expands the five-theme menu.
+    const themePicker = createLoginThemePicker({ doc: document, store: appStore });
+    card.appendChild(themePicker.element);
+    cleanupLoginScreen = () => themePicker.destroy();
 
     const brand = document.createElement("div");
     brand.className = "login-brand";
