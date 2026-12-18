@@ -22,7 +22,8 @@ test("extendable deadline: extension prevents timeout, expiry fires once", async
 
   let fired2 = 0;
   const d2 = createExtendableDeadline(40, () => { fired2 += 1; });
-  await assert.rejects(d2.promise);
+  // Deadline timers are unref'd; keep a ref'd sleep so the loop stays up.
+  await Promise.all([assert.rejects(d2.promise), sleep(80)]);
   assert.equal(fired2, 1);
   assert.equal(d2.timedOut, true);
 });
