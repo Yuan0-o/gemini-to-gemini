@@ -5,7 +5,7 @@ import {
   sanitizeMimeType,
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
-import { synthesizeDocumentFiles, mimeForFormat } from "./document-files.mjs";
+import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, mimeForFormat } from "./document-files.mjs";
 
 export { synthesizeDocumentFiles } from "./document-files.mjs";
 
@@ -5543,7 +5543,9 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
 
   // Canvas documents become downloadable generated files (Canvas UI stays
   // removed; only the file chip shows). H3 local-reply fallback included.
-  const rawGeneratedFiles = Array.isArray(src.generatedFiles) ? src.generatedFiles : [];
+  const rawGeneratedFiles = dropSynthesizedCodeFiles(
+    Array.isArray(src.generatedFiles) ? src.generatedFiles : []
+  );
   const synthesized =
     role === "model"
       ? synthesizeDocumentFiles(

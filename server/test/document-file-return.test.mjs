@@ -11,6 +11,7 @@ process.env.GENERATED_FILE_CACHE_DIR = path.join(testRoot, "file-cache");
 
 const {
   synthesizeDocumentFiles,
+  dropSynthesizedCodeFiles,
   inferCanvasFileFormat,
   inferFormatFromText,
   normalizeFormat,
@@ -192,6 +193,38 @@ describe("synthesizeDocumentFiles", () => {
       {}
     );
     assert.equal(pending.extractionState, "pending");
+  });
+
+  it("does not synthesize a file from a code block when a real file exists", () => {
+    // Gemini returned sample_presentation.pptx plus the python-pptx
+    // script as a code canvas; only the real pptx may show.
+    const out = synthesizeDocumentFiles(
+      {
+        canvases: [
+          { title: "code", kind: "code", language: "python", content: "from pptx import Presentation" },
+          { title: "code", kind: "chip", content: "from pptx import Presentation" },
+        ],
+        generatedFiles: [{ filename: "sample_presentation.pptx", fileType: "PPTX" }],
+      },
+      { prompt: "给我ppt" }
+    );
+    assert.equal(out.length, 0);
+    // Without a real file the code canvas still becomes a .py file,
+    // and the prompt format never turns the script into a .ppt.
+    const [code] = synthesizeDocumentFiles(
+      { canvases: [{ title: "code", kind: "code", language: "python", content: "print(1)" }] },
+      { prompt: "给我ppt" }
+    );
+    assert.equal(code.filename, "code.py");
+    // Cached turns: previously synthesized code chip dropped, real
+    // file and document-canvas file kept.
+    const cleaned = dropSynthesizedCodeFiles([
+      { filename: "sample_presentation.pptx", fileType: "PPTX" },
+      { filename: "code.ppt", name: "code", source: "canvas", format: "ppt" },
+      { filename: "notes.py", source: "canvas", format: "py" },
+      { filename: "Report.pdf", source: "canvas", format: "pdf" },
+    ]);
+    assert.deepEqual(cleaned.map((f) => f.filename), ["sample_presentation.pptx", "Report.pdf"]);
   });
 
   it("H3: offers Save reply as file only when clearly requested and nothing produced", () => {

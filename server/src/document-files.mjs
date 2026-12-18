@@ -249,10 +249,16 @@ export function inferCanvasFileFormat(canvas = {}, { prompt = "" } = {}) {
     const ext = m[1].toLowerCase();
     if (KNOWN_EXTS.has(ext)) return normalizeFormat(ext);
   }
-  const promptFormat = inferFormatFromText(prompt, { genericFallback: false });
-  if (promptFormat) return promptFormat;
   const kind = String(canvas.kind || canvas.kindHint || "").toLowerCase();
   const language = String(canvas.language || "").toLowerCase();
+  // A code canvas is source code, never the document it may generate:
+  // "给我ppt" + a python code canvas must stay .py, not become a broken
+  // code.ppt rendered from the script text.
+  if (kind === "code" || kind === "react") {
+    return CODE_LANGUAGE_EXT[language] || (kind === "react" ? "jsx" : "txt");
+  }
+  const promptFormat = inferFormatFromText(prompt, { genericFallback: false });
+  if (promptFormat) return promptFormat;
   const subtitleFormat = inferFormatFromText(canvas.subtitle || "", { genericFallback: false });
   if (kind === "code" || kind === "react" || kind === "html" || kind === "svg" || kind === "chart" || kind === "genui") {
     // Strong native kind wins over a title keyword ("Markdown Parser"
@@ -292,11 +298,47 @@ function isDocumentLikeCanvas(canvas = {}) {
  * file with the same stem. H3: when a file was clearly requested but no
  * file/canvas exists, offer the reply itself as a local export.
  */
+const CODE_FILE_EXTS = new Set(Object.values(CODE_LANGUAGE_EXT));
+
+function isCodeCanvas(canvas = {}) {
+  const kind = String(canvas.kind || canvas.kindHint || "").toLowerCase();
+  if (kind === "code" || kind === "react") return true;
+  const language = String(canvas.language || "").toLowerCase();
+  if (kind !== "document" && language && CODE_LANGUAGE_EXT[language] && language !== "markdown" && language !== "md") {
+    return true;
+  }
+  // Code-execution canvases are often titled just "code".
+  return cleanStem(canvas.title || "", "").toLowerCase() === "code";
+}
+
+function isRealGeneratedFile(file = {}) {
+  const source = String(file?.source || "").toLowerCase();
+  return source !== "canvas" && source !== "local-reply";
+}
+
+/**
+ * Drop previously synthesized code-block files when a real generated
+ * file exists in the same turn (cached turns re-normalized after the
+ * real file arrived). Real files and document-canvas files survive.
+ */
+export function dropSynthesizedCodeFiles(generatedFiles = []) {
+  const list = Array.isArray(generatedFiles) ? generatedFiles : [];
+  if (!list.some(isRealGeneratedFile)) return list;
+  return list.filter((file) => {
+    if (String(file?.source || "").toLowerCase() !== "canvas") return true;
+    const kind = String(file?.kind || "").toLowerCase();
+    const format = normalizeFormat(file?.format || extensionOf(file?.filename || ""));
+    const stem = cleanStem(file?.filename || file?.name || "", "").toLowerCase();
+    return !(kind === "code" || kind === "react" || stem === "code" || CODE_FILE_EXTS.has(format));
+  });
+}
+
 export function synthesizeDocumentFiles(
   { canvases = [], generatedFiles = [], markdown = "" } = {},
   { prompt = "", turnIndex = 0 } = {}
 ) {
   const out = [];
+  const hasRealFile = (Array.isArray(generatedFiles) ? generatedFiles : []).some(isRealGeneratedFile);
   const existingStems = new Set(
     (Array.isArray(generatedFiles) ? generatedFiles : []).map((f) =>
       cleanStem(f?.filename || f?.name || "").toLowerCase()
@@ -305,6 +347,10 @@ export function synthesizeDocumentFiles(
   const list = Array.isArray(canvases) ? canvases : [];
   list.forEach((canvas, idx) => {
     if (!canvas || typeof canvas !== "object" || !isDocumentLikeCanvas(canvas)) return;
+    // Gemini often shows the python-pptx script next to the real .pptx.
+    // The script is reply content, not a second file: when a real
+    // generated file exists, never synthesize one from a code block.
+    if (hasRealFile && isCodeCanvas(canvas)) return;
     const title = String(canvas.title || "").trim() || "Document";
     const stem = cleanStem(title, "document");
     if (existingStems.has(stem.toLowerCase())) return;
