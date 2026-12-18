@@ -224,6 +224,53 @@ export function createSidebar(options = {}) {
 
   const pendingItemIds = new Set();
   const disposedTempIds = new Set();
+  // Recently-deleted guard (store-owned when available, local fallback):
+  // stale list/pagination/resolvedJobs responses must not resurrect ghosts.
+  const localRecentlyDeleted = new Map();
+  const cleanCidKey = (cid) => normalizeText(cid).replace(/^c_/, "");
+  function markRecentlyDeleted(cid) {
+    const clean = cleanCidKey(cid);
+    if (!clean) return;
+    localRecentlyDeleted.set(clean, Date.now());
+    store.markRecentlyDeleted?.(clean);
+  }
+  function clearRecentlyDeleted(cid) {
+    const clean = cleanCidKey(cid);
+    localRecentlyDeleted.delete(clean);
+    store.clearRecentlyDeleted?.(clean);
+  }
+  function isRecentlyDeleted(cid) {
+    const clean = cleanCidKey(cid);
+    if (!clean) return false;
+    if (store.isRecentlyDeleted?.(clean)) return true;
+    const at = localRecentlyDeleted.get(clean);
+    if (!at) return false;
+    if (Date.now() - at > 60_000) { localRecentlyDeleted.delete(clean); return false; }
+    return true;
+  }
+  function evictConversation(cid, { markDeleted = true } = {}) {
+    const clean = cleanCidKey(cid);
+    if (!clean) return false;
+    if (markDeleted) markRecentlyDeleted(clean);
+    listRequestSeq += 1;
+    paginationSeq += 1;
+    inFlightPagination = false;
+    loadingMore = false;
+    if (typeof store.removeConversation === "function") {
+      store.removeConversation(clean, { markDeleted: false });
+    } else {
+      const st = store.getState();
+      store.setConversations({
+        items: cloneList(st.conversations).filter((c) => cleanCidKey(c.cid) !== clean),
+        pinnedItems: cloneList(st.pinnedConversations).filter((c) => cleanCidKey(c.cid) !== clean),
+        append: false,
+      });
+      store.removeOwnedCid?.(clean);
+    }
+    render();
+    emitStateChange();
+    return true;
+  }
 
   let activeTempId = "";
   let prevStoreTempId = "";
@@ -550,12 +597,13 @@ export function createSidebar(options = {}) {
         store.syncOwnedCids?.(res.ownedCids);
       }
 
-      const rawPinned = Array.isArray(res?.pinnedItems) ? [...res.pinnedItems] : [];
-      const rawItems = Array.isArray(res?.items)
+      const rawPinned = (Array.isArray(res?.pinnedItems) ? [...res.pinnedItems] : [])
+        .filter((it) => !isRecentlyDeleted(it?.cid || it?.id));
+      const rawItems = (Array.isArray(res?.items)
         ? [...res.items]
         : Array.isArray(res?.conversations)
           ? [...res.conversations]
-          : [];
+          : []).filter((it) => !isRecentlyDeleted(it?.cid || it?.id));
       const resolvedJobs = Array.isArray(res?.resolvedJobs) ? res.resolvedJobs : [];
 
       if (!resolvedQuery) {
@@ -563,12 +611,23 @@ export function createSidebar(options = {}) {
         const serverCidSet = new Set(
           [...rawPinned, ...rawItems].map((it) => normalizeText(it?.cid || it?.id)).filter(Boolean),
         );
+        const pendingReqIds = new Set(
+          (Array.isArray(store.getState().conversations) ? store.getState().conversations : [])
+            .map((c) => normalizeText(c?.cid))
+            .filter((c) => c.startsWith("__pending__"))
+            .map((c) => c.slice("__pending__".length).trim())
+            .filter(Boolean)
+        );
         for (const rj of resolvedJobs) {
           const reqId = normalizeText(rj?.requestId);
           const realCid = normalizeText(rj?.cid);
-          if (!reqId || !realCid) continue;
+          if (!reqId || !realCid || isRecentlyDeleted(realCid)) continue;
           resolvedByReqId.set(reqId, rj);
-          if (!serverCidSet.has(realCid)) {
+          // Only inject generating jobs (or ones replacing a local pending
+          // row): arbitrary done jobs from the server ring buffer must not
+          // re-insert chats the list no longer contains.
+          const mayInject = Boolean(rj.isGenerating) || pendingReqIds.has(reqId);
+          if (mayInject && !serverCidSet.has(realCid)) {
             serverCidSet.add(realCid);
             rawItems.unshift({
               cid: realCid,
@@ -720,7 +779,8 @@ export function createSidebar(options = {}) {
 
       const livePinned = cloneList(store.getState().pinnedConversations);
       const pinnedIdSet = new Set(livePinned.map((p) => p.cid));
-      const respPinnedRaw = Array.isArray(res?.pinnedItems) ? res.pinnedItems : [];
+      const respPinnedRaw = (Array.isArray(res?.pinnedItems) ? res.pinnedItems : [])
+        .filter((it) => !isRecentlyDeleted(it?.cid || it?.id));
       const respPinned = [];
       for (const raw of respPinnedRaw) {
         const norm = normalizeConversationItem(raw, true);
@@ -730,11 +790,11 @@ export function createSidebar(options = {}) {
         }
       }
 
-      const rawIncoming = Array.isArray(res?.items)
+      const rawIncoming = (Array.isArray(res?.items)
         ? res.items
         : Array.isArray(res?.conversations)
           ? res.conversations
-          : [];
+          : []).filter((it) => !isRecentlyDeleted(it?.cid || it?.id));
       const cleanIncoming = [];
       for (const raw of rawIncoming) {
         const norm = normalizeConversationItem(raw, false);
@@ -1179,6 +1239,13 @@ export function createSidebar(options = {}) {
       : liveBefore.conversations.findIndex((c) => c.cid === targetCid);
     const prevItem = liveFound.item ? { ...liveFound.item, pinned: wasPinned } : null;
 
+    // Invalidate in-flight list/pagination responses so a stale response
+    // landing after this optimistic removal cannot resurrect the chat.
+    listRequestSeq += 1;
+    paginationSeq += 1;
+    inFlightPagination = false;
+    loadingMore = false;
+    markRecentlyDeleted(targetCid);
     const nextPinned = cloneList(liveBefore.pinnedConversations).filter((c) => c.cid !== targetCid);
     const nextRecent = cloneList(liveBefore.conversations).filter((c) => c.cid !== targetCid);
     store.setConversations({ items: nextRecent, pinnedItems: nextPinned, append: false });
@@ -1208,6 +1275,26 @@ export function createSidebar(options = {}) {
       emitStateChange();
       return { confirmed: true, ok: true };
     } catch (err) {
+      if (Number(err?.status) === 404 || String(err?.code || "").toUpperCase() === "NOT_FOUND") {
+        // Already deleted upstream/server: treat as deleted, never roll back.
+        store.removeOwnedCid?.(targetCid);
+        try { onConversationDeleted?.(targetCid); } catch {}
+        drafts?.discardDraft?.(targetCid);
+        const latestState = store.getState();
+        if (latestState.cid === targetCid && !latestState.isTemporary) {
+          if (latestState.view === "chat") {
+            store.startNewConversation({ temporary: false });
+            try { onNewChat?.({ temporary: false, deletedCid: targetCid }); } catch {}
+          } else {
+            store.setActiveConversation("", { isTemporary: false, tempId: null });
+          }
+        }
+        overlays?.toast?.(UI_COPY.confirmToast.conversationDeleted, { type: "success" });
+        render();
+        emitStateChange();
+        return { confirmed: true, ok: true, alreadyDeleted: true };
+      }
+      clearRecentlyDeleted(targetCid);
       // Per-item atomic rollback: restore only the deleted target chat, keeping concurrent changes to others
       if (prevItem) {
         const liveNow = store.getState();
@@ -2509,6 +2596,8 @@ export function createSidebar(options = {}) {
     renameConversation,
     togglePinConversation,
     deleteConversation,
+    evictConversation,
+    isRecentlyDeleted,
     setThemeMode,
     openSettingsMenu,
     closeSettingsMenu,

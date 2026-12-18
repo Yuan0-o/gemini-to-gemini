@@ -158,6 +158,34 @@ export function normalizeCid(rawCid) {
   return str.replace(/^c_/, "").trim();
 }
 
+/**
+ * Classify a landed-page cid mismatch after navigating to /app/<cid>:
+ * - "ok": landed on the target chat (or temp chat, exempt)
+ * - "not_found": Gemini redirected to bare /app, no turns, and the sidebar
+ *   rendered without this cid (or a not-found/deleted banner is shown) —
+ *   the chat is confirmed missing upstream (deleted on Google side)
+ * - "busy": anything else (different chat tab, login redirect, turns
+ *   present, cid still in sidebar, or insufficient evidence) — transient,
+ *   must never trigger ghost self-heal deletion.
+ */
+export function classifyPageCidMismatch({
+  cid = "", landedCid = "", href = "", rawTurnCount = 0,
+  sidebarHasCid = false, sidebarLinkCount = 0, notFoundText = false, isTemp = false,
+} = {}) {
+  if (isTemp) return "ok";
+  const cleanCid = normalizeCid(cid);
+  const landed = normalizeCid(landedCid);
+  if (landed && cleanCid && landed === cleanCid) return "ok";
+  if (landed && landed !== cleanCid) return "busy";
+  const bareApp = /^https:\/\/gemini\.google\.com\/app\/?([?#]|$)/i.test(String(href || ""));
+  if (!bareApp) return "busy";
+  if (Number(rawTurnCount || 0) > 0) return "busy";
+  if (sidebarHasCid) return "busy";
+  if (notFoundText) return "not_found";
+  if (Number(sidebarLinkCount || 0) > 0) return "not_found";
+  return "busy";
+}
+
 function assertValidCid(rawCid) {
   const cid = normalizeCid(rawCid);
   if (!cid || !VALID_CID_RE.test(cid)) {
@@ -2175,6 +2203,38 @@ async function extractRawConversationFromUpstream(
           cidMismatch = checkPageCidMismatch(extracted);
         }
         if (cidMismatch) {
+          // Distinguish a confirmed-missing chat (Gemini redirects deleted
+          // /app/<cid> to bare /app) from a transient wrong-tab/busy state.
+          // Only the former may 404 (and trigger ghost self-heal upstream).
+          let evidence = { sidebarHasCid: false, sidebarLinkCount: 0, notFoundText: false };
+          try {
+            evidence = await raceWithSignal(
+              page.evaluate((targetCid) => {
+                const links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+                const hrefs = links.map((a) => String(a.getAttribute("href") || ""));
+                const bodyText = String(document.body?.innerText || "").slice(0, 4000);
+                return {
+                  sidebarHasCid: hrefs.some((h) => h.includes(`/app/${targetCid}`)),
+                  sidebarLinkCount: hrefs.filter((h) => /\/app\/[a-zA-Z0-9_-]+/.test(h)).length,
+                  notFoundText: /not found|deleted|找不到|已删除|不存在/i.test(bodyText),
+                };
+              }, cid),
+              signal
+            );
+          } catch {}
+          const classification = classifyPageCidMismatch({
+            cid,
+            landedCid: extracted?.pageCid || "",
+            href: String(page.url?.() || ""),
+            rawTurnCount: Array.isArray(extracted?.rawTurns) ? extracted.rawTurns.length : 0,
+            sidebarHasCid: Boolean(evidence?.sidebarHasCid),
+            sidebarLinkCount: Number(evidence?.sidebarLinkCount || 0),
+            notFoundText: Boolean(evidence?.notFoundText),
+            isTemp,
+          });
+          if (classification === "not_found") {
+            throw createRelayError(404, "NOT_FOUND", "The upstream chat was not found (it may have been deleted)");
+          }
           throw createRelayError(503, "UPSTREAM_BUSY", "The upstream chat page has not switched to the target chat yet. Please try again.");
         }
 

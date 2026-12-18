@@ -497,19 +497,15 @@ export function createWorkspaceRouter({
 
   const dbHandle = resolveDbHandle(db) || resolveDbHandle(slotPool.db);
   const useProdListSwr = !conversationsMod;
-  const slotListSwrCache = new Map(); // slotId -> { ts, data, inFlight }
-  const LIST_SWR_TTL_MS = 25_000;
-
-  const invalidateSlotListSwr = (slotId) => {
-    const sid = String(slotId || "").trim();
-    if (sid) slotListSwrCache.delete(sid);
-  };
+  // No in-memory list SWR cache: membership comes from DB + localTextCache,
+  // both tombstone-filtered. (A former slotListSwrCache was dead code and a
+  // ghost-resurrection risk; invalidation is now a no-op kept for callers.)
+  const invalidateSlotListSwr = () => {};
   // Delete permanence: durable tombstone check (Google side ignored).
   const isDeletedOnSlot = (slotId, cid) =>
     Boolean(normalizeCid(cid) && slotPool.isConversationDeleted?.(slotId, cid));
-  if (slotPool && typeof slotPool === "object") {
-    slotPool.onLocalListSynced = (sid) => invalidateSlotListSwr(sid);
-  }
+  const isDeletedAnySlot = (cid) =>
+    Boolean(normalizeCid(cid) && slotPool.isConversationDeleted?.("", cid));
 
   // Resumable in-memory SSE stream job ring buffer (zero disk writes, survives CDN/EdgeOne 30s disconnects)
   const streamJobs = new Map(); // requestId -> job
@@ -582,12 +578,17 @@ export function createWorkspaceRouter({
 
   // Delete permanence: abort + evict every stream/watch job for the deleted
   // cids so neither list merge nor completion handlers can resurrect them.
-  const abortStreamJobsForDelete = (cids) => {
+  const abortStreamJobsForDelete = (cids, { requestId = "" } = {}) => {
     const wanted = new Set((cids || []).map((c) => normalizeCid(c)).filter(Boolean));
-    if (!wanted.size) return 0;
+    const wantedReq = String(requestId || "").trim();
+    if (!wanted.size && !wantedReq) return 0;
     let aborted = 0;
-    for (const [requestId, job] of Array.from(streamJobs.entries())) {
-      if (!wanted.has(normalizeCid(job.cid))) continue;
+    for (const [jobRequestId, job] of Array.from(streamJobs.entries())) {
+      const jobIds = [job.cid, job.upstreamCid, job.localConvId]
+        .map((c) => normalizeCid(c)).filter(Boolean);
+      const matches = jobIds.some((c) => wanted.has(c)) ||
+        (wantedReq && (jobRequestId === wantedReq || job.requestId === wantedReq));
+      if (!matches) continue;
       job.deleted = true;
       job.stopping = true;
       job.done = true;
@@ -596,11 +597,63 @@ export function createWorkspaceRouter({
       for (const sub of Array.from(job.subscribers || [])) {
         try { sub.close(); } catch {}
       }
-      streamJobs.delete(requestId);
+      streamJobs.delete(jobRequestId);
       aborted += 1;
     }
     return aborted;
   };
+
+  // Self-heal on confirmed upstream 404: tombstone + purge every hop so the
+  // ghost can never list again, notify owner, abort in-flight jobs.
+  // Only call for status===404 (never auth/login/transient errors, never temp).
+  function selfHealUpstreamNotFound(ctx, cid, upstreamCid) {
+    const cleanCid = normalizeCid(cid);
+    const cleanUpstream = normalizeCid(upstreamCid || cid);
+    if (!cleanCid && !cleanUpstream) return false;
+    if (/^temp[_-]/i.test(cleanCid) || /^temp[_-]/i.test(cleanUpstream)) return false;
+    try {
+      const ownerInfo = slotPool.getConversationOwner?.(cleanUpstream, ctx.slotId);
+      if (ownerInfo?.isTemp) return false;
+    } catch {}
+    const ownerUserId = ctx.effectiveOwnerUserId || ctx.ownerUserId || ctx.userId;
+    const targetMap = new Map();
+    const addTarget = (s, c, localConvId = "") => {
+      const slot = String(s || "").trim(), cc = normalizeCid(c);
+      if (slot && cc) targetMap.set(`${slot}\u0000${cc}`, { slotId: slot, cid: cc, localConvId: normalizeCid(localConvId) });
+    };
+    addTarget(ctx.slotId, cleanCid, ctx.logicalConv?.localConvId || "");
+    addTarget(ctx.slotId, cleanUpstream, ctx.logicalConv?.localConvId || "");
+    if (ctx.logicalConv) {
+      addTarget(ctx.logicalConv.activeSlotId, ctx.logicalConv.upstreamConvId, ctx.logicalConv.localConvId);
+      addTarget(ctx.logicalConv.activeSlotId, ctx.logicalConv.localConvId, ctx.logicalConv.localConvId);
+    }
+    try {
+      for (const t of migrationManager?.getAllUpstreamTargetsForLogicalConv?.(
+        cleanCid, { slotId: ctx.slotId, upstreamCid: cleanUpstream }) || []) {
+        addTarget(t.slotId, t.cid, t.localConvId);
+      }
+    } catch {}
+    for (const t of targetMap.values()) {
+      try {
+        slotPool.markConversationDeleted(t.slotId, t.cid, {
+          ownerUserId, deletedByUserId: ctx.userId,
+          reason: "upstream_not_found", upstreamStatus: "not_found",
+          localConvId: t.localConvId || "",
+        });
+      } catch {}
+    }
+    abortStreamJobsForDelete([cleanCid, cleanUpstream, ...Array.from(targetMap.values()).map((t) => t.cid)]);
+    try {
+      migrationManager?.deleteLogicalConversation(cleanCid, ownerUserId, {
+        isAdmin: true, slotId: ctx.slotId, upstreamCid: cleanUpstream,
+      });
+    } catch {}
+    try { emitUserWorkspaceEvent(ctx.userId, { reason: "conversation_deleted", cid: cleanCid }); } catch {}
+    if (ownerUserId && ownerUserId !== ctx.userId) {
+      try { emitUserWorkspaceEvent(ownerUserId, { reason: "conversation_deleted", cid: cleanCid }); } catch {}
+    }
+    return true;
+  }
 
   const writeSseFrameToRes = (res, { seq = 0, event = "message", data = {} }) => {
     if (!res || res.writableEnded || res.destroyed) return false;
@@ -1065,10 +1118,38 @@ export function createWorkspaceRouter({
       }
     }
 
-    const logicalConv = cleanCid && migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
-    if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !isAdmin && !isSharedRead) {
-      throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat");
+    let logicalConv = cleanCid && migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
+    // Raw logical lookup: getLogicalConversation hides tombstoned rows, so a
+    // chat tombstoned on an older/different slot would otherwise slip past.
+    let rawLogical = null;
+    if (cleanCid && !logicalConv && dbHandle) {
+      try {
+        rawLogical = dbHandle.prepare(
+          `SELECT * FROM logical_conversations
+            WHERE local_conv_id IN (?, ?) OR upstream_conv_id IN (?, ?) LIMIT 1`
+        ).get(cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`) || null;
+      } catch {}
+      if (rawLogical && !migrationManager?.isLogicalTombstoned?.({
+        localConvId: rawLogical.local_conv_id,
+        activeSlotId: rawLogical.active_slot_id,
+        upstreamConvId: rawLogical.upstream_conv_id,
+      }) && !isDeletedAnySlot(cleanCid)) {
+        // Legacy c_-prefixed row not yet normalized: synthesize the logical view.
+        logicalConv = {
+          localConvId: normalizeCid(rawLogical.local_conv_id),
+          ownerUserId: rawLogical.owner_user_id || "",
+          title: rawLogical.title || "New chat",
+          activeSlotId: rawLogical.active_slot_id || "",
+          upstreamConvId: normalizeCid(rawLogical.upstream_conv_id),
+          migrationGen: Number(rawLogical.migration_gen || 0),
+          pinned: Boolean(rawLogical.pinned),
+          mode: rawLogical.mode || "chat",
+          model: rawLogical.model || "",
+        };
+        rawLogical = null;
+      }
     }
+    const logicalOwnerUserId = logicalConv?.ownerUserId || rawLogical?.owner_user_id || "";
     const isLogicalOwner = Boolean(logicalConv && logicalConv.ownerUserId === userId);
     const ownerInfo = cleanCid && typeof slotPool.getConversationOwner === "function"
       ? slotPool.getConversationOwner(cleanCid, effectiveSlotId) : null;
@@ -1082,20 +1163,36 @@ export function createWorkspaceRouter({
         : userId;
 
     // Delete permanence: tombstoned chats are 404 for everyone (owner,
-    // admin, shared-link holder). Only the delete route itself may resolve
-    // a tombstoned cid, and only for its owner/deleter/admin (idempotent).
+    // admin, shared-link holder), on ANY slot/hop/alias. Only the delete
+    // route itself may resolve a tombstoned cid, and only for its
+    // owner/deleter/admin (idempotent). Checked before ownership 403s so
+    // deleted chats never leak existence to other users.
     const tombstone = cleanCid
       ? slotPool.getConversationTombstone?.(effectiveSlotId, cleanCid) ||
-        (logicalConv?.activeSlotId
-          ? slotPool.getConversationTombstone?.(logicalConv.activeSlotId, logicalConv.upstreamConvId)
-          : null)
+        slotPool.getConversationTombstone?.("", cleanCid) ||
+        (logicalConv?.upstreamConvId
+          ? slotPool.getConversationTombstone?.("", logicalConv.upstreamConvId)
+          : null) ||
+        (rawLogical
+          ? slotPool.getConversationTombstone?.("", normalizeCid(rawLogical.local_conv_id)) ||
+            slotPool.getConversationTombstone?.("", normalizeCid(rawLogical.upstream_conv_id))
+          : null) ||
+        (migrationManager?.isLogicalTombstoned?.({
+          localConvId: logicalConv?.localConvId || rawLogical?.local_conv_id || cleanCid,
+          activeSlotId: logicalConv?.activeSlotId || rawLogical?.active_slot_id || effectiveSlotId,
+          upstreamConvId: logicalConv?.upstreamConvId || rawLogical?.upstream_conv_id || cleanCid,
+        }) ? { slotId: effectiveSlotId, cid: cleanCid, ownerUserId: logicalOwnerUserId, deletedByUserId: "" } : null)
       : null;
     if (tombstone && !allowTombstoned) {
       throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
     }
     if (tombstone && allowTombstoned && !isAdmin && !isOwner &&
-        tombstone.ownerUserId !== userId && tombstone.deletedByUserId !== userId) {
+        tombstone.ownerUserId !== userId && tombstone.deletedByUserId !== userId &&
+        logicalOwnerUserId !== userId) {
       throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
+    }
+    if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !isAdmin && !isSharedRead) {
+      throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat");
     }
 
     if (cleanCid && !(tombstone && allowTombstoned) && typeof slotPool.assertConversationAccess === "function") {
@@ -1577,10 +1674,13 @@ export function createWorkspaceRouter({
 
       let result = null;
       let enrichByCid = new Map();
-      const collectEnrichment = (list) => {
+      // When a fresh upstream list was fetched, admin "unassigned" items may
+      // ONLY come from that fresh list — never from the stale cached list.
+      let freshCidSet = null;
+      const collectEnrichment = (list, { overwrite = false } = {}) => {
         for (const it of [...(list?.pinnedItems || []), ...(list?.items || [])]) {
           const c = normalizeCid(it?.cid || it?.id);
-          if (c && !enrichByCid.has(c)) enrichByCid.set(c, it);
+          if (c && (overwrite || !enrichByCid.has(c))) enrichByCid.set(c, it);
         }
       };
       if (localCache) collectEnrichment(localCache.getConversationList(slotId));
@@ -1594,7 +1694,11 @@ export function createWorkspaceRouter({
               cursor: "", limit: limit || 40, q: "", query: "", force, signal: tracker.signal,
             });
             if (fresh && Array.isArray(fresh.items)) {
-              collectEnrichment(fresh);
+              freshCidSet = new Set(
+                [...fresh.items, ...(fresh.pinnedItems || [])]
+                  .map((it) => normalizeCid(it?.cid || it?.id)).filter(Boolean)
+              );
+              collectEnrichment(fresh, { overwrite: true });
               if (!q) localCache?.saveConversationList(slotId, fresh);
               for (const it of [...fresh.items, ...(fresh.pinnedItems || [])]) {
                 slotPool.updateConversationMeta?.(slotId, it?.cid, {
@@ -1604,6 +1708,7 @@ export function createWorkspaceRouter({
             }
           } catch (err) {
             if (!useProdListSwr) throw err;
+            freshCidSet = null; // upstream failed: cached list is the fallback
           }
         }
         result = slotPool.listConversationsFromDb({
@@ -1625,7 +1730,8 @@ export function createWorkspaceRouter({
           const unassigned = [];
           for (const src of enrichByCid.values()) {
             const c = normalizeCid(src?.cid || src?.id);
-            if (!c || known.has(c) || isDeletedOnSlot(slotId, c)) continue;
+            if (!c || known.has(c) || isDeletedOnSlot(slotId, c) || isDeletedAnySlot(c)) continue;
+            if (freshCidSet && !freshCidSet.has(c)) continue; // stale cache ghost
             if (slotPool.getConversationOwner?.(c, slotId)) continue;
             const title = String(src?.title || "").trim() || "New chat";
             if (q && !title.toLowerCase().includes(q.toLowerCase())) continue;
@@ -1694,7 +1800,8 @@ export function createWorkspaceRouter({
       const resolvedJobs = [];
       const userSlotJobs = Array.from(streamJobs.values())
         .filter((j) => !j.isTemporary && !j.deleted && j.userId === userId && j.slotId === slotId &&
-                       !isDeletedOnSlot(slotId, j.cid))
+                       !isDeletedOnSlot(slotId, j.cid) && !isDeletedAnySlot(j.cid) &&
+                       !isDeletedAnySlot(j.localConvId))
         .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
 
       for (const job of userSlotJobs) {
@@ -1815,11 +1922,33 @@ export function createWorkspaceRouter({
         const enrichedItems = enrichWithLogical(filteredItems);
         const enrichedPinned = enrichWithLogical(filteredPinned);
 
-        // Append logical conversations residing on older slots (pending lazy migration on next user message)
+        // Append logical conversations residing on older slots (pending lazy
+        // migration). Same-slot logical rows append ONLY with a matching
+        // ownership row (or migrated turns): orphan logical rows (no
+        // ownership, gen 0) are ghosts — clicking them 403/404s — so they
+        // are never listed; startup/admin reconciliation purges them.
         const qLower = q.toLowerCase();
         for (const lc of logicalList) {
           if (seenLogicalIds.has(lc.localConvId)) continue;
           if (qLower && !String(lc.title || "").toLowerCase().includes(qLower)) continue;
+          if (lc.activeSlotId === slotId) {
+            let hasOwnership = false, hasTurns = false;
+            if (dbHandle) {
+              try {
+                hasOwnership = Boolean(dbHandle.prepare(
+                  `SELECT 1 AS x FROM user_conversations
+                    WHERE user_id = ? AND (local_conv_id IN (?, ?) OR (slot_id = ? AND cid IN (?, ?))) LIMIT 1`
+                ).get(userId, lc.localConvId, `c_${lc.localConvId}`, slotId,
+                      normalizeCid(lc.upstreamConvId), `c_${normalizeCid(lc.upstreamConvId)}`));
+              } catch {}
+              try {
+                hasTurns = Boolean(dbHandle.prepare(
+                  "SELECT 1 AS x FROM conversation_turns WHERE local_conv_id IN (?, ?) LIMIT 1"
+                ).get(lc.localConvId, `c_${lc.localConvId}`));
+              } catch {}
+            }
+            if (!hasOwnership && !(Number(lc.migrationGen || 0) > 0 && hasTurns)) continue;
+          }
           seenLogicalIds.add(lc.localConvId);
           const item = {
             cid: lc.localConvId,
@@ -1845,13 +1974,29 @@ export function createWorkspaceRouter({
         filteredPinned.push(...enrichedPinned);
       }
 
+      // Final defensive tombstone filter (both dbBacked and non-dbBacked):
+      // nothing tombstoned on any slot/hop/alias may leave this route.
+      const notTombstonedItem = (it) => {
+        const c = normalizeCid(it?.cid || it?.id);
+        if (c && !c.startsWith("__pending__") && isDeletedAnySlot(c)) return false;
+        const lc = normalizeCid(it?.localConvId || it?.local_conv_id);
+        if (lc && isDeletedAnySlot(lc)) return false;
+        return true;
+      };
+      const finalItems = filteredItems.filter(notTombstonedItem);
+      filteredItems.length = 0;
+      filteredItems.push(...finalItems);
+      const finalPinned = filteredPinned.filter(notTombstonedItem);
+      filteredPinned.length = 0;
+      filteredPinned.push(...finalPinned);
+
       res.json({
         ok: true,
         ...result,
         items: filteredItems,
         ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
-        ...(enforceCidFilter ? { ownedCids } : {}),
-        resolvedJobs,
+        ...(enforceCidFilter ? { ownedCids: ownedCids.filter((c) => !isDeletedAnySlot(c)) } : {}),
+        resolvedJobs: resolvedJobs.filter((j) => !isDeletedAnySlot(j.cid)),
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -1994,7 +2139,11 @@ export function createWorkspaceRouter({
                     });
                   }
                 })
-                .catch(() => {})
+                .catch((err) => {
+                  if (Number(err?.status) === 404) {
+                    selfHealUpstreamNotFound(ctx, cid, upstreamCid);
+                  }
+                })
                 .finally(() => {
                   bgConvRefreshBySlot.delete(slotId);
                 });
@@ -2045,15 +2194,25 @@ export function createWorkspaceRouter({
         }
       }
 
-      const result = await convApi.getConversation(runtime, {
-        userId,
-        cid: upstreamCid,
-        force,
-        signal: tracker.signal,
-        allowInternalSharedRead: Boolean(isSharedRead),
-        shareToken: ctx.shareToken,
-        userRole: req.user?.role || "",
-      });
+      let result;
+      try {
+        result = await convApi.getConversation(runtime, {
+          userId,
+          cid: upstreamCid,
+          force,
+          signal: tracker.signal,
+          allowInternalSharedRead: Boolean(isSharedRead),
+          shareToken: ctx.shareToken,
+          userRole: req.user?.role || "",
+        });
+      } catch (err) {
+        // Confirmed upstream-missing (404 only — never 403/login/transient):
+        // evict the ghost permanently, then still return the 404.
+        if (Number(err?.status) === 404) {
+          selfHealUpstreamNotFound(ctx, cid, upstreamCid);
+        }
+        throw err;
+      }
       if (isDeletedOnSlot(slotId, upstreamCid) || isDeletedOnSlot(slotId, cid)) {
         throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
       }
@@ -2253,6 +2412,25 @@ export function createWorkspaceRouter({
       }
       const targets = Array.from(targetMap.values());
 
+      // Authorization BEFORE any tombstone: a matched logical/ownership
+      // row owned by someone else (cross-slot alias) must 403 with zero
+      // partial tombstones left behind.
+      if (!isAdminUser(req.user)) {
+        const targetOwners = new Set();
+        try {
+          for (const t of migrationManager?.getAllUpstreamTargetsForLogicalConv?.(
+            cid, { slotId, upstreamCid }) || []) {
+            if (t.ownerUserId) targetOwners.add(String(t.ownerUserId));
+          }
+        } catch {}
+        if (logicalConv?.ownerUserId) targetOwners.add(String(logicalConv.ownerUserId));
+        for (const ownerId of targetOwners) {
+          if (ownerId !== userId) {
+            throw createSlotError(403, "FORBIDDEN", "This account does not have permission to delete this conversation");
+          }
+        }
+      }
+
       // Tombstone FIRST (durable, upstream Google side ignored by design:
       // no upstream delete call, status 'skipped'), purge local traces,
       // then abort in-flight jobs so completion cannot resurrect anything.
@@ -2262,10 +2440,14 @@ export function createWorkspaceRouter({
           deletedByUserId: userId,
           reason: "user_delete",
           upstreamStatus: "skipped",
+          localConvId: logicalConv?.localConvId || "",
         });
         invalidateSlotListSwr(t.slotId);
       }
-      abortStreamJobsForDelete([cid, upstreamCid, ...targets.map((t) => t.cid)]);
+      abortStreamJobsForDelete(
+        [cid, upstreamCid, logicalConv?.localConvId, ...targets.map((t) => t.cid)],
+        { requestId: String(req.body?.requestId || req.query?.requestId || "").trim() }
+      );
       try { purgeConversationRuntimeState(runtime, upstreamCid); } catch {}
       try { purgeConversationRuntimeState(runtime, cid); } catch {}
       migrationManager?.deleteLogicalConversation(cid, deleteOwnerUserId, {
@@ -2555,6 +2737,8 @@ export function createWorkspaceRouter({
       userId: ctx.userId,
       slotId: ctx.slotId,
       cid: normalizeCid(ctx.cid),
+      localConvId: normalizeCid(ctx.logicalConv?.localConvId || ctx.cid),
+      upstreamCid: normalizeCid(ctx.logicalConv?.upstreamConvId || ctx.cid),
       prompt: String(body.prompt || "").trim(),
       attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, []),
       provisionalTitle,
@@ -2605,10 +2789,18 @@ export function createWorkspaceRouter({
         }
         return true;
       }
+      // Deleted mid-stream: never emit/register/cache anything further.
+      if (job.deleted) return false;
       const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
       const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid && (isDeletedOnSlot(ctx.slotId, nextCid) || isDeletedAnySlot(nextCid) ||
+                      isDeletedAnySlot(job.localConvId))) {
+        job.deleted = true;
+        return false;
+      }
       if (nextCid) {
         job.cid = nextCid;
+        if (!job.upstreamCid) job.upstreamCid = nextCid;
         if (nextCid !== lastNotifiedCid && !job.deleted && !isDeletedOnSlot(ctx.slotId, nextCid)) {
           lastNotifiedCid = nextCid;
           if (typeof slotPool.registerConversationOwner === "function") {
@@ -2703,6 +2895,7 @@ export function createWorkspaceRouter({
           const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
           const clientCid = pinnedLocalCid || activeClientCid || normalizeCid(payloadObj.cid);
           if (clientCid && !activeClientCid) activeClientCid = clientCid;
+          if (job.deleted) return false;
           if (safeEvent === "done" && migrationManager) {
             deferredDonePayload = {
               ...payloadObj,
@@ -2847,7 +3040,7 @@ export function createWorkspaceRouter({
           }
           if (!resolvedLocalCid) resolvedLocalCid = activeUpstreamCid;
 
-          if (!isTemporary && migrationManager && resolvedLocalCid) {
+          if (!job.deleted && !isTemporary && migrationManager && resolvedLocalCid) {
             try {
               migrationManager.ensureLogicalConversation({
                 localConvId: resolvedLocalCid,
@@ -2886,7 +3079,7 @@ export function createWorkspaceRouter({
         }
       }
 
-      if (deferredDonePayload && !job.terminalEmitted) {
+      if (deferredDonePayload && !job.terminalEmitted && !job.deleted) {
         broadcastEvent("done", {
           ...deferredDonePayload,
         });
@@ -3608,6 +3801,7 @@ export function createWorkspaceRouter({
         for (const sub of Array.from(job.subscribers)) sub.sendComment(": keep-alive\n\n");
         return true;
       }
+      if (job.deleted) return false;
       const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
       const rawPayloadCid = normalizeCid(payloadObj.cid);
       const nextCid = pinLocalCid || normalizeCid(payloadObj.cid || job.cid);
@@ -3825,6 +4019,8 @@ export function createWorkspaceRouter({
         }
         return true;
       }
+      // Deleted mid-stream: never emit/register/cache anything further.
+      if (job.deleted) return false;
       const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
       const rawPayloadCid = normalizeCid(payloadObj.cid);
       const nextCid = pinLocalCid || normalizeCid(payloadObj.cid || job.cid);
@@ -4209,8 +4405,14 @@ export function createWorkspaceRouter({
         }
         return true;
       }
+      // Deleted mid-stream: never emit/register/cache anything further.
+      if (job.deleted) return false;
       const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
       const nextCid = normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid && (isDeletedOnSlot(ctx.slotId, nextCid) || isDeletedAnySlot(nextCid))) {
+        job.deleted = true;
+        return false;
+      }
       if (nextCid) {
         job.cid = nextCid;
         if (nextCid !== lastNotifiedCid && !job.deleted && !isDeletedOnSlot(ctx.slotId, nextCid)) {

@@ -22,6 +22,82 @@ db.exec("PRAGMA busy_timeout = 5000;");
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
 
+/** Canonical conversation id: Gemini's optional `c_` prefix is never stored. */
+export const normalizeTombstoneCid = (c) => String(c ?? "").trim().replace(/^c_/, "").trim();
+const normTombstoneCid = normalizeTombstoneCid;
+/** SQL expression normalizing a cid column the same way (exact `c_` prefix). */
+export const sqlNormCid = (col) => `(CASE WHEN substr(${col}, 1, 2) = 'c_' THEN substr(${col}, 3) ELSE ${col} END)`;
+const dbTableExists = (targetDb, t) => {
+  try { return Boolean(targetDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t)); }
+  catch { return false; }
+};
+
+/**
+ * Idempotent one-time normalization of legacy `c_`-prefixed ids across every
+ * table that can resurrect a ghost. PK collisions keep the already-normalized
+ * row and drop the prefixed duplicate. Safe on every startup / reconcile.
+ */
+export function normalizePrefixedConversationIds(targetDb) {
+  const counts = { normalized: 0 };
+  if (!targetDb?.prepare) return counts;
+  const bump = (info) => { counts.normalized += Number(info?.changes || 0); };
+  const simpleUpdate = (table, col, { orIgnore = false, deleteLeftovers = false } = {}) => {
+    if (!dbTableExists(targetDb, table)) return;
+    try {
+      const cols = new Set(targetDb.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
+      if (!cols.has(col)) return;
+      bump(targetDb.prepare(
+        `UPDATE ${orIgnore ? "OR IGNORE " : ""}${table} SET ${col} = substr(${col}, 3) WHERE substr(${col}, 1, 2) = 'c_'`
+      ).run());
+      if (deleteLeftovers) {
+        // Rows that could not move because the normalized twin already exists.
+        bump(targetDb.prepare(`DELETE FROM ${table} WHERE substr(${col}, 1, 2) = 'c_'`).run());
+      }
+    } catch {}
+  };
+  // Non-PK references first so logical/turn joins line up after the PK moves.
+  simpleUpdate("user_conversations", "local_conv_id");
+  simpleUpdate("user_media_assets", "cid");
+  simpleUpdate("logical_conversations", "upstream_conv_id");
+  simpleUpdate("conversation_turns", "source_upstream_cid");
+  simpleUpdate("slot_migration_history", "from_upstream_cid");
+  simpleUpdate("slot_migration_history", "to_upstream_cid");
+  simpleUpdate("slot_migration_history", "local_conv_id");
+  simpleUpdate("conversation_turns", "local_conv_id", { orIgnore: true, deleteLeftovers: true });
+  // (slot_id, cid) primary-key tables.
+  // shared_internal_conversations has a UNIQUE share_token index: moving a
+  // row via INSERT..SELECT would conflict with its own token and lose the
+  // share, so update in place and drop only true PK collisions.
+  simpleUpdate("shared_internal_conversations", "cid", { orIgnore: true, deleteLeftovers: true });
+  for (const table of ["deleted_conversations", "user_conversations",
+                       "cached_conversation_texts"]) {
+    if (!dbTableExists(targetDb, table)) continue;
+    try {
+      const cols = targetDb.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+      if (!cols.includes("cid")) continue;
+      const selectCols = cols.map((c) => (c === "cid" ? "substr(cid, 3) AS cid" : c)).join(", ");
+      bump(targetDb.prepare(
+        `INSERT OR IGNORE INTO ${table}(${cols.join(", ")}) SELECT ${selectCols} FROM ${table} WHERE substr(cid, 1, 2) = 'c_'`
+      ).run());
+      bump(targetDb.prepare(`DELETE FROM ${table} WHERE substr(cid, 1, 2) = 'c_'`).run());
+    } catch {}
+  }
+  // logical_conversations: local_conv_id is the PK.
+  if (dbTableExists(targetDb, "logical_conversations")) {
+    try {
+      const cols = targetDb.prepare("PRAGMA table_info(logical_conversations)").all().map((c) => c.name);
+      if (cols.includes("local_conv_id")) {
+        const selectCols = cols.map((c) => (c === "local_conv_id" ? "substr(local_conv_id, 3) AS local_conv_id" : c)).join(", ");
+        bump(targetDb.prepare(
+          `INSERT OR IGNORE INTO logical_conversations(${cols.join(", ")}) SELECT ${selectCols} FROM logical_conversations WHERE substr(local_conv_id, 1, 2) = 'c_'`
+        ).run());
+        bump(targetDb.prepare("DELETE FROM logical_conversations WHERE substr(local_conv_id, 1, 2) = 'c_'").run());
+      }
+    } catch {}
+  }
+  return counts;
+}
+
 // STRICT ZERO-BUSINESS-DATA SCHEMA (Red Line 3):
 // Only accounts, system/proxy/relay config, Gemini slot metadata, cluster keys/nodes,
 // web-user <-> slot bindings, and lightweight per-user conversation ID ownership.
@@ -243,12 +319,20 @@ export function ensureIsolationSchema(targetDb) {
             (slot_id, cid, owner_user_id, deleted_by_user_id, deleted_at, reason, upstream_delete_status)
           VALUES (?, ?, ?, ?, ?, 'user_delete', 'skipped')
           ON CONFLICT(slot_id, cid) DO NOTHING`);
-        for (const r of softDeleted) ins.run(r.slot_id, r.cid, r.user_id || "", r.user_id || "", r.deleted_at);
+        for (const r of softDeleted) {
+          const clean = normTombstoneCid(r.cid);
+          if (clean) ins.run(r.slot_id, clean, r.user_id || "", r.user_id || "", r.deleted_at);
+        }
         for (const t of ["shared_internal_conversations", "user_media_assets", "cached_conversation_texts"]) {
           try { targetDb.exec(`DELETE FROM ${t} WHERE EXISTS (
-            SELECT 1 FROM deleted_conversations d WHERE d.slot_id = ${t}.slot_id AND d.cid = ${t}.cid)`); } catch {}
+            SELECT 1 FROM deleted_conversations d WHERE d.slot_id = ${t}.slot_id
+              AND ${sqlNormCid("d.cid")} = ${sqlNormCid(`${t}.cid`)})`); } catch {}
         }
         targetDb.exec("DELETE FROM user_conversations WHERE deleted_at IS NOT NULL;");
+        // Ownership rows linked to a tombstoned logical id (any slot) are ghosts.
+        try { targetDb.exec(`DELETE FROM user_conversations WHERE local_conv_id <> '' AND EXISTS (
+          SELECT 1 FROM deleted_conversations d
+           WHERE ${sqlNormCid("d.cid")} = ${sqlNormCid("user_conversations.local_conv_id")})`); } catch {}
       }
     } catch {}
     // Idempotent meta backfill where source tables already exist.
@@ -262,17 +346,16 @@ export function ensureIsolationSchema(targetDb) {
       WHERE title='' OR is_pinned=0;`); } catch {}
   } catch {}
 }
-const normTombstoneCid = (c) => String(c ?? "").trim().replace(/^c_/, "").trim();
-
-/** Durable delete-permanence check. Empty slotId matches a tombstone on any slot. */
+/** Durable delete-permanence check. Empty slotId matches a tombstone on any slot.
+ *  Legacy `c_`-prefixed tombstone rows match too (pre-normalization DBs). */
 export function isConversationTombstoned(targetDb, slotId, cid) {
   const cleanCid = normTombstoneCid(cid);
   const sid = String(slotId ?? "").trim();
   if (!targetDb?.prepare || !cleanCid) return false;
   try {
     const row = sid
-      ? targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE slot_id = ? AND cid = ?").get(sid, cleanCid)
-      : targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE cid = ? LIMIT 1").get(cleanCid);
+      ? targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE slot_id = ? AND cid IN (?, ?)").get(sid, cleanCid, `c_${cleanCid}`)
+      : targetDb.prepare("SELECT 1 AS x FROM deleted_conversations WHERE cid IN (?, ?) LIMIT 1").get(cleanCid, `c_${cleanCid}`);
     return Boolean(row);
   } catch { return false; }
 }
@@ -283,11 +366,11 @@ export function getConversationTombstone(targetDb, slotId, cid) {
   if (!targetDb?.prepare || !cleanCid) return null;
   try {
     const row = sid
-      ? targetDb.prepare("SELECT * FROM deleted_conversations WHERE slot_id = ? AND cid = ?").get(sid, cleanCid)
-      : targetDb.prepare("SELECT * FROM deleted_conversations WHERE cid = ? ORDER BY deleted_at DESC LIMIT 1").get(cleanCid);
+      ? targetDb.prepare("SELECT * FROM deleted_conversations WHERE slot_id = ? AND cid IN (?, ?) ORDER BY deleted_at DESC LIMIT 1").get(sid, cleanCid, `c_${cleanCid}`)
+      : targetDb.prepare("SELECT * FROM deleted_conversations WHERE cid IN (?, ?) ORDER BY deleted_at DESC LIMIT 1").get(cleanCid, `c_${cleanCid}`);
     if (!row) return null;
     return {
-      slotId: row.slot_id, cid: row.cid,
+      slotId: row.slot_id, cid: normTombstoneCid(row.cid),
       ownerUserId: row.owner_user_id || "", deletedByUserId: row.deleted_by_user_id || "",
       deletedAt: Number(row.deleted_at) || 0, reason: row.reason || "user_delete",
       upstreamDeleteStatus: row.upstream_delete_status || "skipped",

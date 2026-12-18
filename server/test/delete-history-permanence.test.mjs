@@ -59,6 +59,7 @@ const pool = createSlotPool({
 const migrationManager = createConversationMigrationManager({ dbHandle: db });
 
 let upstreamItems = [];
+let upstreamGetErrors = new Map();
 let studioItems = [];
 let upstreamDeleteCalls = 0;
 let raceGate = null;
@@ -80,10 +81,13 @@ app.use(createWorkspaceRouter({
       items: upstreamItems.map((i) => ({ cid: i.cid, title: i.title || "Upstream" })),
       pinnedItems: [], hasMore: false, nextCursor: null,
     }),
-    getConversation: async (_rt, { cid }) => ({
-      cid, title: "Chat " + cid,
-      turns: [{ role: "model", markdown: "hi", media: [] }],
-    }),
+    getConversation: async (_rt, { cid }) => {
+      if (upstreamGetErrors.has(cid)) throw upstreamGetErrors.get(cid);
+      return {
+        cid, title: "Chat " + cid,
+        turns: [{ role: "model", markdown: "hi", media: [] }],
+      };
+    },
     renameConversation: async (_rt, { cid, title }) => ({ cid, title }),
     pinConversation: async (_rt, { cid, pinned }) => ({ cid, pinned }),
     // Upstream Google delete must NEVER be called: platform delete ignores it.
@@ -461,4 +465,296 @@ test("soft-deleted rows backfill into tombstones; reconcile purges residuals", (
   assert.ok(counts.userConversations >= 1);
   assert.ok(counts.cachedTexts >= 1);
   assert.equal(count("SELECT COUNT(*) c FROM user_conversations WHERE cid='cid_soft'"), 0);
+});
+
+// ================= Ghost-history regressions (Neon plan phases 1/2/3/5) =================
+
+test("ghost: c_-prefixed soft-delete + legacy c_ tombstone never list or open; reconcile normalizes", async () => {
+  const ts = Date.now();
+  // Soft-deleted c_-prefixed ownership row -> normalized tombstone.
+  db.prepare(`INSERT OR REPLACE INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,deleted_at,source)
+              VALUES ('slot-1','c_cid_cp','alice',?,?,?,'platform')`).run(ts, ts, ts);
+  ensureIsolationSchema(db);
+  assert.ok(tombstone("slot-1", "cid_cp"), "tombstone stored normalized");
+  assert.equal(tombstone("slot-1", "c_cid_cp"), undefined);
+  // Residual traces planted after the fact.
+  db.prepare(`INSERT OR REPLACE INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,source,local_conv_id)
+              VALUES ('slot-1','cid_cp','alice',?,?,'platform','cid_cp')`).run(ts, ts);
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_cp_other", ownerUserId: "alice", title: "x",
+    activeSlotId: "slot-1", upstreamConvId: "cid_cp_other",
+  });
+  // Legacy c_-prefixed tombstone on ANOTHER slot + ownership/logical on slot-1.
+  db.prepare(`INSERT OR REPLACE INTO deleted_conversations(slot_id,cid,owner_user_id,deleted_by_user_id,deleted_at,reason,upstream_delete_status)
+              VALUES ('slot-2','c_cid_legacy_tomb','alice','alice',?,'user_delete','skipped')`).run(ts);
+  db.prepare(`INSERT OR REPLACE INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,source,local_conv_id)
+              VALUES ('slot-1','cid_legacy_tomb','alice',?,?,'platform','cid_legacy_tomb')`).run(ts, ts);
+  db.prepare(`INSERT OR REPLACE INTO logical_conversations(local_conv_id,owner_user_id,title,active_slot_id,upstream_conv_id,migration_gen,created_at,updated_at)
+              VALUES ('cid_legacy_tomb','alice','Ghost','slot-1','cid_legacy_tomb',0,?,?)`).run(ts, ts);
+
+  db.prepare(`INSERT OR REPLACE INTO shared_internal_conversations(slot_id,cid,owner_user_id,created_at,share_token)
+              VALUES ('slot-1','c_cid_share_norm','alice',?,'tok-share-norm')`).run(ts);
+  upstreamItems = [{ cid: "cid_cp", title: "CP" }, { cid: "cid_legacy_tomb", title: "Ghost" }];
+  const list = await call("alice", "GET", "/api/gemini/conversations?force=1&limit=100");
+  const cids = [...list.json.items, ...(list.json.pinnedItems || [])].map((i) => i.cid);
+  assert.ok(!cids.includes("cid_cp"), "c_ soft-deleted ghost hidden");
+  assert.ok(!cids.includes("cid_legacy_tomb"), "cross-slot c_ tombstone ghost hidden");
+  assert.ok(!(list.json.ownedCids || []).includes("cid_legacy_tomb"));
+  assert.equal((await call("alice", "GET", "/api/gemini/conversations/cid_cp")).status, 404);
+  assert.equal((await call("alice", "GET", "/api/gemini/conversations/c_cid_cp")).status, 404);
+  assert.equal((await call("alice", "GET", "/api/gemini/conversations/cid_legacy_tomb")).status, 404);
+  assert.equal((await call("admin", "GET", "/api/gemini/conversations/cid_legacy_tomb")).status, 404);
+  upstreamItems = [];
+
+  const counts = migration.reconcileTombstonedState(db);
+  assert.ok(counts.normalized >= 1, "reconcile normalizes c_ rows");
+  assert.ok(tombstone("slot-2", "cid_legacy_tomb"), "legacy tombstone normalized in place");
+  assert.equal(count("SELECT COUNT(*) c FROM user_conversations WHERE cid IN ('cid_cp','cid_legacy_tomb')"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_legacy_tomb'"), 0);
+  const shareRow = db.prepare("SELECT cid, share_token FROM shared_internal_conversations WHERE share_token='tok-share-norm'").get();
+  assert.equal(shareRow?.cid, "cid_share_norm", "share row normalized in place, token preserved");
+});
+
+test("ghost: orphan same-slot logical row is not listed; owned/migrated logical rows are", async () => {
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_orphan", ownerUserId: "alice", title: "Orphan",
+    activeSlotId: "slot-1", upstreamConvId: "cid_orphan_up",
+  });
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_mig_pending", ownerUserId: "alice", title: "Pending migration",
+    activeSlotId: "slot-2", upstreamConvId: "cid_mig_pending_up",
+  });
+  let list = await call("alice", "GET", "/api/gemini/conversations?limit=100");
+  let cids = [...list.json.items, ...(list.json.pinnedItems || [])].map((i) => i.cid);
+  assert.ok(!cids.includes("cid_orphan"), "orphan logical (gen0, no ownership/turns) hidden");
+  assert.ok(cids.includes("cid_mig_pending"), "cross-slot pending-migration logical still listed");
+
+  // Once ownership exists, the same logical row lists (clickable).
+  pool.registerConversationOwner("cid_orphan_up", {
+    slotId: "slot-1", userId: "alice", title: "Orphan", localConvId: "cid_orphan",
+  });
+  list = await call("alice", "GET", "/api/gemini/conversations?limit=100");
+  cids = [...list.json.items, ...(list.json.pinnedItems || [])].map((i) => i.cid);
+  assert.ok(cids.includes("cid_orphan"), "owned logical listed under local id");
+
+  assert.equal((await call("alice", "DELETE", "/api/gemini/conversations/cid_orphan")).status, 200);
+  assert.equal((await call("alice", "DELETE", "/api/gemini/conversations/cid_mig_pending")).status, 200);
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id IN ('cid_orphan','cid_mig_pending')"), 0);
+});
+
+test("ghost: admin force list never returns stale cached unassigned entries", async () => {
+  pool.localTextCache.saveConversationList("slot-1", {
+    items: [
+      { cid: "cid_stale_cache", title: "Stale ghost" },
+      { cid: "cid_fresh_unassigned", title: "Fresh unassigned" },
+    ],
+    pinnedItems: [],
+  });
+  upstreamItems = [{ cid: "cid_fresh_unassigned", title: "Fresh unassigned" }];
+  const list = await call("admin", "GET", "/api/gemini/conversations?force=1&limit=100");
+  const cids = [...list.json.items, ...(list.json.pinnedItems || [])].map((i) => i.cid);
+  assert.ok(cids.includes("cid_fresh_unassigned"), "fresh upstream unassigned visible to admin");
+  assert.ok(!cids.includes("cid_stale_cache"), "stale cached-list ghost not returned on force");
+  upstreamItems = [];
+});
+
+test("ghost: upstream 404 on open self-heals (tombstone+purge); 403 does not", async () => {
+  own("cid_gone404", "alice", "Gone");
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_gone404", ownerUserId: "alice", title: "Gone",
+    activeSlotId: "slot-1", upstreamConvId: "cid_gone404",
+  });
+  migrationManager.appendCleanTurn("cid_gone404", { role: "user", markdown: "hi", sourceSlotId: "slot-1", sourceUpstreamCid: "cid_gone404" });
+  pool.localTextCache.saveConversationText("slot-1", "cid_gone404", {
+    userId: "alice", title: "Gone", turns: [{ role: "model", markdown: "hi" }],
+  });
+  upstreamGetErrors.set("cid_gone404",
+    Object.assign(new Error("not found"), { status: 404, code: "NOT_FOUND" }));
+  const got = await call("alice", "GET", "/api/gemini/conversations/cid_gone404?force=1");
+  assert.equal(got.status, 404, got.text);
+  const tomb = tombstone("slot-1", "cid_gone404");
+  assert.ok(tomb, "self-heal tombstone written");
+  assert.equal(tomb.reason, "upstream_not_found");
+  assert.equal(tomb.upstream_delete_status, "not_found");
+  assert.equal(count("SELECT COUNT(*) c FROM user_conversations WHERE cid='cid_gone404'"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_gone404'"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM cached_conversation_texts WHERE cid='cid_gone404'"), 0);
+  const list = await call("alice", "GET", "/api/gemini/conversations?limit=100");
+  assert.ok(![...list.json.items, ...(list.json.pinnedItems || [])].some((i) => i.cid === "cid_gone404"));
+  upstreamGetErrors.delete("cid_gone404");
+
+  // Auth failure must never delete a live chat.
+  own("cid_auth403", "alice", "Alive");
+  upstreamGetErrors.set("cid_auth403",
+    Object.assign(new Error("forbidden"), { status: 403, code: "FORBIDDEN" }));
+  const got403 = await call("alice", "GET", "/api/gemini/conversations/cid_auth403?force=1");
+  assert.equal(got403.status, 403, got403.text);
+  assert.equal(tombstone("slot-1", "cid_auth403"), undefined, "403 must not tombstone");
+  assert.ok(pool.getConversationOwner("cid_auth403", "slot-1"), "ownership intact after 403");
+  upstreamGetErrors.delete("cid_auth403");
+  assert.equal((await call("alice", "DELETE", "/api/gemini/conversations/cid_auth403")).status, 200);
+});
+
+test("ghost: cross-slot delete authorization happens before any tombstone", async () => {
+  const ts = Date.now();
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_cross2", ownerUserId: "alice", title: "Cross",
+    activeSlotId: "slot-2", upstreamConvId: "cid_cross2_up",
+  });
+  // Ownership hop owned by bob: alice must 403 with zero partial tombstones.
+  db.prepare(`INSERT OR REPLACE INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,local_conv_id,source)
+              VALUES ('slot-2','cid_cross2_up','bob',?,?,'cid_cross2','platform')`).run(ts, ts);
+  const del = await call("alice", "DELETE", "/api/gemini/conversations/cid_cross2");
+  assert.equal(del.status, 403, del.text);
+  assert.equal(tombstone("slot-1", "cid_cross2"), undefined, "no partial tombstone on request slot");
+  assert.equal(tombstone("slot-2", "cid_cross2_up"), undefined, "no partial tombstone on active slot");
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_cross2'"), 1,
+    "logical row intact after refused delete");
+  db.prepare("DELETE FROM user_conversations WHERE cid='cid_cross2_up'").run();
+  migrationManager.deleteLogicalConversation("cid_cross2", "alice", { isAdmin: true });
+});
+
+test("ghost: targets discovered without logical row; admin delete purges every hop", async () => {
+  const ts = Date.now();
+  db.prepare(`INSERT OR REPLACE INTO user_conversations(slot_id,cid,user_id,created_at,updated_at,local_conv_id,source)
+              VALUES ('slot-2','cid_no_logical_up','alice',?,?,'cid_no_logical','platform')`).run(ts, ts);
+  db.prepare(`INSERT INTO slot_migration_history(local_conv_id,migration_gen,from_slot_id,from_upstream_cid,to_slot_id,to_upstream_cid,created_at)
+              VALUES ('cid_no_logical',1,'slot-1','cid_no_logical','slot-2','cid_no_logical_up',?)`).run(ts);
+  const targets = migrationManager.getAllUpstreamTargetsForLogicalConv("cid_no_logical", { slotId: "slot-1" });
+  assert.ok(targets.some((t) => t.slotId === "slot-1" && t.cid === "cid_no_logical"));
+  assert.ok(targets.some((t) => t.slotId === "slot-2" && t.cid === "cid_no_logical_up"),
+    "history/ownership hops found even with no logical row");
+  const del = await call("admin", "DELETE", "/api/gemini/conversations/cid_no_logical");
+  assert.equal(del.status, 200, del.text);
+  assert.ok(tombstone("slot-1", "cid_no_logical"));
+  assert.ok(tombstone("slot-2", "cid_no_logical_up"));
+  assert.equal(count("SELECT COUNT(*) c FROM user_conversations WHERE local_conv_id='cid_no_logical'"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM slot_migration_history WHERE local_conv_id='cid_no_logical'"), 0);
+});
+
+test("ghost: migration commit race — delete during migration send never commits", async () => {
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_mig_race", ownerUserId: "alice", title: "Race",
+    activeSlotId: "slot-2", upstreamConvId: "cid_mig_race_old",
+  });
+  migrationManager.appendCleanTurn("cid_mig_race", { role: "user", markdown: "hi", sourceSlotId: "slot-2", sourceUpstreamCid: "cid_mig_race_old" });
+  await assert.rejects(
+    migrationManager.executeLazyMigrationOrSend({
+      localConvId: "cid_mig_race", ownerUserId: "alice", targetSlotId: "slot-1",
+      latestUserMessage: "again",
+      sendOnSlotFn: async () => {
+        pool.markConversationDeleted("slot-2", "cid_mig_race_old", {
+          ownerUserId: "alice", deletedByUserId: "alice", localConvId: "cid_mig_race",
+        });
+        return { upstreamConvId: "cid_mig_race_new", assistantMarkdown: "ok" };
+      },
+    }),
+    (err) => err.status === 404
+  );
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_mig_race'"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM slot_migration_history WHERE local_conv_id='cid_mig_race'"), 0,
+    "no commit/rollback history row resurrects the deleted chat");
+});
+
+test("ghost: redirect-to-home classification distinguishes missing from busy", () => {
+  const bare = "https://gemini.google.com/app";
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "", href: bare, rawTurnCount: 0, sidebarLinkCount: 5,
+  }), "not_found");
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "", href: bare, rawTurnCount: 0, notFoundText: true,
+  }), "not_found");
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "cid_other", href: "https://gemini.google.com/app/cid_other",
+    rawTurnCount: 0, sidebarLinkCount: 5,
+  }), "busy", "different chat tab is transient");
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "", href: bare, rawTurnCount: 0, sidebarHasCid: true, sidebarLinkCount: 5,
+  }), "busy", "cid still in sidebar: not confirmed missing");
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "", href: bare, rawTurnCount: 0,
+  }), "busy", "insufficient evidence never self-heals");
+  assert.equal(slotConv.classifyPageCidMismatch({
+    cid: "cid_x", landedCid: "cid_x", href: "https://gemini.google.com/app/cid_x", rawTurnCount: 2,
+  }), "ok");
+});
+
+test("ghost: stopped never-completed placeholder leaves cached list too", () => {
+  pool.localTextCache.saveConversationList("slot-1", {
+    items: [{ cid: "cid_stop_ghost", title: "Stopped" }, { cid: "cid_stop_keep", title: "Keep" }],
+    pinnedItems: [],
+  });
+  pool.localTextCache.saveConversationText("slot-1", "cid_stop_ghost", {
+    userId: "alice", title: "Stopped", turns: [{ role: "user", markdown: "hi" }],
+  });
+  pool.localTextCache.markConversationStopped("slot-1", "cid_stop_ghost");
+  const list = pool.localTextCache.getConversationList("slot-1");
+  assert.ok(!list.items.some((i) => i.cid === "cid_stop_ghost"), "ghost removed from cached list");
+  assert.ok(list.items.some((i) => i.cid === "cid_stop_keep"));
+  assert.equal(count("SELECT COUNT(*) c FROM cached_conversation_texts WHERE cid='cid_stop_ghost'"), 0);
+});
+
+test("ghost: reconcile purges orphan logical rows (owner current slot, gen0, no ownership/turns)", () => {
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_recon_orphan", ownerUserId: "alice", title: "Orphan",
+    activeSlotId: "slot-1", upstreamConvId: "cid_recon_orphan_up",
+  });
+  const counts = migration.reconcileTombstonedState(db);
+  assert.ok(counts.orphanLogical >= 1);
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_recon_orphan'"), 0);
+});
+
+test("ghost: admin purge-ghosts dry-run, incomplete refusal, executed purge (all sources)", async () => {
+  own("cid_ghost_platform", "alice", "Ghost platform");
+  migrationManager.ensureLogicalConversation({
+    localConvId: "cid_ghost_orphan", ownerUserId: "alice", title: "Ghost orphan",
+    activeSlotId: "slot-1", upstreamConvId: "cid_ghost_orphan_up",
+  });
+  pool.localTextCache.saveConversationList("slot-1", {
+    items: [{ cid: "cid_ghost_cached", title: "Ghost cached" }],
+    pinnedItems: [],
+  });
+  // Complete upstream set = every current ownership cid except the ghost,
+  // so executed purge touches only planted ghosts.
+  const keepUpstream = db.prepare(
+    "SELECT cid FROM user_conversations WHERE slot_id='slot-1' AND cid <> 'cid_ghost_platform'"
+  ).all().map((r) => r.cid);
+
+  const refused = await call("admin", "POST", "/api/admin/slots/slot-1/conversations/purge-ghosts", {
+    dryRun: false, pruneMissingUpstream: true,
+    upstreamCids: keepUpstream, upstreamComplete: false,
+  });
+  assert.equal(refused.status, 400, refused.text);
+  assert.ok(pool.getConversationOwner("cid_ghost_platform", "slot-1"), "incomplete list deletes nothing");
+
+  const audit = await call("admin", "GET", "/api/admin/slots/slot-1/conversations/ghost-audit");
+  assert.equal(audit.status, 200, audit.text);
+  assert.ok(audit.json.orphanLogical.some((o) => o.localConvId === "cid_ghost_orphan"));
+
+  const dry = await call("admin", "POST", "/api/admin/slots/slot-1/conversations/purge-ghosts", {
+    pruneMissingUpstream: true, upstreamCids: keepUpstream, upstreamComplete: true,
+  });
+  assert.equal(dry.status, 200, dry.text);
+  assert.equal(dry.json.dryRun, true, "dry-run is the default");
+  for (const cid of ["cid_ghost_platform", "cid_ghost_cached", "cid_ghost_orphan"]) {
+    assert.ok(dry.json.candidateCids.includes(cid), `candidate ${cid}`);
+  }
+  assert.equal(dry.json.counts.deleted, 0);
+  assert.ok(pool.getConversationOwner("cid_ghost_platform", "slot-1"), "dry-run mutates nothing");
+
+  const exec = await call("admin", "POST", "/api/admin/slots/slot-1/conversations/purge-ghosts", {
+    dryRun: false, pruneMissingUpstream: true,
+    upstreamCids: keepUpstream, upstreamComplete: true,
+  });
+  assert.equal(exec.status, 200, exec.text);
+  assert.ok(exec.json.deletedCids.includes("cid_ghost_platform"));
+  assert.equal(count("SELECT COUNT(*) c FROM user_conversations WHERE cid='cid_ghost_platform'"), 0);
+  assert.equal(count("SELECT COUNT(*) c FROM logical_conversations WHERE local_conv_id='cid_ghost_orphan'"), 0);
+  assert.ok(tombstone("slot-1", "cid_ghost_platform"));
+  assert.ok(tombstone("slot-1", "cid_ghost_cached"));
+  const cached = pool.localTextCache.getConversationList("slot-1");
+  assert.ok(!cached.items.some((i) => i.cid === "cid_ghost_cached"));
+  const list = await call("alice", "GET", "/api/gemini/conversations?limit=100");
+  assert.ok(![...list.json.items, ...(list.json.pinnedItems || [])]
+    .some((i) => ["cid_ghost_platform", "cid_ghost_orphan"].includes(i.cid)));
 });

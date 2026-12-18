@@ -157,8 +157,29 @@ export function createConversationMigrationManager({
     const upstream = normalizeConvId(upstreamConvId);
     const slot = String(activeSlotId || "").trim();
     if (local && isConversationTombstoned(dbHandle, "", local)) return true;
-    if (upstream && slot && isConversationTombstoned(dbHandle, slot, upstream)) return true;
-    if (upstream && upstream !== local && isConversationTombstoned(dbHandle, "", upstream) && !slot) return true;
+    // An upstream cid is a single Google chat: a tombstone for it on ANY slot
+    // (e.g. an older migration hop) means this logical chat was deleted.
+    if (upstream && isConversationTombstoned(dbHandle, slot, upstream)) return true;
+    if (upstream && upstream !== local && isConversationTombstoned(dbHandle, "", upstream)) return true;
+    // Migration hops: A -> B deleted/tombstoned on hop A must not survive on B.
+    try {
+      const ids = [local, upstream].filter(Boolean);
+      if (ids.length) {
+        const placeholders = ids.map(() => "?").join(", ");
+        const hops = dbHandle.prepare(
+          `SELECT from_slot_id, from_upstream_cid, to_slot_id, to_upstream_cid, local_conv_id
+             FROM slot_migration_history
+            WHERE local_conv_id IN (${placeholders})
+               OR from_upstream_cid IN (${placeholders})
+               OR to_upstream_cid IN (${placeholders})`
+        ).all(...ids, ...ids, ...ids);
+        for (const h of hops) {
+          if (isConversationTombstoned(dbHandle, "", h.local_conv_id)) return true;
+          if (h.from_upstream_cid && isConversationTombstoned(dbHandle, h.from_slot_id, h.from_upstream_cid)) return true;
+          if (h.to_upstream_cid && isConversationTombstoned(dbHandle, h.to_slot_id, h.to_upstream_cid)) return true;
+        }
+      }
+    } catch {}
     return false;
   }
 
@@ -191,26 +212,62 @@ export function createConversationMigrationManager({
     if (sid && clean) add(sid, clean);
     if (sid && cleanUpstream) add(sid, cleanUpstream);
     if (!clean && !cleanUpstream) return targets;
+    const probeIds = Array.from(new Set(
+      [clean, cleanUpstream].filter(Boolean).flatMap((c) => [c, `c_${c}`])
+    ));
+    const ph = probeIds.map(() => "?").join(", ");
+    const localIds = new Set([clean, cleanUpstream].filter(Boolean));
     try {
+      // Ownership + history discovery works even when the logical row is
+      // already gone (partial cleanup / pre-tombstone deletes).
+      try {
+        const owned = dbHandle.prepare(
+          `SELECT slot_id, cid, user_id, local_conv_id FROM user_conversations
+            WHERE local_conv_id IN (${ph}) OR cid IN (${ph})`
+        ).all(...probeIds, ...probeIds);
+        for (const o of owned) {
+          const lc = normalizeConvId(o.local_conv_id) || clean;
+          if (lc) localIds.add(lc);
+          add(o.slot_id, o.cid, lc, o.user_id);
+          if (lc) add(o.slot_id, lc, lc, o.user_id);
+        }
+      } catch {}
+      try {
+        const hist = dbHandle.prepare(
+          `SELECT local_conv_id, from_slot_id, from_upstream_cid, to_slot_id, to_upstream_cid
+             FROM slot_migration_history
+            WHERE local_conv_id IN (${ph}) OR from_upstream_cid IN (${ph}) OR to_upstream_cid IN (${ph})`
+        ).all(...probeIds, ...probeIds, ...probeIds);
+        for (const h of hist) {
+          const lc = normalizeConvId(h.local_conv_id);
+          if (lc) localIds.add(lc);
+          add(h.from_slot_id, h.from_upstream_cid, lc);
+          add(h.to_slot_id, h.to_upstream_cid, lc);
+          if (lc) { add(h.from_slot_id, lc, lc); add(h.to_slot_id, lc, lc); }
+        }
+      } catch {}
+      const localProbe = Array.from(localIds).flatMap((c) => [c, `c_${c}`]);
+      const lph = localProbe.map(() => "?").join(", ");
       const rows = dbHandle.prepare(
         `SELECT * FROM logical_conversations
-          WHERE local_conv_id = ? OR upstream_conv_id = ? OR upstream_conv_id = ?`
-      ).all(clean, clean, cleanUpstream || clean);
+          WHERE local_conv_id IN (${lph}) OR upstream_conv_id IN (${ph})`
+      ).all(...localProbe, ...probeIds);
       for (const row of rows) {
-        add(row.active_slot_id, row.upstream_conv_id, row.local_conv_id, row.owner_user_id);
-        add(row.active_slot_id, row.local_conv_id, row.local_conv_id, row.owner_user_id);
+        const lc = normalizeConvId(row.local_conv_id);
+        add(row.active_slot_id, row.upstream_conv_id, lc, row.owner_user_id);
+        add(row.active_slot_id, lc, lc, row.owner_user_id);
         const hist = dbHandle.prepare(
-          "SELECT from_slot_id, from_upstream_cid, to_slot_id, to_upstream_cid FROM slot_migration_history WHERE local_conv_id = ?"
-        ).all(row.local_conv_id);
+          "SELECT from_slot_id, from_upstream_cid, to_slot_id, to_upstream_cid FROM slot_migration_history WHERE local_conv_id IN (?, ?)"
+        ).all(row.local_conv_id, lc);
         for (const h of hist) {
-          add(h.from_slot_id, h.from_upstream_cid, row.local_conv_id, row.owner_user_id);
-          add(h.to_slot_id, h.to_upstream_cid, row.local_conv_id, row.owner_user_id);
+          add(h.from_slot_id, h.from_upstream_cid, lc, row.owner_user_id);
+          add(h.to_slot_id, h.to_upstream_cid, lc, row.owner_user_id);
         }
         try {
           const owned = dbHandle.prepare(
-            "SELECT slot_id, cid, user_id FROM user_conversations WHERE local_conv_id = ?"
-          ).all(row.local_conv_id);
-          for (const o of owned) add(o.slot_id, o.cid, row.local_conv_id, o.user_id);
+            "SELECT slot_id, cid, user_id FROM user_conversations WHERE local_conv_id IN (?, ?)"
+          ).all(row.local_conv_id, lc);
+          for (const o of owned) add(o.slot_id, o.cid, lc, o.user_id);
         } catch {}
       }
     } catch {}
@@ -820,17 +877,41 @@ export function createConversationMigrationManager({
     // when the delete request used the upstream id (or vice versa).
     let rows = [];
     try {
+      const probeIds = Array.from(new Set(
+        [cleanLocal, cleanUpstream].filter(Boolean).flatMap((c) => [c, `c_${c}`])
+      ));
+      const ph = probeIds.map(() => "?").join(", ");
+      // Resolve local ids through migration hops too: deleting by an old
+      // hop's upstream cid must still find (and remove) the logical row.
+      const hopLocalIds = new Set();
+      try {
+        for (const h of dbHandle.prepare(
+          `SELECT local_conv_id FROM slot_migration_history
+            WHERE local_conv_id IN (${ph}) OR from_upstream_cid IN (${ph}) OR to_upstream_cid IN (${ph})`
+        ).all(...probeIds, ...probeIds, ...probeIds)) {
+          const lc = normalizeConvId(h.local_conv_id);
+          if (lc) hopLocalIds.add(lc);
+        }
+      } catch {}
+      try {
+        for (const o of dbHandle.prepare(
+          `SELECT local_conv_id FROM user_conversations WHERE local_conv_id IN (${ph}) OR cid IN (${ph})`
+        ).all(...probeIds, ...probeIds)) {
+          const lc = normalizeConvId(o.local_conv_id);
+          if (lc) hopLocalIds.add(lc);
+        }
+      } catch {}
+      const localProbe = Array.from(new Set([...probeIds, ...Array.from(hopLocalIds).flatMap((c) => [c, `c_${c}`])]));
+      const lph = localProbe.map(() => "?").join(", ");
       rows = dbHandle.prepare(
         `SELECT local_conv_id, owner_user_id, active_slot_id, upstream_conv_id
            FROM logical_conversations
-          WHERE local_conv_id = ? OR upstream_conv_id = ? OR upstream_conv_id = ?`
-      ).all(cleanLocal, cleanLocal, cleanUpstream || cleanLocal);
+          WHERE local_conv_id IN (${lph}) OR upstream_conv_id IN (${ph})`
+      ).all(...localProbe, ...probeIds);
+      // NOTE: no active_slot_id filter — a cross-slot logical row is the
+      // same conversation; filtering by the request slot left orphans.
+      void sid;
     } catch {}
-    if (sid) {
-      rows = rows.filter((r) =>
-        normalizeConvId(r.local_conv_id) === cleanLocal ||
-        String(r.active_slot_id || "") === sid);
-    }
     for (const row of rows) {
       if (!isAdmin && ownerUserId && row.owner_user_id !== String(ownerUserId)) {
         const err = new Error("You do not have permission to delete this conversation");
@@ -846,9 +927,12 @@ export function createConversationMigrationManager({
     dbHandle.exec("BEGIN IMMEDIATE;");
     try {
       for (const id of localIds) {
-        dbHandle.prepare("DELETE FROM conversation_turns WHERE local_conv_id = ?").run(id);
-        dbHandle.prepare("DELETE FROM slot_migration_history WHERE local_conv_id = ?").run(id);
-        dbHandle.prepare("DELETE FROM logical_conversations WHERE local_conv_id = ?").run(id);
+        dbHandle.prepare("DELETE FROM conversation_turns WHERE local_conv_id IN (?, ?)").run(id, `c_${id}`);
+        dbHandle.prepare("DELETE FROM slot_migration_history WHERE local_conv_id IN (?, ?)").run(id, `c_${id}`);
+        dbHandle.prepare("DELETE FROM logical_conversations WHERE local_conv_id IN (?, ?)").run(id, `c_${id}`);
+        try {
+          dbHandle.prepare("DELETE FROM user_conversations WHERE local_conv_id IN (?, ?)").run(id, `c_${id}`);
+        } catch {}
       }
       dbHandle.exec("COMMIT;");
     } catch (err) {
@@ -1122,6 +1206,18 @@ export function createConversationMigrationManager({
           if (!newUpstreamCid) {
             throw new Error("The new slot did not return a valid new upstream conversation ID");
           }
+          // Delete race: if the chat was deleted while the migration send
+          // was in flight, never commit the logical row / history hop.
+          if (isLogicalTombstoned({
+            localConvId: cleanLocal,
+            activeSlotId: logical.activeSlotId,
+            upstreamConvId: logical.upstreamConvId,
+          }) || isConversationTombstoned(dbHandle, cand.slotId, newUpstreamCid)) {
+            const err = new Error("This chat has been deleted");
+            err.status = 404;
+            err.code = "NOT_FOUND";
+            throw err;
+          }
 
           // PHASE 2: Atomic single-transaction commit (ONLY after new slot succeeded!)
           const ts = now();
@@ -1198,6 +1294,14 @@ export function createConversationMigrationManager({
           };
         } catch (err) {
           lastErr = err;
+          if (isLogicalTombstoned({
+            localConvId: cleanLocal,
+            activeSlotId: logical.activeSlotId,
+            upstreamConvId: logical.upstreamConvId,
+          })) {
+            // Deleted mid-migration: no rollback audit row may resurrect it.
+            throw err;
+          }
           // Rollback audit log ONLY — logical_conversations & conversation_turns remain 100% untouched!
           try {
             dbHandle

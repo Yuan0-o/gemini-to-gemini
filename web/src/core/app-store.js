@@ -533,6 +533,53 @@ export function createAppStore(options = {}) {
     emit(prevState);
   }
 
+  // Recently-deleted cids (60s TTL): stale in-flight list responses, SSE
+  // replays and detached-job pollers must never resurrect a deleted chat.
+  const RECENTLY_DELETED_TTL_MS = 60_000;
+  const recentlyDeletedCids = new Map();
+  const cleanDeletedCid = (cid) => String(cid ?? "").replace(/^c_/, "").trim();
+  function pruneRecentlyDeleted(now = Date.now()) {
+    for (const [k, at] of recentlyDeletedCids) {
+      if (now - at > RECENTLY_DELETED_TTL_MS) recentlyDeletedCids.delete(k);
+    }
+    while (recentlyDeletedCids.size > 256) {
+      recentlyDeletedCids.delete(recentlyDeletedCids.keys().next().value);
+    }
+  }
+  function markRecentlyDeleted(cid) {
+    const clean = cleanDeletedCid(cid);
+    if (!clean || clean.startsWith("__pending__")) return false;
+    pruneRecentlyDeleted();
+    recentlyDeletedCids.set(clean, Date.now());
+    return true;
+  }
+  function clearRecentlyDeleted(cid) {
+    return recentlyDeletedCids.delete(cleanDeletedCid(cid));
+  }
+  function isRecentlyDeleted(cid) {
+    const clean = cleanDeletedCid(cid);
+    if (!clean) return false;
+    pruneRecentlyDeleted();
+    return recentlyDeletedCids.has(clean);
+  }
+  /** Immediately strip a cid from both sidebar lists + owned set. */
+  function removeConversation(cid, { markDeleted = false } = {}) {
+    const clean = cleanDeletedCid(cid);
+    if (!clean) return false;
+    if (markDeleted) markRecentlyDeleted(clean);
+    const uid = normalizeId(state.user?.id);
+    const nextOwned = (state.ownedCids || []).filter((item) => cleanDeletedCid(item) !== clean);
+    if (uid && nextOwned.length !== (state.ownedCids || []).length) {
+      safeWriteOwnedCidsStorage(themeStorage, uid, nextOwned);
+    }
+    commit({
+      conversations: (state.conversations || []).filter((c) => cleanDeletedCid(c?.cid || c?.id) !== clean),
+      pinnedConversations: (state.pinnedConversations || []).filter((c) => cleanDeletedCid(c?.cid || c?.id) !== clean),
+      ownedCids: nextOwned,
+    });
+    return true;
+  }
+
   function applyThemeToDocument(mode, resolved) {
     if (!doc) return;
     const isDark = resolved === "dark";
@@ -688,6 +735,7 @@ export function createAppStore(options = {}) {
   function recordOwnedCid(cid) {
     const clean = String(cid ?? "").replace(/^c_/, "").trim();
     if (!clean || /^temp[:_-]/i.test(clean) || !VALID_OWNED_CID_RE.test(clean)) return false;
+    if (isRecentlyDeleted(clean)) return false;
     const uid = normalizeId(state.user?.id);
     const next = sanitizeOwnedCidList([clean, ...(state.ownedCids || [])]);
     if (uid) {
@@ -700,7 +748,7 @@ export function createAppStore(options = {}) {
   function syncOwnedCids(serverOwnedCids) {
     if (!Array.isArray(serverOwnedCids)) return false;
     const uid = normalizeId(state.user?.id);
-    const next = sanitizeOwnedCidList(serverOwnedCids);
+    const next = sanitizeOwnedCidList(serverOwnedCids).filter((c) => !isRecentlyDeleted(c));
     if (uid) {
       safeWriteOwnedCidsStorage(themeStorage, uid, next);
     }
@@ -906,11 +954,13 @@ export function createAppStore(options = {}) {
 
   function setConversations({ items, pinnedItems, nextCursor, hasMore, append = false } = {}) {
     const patch = {};
+    const notDeleted = (arr) => (Array.isArray(arr) ? arr : [])
+      .filter((c) => !isRecentlyDeleted(c?.cid || c?.id));
     if (items !== undefined) {
-      patch.conversations = dedupeConversations(state.conversations, items, Boolean(append));
+      patch.conversations = dedupeConversations(notDeleted(state.conversations), notDeleted(items), Boolean(append));
     }
     if (pinnedItems !== undefined) {
-      patch.pinnedConversations = dedupeConversations(state.pinnedConversations, pinnedItems, false);
+      patch.pinnedConversations = dedupeConversations(notDeleted(state.pinnedConversations), notDeleted(pinnedItems), false);
     }
     if (nextCursor !== undefined) {
       patch.conversationsCursor = nextCursor;
@@ -1272,6 +1322,10 @@ export function createAppStore(options = {}) {
     recordOwnedCid,
     syncOwnedCids,
     removeOwnedCid,
+    removeConversation,
+    markRecentlyDeleted,
+    clearRecentlyDeleted,
+    isRecentlyDeleted,
     setSlotStatus,
     setUpdateInfo,
     setRelayMeta,

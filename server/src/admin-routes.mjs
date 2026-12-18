@@ -32,6 +32,8 @@ import {
   crawlAndMigrateUpstreamUnowned,
   auditLegacyMigratedConversations,
   pruneLegacyMigratedConversations,
+  auditGhostConversations,
+  pruneGhostConversations,
   quarantineLegacyMigratedConversations,
 } from "./conversation-ownership-migration.mjs";
 
@@ -687,12 +689,16 @@ export function createAdminRouter({
   });
 
   // Collect live upstream cids for audit/prune missing-upstream checks.
+  // `complete` is true only when pagination provably finished
+  // (hasMore === false or no next cursor); a partial page must never
+  // drive missing-upstream deletion.
   const fetchUpstreamCids = async (slotId) => {
     const rt = slotPool?.getSlotRuntime?.(slotId, { createIfMissing: false });
     const listFn = slotPool?.modules?.conversations?.listConversations;
     if (!rt || typeof listFn !== "function") return null;
     const cids = [];
     let cursor = "";
+    let complete = false;
     for (let page = 0; page < 20; page += 1) {
       const res = await listFn(rt, { cursor, limit: 100 });
       for (const it of [...(res?.pinnedItems || []), ...(res?.items || [])]) {
@@ -700,9 +706,9 @@ export function createAdminRouter({
         if (c) cids.push(c);
       }
       cursor = String(res?.nextCursor || "").trim();
-      if (!cursor || res?.hasMore === false) break;
+      if (!cursor || res?.hasMore === false) { complete = true; break; }
     }
-    return cids;
+    return { cids, complete };
   };
 
   adminSubRouter.get("/slots/:slotId/legacy-migration/audit", async (req, res) => {
@@ -710,17 +716,20 @@ export function createAdminRouter({
       const slotId = String(req.params.slotId || "").trim();
       const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
       if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
-      let upstreamCids = null, upstreamCheckError = "";
+      let upstreamCids = null, upstreamComplete = false, upstreamCheckError = "";
       if (req.query?.checkUpstream === "1" || req.query?.checkUpstream === "true") {
         try {
-          upstreamCids = await fetchUpstreamCids(slotId);
-          if (!upstreamCids) upstreamCheckError = "slot runtime unavailable";
+          const fetched = await fetchUpstreamCids(slotId);
+          if (!fetched) upstreamCheckError = "slot runtime unavailable";
+          else { upstreamCids = fetched.cids; upstreamComplete = fetched.complete; }
         } catch (err) {
           upstreamCheckError = String(err?.message || "upstream list failed");
         }
       }
-      const audit = auditLegacyMigratedConversations(dbHandle, slotId, { upstreamCids });
-      res.json({ ok: true, ...audit, ...(upstreamCheckError ? { upstreamCheckError } : {}) });
+      const includeAllSources = req.query?.includeAllSources === "1" || req.query?.includeAllSources === "true";
+      const audit = auditLegacyMigratedConversations(dbHandle, slotId, { upstreamCids, includeAllSources });
+      const ghosts = auditGhostConversations(dbHandle, slotId, { upstreamCids, upstreamComplete });
+      res.json({ ok: true, ...audit, ghosts, upstreamComplete, ...(upstreamCheckError ? { upstreamCheckError } : {}) });
     } catch (err) { sendError(res, err); }
   });
 
@@ -731,11 +740,15 @@ export function createAdminRouter({
       if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
       const body = req.body && typeof req.body === "object" ? req.body : {};
       let upstreamCids = Array.isArray(body.upstreamCids) ? body.upstreamCids : null;
+      // Admin-supplied upstream sets are taken as complete unless flagged otherwise.
+      let upstreamComplete = upstreamCids ? body.upstreamComplete !== false : false;
       if (body.pruneMissingUpstream && !upstreamCids) {
-        upstreamCids = await fetchUpstreamCids(slotId).catch(() => null);
-        if (!upstreamCids) {
+        const fetched = await fetchUpstreamCids(slotId).catch(() => null);
+        if (!fetched) {
           throw createRouteError(502, "PROXY_10808_ERROR", "Could not list upstream conversations for pruneMissingUpstream");
         }
+        upstreamCids = fetched.cids;
+        upstreamComplete = fetched.complete;
       }
       const result = pruneLegacyMigratedConversations(dbHandle, slotId, {
         dryRun: body.dryRun !== false,
@@ -744,12 +757,67 @@ export function createAdminRouter({
         ownerUserId: String(body.ownerUserId || ""),
         pruneMissingUpstream: Boolean(body.pruneMissingUpstream),
         upstreamCids,
+        upstreamComplete,
+        includeAllSources: Boolean(body.includeAllSources),
         deletedByUserId: String(req.user?.id || ""),
         markDeleted: typeof slotPool?.markConversationDeleted === "function"
           ? (s, c, opts) => slotPool.markConversationDeleted(s, c, opts)
           : null,
       });
       if (!result.ok) throw createRouteError(400, "FORBIDDEN", result.error || "Prune failed");
+      res.json({ ok: true, ...result });
+    } catch (err) { sendError(res, err); }
+  });
+
+  // Ghost history audit/purge (all sources). Dry-run by default;
+  // missing-upstream deletion requires a provably complete upstream list.
+  adminSubRouter.get("/slots/:slotId/conversations/ghost-audit", async (req, res) => {
+    try {
+      const slotId = String(req.params.slotId || "").trim();
+      const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
+      if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
+      let upstreamCids = null, upstreamComplete = false, upstreamCheckError = "";
+      if (req.query?.checkUpstream === "1" || req.query?.checkUpstream === "true") {
+        try {
+          const fetched = await fetchUpstreamCids(slotId);
+          if (!fetched) upstreamCheckError = "slot runtime unavailable";
+          else { upstreamCids = fetched.cids; upstreamComplete = fetched.complete; }
+        } catch (err) {
+          upstreamCheckError = String(err?.message || "upstream list failed");
+        }
+      }
+      const ghosts = auditGhostConversations(dbHandle, slotId, { upstreamCids, upstreamComplete });
+      res.json({ ok: true, ...ghosts, ...(upstreamCheckError ? { upstreamCheckError } : {}) });
+    } catch (err) { sendError(res, err); }
+  });
+
+  adminSubRouter.post("/slots/:slotId/conversations/purge-ghosts", async (req, res) => {
+    try {
+      const slotId = String(req.params.slotId || "").trim();
+      const slot = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(slotId);
+      if (!slot) throw createRouteError(404, "NOT_FOUND", "Slot not found");
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      let upstreamCids = Array.isArray(body.upstreamCids) ? body.upstreamCids : null;
+      let upstreamComplete = upstreamCids ? body.upstreamComplete !== false : false;
+      if ((body.pruneMissingUpstream || body.checkUpstream) && !upstreamCids) {
+        const fetched = await fetchUpstreamCids(slotId).catch(() => null);
+        if (!fetched) {
+          throw createRouteError(502, "PROXY_10808_ERROR", "Could not list upstream conversations for ghost purge");
+        }
+        upstreamCids = fetched.cids;
+        upstreamComplete = fetched.complete;
+      }
+      const result = pruneGhostConversations(dbHandle, slotId, {
+        dryRun: body.dryRun !== false,
+        upstreamCids,
+        upstreamComplete,
+        pruneMissingUpstream: Boolean(body.pruneMissingUpstream),
+        deletedByUserId: String(req.user?.id || ""),
+        markDeleted: typeof slotPool?.markConversationDeleted === "function"
+          ? (s2, c, opts) => slotPool.markConversationDeleted(s2, c, opts)
+          : null,
+      });
+      if (!result.ok) throw createRouteError(400, "FORBIDDEN", result.error || "Ghost purge failed");
       res.json({ ok: true, ...result });
     } catch (err) { sendError(res, err); }
   });

@@ -2306,7 +2306,7 @@ test("Audit #06 & #10 & #18: 上游401区分authScope、站内分享只读放行
     const afterDelete = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_shared_10`, {
       headers: { Authorization: "Bearer tok-bob" },
     });
-    assert.equal(afterDelete.status, 403, "删除原会话后站内分享权限必须自动撤销");
+    assert.equal(afterDelete.status, 404, "删除原会话后站内分享权限必须自动撤销（墓碑对所有人 404，不泄露存在性）");
 
     // 6. Audit #18: db.mjs 使用默认用户名 + 自定义强密码初始化时，启动警告绝不打印明文强密码
     const strongSecret = "MyCustomStrongPass_998877!";

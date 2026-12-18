@@ -497,6 +497,11 @@ function createAppController() {
       try {
         const statusRes = await api.getChatStreamStatus(reqId);
         const realCid = String(statusRes?.cid || "").trim();
+        if (realCid && appStore.isRecentlyDeleted?.(realCid)) {
+          detachedPendingJobs.delete(reqId);
+          clearSidebarGeneratingState({ cid: realCid, requestId: reqId, removeOrphanPending: true });
+          continue;
+        }
         if (realCid) {
           entry.cid = realCid;
           appStore.recordOwnedCid?.(realCid);
@@ -838,8 +843,34 @@ function createAppController() {
     }
   }
 
+  function evictDeletedConversation(targetCid) {
+    const clean = String(targetCid || "").replace(/^c_/, "").trim();
+    if (!clean) return;
+    // Immediate eviction: a later SSE event must not drop this deletion
+    // via the debounce timer, and pollers must not re-insert it.
+    if (typeof sidebarCtrl?.evictConversation === "function") {
+      sidebarCtrl.evictConversation(clean, { markDeleted: true });
+    } else {
+      appStore.removeConversation?.(clean, { markDeleted: true });
+    }
+    appStore.removeOwnedCid?.(clean);
+    for (const [reqId, entry] of Array.from(detachedPendingJobs.entries())) {
+      if (String(entry?.cid || "").replace(/^c_/, "").trim() === clean) {
+        detachedPendingJobs.delete(reqId);
+      }
+    }
+    secondaryViewsCtrl?.invalidateCaches?.({ images: true });
+    if (appStore.getState().cid === clean) {
+      resetToNewChat({ fromHistory: true });
+    }
+  }
+
   function scheduleSilentCrossDeviceSync(ev = {}) {
     if (currentMode !== "workspace" || !dom) return;
+    const immediateCid = String(ev?.cid || "").trim();
+    if (ev?.reason === "conversation_deleted" && immediateCid) {
+      evictDeletedConversation(immediateCid);
+    }
     if (workspaceSyncDebounceTimer) clearTimeout(workspaceSyncDebounceTimer);
     workspaceSyncDebounceTimer = setTimeout(() => {
       workspaceSyncDebounceTimer = null;
@@ -849,12 +880,7 @@ function createAppController() {
       const targetCid = String(ev?.cid || "").trim();
       const eventReqId = String(ev?.requestId || "").trim();
       if (ev?.reason === "conversation_deleted" && targetCid) {
-        appStore.removeOwnedCid?.(targetCid);
-        secondaryViewsCtrl?.invalidateCaches?.({ images: true });
-      }
-      if (ev?.reason === "conversation_deleted" && targetCid && st.cid === targetCid) {
-        resetToNewChat({ fromHistory: true });
-        return;
+        return; // already evicted immediately above
       }
       if (
         !convLoading &&
@@ -2499,15 +2525,22 @@ function createAppController() {
       if (myEpoch !== convLoadEpoch || ctrl.signal.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.cancelled) return;
       convLoading = false;
       if (Number(err?.status) === 403 || String(err?.code || "").toUpperCase() === "FORBIDDEN") {
+        // Not ours / no access: evict from sidebar immediately, then reload.
+        if (typeof sidebarCtrl?.evictConversation === "function") {
+          sidebarCtrl.evictConversation(cleanCid, { markDeleted: false });
+        } else {
+          appStore.removeConversation?.(cleanCid, { markDeleted: false });
+        }
         appStore.removeOwnedCid?.(cleanCid);
         overlayManager.toast(AUTH_COPY.conversationNoAccess, { type: "error" });
+        void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
         resetToNewChat({ fromHistory: true });
         return;
       }
       if (Number(err?.status) === 404 || String(err?.code || "").toUpperCase() === "NOT_FOUND") {
-        // Deleted (or gone) chat opened directly: drop it everywhere.
-        appStore.removeOwnedCid?.(cleanCid);
-        secondaryViewsCtrl?.invalidateCaches?.({ images: true });
+        // Deleted (or gone) chat opened directly: drop it everywhere now,
+        // mark recently-deleted so stale lists cannot resurrect it.
+        evictDeletedConversation(cleanCid);
         void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
         resetToNewChat({ fromHistory: true });
         return;
@@ -2611,6 +2644,7 @@ function createAppController() {
   } = {}) {
     const targetCid = String(cid || "").trim();
     if (!targetCid) return;
+    if (appStore.isRecentlyDeleted?.(targetCid)) return;
     const st = appStore.getState();
     const pinned = Array.isArray(st.pinnedConversations) ? [...st.pinnedConversations] : [];
     const items = Array.isArray(st.conversations) ? [...st.conversations] : [];
@@ -3910,7 +3944,7 @@ function createAppController() {
         onPendingCidResolved: ({ requestId = "", cid = "", job = null } = {}) => {
           const cleanReq = String(requestId || "").trim();
           const cleanCid = String(cid || "").trim();
-          if (!cleanCid) return;
+          if (!cleanCid || appStore.isRecentlyDeleted?.(cleanCid)) return;
           appStore.recordOwnedCid?.(cleanCid);
           const entry = cleanReq ? detachedPendingJobs.get(cleanReq) : null;
           if (entry) {
@@ -3929,7 +3963,15 @@ function createAppController() {
             });
           }
         },
-        onConversationDeleted: () => {
+        onConversationDeleted: (targetCid = "") => {
+          const clean = String(targetCid || "").replace(/^c_/, "").trim();
+          if (clean) {
+            for (const [reqId, entry] of Array.from(detachedPendingJobs.entries())) {
+              if (String(entry?.cid || "").replace(/^c_/, "").trim() === clean) {
+                detachedPendingJobs.delete(reqId);
+              }
+            }
+          }
           secondaryViewsCtrl?.invalidateCaches?.({ images: true });
         },
         onLogout: (opts) => {

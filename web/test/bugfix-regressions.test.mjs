@@ -1261,3 +1261,136 @@ test("Regression (HIGH-04): rich-cards executing action button renders act.label
 
   strip.destroy();
 });
+
+// ================= Ghost-history frontend regressions =================
+
+function ghostSidebarHarness({ items = [], apiOverrides = {} } = {}) {
+  const { doc, win } = createMinimalDom();
+  const store = createAppStore({
+    doc, win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u_ghost", username: "tester", role: "user" },
+      view: "chat",
+      conversations: items,
+      pinnedConversations: [],
+    },
+  });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const sidebar = createSidebar({
+    container: host, store,
+    drafts: createDraftStore({ storage: createMemoryStorage() }),
+    overlays,
+    api: {
+      listConversations: async () => ({ items: [], pinnedItems: [], hasMore: false, nextCursor: null }),
+      deleteConversation: async () => ({ ok: true }),
+      ...apiOverrides,
+    },
+    autoLoad: false, doc, win,
+  });
+  return { doc, win, store, overlays, host, sidebar };
+}
+const ghostCids = (store) => [
+  ...store.getState().pinnedConversations, ...store.getState().conversations,
+].map((c) => c.cid);
+
+test("ghost: delete during in-flight list load cannot be resurrected by stale response", async () => {
+  let resolveList;
+  const listGate = new Promise((r) => { resolveList = r; });
+  let listCalls = 0;
+  const { store, overlays, sidebar } = ghostSidebarHarness({
+    items: [{ cid: "c_del_ghost", title: "Delete me" }, { cid: "c_keep", title: "Keep" }],
+    apiOverrides: {
+      listConversations: async () => {
+        listCalls += 1;
+        if (listCalls === 1) return listGate;
+        // Even a fresh server response still containing the ghost is filtered.
+        return {
+          items: [{ cid: "c_del_ghost", title: "Delete me" }, { cid: "c_keep", title: "Keep" }],
+          pinnedItems: [], hasMore: false, nextCursor: null,
+          resolvedJobs: [
+            { requestId: "req_done_ghost", cid: "c_done_ghost", done: true, isGenerating: false, title: "Done ghost" },
+            { requestId: "req_del", cid: "c_del_ghost", done: true, isGenerating: false, title: "Delete me" },
+          ],
+        };
+      },
+    },
+  });
+  await sidebar.mount();
+  const staleLoad = sidebar.loadConversations({ silent: true });
+  const delPromise = sidebar.deleteConversation("c_del_ghost");
+  overlays.resolveActiveConfirm(true);
+  const delRes = await delPromise;
+  assert.equal(delRes.ok, true);
+  assert.ok(!ghostCids(store).includes("c_del_ghost"));
+
+  resolveList({
+    items: [{ cid: "c_del_ghost", title: "Delete me" }, { cid: "c_keep", title: "Keep" }],
+    pinnedItems: [], hasMore: false, nextCursor: null,
+  });
+  const staleRes = await staleLoad;
+  assert.equal(staleRes.stale, true, "pre-delete list response is stale");
+  assert.ok(!ghostCids(store).includes("c_del_ghost"), "stale response does not resurrect");
+
+  await sidebar.loadConversations({ force: true, silent: true });
+  assert.ok(!ghostCids(store).includes("c_del_ghost"), "recently-deleted filtered from fresh list");
+  assert.ok(!ghostCids(store).includes("c_done_ghost"), "done resolvedJob not re-inserted");
+  assert.ok(ghostCids(store).includes("c_keep"));
+
+  sidebar.destroy(); overlays.destroy(); store.destroy();
+});
+
+test("ghost: delete returning 404 does not roll back into sidebar", async () => {
+  const { store, overlays, sidebar } = ghostSidebarHarness({
+    items: [{ cid: "c_already_gone", title: "Gone" }, { cid: "c_keep2", title: "Keep" }],
+    apiOverrides: {
+      deleteConversation: async () => {
+        throw Object.assign(new Error("not found"), { status: 404, code: "NOT_FOUND" });
+      },
+    },
+  });
+  await sidebar.mount();
+  const delPromise = sidebar.deleteConversation("c_already_gone");
+  overlays.resolveActiveConfirm(true);
+  const res = await delPromise;
+  assert.equal(res.ok, true);
+  assert.equal(res.alreadyDeleted, true);
+  assert.ok(!ghostCids(store).includes("c_already_gone"), "404 delete stays deleted");
+  assert.ok(ghostCids(store).includes("c_keep2"));
+  sidebar.destroy(); overlays.destroy(); store.destroy();
+});
+
+test("ghost: evictConversation removes pinned+recent immediately and blocks re-insertion", async () => {
+  const { store, overlays, sidebar } = ghostSidebarHarness({
+    items: [{ cid: "c_evict", title: "Evict" }, { cid: "c_stay", title: "Stay" }],
+    apiOverrides: {
+      listConversations: async () => ({
+        items: [{ cid: "c_evict", title: "Evict" }, { cid: "c_stay", title: "Stay" }],
+        pinnedItems: [{ cid: "c_evict", title: "Evict", pinned: true }],
+        hasMore: false, nextCursor: null,
+      }),
+    },
+  });
+  await sidebar.mount();
+  store.setConversations({
+    items: [{ cid: "c_stay", title: "Stay" }],
+    pinnedItems: [{ cid: "c_evict", title: "Evict", pinned: true }],
+    append: false,
+  });
+  assert.ok(ghostCids(store).includes("c_evict"));
+  sidebar.evictConversation("c_evict", { markDeleted: true });
+  assert.ok(!ghostCids(store).includes("c_evict"), "evicted from pinned and recent");
+  assert.equal(store.isRecentlyDeleted("c_evict"), true);
+  await sidebar.loadConversations({ force: true, silent: true });
+  assert.ok(!ghostCids(store).includes("c_evict"), "stale server list cannot re-insert evicted chat");
+  assert.ok(ghostCids(store).includes("c_stay"));
+  // Store-level guard: direct setConversations also filters recently-deleted.
+  store.setConversations({
+    items: [{ cid: "c_evict", title: "Evict" }, { cid: "c_stay", title: "Stay" }],
+    pinnedItems: [], append: false,
+  });
+  assert.ok(!ghostCids(store).includes("c_evict"));
+  sidebar.destroy(); overlays.destroy(); store.destroy();
+});

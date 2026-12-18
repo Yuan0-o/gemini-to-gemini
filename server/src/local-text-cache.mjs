@@ -393,9 +393,11 @@ export class LocalTextCacheStore {
     }
   }
 
-  /** Durable tombstone check (deleted_conversations); works even if cache writes are disabled. */
+  /** Durable tombstone check (deleted_conversations); works even if cache writes are disabled.
+   *  Any-slot: a cid tombstoned on a migration hop is dead everywhere. */
   _isTombstoned(slotId, cid) {
-    return isConversationTombstoned(this.db, slotId, cid);
+    return isConversationTombstoned(this.db, slotId, cid) ||
+           isConversationTombstoned(this.db, "", cid);
   }
 
   _getTombstonedSet(slotId) {
@@ -403,7 +405,7 @@ export class LocalTextCacheStore {
     const out = new Set();
     if (!sid || !this.db?.prepare) return out;
     try {
-      for (const r of this.db.prepare("SELECT cid FROM deleted_conversations WHERE slot_id = ?").all(sid)) {
+      for (const r of this.db.prepare("SELECT cid FROM deleted_conversations").all()) {
         const c = normalizeCid(r?.cid);
         if (c) out.add(c);
       }
@@ -763,14 +765,23 @@ export class LocalTextCacheStore {
     if (this._isTombstoned(sid, normCid)) return false;
     try {
       let updatedAny = false;
+      let removedPlaceholder = false;
       const rec = this.getRawConversationRecord(sid, normCid);
       if (rec) {
         const isOnlyPendingUserTurn =
           Array.isArray(rec.turns) && rec.turns.length === 1 && rec.turns[0]?.role === "user";
         if (isOnlyPendingUserTurn) {
           // Stopped before any model output arrived: drop the empty 1-turn placeholder so live fetch heals cleanly
-          this.db.prepare("DELETE FROM cached_conversation_texts WHERE slot_id = ? AND cid = ?").run(sid, normCid);
+          this.db.prepare("DELETE FROM cached_conversation_texts WHERE slot_id = ? AND cid IN (?, ?)").run(sid, normCid, `c_${normCid}`);
           updatedAny = true;
+          // Never-completed chat (no logical turns either): also drop it
+          // from the cached sidebar list instead of leaving a ghost row.
+          try {
+            const turnRow = this.db.prepare(
+              "SELECT COUNT(*) AS c FROM conversation_turns WHERE local_conv_id IN (?, ?)"
+            ).get(normCid, `c_${normCid}`);
+            removedPlaceholder = Number(turnRow?.c || 0) === 0;
+          } catch { removedPlaceholder = true; }
         } else {
           const prevMeta = rec.taskMeta && typeof rec.taskMeta === "object" ? rec.taskMeta : {};
           const nextMeta = {
@@ -789,9 +800,11 @@ export class LocalTextCacheStore {
       const list = this.getConversationList(sid);
       if (list) {
         const clearGen = (arr) =>
-          (Array.isArray(arr) ? arr : []).map((it) =>
-            normalizeCid(it?.cid || it?.id) === normCid ? { ...it, isGenerating: false } : it
-          );
+          (Array.isArray(arr) ? arr : [])
+            .filter((it) => !(removedPlaceholder && normalizeCid(it?.cid || it?.id) === normCid))
+            .map((it) =>
+              normalizeCid(it?.cid || it?.id) === normCid ? { ...it, isGenerating: false } : it
+            );
         this.saveConversationList(sid, {
           items: clearGen(list.items),
           pinnedItems: clearGen(list.pinnedItems),
