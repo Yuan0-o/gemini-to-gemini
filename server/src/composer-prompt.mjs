@@ -93,7 +93,7 @@ export const CLEAR_COMPOSER_TEXT_FN = (sel) => {
   );
   if (!el) return false;
   const chipSel =
-    'uploader-file-preview, .file-preview, .file-preview-container, [data-test-id*="file-preview"], xap-deferred-image-loader, [class*="tool-chip"], [data-test-id*="tool-chip"]';
+    'uploader-file-preview, .file-preview, .file-preview-container, [data-test-id*="file-preview"], xap-deferred-image-loader, [class*="tool-chip"], [data-test-id*="tool-chip"], input-companion-chip, .input-companion-wrapper, [class*="companion-chip"]';
   try {
     if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
       el.value = "";

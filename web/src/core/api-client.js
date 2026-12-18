@@ -122,7 +122,9 @@ export function normalizeErrorCode({ status = 0, code = "", message = "", contex
   if (httpStatus === 0 && (msg.includes("failed to fetch") || msg.includes("network"))) {
     return "PROXY_10808_ERROR";
   }
-  return "UPSTREAM_BUSY";
+  // Unknown errors are not evidence upstream is busy; busy copy requires
+  // an explicit busy code/status above.
+  return "PROXY_10808_ERROR";
 }
 
 export function redactDiagnosticText(raw) {

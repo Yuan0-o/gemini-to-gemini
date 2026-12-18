@@ -273,12 +273,25 @@ function logX11ToolOutcome(event, fields = {}) {
   } catch {}
 }
 
+/**
+ * Tools still missing after mutual-exclusion re-verification. A tool
+ * counts as present when its chip is readable OR its re-enable call
+ * verified it (chip or checked menu entry) — menu_checked activation
+ * means the chip reader cannot see it, not that it is off.
+ */
+export function resolveMissingTools(requestedTools = [], activeAfter = [], reverified = new Set()) {
+  const active = new Set(activeAfter || []);
+  const reverifiedSet = reverified instanceof Set ? reverified : new Set(reverified || []);
+  return (requestedTools || []).filter((t) => !active.has(t) && !reverifiedSet.has(t));
+}
+
 function toolActivationError(toolId, reason) {
   const spec = X11_TOOL_SPECS[toolId];
   const err = new Error(
     `Could not enable the requested ${spec?.label || toolId} tool upstream (${reason}); the message was not sent as plain chat`
   );
   err.code = "TOOL_ACTIVATION_FAILED";
+  err.status = 502;
   err.toolId = toolId;
   err.reason = reason;
   return err;
@@ -1354,24 +1367,37 @@ export async function x11SubmitPromptOnPage(
         if (disRes?.cursor) cursor = disRes.cursor;
         if (!disRes?.ok) throw toolActivationError(staleId, `stale_tool_not_removed:${disRes?.reason || "unknown"}`);
       }
+      const verifiedTools = new Set();
       for (const toolId of requestedTools) {
         const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 2 });
         if (toolRes?.cursor) cursor = toolRes.cursor;
         if (!toolRes?.ok) throw toolActivationError(toolId, toolRes?.reason || "tool_not_verified");
+        verifiedTools.add(toolId);
       }
       // Mutual exclusion: upstream may drop an earlier tool when a later one
-      // is enabled. Re-verify the full set; retry the dropped ones once.
+      // is enabled. Only relevant with >1 requested tool. The chip reader
+      // alone must NOT decide missing: activation often verifies via the
+      // checked menu entry (menu_checked_reopen) precisely because the
+      // chip is not readable, so a chip-only recheck declared every such
+      // tool "missing", threw mutual_exclusion before typing, and the
+      // prompt never reached Gemini (masked as UPSTREAM_BUSY). A missing
+      // tool is re-enabled once; that call's own verification (chip OR
+      // checked menu entry) is the verdict.
       let activeAfter = await x11ReadActiveToolsOnPage(page);
-      let missing = requestedTools.filter((t) => !activeAfter.includes(t));
-      if (missing.length > 0) {
-        for (const toolId of missing) {
-          const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 1 });
-          if (toolRes?.cursor) cursor = toolRes.cursor;
-        }
-        activeAfter = await x11ReadActiveToolsOnPage(page);
-        missing = requestedTools.filter((t) => !activeAfter.includes(t));
+      if (requestedTools.length > 1) {
+        let missing = requestedTools.filter((t) => !activeAfter.includes(t));
         if (missing.length > 0) {
-          throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
+          const reverified = new Set();
+          for (const toolId of missing) {
+            const toolRes = await x11EnableToolOnPage(page, { display, toolId, cursor, signal, attempts: 1 });
+            if (toolRes?.cursor) cursor = toolRes.cursor;
+            if (toolRes?.ok) reverified.add(toolId);
+          }
+          activeAfter = await x11ReadActiveToolsOnPage(page);
+          missing = resolveMissingTools(requestedTools, activeAfter, reverified);
+          if (missing.length > 0) {
+            throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
+          }
         }
       }
       const staleAfter = activeAfter.filter((t) => !requestedTools.includes(t));
@@ -1379,7 +1405,11 @@ export async function x11SubmitPromptOnPage(
         throw toolActivationError(staleAfter[0], `stale_tool_still_active:${staleAfter.join(",")}`);
       }
       if (requestedTools.length > 0) {
-        logX11ToolOutcome("tools_ready", { tools: requestedTools, active: activeAfter });
+        logX11ToolOutcome("tools_ready", {
+          tools: requestedTools,
+          active: activeAfter,
+          verified: [...verifiedTools],
+        });
       }
     }
 
@@ -1482,6 +1512,7 @@ export async function x11SubmitPromptOnPage(
           "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
         );
         err.code = "PROMPT_NOT_IN_COMPOSER";
+        err.status = 502;
         throw err;
       }
       logAttach("prompt_verified", {
@@ -1512,6 +1543,7 @@ export async function x11SubmitPromptOnPage(
         "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
       );
       err.code = "PROMPT_NOT_IN_COMPOSER";
+      err.status = 502;
       throw err;
     }
     const hadTextBeforeEnter = preEditorText.length > 0;

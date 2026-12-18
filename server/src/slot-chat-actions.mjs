@@ -237,7 +237,7 @@ export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model
     allowStallRetry: !longRunning,
     longRunning,
     mediaKinds: expectedMediaKindsForTools(list),
-    mediaGraceMs: list.includes("video_gen") || list.includes("music_gen") ? 90_000 : list.includes("image_gen") ? 20_000 : 0,
+    mediaGraceMs: list.includes("video_gen") || list.includes("music_gen") ? 90_000 : list.includes("image_gen") ? 45_000 : 0,
   };
 }
 
@@ -283,15 +283,20 @@ export function assessExpectedMediaWait({
   ) {
     return { hold: false, fail: false, reason: "text_answer_without_media" };
   }
-  if (hasPendingGenMedia && hasActiveGenerationSignal) {
+  // Upstream is still generating (stop button / spinner / busy target):
+  // never settle text-only, even if the pending-media placeholder was not
+  // recognized. The image card often mounts after the text description;
+  // settling here returned the description with no image. Bounded by the
+  // loop deadline.
+  if (hasActiveGenerationSignal) {
     return { hold: true, fail: false, reason: "pending_media" };
   }
   const graceLimit = hasPendingGenMedia
     ? rawDropped
-      ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
+      ? Math.max(Number(graceMs) || 20_000, 1)
       : Math.max(Number(graceMs) || 0, 180_000)
     : rawDropped
-      ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
+      ? Math.max(Number(graceMs) || 20_000, 1)
       : Math.max(Number(graceMs) || 0, 0);
   if (Number(graceElapsedMs) < graceLimit) {
     return { hold: true, fail: false, reason: hasPendingGenMedia ? "pending_media_grace" : "media_grace" };
@@ -302,6 +307,16 @@ export function assessExpectedMediaWait({
   const text = String(markdown || "").trim();
   if (hasPendingGenMedia || !text || (text.length <= 240 && PLACEHOLDER_MEDIA_TEXT_RE.test(text))) {
     return { hold: false, fail: true, reason: "media_missing" };
+  }
+  // Text claims media was generated but none was extracted: that is an
+  // extraction failure, not a text answer. Fail loudly (retryable) instead
+  // of done with the description and no image.
+  if (
+    /(generated|created|here(?:'s| is) (?:your|the|an?))\b[^.。]{0,60}\b(image|photo|picture|video|song|music|track)\b/i.test(text) ||
+    /(生成|创建)了[^。]{0,40}(图片|照片|图像|视频|音乐|歌曲)/.test(text) ||
+    /这是[^。]{0,30}(图片|照片|图像)/.test(text)
+  ) {
+    return { hold: false, fail: true, reason: "media_extraction_failed" };
   }
   return { hold: false, fail: false, reason: "text_answer_without_media" };
 }
@@ -434,32 +449,86 @@ function isAbortError(err) {
   return Boolean(err && (err.name === "AbortError" || err.code === "ABORT_ERR"));
 }
 
-function normalizeActionError(
+const RELAY_CODE_DEFAULT_STATUS = Object.freeze({
+  UPSTREAM_BUSY: 503,
+  UPSTREAM_TIMEOUT: 504,
+  SLOT_AUTH_EXPIRED: 401,
+  MEDIA_TOKEN_EXPIRED: 410,
+  UNSUPPORTED_FILE: 415,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  PROXY_10808_ERROR: 502,
+  TOOL_ACTIVATION_FAILED: 502,
+});
+
+/**
+ * Classify a raw slot error into a relay error. UPSTREAM_BUSY is only
+ * produced on positive evidence (explicit busy code, 429/503, queue/lock,
+ * rate-limit/captcha text) — never as the unknown-error fallback. The old
+ * fallback masked every unrecognized throw (tool activation without a
+ * status, prompt-not-in-composer, transient Playwright evaluate failures
+ * during upstream navigation) as "upstream busy" seconds after a
+ * successful tool activation, while upstream had in fact generated.
+ * Diagnostic log carries the matched category only, never message content.
+ */
+export function normalizeActionError(
   err,
   fallbackStatus = 502,
-  fallbackCode = "UPSTREAM_BUSY",
+  fallbackCode = "PROXY_10808_ERROR",
   fallbackMessage = "The upstream service is temporarily unavailable. Please try again later."
 ) {
-  if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code) && Number.isInteger(err.status)) {
+  const rawCode = String(err?.code || "");
+  if (rawCode === "PROMPT_NOT_IN_COMPOSER") {
+    logMediaToolOutcome("error_classified", { reason: "prompt_not_in_composer", toCode: "PROXY_10808_ERROR" });
+    return createRelayError(502, "PROXY_10808_ERROR", String(err?.message || fallbackMessage), err);
+  }
+  if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code)) {
+    if (Number.isInteger(err.status)) return err;
+    // Known code without a status: preserve identity, fill the status.
+    err.status = RELAY_CODE_DEFAULT_STATUS[err.code] || fallbackStatus;
     return err;
   }
   const msg = String(err?.message || "");
+  const status = Number(err?.status) || 0;
+  const classify = (reason, outStatus, outCode, outMessage) => {
+    logMediaToolOutcome("error_classified", {
+      reason,
+      fromCode: rawCode || undefined,
+      fromStatus: status || undefined,
+      toCode: outCode,
+    });
+    return createRelayError(outStatus, outCode, outMessage, err);
+  };
+  if (status === 429 || status === 503 || /too many requests|rate.?limit|quota|busy|锁定|接管|captcha|unusual traffic/i.test(msg)) {
+    return classify("busy_evidence", 503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.");
+  }
   if (/timeout|timed out|超时/i.test(msg)) {
-    return createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.", err);
+    return classify("timeout_text", 504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
   }
   if (/auth|login|sign.?in|登录|SNlM0e|401/i.test(msg)) {
-    return createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.", err);
-  }
-  if (/busy|429|503|锁定|接管/i.test(msg)) {
-    return createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.", err);
+    return classify("auth_text", 401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
   }
   if (/not found|未找到|未能定位|不存在|404/i.test(msg)) {
-    return createRelayError(404, "NOT_FOUND", msg || "The target content was not found", err);
+    return classify("not_found_text", 404, "NOT_FOUND", msg || "The target content was not found");
   }
   if (/proxy|socks|10808|ECONNREFUSED|ECONNRESET|ENOTFOUND|EPIPE|sorry/i.test(msg)) {
-    return createRelayError(502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.", err);
+    return classify("proxy_text", 502, "PROXY_10808_ERROR", "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.");
   }
-  return createRelayError(fallbackStatus, fallbackCode, msg || fallbackMessage, err);
+  return classify("unknown_fallback", fallbackStatus, fallbackCode, msg || fallbackMessage);
+}
+
+/**
+ * Category for a transient snapshot-read failure, or null when the error
+ * is not a known navigation/context race. Category only — never content.
+ */
+export function classifyTransientSnapshotError(err) {
+  const msg = String(err?.message || err || "");
+  if (/execution context was destroyed|context was destroyed/i.test(msg)) return "context_destroyed";
+  if (/frame was detached|frame.*detached/i.test(msg)) return "frame_detached";
+  if (/navigat/i.test(msg)) return "navigation";
+  if (/target (page|closed)|page closed|browser has been closed|target closed/i.test(msg)) return "target_closed";
+  if (/protocol error|session closed|connection closed/i.test(msg)) return "protocol_error";
+  return null;
 }
 
 function isPageClosed(page) {
@@ -1568,6 +1637,8 @@ export async function runPageStreamingLoop({
   let lastNormalizedFp = null;
   let lastNormalizedWasGenerating = null;
   let mediaWaitSince = null;
+  let transientSnapshotFailures = 0;
+  let transientSnapshotSince = null;
   const emittedPendingStages = new Set();
 
   while (!controller.signal.aborted) {
@@ -1584,7 +1655,38 @@ export async function runPageStreamingLoop({
       throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page was closed. Please try again.");
     }
 
-    const snap = await readSnapshot();
+    // Snapshot reads race upstream navigation (new chat -> /app/<cid>):
+    // Playwright evaluate throws "Execution context was destroyed" /
+    // frame-detached for a few polls while Gemini actually generates.
+    // That used to abort the whole turn seconds after send (masked as
+    // UPSTREAM_BUSY). Retry transient read failures; only a persistent
+    // failure (or the loop deadline) fails the turn.
+    let snap;
+    try {
+      snap = await readSnapshot();
+      transientSnapshotFailures = 0;
+      transientSnapshotSince = null;
+    } catch (snapErr) {
+      if (isAbortError(snapErr) || controller.signal.aborted) throw snapErr;
+      const category = classifyTransientSnapshotError(snapErr);
+      transientSnapshotFailures += 1;
+      if (!transientSnapshotSince) transientSnapshotSince = Date.now();
+      if (transientSnapshotFailures === 1) {
+        logMediaToolOutcome("snapshot_transient", { category, tools: requestedTools });
+      }
+      const transientElapsedMs = Date.now() - transientSnapshotSince;
+      if (!category || transientElapsedMs > 20_000) {
+        logMediaToolOutcome("snapshot_failed", {
+          category: category || "non_transient",
+          failures: transientSnapshotFailures,
+          elapsedMs: transientElapsedMs,
+          tools: requestedTools,
+        });
+        throw snapErr;
+      }
+      await wakeup.wait(safePollMs);
+      continue;
+    }
     if (snap?.signInGate) {
       throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
@@ -3253,7 +3355,7 @@ async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}
         .evaluate((sel) => Boolean(document.querySelector(sel)), COMPOSER_EDITOR_SELECTOR)
         .catch(() => false);
       if (!exists) {
-        throw createRelayError(502, "UPSTREAM_BUSY", "Could not find the upstream chat input box");
+        throw createRelayError(502, "PROXY_10808_ERROR", "Could not find the upstream chat input box");
       }
     }
 
@@ -3306,7 +3408,7 @@ async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}
         } catch {}
         throw createRelayError(
           502,
-          "UPSTREAM_BUSY",
+          "PROXY_10808_ERROR",
           "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
         );
       }
@@ -3469,7 +3571,7 @@ async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}
       } catch {}
       throw createRelayError(
         502,
-        "UPSTREAM_BUSY",
+        "PROXY_10808_ERROR",
         "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
       );
     }
@@ -3499,7 +3601,7 @@ async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}
   });
 
   if (!filled?.ok) {
-    throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "The upstream input box is unavailable");
+    throw createRelayError(502, "PROXY_10808_ERROR", filled?.error || "The upstream input box is unavailable");
   }
   if (filled.submittedBy === "enter" && page.keyboard && typeof page.keyboard.press === "function") {
     await page.keyboard.press("Enter");

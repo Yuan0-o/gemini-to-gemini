@@ -8,8 +8,10 @@ import {
   assessExpectedMediaWait,
   attachFilesOnPage,
   chooseConfirmationButtonIndex,
+  classifyTransientSnapshotError,
   configurePageComposer,
   expectedMediaKindsForTools,
+  normalizeActionError,
   resolveChatToolTiming,
   runPageStreamingLoop,
 } from "../src/slot-chat-actions.mjs";
@@ -68,13 +70,36 @@ test("assessExpectedMediaWait holds, fails, or settles correctly", () => {
     assessExpectedMediaWait({ ...base, markdown: "Creating your video…", graceElapsedMs: 91_000 }).fail,
     true
   );
-  // Raw media dropped during extraction: bounded 20s grace, then fail.
+  // Raw media dropped during extraction: hold for the media grace, then fail.
   assert.equal(
     assessExpectedMediaWait({ ...base, rawMediaCount: 1, graceElapsedMs: 5_000 }).hold,
     true
   );
   assert.equal(
-    assessExpectedMediaWait({ ...base, rawMediaCount: 1, graceElapsedMs: 21_000 }).reason,
+    assessExpectedMediaWait({ ...base, rawMediaCount: 1, graceElapsedMs: 91_000 }).reason,
+    "media_extraction_failed"
+  );
+  // Active generation signal alone holds: text description arriving before
+  // the image card must not settle text-only.
+  assert.equal(
+    assessExpectedMediaWait({
+      expectKinds: ["image"],
+      graceMs: 45_000,
+      hasActiveGenerationSignal: true,
+      markdown: "为您生成了一张清晨山间木屋露台的照片：远处是阿尔卑斯山。",
+      graceElapsedMs: 999_999,
+    }).hold,
+    true
+  );
+  // Text claiming an image was generated, none extracted, grace elapsed:
+  // extraction failure, not a text answer.
+  assert.equal(
+    assessExpectedMediaWait({
+      expectKinds: ["image"],
+      graceMs: 45_000,
+      markdown: "为您生成了一张清晨山间木屋露台的照片：远处是阿尔卑斯山，前景有木质露台和花盆，画面非常宁静。",
+      graceElapsedMs: 46_000,
+    }).reason,
     "media_extraction_failed"
   );
   // Substantive text answer (upstream refusal) after grace: settle with text.
@@ -576,4 +601,131 @@ test("tool activation failure carries TOOL_ACTIVATION_FAILED, not UPSTREAM_BUSY"
   } finally {
     await browser.close().catch(() => {});
   }
+});
+
+test("normalizeActionError: busy only on evidence, known codes preserved", () => {
+  // Known code without status keeps its identity (was masked as busy).
+  const toolErr = new Error("Could not enable the requested Create image tool upstream (tool_not_verified)");
+  toolErr.code = "TOOL_ACTIVATION_FAILED";
+  const normalizedTool = normalizeActionError(toolErr);
+  assert.equal(normalizedTool.code, "TOOL_ACTIVATION_FAILED");
+  assert.equal(normalizedTool.status, 502);
+
+  // Unknown throw is not upstream busy.
+  const unknown = normalizeActionError(new Error("Execution context was destroyed, most likely because of a navigation"));
+  assert.notEqual(unknown.code, "UPSTREAM_BUSY");
+
+  // Positive busy evidence still maps to busy.
+  assert.equal(normalizeActionError(new Error("429 Too Many Requests")).code, "UPSTREAM_BUSY");
+  const locked = new Error("slot locked");
+  locked.status = 423;
+  assert.equal(normalizeActionError(new Error("rate limit exceeded")).code, "UPSTREAM_BUSY");
+});
+
+test("classifyTransientSnapshotError categories", () => {
+  assert.equal(
+    classifyTransientSnapshotError(new Error("Execution context was destroyed, most likely because of a navigation")),
+    "context_destroyed"
+  );
+  assert.equal(classifyTransientSnapshotError(new Error("Frame was detached")), "frame_detached");
+  assert.equal(classifyTransientSnapshotError(new Error("something else broke")), null);
+});
+
+test("runPageStreamingLoop survives transient snapshot navigation errors, returns image", async () => {
+  let cid = "cid-image-transient";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-i", cid, requestId: "req-i" }),
+    emitEvent: () => {},
+  };
+  let calls = 0;
+  const res = await runPageStreamingLoop({
+    runtime: {
+      slotId: "slot-i",
+      bindCidPage: () => {},
+      signMediaToken: () => "/api/gemini/media/fake-token",
+    },
+    page: { isClosed: () => false },
+    tripletEmitter: emitter,
+    controller: new AbortController(),
+    tracker: new TurnDeltaTracker(),
+    activeRecord: { turnIndex: 1, latestTurn: null },
+    wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+    pollIntervalMs: 15,
+    timeoutMs: 5000,
+    stallTimeoutMs: 0,
+    stableTicksRequired: 2,
+    expectMediaKinds: ["image"],
+    mediaGraceMs: 45_000,
+    requestedTools: ["image_gen"],
+    readSnapshot: async () => {
+      calls += 1;
+      // Navigation to /app/<cid> destroys the execution context for a
+      // few polls right after send, while upstream generates.
+      if (calls <= 3) {
+        throw new Error("Execution context was destroyed, most likely because of a navigation");
+      }
+      if (calls <= 6) {
+        return {
+          found: true,
+          turnIndex: 1,
+          cid,
+          isGenerating: true,
+          hasPendingGenImage: true,
+          hasPendingGenMedia: true,
+          hasActiveGenerationSignal: true,
+          hasStopButton: true,
+          activeSpinnerCount: 1,
+          hasActionBar: false,
+          rawTurn: { role: "model", markdown: "为您生成了一张照片：", media: [] },
+        };
+      }
+      return {
+        found: true,
+        turnIndex: 1,
+        cid,
+        isGenerating: false,
+        hasPendingGenMedia: false,
+        hasActiveGenerationSignal: false,
+        hasStopButton: false,
+        activeSpinnerCount: 0,
+        hasActionBar: true,
+        rawTurn: {
+          role: "model",
+          markdown: "为您生成了一张照片：",
+          media: [
+            {
+              kind: "image",
+              upstreamUrl: "https://lh3.googleusercontent.com/rd-gg/image-1",
+              url: "https://lh3.googleusercontent.com/rd-gg/image-1",
+              mimeType: "image/png",
+              filename: "image-1.png",
+            },
+          ],
+        },
+      };
+    },
+  });
+  assert.equal(res.stopped, false);
+  assert.ok(
+    (res.turn.media || []).some((m) => m.kind === "image"),
+    `expected image media, got ${JSON.stringify(res.turn.media)}`
+  );
+});
+
+test("resolveMissingTools: menu_checked-verified tool is not missing", async () => {
+  const { resolveMissingTools } = await import("../src/x11-native-input.mjs");
+  // Activation verified via checked menu entry; chip reader sees nothing.
+  // Old chip-only recheck threw mutual_exclusion before typing, so the
+  // prompt never reached Gemini and the error surfaced as UPSTREAM_BUSY.
+  assert.deepEqual(resolveMissingTools(["image_gen"], [], new Set(["image_gen"])), []);
+  assert.deepEqual(resolveMissingTools(["image_gen"], ["image_gen"], new Set()), []);
+  assert.deepEqual(resolveMissingTools(["image_gen", "deep_research"], ["image_gen"], new Set()), [
+    "deep_research",
+  ]);
+  assert.deepEqual(
+    resolveMissingTools(["image_gen", "deep_research"], [], new Set(["image_gen", "deep_research"])),
+    []
+  );
 });
