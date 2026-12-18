@@ -12,6 +12,7 @@ process.env.GENERATED_FILE_CACHE_DIR = path.join(testRoot, "file-cache");
 const {
   synthesizeDocumentFiles,
   dropSynthesizedCodeFiles,
+  stripFileExecutionSource,
   inferCanvasFileFormat,
   inferFormatFromText,
   normalizeFormat,
@@ -1054,5 +1055,37 @@ describe("HTML canvas documents", () => {
     const md = await buildLocalFile({ title: "x", content: HTML, format: "md" });
     assert.match(md.buffer.toString(), /# 刘备生平传略/);
     assert.match(md.buffer.toString(), /Formatted body text/);
+  });
+});
+
+describe("file execution source leak", () => {
+  const code = "from docx import Document\ndoc = Document()\ndoc.save('sample_document-v2.docx')";
+  const md = "Here is your file.\n\n```python\n" + code + "\n```";
+  it("strips python-docx source when real docx chip exists", () => {
+    const out = stripFileExecutionSource(md, [{ filename: "sample_document-v2.docx", source: "dom" }]);
+    assert.ok(!out.includes("from docx"));
+    assert.ok(out.includes("Here is your file."));
+  });
+  it("keeps visible code when no generated file", () => {
+    assert.ok(stripFileExecutionSource(md, []).includes("from docx"));
+  });
+  it("normalizeExtractedTurn heals cached leaked turn", () => {
+    const turn = normalizeExtractedTurn({
+      role: "model", markdown: md,
+      generatedFiles: [{ filename: "sample_document-v2.docx", format: "docx", source: "dom", fileIndex: 0 }],
+    }, { turnIndex: 1 });
+    assert.ok(!turn.markdown.includes("from docx"));
+    assert.equal(turn.generatedFiles.length, 1);
+  });
+});
+
+describe("extensionless docx chip", () => {
+  it("heals filename extension from DOCX badge for preview/download", () => {
+    const turn = normalizeExtractedTurn({
+      role: "model", markdown: "file",
+      generatedFiles: [{ name: "sample_document-v2", filename: "sample_document-v2", fileType: "DOCX", source: "dom", fileIndex: 0 }],
+    }, { turnIndex: 1, cid: "abc123" });
+    assert.equal(turn.generatedFiles[0].filename, "sample_document-v2.docx");
+    assert.ok(turn.generatedFiles[0].downloadUrl.includes("sample_document-v2.docx"));
   });
 });

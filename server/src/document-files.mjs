@@ -394,6 +394,28 @@ export function dropSynthesizedCodeFiles(generatedFiles = []) {
   });
 }
 
+/** True for code-execution source that produced a generated document file. */
+export function isFileExecutionSource(code = "") {
+  const c = String(code || "");
+  if (!c) return false;
+  const savesFile = /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx|xlsx|pptx|pdf|csv|zip|png|jpe?g)\b/i.test(c);
+  const docLib = /(?:from\s+docx\b|import\s+docx\b|from\s+pptx\b|import\s+pptx\b|openpyxl|reportlab)/i.test(c);
+  return savesFile && (docLib || /\.save\s*\(/i.test(c));
+}
+
+/**
+ * Strip leaked code-execution source fenced blocks from reply markdown when
+ * the turn already carries a real generated file (heals cached turns).
+ * Visible user-requested code without a generated file is untouched.
+ */
+export function stripFileExecutionSource(markdown = "", generatedFiles = []) {
+  const md = String(markdown || "");
+  if (!md.includes("```") || !(Array.isArray(generatedFiles) && generatedFiles.some(isRealGeneratedFile))) return md;
+  return md.replace(/```[^\n]*\n([\s\S]*?)\n```/g, (whole, code) =>
+    isFileExecutionSource(code) ? "" : whole
+  ).replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function synthesizeDocumentFiles(
   { canvases = [], generatedFiles = [], markdown = "" } = {},
   { prompt = "", turnIndex = 0 } = {}

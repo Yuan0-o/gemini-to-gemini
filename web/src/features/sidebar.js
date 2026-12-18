@@ -155,6 +155,9 @@ export function partitionConversations(pinnedItems = [], recentItems = [], { que
     }
   }
 
+  const byUpdatedDesc = (a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+  pinned.sort(byUpdatedDesc);
+  recent.sort(byUpdatedDesc);
   return {
     pinned,
     recent,

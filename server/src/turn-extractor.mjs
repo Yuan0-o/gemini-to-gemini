@@ -5,7 +5,7 @@ import {
   sanitizeMimeType,
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
-import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, mimeForFormat } from "./document-files.mjs";
+import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, mimeForFormat } from "./document-files.mjs";
 
 export { synthesizeDocumentFiles } from "./document-files.mjs";
 
@@ -3118,6 +3118,15 @@ function __createBrowserTurnExtractor() {
       return (listDepth === 0 ? "\n\n" : "\n") + items.join("\n") + (listDepth === 0 ? "\n\n" : "\n");
     }
 
+    function isFileExecutionSource(code) {
+      const c = String(code || "");
+      if (!c) return false;
+      const savesFile = /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx|xlsx|pptx|pdf|csv|zip|png|jpe?g)\b/i.test(c) ||
+        /\.save\s*\(\s*['"][^'"]+\.(?:docx|xlsx|pptx|pdf)['"]/i.test(c);
+      const docLib = /(?:from\s+docx\b|import\s+docx\b|from\s+pptx\b|import\s+pptx\b|openpyxl|reportlab|python-docx|python-pptx)/i.test(c);
+      return savesFile && (docLib || /\.save\s*\(/i.test(c));
+    }
+
     function toMd(node, listDepth = 0, insideCanvas = false) {
       if (!node) return "";
       if (node.nodeType === 3) return node.nodeValue || "";
@@ -3166,6 +3175,22 @@ function __createBrowserTurnExtractor() {
         return "";
       }
 
+      // Hidden/collapsed subtrees (e.g. Gemini code-execution drawer holding
+      // the python-docx script behind a generated .docx chip) are not reply
+      // content. Math sources are exempt (handled above / below).
+      if (!insideCanvas && tag !== "math" && tag !== "annotation" && !clsLower.includes("katex") && !clsLower.includes("math")) {
+        let hiddenNode = Boolean(node.hidden) || node.getAttribute("aria-hidden") === "true" ||
+          node.getAttribute("aria-expanded") === "false" && /expansion|code-execution|execution/.test(tag + " " + clsLower) ||
+          /code-execution|code_execution|execution-code/.test(tag + " " + clsLower);
+        if (!hiddenNode) {
+          try {
+            const st = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(node) : null;
+            if (st && (st.display === "none" || st.visibility === "hidden")) hiddenNode = true;
+          } catch {}
+        }
+        if (hiddenNode) return "";
+      }
+
       // Fenced code block — short-circuit BEFORE math/markdown/HTML so code characters are NEVER damaged!
       if (tag === "code-block" || tag === "pre") {
         const codeEl = node.querySelector("code") || (tag === "code-block" ? node.querySelector("pre") : null) || node;
@@ -3186,6 +3211,19 @@ function __createBrowserTurnExtractor() {
         }
         lang = lang.replace(/[^a-z0-9_+-]/g, "");
         const code = extractRawCodeText(codeEl);
+        // Code-execution source that produced a generated file in this turn
+        // (python-docx/pptx/openpyxl script saving the .docx/.pptx/...) is
+        // internal machinery, not reply text — official UI keeps it collapsed.
+        if (!insideCanvas && isFileExecutionSource(code)) {
+          let turnHasFile = generatedFiles.length > 0;
+          if (!turnHasFile) {
+            try {
+              const turnRoot = node.closest && node.closest("model-response, .response-container, message-content, .model-response-text");
+              turnHasFile = Boolean(turnRoot && turnRoot.querySelector("generated-file, generated-file-chip, file-preview-chip, [data-test-id*='generated-file']"));
+            } catch {}
+          }
+          if (turnHasFile) return "";
+        }
         const fence = "`".repeat(Math.max(3, maxBacktickRun(code) + 1));
         return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
       }
@@ -5112,7 +5150,13 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const raw = rawList[i];
     if (!raw || typeof raw !== "object") continue;
     const rawName = String(raw.name || raw.filename || "").trim();
-    const filename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
+    let filename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
+    // Chip display names often omit the extension ("sample_document-v2" +
+    // DOCX badge): heal it so preview type + download matching work.
+    const healExt = String(raw.format || raw.fileType || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!filename.includes(".") && /^[a-z0-9]{2,6}$/.test(healExt) && healExt !== "file") {
+      filename = `${filename}.${healExt}`;
+    }
     const displayName = rawName || filename.replace(/\.[^.]+$/, "") || filename;
     const fileType =
       String(raw.fileType || "").trim().toUpperCase() ||
@@ -5531,7 +5575,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
 
   // Clean any legacy @@GEM_BLOCK:...@@ tokens if normalizing legacy input
   const rawMd = String(src.markdown ?? src.text ?? "");
-  const markdown = rawMd
+  let markdown = rawMd
     .replace(/@@GEM_BLOCK:[a-z0-9_-]+:\d+@@/gi, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -5615,6 +5659,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   );
   // Synthesized entries index after the highest surviving DOM fileIndex:
   // dropping a bogus chip must not shift real chips or collide with them.
+  markdown = stripFileExecutionSource(markdown, rawGeneratedFiles);
   const nextSynthesizedIndex =
     rawGeneratedFiles.reduce((max, f) => {
       const idx = Number(f?.fileIndex);

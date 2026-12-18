@@ -604,6 +604,12 @@ test("M12-1: 侧边栏游标分页超 40 条、分页失败保留既有列表与
   assert.equal(part.pinned.length, 1);
   assert.equal(part.recent.length, 1);
   assert.equal(part.recent[0].cid, "b");
+  const ordered = partitionConversations(
+    [{ cid: "p1", title: "P1", updatedAt: 100 }, { cid: "p2", title: "P2", updatedAt: 300 }],
+    [{ cid: "r1", title: "R1", updatedAt: 200 }, { cid: "r2", title: "R2", updatedAt: 400 }, { cid: "r3", title: "R3", updatedAt: 50 }],
+  );
+  assert.deepEqual(ordered.pinned.map((i) => i.cid), ["p2", "p1"]);
+  assert.deepEqual(ordered.recent.map((i) => i.cid), ["r2", "r1", "r3"]);
 
   sidebar.destroy();
   h.overlays.destroy();

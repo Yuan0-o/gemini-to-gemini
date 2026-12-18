@@ -10662,16 +10662,17 @@ export async function downloadGeneratedFile(
             )[0] || null;
             // Explicit download button/anchor first: .chip-lr.clickable
             // opens Gemini's preview modal instead of downloading.
-            const clickTarget =
-              (isAnchor ? targetChip : null) ||
-              explicitBtn ||
-              iconBtn ||
-              anchorEl ||
-              findDeepAll(targetChip, ".chip-lr.clickable")[0] ||
-              targetChip;
-            clickTarget.setAttribute("data-gem-dl-target", tag);
-            clickTarget.scrollIntoView?.({ block: "center", behavior: "instant" });
-            return { ok: true, fallbackName: chipName(targetChip), directUrl };
+            const clickCandidates = [];
+            for (const el of [
+              isAnchor ? targetChip : null, explicitBtn, iconBtn, anchorEl,
+              ...findDeepAll(targetChip, ".download-icon-button, [class*='download'] button, button[class*='download']"),
+              findDeepAll(targetChip, ".chip-lr.clickable")[0], targetChip,
+            ]) {
+              if (el && !clickCandidates.includes(el)) clickCandidates.push(el);
+            }
+            clickCandidates.forEach((el, idx) => el.setAttribute("data-gem-dl-target", `${tag}-${idx}`));
+            clickCandidates[0]?.scrollIntoView?.({ block: "center", behavior: "instant" });
+            return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length };
           },
           {
             tIdx: reqTurnIdx,
@@ -10695,7 +10696,7 @@ export async function downloadGeneratedFile(
         if (located.directUrl && isAllowedGoogleUrl(located.directUrl)) {
           await page
             .evaluate((tag) => {
-              document.querySelectorAll(`[data-gem-dl-target="${tag}"]`).forEach((el) => {
+              document.querySelectorAll(`[data-gem-dl-target^="${tag}"]`).forEach((el) => {
                 el.removeAttribute("data-gem-dl-target");
               });
             }, tagId)
@@ -10713,18 +10714,40 @@ export async function downloadGeneratedFile(
           };
         }
 
-        const locator = page.locator(`[data-gem-dl-target="${tagId}"]`).first();
         let download = null;
         try {
-          const [dl] = await Promise.all([
-            page.waitForEvent("download", { timeout: Math.min(timeoutMs, 35_000) }),
-            locator.click({ timeout: 10_000 }),
-          ]);
-          download = dl;
+          const candidateCount = Math.max(1, Number(located.candidateCount) || 1);
+          for (let ci = 0; ci < candidateCount && !download; ci += 1) {
+            const locator = page.locator(`[data-gem-dl-target="${tagId}-${ci}"]`).first();
+            try {
+              const [dl] = await Promise.all([
+                page.waitForEvent("download", { timeout: ci === candidateCount - 1 ? Math.min(timeoutMs, 35_000) : 8_000 }),
+                locator.click({ timeout: 10_000 }),
+              ]);
+              download = dl;
+            } catch {
+              // Click may have opened Gemini's preview modal instead of
+              // downloading: find its Download button and click that.
+              try {
+                const modalBtn = page.locator(
+                  "mat-dialog-container button[aria-label*='Download' i], [role='dialog'] button[aria-label*='Download' i], mat-dialog-container button[aria-label*='下载'], [role='dialog'] button[aria-label*='下载']"
+                ).first();
+                if (await modalBtn.count()) {
+                  const [dl] = await Promise.all([
+                    page.waitForEvent("download", { timeout: 15_000 }),
+                    modalBtn.click({ timeout: 5_000 }),
+                  ]);
+                  download = dl;
+                }
+              } catch {}
+              try { await page.keyboard.press("Escape"); } catch {}
+            }
+          }
+          if (!download) throw createRelayError(502, "UPSTREAM_BUSY", "Upstream file download did not start");
         } finally {
           await page
             .evaluate((tag) => {
-              document.querySelectorAll(`[data-gem-dl-target="${tag}"]`).forEach((el) => {
+              document.querySelectorAll(`[data-gem-dl-target^="${tag}"]`).forEach((el) => {
                 el.removeAttribute("data-gem-dl-target");
               });
             }, tagId)

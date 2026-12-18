@@ -1738,7 +1738,7 @@ export function createWorkspaceRouter({
               if (!q) localCache?.saveConversationList(slotId, fresh);
               for (const it of [...fresh.items, ...(fresh.pinnedItems || [])]) {
                 slotPool.updateConversationMeta?.(slotId, it?.cid, {
-                  title: it?.title || null, isPinned: Boolean(it?.pinned),
+                  title: it?.title || null, isPinned: Boolean(it?.pinned), preserveOrder: true,
                 });
               }
             }
@@ -2025,6 +2025,11 @@ export function createWorkspaceRouter({
       const finalPinned = filteredPinned.filter(notTombstonedItem);
       filteredPinned.length = 0;
       filteredPinned.push(...finalPinned);
+      // Chronological order (newest first) after all merges/appends
+      // (logical/unassigned/active-job rows must not sink to the bottom).
+      const byUpdatedDesc = (a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+      filteredItems.sort(byUpdatedDesc);
+      filteredPinned.sort(byUpdatedDesc);
 
       res.json({
         ok: true,

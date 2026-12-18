@@ -4293,7 +4293,7 @@ export class SlotPoolManager extends EventEmitter {
                 uc.snippet, uc.local_conv_id, uc.source, u.username AS owner_username
            FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id
           WHERE ${where.join(" AND ")}
-          ORDER BY uc.is_pinned DESC, MAX(uc.last_message_at, uc.updated_at) DESC
+          ORDER BY uc.is_pinned DESC, COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC, uc.updated_at DESC
           LIMIT ? OFFSET ?`
       ).all(...params, lim + 1, off);
       const hasMore = rows.length > lim;
@@ -4301,7 +4301,7 @@ export class SlotPoolManager extends EventEmitter {
         cid: normalizeCid(r.cid), id: normalizeCid(r.cid),
         title: String(r.title || "") || "New chat",
         pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
-        updatedAt: Number(r.last_message_at || r.updated_at) || 0,
+        updatedAt: Number(r.last_message_at) > 0 ? Number(r.last_message_at) : Number(r.updated_at) || 0,
         snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
         ...(q ? { matchedQuery: true } : {}),
         url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
@@ -4879,7 +4879,7 @@ export class SlotPoolManager extends EventEmitter {
         if (listRes && Array.isArray(listRes.items)) {
           this.localTextCache.saveConversationList(sid, listRes);
           for (const it of [...listRes.items, ...(listRes.pinnedItems || [])]) {
-            this.updateConversationMeta(sid, it?.cid, { title: it?.title || null, isPinned: Boolean(it?.pinned) });
+            this.updateConversationMeta(sid, it?.cid, { title: it?.title || null, isPinned: Boolean(it?.pinned), preserveOrder: true });
           }
           if (typeof this.onLocalListSynced === "function") {
             try {
