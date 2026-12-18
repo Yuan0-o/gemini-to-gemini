@@ -1005,8 +1005,8 @@ test("hasComputerUse strictly follows official real signal; no Task panel/mode r
   );
 });
 
-test("Admin-only top-left yellow version badge: visible ONLY for admin with hasUpdate, hidden for regular users, zero modals, and bilingual README links intact", async () => {
-  const { readFileSync } = await import("node:fs");
+test("Admin-only top-left yellow version badge: visible ONLY for admin with hasUpdate, hidden for regular users, zero modals, and Chinese README absent with no entry", async () => {
+  const { existsSync, readFileSync } = await import("node:fs");
   const { doc, win } = createMinimalDom();
   const storage = createMemoryStorage();
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
@@ -1076,13 +1076,11 @@ test("Admin-only top-left yellow version badge: visible ONLY for admin with hasU
   assert.equal(adminStore.getState().updateInfo, null, "普通用户组严禁写入 updateInfo");
   assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null, "普通用户组严禁显示版本更新提示");
 
-  // 3. Bilingual README verification: default English README links to README.zh-CN.md and vice versa
+  // 3. Chinese README removed: file absent and English README has no entry/link to it
   const enReadme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-  const zhReadme = readFileSync(new URL("../../README.zh-CN.md", import.meta.url), "utf8");
-  assert.ok(enReadme.includes("./README.zh-CN.md"), "默认英文 README.md 必须提供跳转到中文 README.zh-CN.md 的链接");
+  assert.equal(existsSync(new URL("../../README.zh-CN.md", import.meta.url)), false, "README.zh-CN.md must not exist");
+  assert.ok(!enReadme.includes("README.zh-CN"), "README.md must not link to the removed Chinese README");
   assert.ok(enReadme.includes("Table of Contents"), "默认 README.md 必须为英文版");
-  assert.ok(zhReadme.includes("./README.md"), "中文 README.zh-CN.md 必须提供返回英文 README.md 的链接");
-  assert.ok(zhReadme.includes("## 目录"), "README.zh-CN.md 必须为中文版");
 
   sidebar.destroy();
   overlays.destroy();
