@@ -832,7 +832,7 @@ test("M04.2 streamChatMessage with uploadPath streams zero-buffering RPC via SOC
         prompt: "总结这份上传报告",
         model: "gemini-2.5-pro",
         thinkingLevel: "deep",
-        tools: ["canvas", "deep_research"],
+        tools: ["deep_research"],
         gemId: "gem-analyst",
         temporary: false,
         uploads: [
