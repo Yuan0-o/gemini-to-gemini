@@ -142,6 +142,34 @@ html, body {
   overflow: hidden;
 }
 
+/* Text selection: app chrome is not selectable (accidental long-press
+   selection on mobile); conversation content stays copyable. */
+body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.gem-turn-markdown,
+.gem-user-bubble,
+.gem-think-content,
+.gem-canvas-body,
+.gem-att-preview-markdown,
+.gem-att-preview-code,
+.gem-att-preview-table-wrap,
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+.gem-code-hdr {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 button {
   font-family: inherit;
   cursor: pointer;
