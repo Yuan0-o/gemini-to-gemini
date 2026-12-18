@@ -529,12 +529,34 @@ export class LocalTextCacheStore {
           mode: normMode,
           taskMeta: {},
         });
-      } else if (normModel) {
-        // Persist updated model/mode onto existing conversation record without losing turns
+      } else {
+        // Existing conversation: append the in-flight user turn if history
+        // does not have it yet, so leaving/returning mid-generation never
+        // eats the user's message. Deduped against the tail user turn.
+        const turns = [...existingText.turns];
+        const promptText = String(prompt ?? "").trim();
+        const lastUser = [...turns].reverse().find((x) => x?.role === "user");
+        const tail = turns[turns.length - 1];
+        const alreadyThere =
+          lastUser &&
+          String(lastUser.markdown || "").trim() === promptText &&
+          (tail === lastUser || tail?.role === "model");
+        if (promptText && !alreadyThere) {
+          turns.push({
+            turnIndex: turns.length,
+            role: "user",
+            markdown: String(prompt ?? ""),
+            thinking: { title: "", text: "", steps: [], durationSec: null, isThinking: false },
+            citations: [], richCards: [], media: [], generatedFiles: [], canvases: [],
+            userAttachments: Array.isArray(userAttachments) ? userAttachments : [],
+            pending: true,
+            turnActions: { canEdit: true, canRedo: false, canModify: false, canShare: false, canListen: false },
+          });
+        }
         this.saveConversationText(sid, normCid, {
           userId: userId || existingText.userId,
           title: bestTitle,
-          turns: existingText.turns,
+          turns,
           model: normModel || existingText.taskMeta?.model || "",
           mode: normMode,
           taskMeta: {

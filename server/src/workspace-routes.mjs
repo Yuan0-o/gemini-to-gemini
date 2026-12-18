@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import express from "express";
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import { ensurePendingUserTurn } from "./pending-turn.mjs";
 import { verifyMediaToken } from "./relay-provider.mjs";
 import {
   isGenericConversationTitle,
@@ -1721,7 +1722,7 @@ export function createWorkspaceRouter({
             pinned: Boolean(logicalConv.pinned),
             mode: "chat",
             model: sanitizeRequestedModel(logicalConv.model),
-            turns: cleanTurns,
+            turns: ensurePendingUserTurn(cleanTurns, activeMigJob),
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
             ...(activeMigJob ? { activeRequestId: activeMigJob.requestId } : {}),
@@ -1849,7 +1850,7 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
-              turns: mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns),
+              turns: ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), activeJob),
               mode: "chat",
               model: sanitizeRequestedModel(cachedConv.model),
               cid,
@@ -1876,7 +1877,7 @@ export function createWorkspaceRouter({
         allowInternalSharedRead: Boolean(isSharedRead),
       });
       if (result && Array.isArray(result.turns)) {
-        result.turns = mergeAttachmentsMetaIntoTurns(cid, result.turns);
+        result.turns = ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, result.turns), activeJob);
       }
       const lastResTurn =
         Array.isArray(result?.turns) && result.turns.length > 0
@@ -2294,6 +2295,7 @@ export function createWorkspaceRouter({
       slotId: ctx.slotId,
       cid: normalizeCid(ctx.cid),
       prompt: String(body.prompt || "").trim(),
+      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, []),
       provisionalTitle,
       mode: "chat",
       model: String(requestedModel || ""),
@@ -2309,6 +2311,20 @@ export function createWorkspaceRouter({
       controller: jobController,
     };
     streamJobs.set(requestId, job);
+    // Seed the pending user turn into cache immediately for existing
+    // conversations too (previously only when a new cid arrived), so a
+    // mid-generation leave/return restores the user's message.
+    if (!isTemporary && job.cid && slotPool?.localTextCache?.enabled) {
+      try {
+        slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, job.cid, {
+          userId: ctx.userId,
+          prompt: body.prompt,
+          mode: "chat",
+          model: requestedModel || "",
+          userAttachments: job.attachmentsMeta,
+        });
+      } catch {}
+    }
     ctx.runtime?.registerAbort?.(requestId, jobController);
     if (!job.isTemporary) {
       emitUserWorkspaceEvent(ctx.userId, {
@@ -2412,6 +2428,7 @@ export function createWorkspaceRouter({
           );
         }
         stagedFiles = consumed.files;
+        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
       }
 
       let deferredDonePayload = null;
