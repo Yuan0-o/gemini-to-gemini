@@ -2044,31 +2044,6 @@ export function createApiClient({
     );
   };
 
-  // ===== Canvas API =====
-  const openCanvas = (cid, payload = {}, { signal = null } = {}) =>
-    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/open`, {
-      method: "POST",
-      body: payload,
-      ...(signal ? { signal } : {}),
-      context: "mutation",
-    });
-  const syncCanvas = (cid, payload = {}, streamOpts = {}) =>
-    openSseStream(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/sync`, {
-      ...streamOpts,
-      method: "POST",
-      allowReconnect: false,
-      body: {
-        requestId: generateRequestId(),
-        ...payload,
-      },
-    });
-  const exportCanvas = (cid, payload = {}) =>
-    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/export`, {
-      method: "POST",
-      body: payload,
-      context: "mutation",
-    });
-
   // ===== Secondary workspace feature API =====
   const getImagesStudio = () => requestJson("/api/gemini/nav/images");
   const generateStudioImage = (payload = {}, streamOpts = {}) => {
@@ -2350,9 +2325,6 @@ export function createApiClient({
     approveResearchPlan,
     confirmTurnAction,
     triggerInteractiveCardAction,
-    openCanvas,
-    syncCanvas,
-    exportCanvas,
     getImagesStudio,
     generateStudioImage,
     getDailyBrief,

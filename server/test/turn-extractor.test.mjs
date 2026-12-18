@@ -665,30 +665,8 @@ EOF</code></pre>
     assert.equal(audMed.mimeType, "audio/mpeg");
     assert.equal(verifyMediaToken(extractTokenFromStreamUrl(audMed.streamUrl), { secretHex: TEST_SECRET_HEX }).k, "audio");
 
-    // 7. Interactive GenUI, Static SVG, Dynamic ECharts Frame, and Collapsed Canvas Chip
-    assert.equal(modelTurn.canvases.length, 4);
-    const [genUiCanvas, svgCanvas, dynChartCanvas, chipCanvas] = modelTurn.canvases;
-
-    assert.equal(genUiCanvas.canvasId, "genui-solar-1");
-    assert.equal(genUiCanvas.kind, "html");
-    assert.equal(genUiCanvas.isInteractive, true);
-    assert.ok(genUiCanvas.content.includes("<script>document.getElementById('run')"), "Interactive <script> MUST be preserved");
-    assert.ok(!genUiCanvas.content.includes("genui-host-injected-css"), "Host-injected CSS must be stripped");
-    assert.ok(!genUiCanvas.content.includes("data-genui-host-bridge"), "Host bridge script must be stripped");
-
-    assert.equal(svgCanvas.canvasId, "svg-box-1");
-    assert.equal(svgCanvas.kind, "svg");
-    assert.equal(svgCanvas.isInteractive, false);
-    assert.ok(svgCanvas.content.startsWith("<svg") && svgCanvas.content.includes(".box{fill:#4285f4}"));
-
-    assert.equal(dynChartCanvas.canvasId, "genui-dynamic-1");
-    assert.equal(dynChartCanvas.kind, "chart");
-    assert.equal(dynChartCanvas.isInteractive, true);
-    assert.ok(dynChartCanvas.content.includes("echarts.init"));
-
-    assert.equal(chipCanvas.canvasId, "chip-spec-1");
-    assert.equal(chipCanvas.kind, "chip");
-    assert.equal(chipCanvas.openable, true);
+    // 7. Canvas removed: GenUI/canvas artifacts never surface.
+    assert.deepEqual(modelTurn.canvases, []);
 
     // 8. Drafts, Feedback, Deep Research Plan, Turn Actions, and Media Registry Callback
     assert.deepEqual(modelTurn.drafts, { activeIndex: 1, totalCount: 3, canSwitch: true });
@@ -871,14 +849,8 @@ EOF</code></pre>
     assert.ok(!md1.includes("RENDERED_EULER") && !md1.includes("RENDERED_SUM"));
     assert.ok(md1.includes('```python\nmsg = "$HOME && $10"\n```'), `Code-block without <code> must strip header chrome:\n${md1}`);
 
-    // Multi-turn dynamic GenUI iframes must resolve independently without cross-turn collision
-    assert.equal(turns[1].canvases.length, 1);
-    assert.ok(turns[1].canvases[0].content.includes("__TURN_ONE_WIDGET"));
-    assert.ok(!turns[1].canvases[0].content.includes("__TURN_TWO_WIDGET"));
-
-    assert.equal(turns[3].canvases.length, 1);
-    assert.ok(turns[3].canvases[0].content.includes("__TURN_TWO_WIDGET"));
-    assert.ok(!turns[3].canvases[0].content.includes("__TURN_ONE_WIDGET"));
+    assert.deepEqual(turns[1].canvases, []);
+    assert.deepEqual(turns[3].canvases, []);
 
     // Broken image with explicit data-aspect-ratio must NOT be polluted by Chromium broken box width
     assert.equal(turns[3].media.length, 1);
@@ -1513,8 +1485,7 @@ EOF</code></pre>
     assert.deepEqual(turn.mediaStats.disallowedHosts, ["media.evil.example.net"]);
     assert.equal(turn.mediaStats.droppedEmpty, 1);
     assert.deepEqual(statsSeen, turn.mediaStats);
-    assert.equal(turn.canvases[0].turnIndex, 4);
-    assert.equal(turn.canvases[0].blockIndex, 0);
+    assert.deepEqual(turn.canvases, []);
     assert.equal(turn.deepResearchPlan.turnIndex, 4);
   });
 });
@@ -1737,9 +1708,7 @@ describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Pa
     assert.equal(frame2.media[1].kind, "video");
     assert.equal(frame2.media[1].aspectRatio, "16:9");
     assert.ok(frame2.media[1].posterUrl.startsWith("/api/gemini/media/"));
-    assert.equal(frame2.canvases.length, 1);
-    assert.equal(frame2.canvases[0].kind, "html");
-    assert.equal(frame2.canvases[0].isInteractive, true);
+    assert.deepEqual(frame2.canvases, []);
     assert.equal(frame2.richCards.length, 1);
     assert.equal(frame2.richCards[0].type, "youtube");
 
@@ -2059,22 +2028,22 @@ describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concu
     assert.equal(d4.textReset, true);
     assert.equal(d4.replaceFrom, 3, "Must NOT split UTF-16 high/low surrogate pair at index 4");
     assert.equal(d4.deltaText, "🛸a");
-    assert.equal(d4.canvasesChanged, true);
+    assert.equal(d4.canvasesChanged, false);
 
-    // Tick 5: live canvas update to same canvasId triggers updatedCanvases
+    // Tick 5: canvas payloads are ignored (Canvas removed)
     const d5 = tracker.push({
       markdown: "Hi 🛸a!",
       canvases: [{ canvasId: "c1", title: "App", language: "html", kind: "html", content: "<h1>v2</h1>", isInteractive: true, openable: true }],
     });
     assert.equal(d5.textReset, false);
     assert.equal(d5.deltaText, "!");
-    assert.equal(d5.canvasesChanged, true);
-    assert.equal(d5.updatedCanvases[0].content, "<h1>v2</h1>");
+    assert.equal(d5.canvasesChanged, false);
+    assert.deepEqual(d5.updatedCanvases, []);
 
     const e5 = tracker.toSseEvents(d5, ctx);
     assert.deepEqual(
       e5.map((e) => e.event),
-      ["delta", "canvas"]
+      ["delta"]
     );
     for (const ev of e5) {
       assert.equal(ev.data.userId, "u-100");

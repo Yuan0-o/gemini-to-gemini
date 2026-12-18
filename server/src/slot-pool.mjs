@@ -54,9 +54,6 @@ import {
   modifyResponse,
   submitFeedback,
   createShareLink,
-  openCanvas,
-  syncCanvasEdit,
-  exportCanvas,
   approveDeepResearch,
 } from "./slot-chat-actions.mjs";
 import {
@@ -3197,10 +3194,7 @@ export class SlotPoolManager extends EventEmitter {
         modifyResponse,
         submitFeedback,
         createShareLink,
-        openCanvas,
-        syncCanvasEdit,
-        exportCanvas,
-        approveDeepResearch,
+                          approveDeepResearch,
       },
       workspaceFeatures: {
         getImagesStudio,

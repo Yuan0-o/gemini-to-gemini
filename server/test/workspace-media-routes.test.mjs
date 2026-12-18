@@ -79,6 +79,8 @@ test("resolveChatTimeoutMs gives long-generation tools a bounded 600s base", () 
   assert.equal(resolveChatTimeoutMs([]), 180_000);
   assert.equal(resolveChatTimeoutMs(["canvas"]), 180_000);
   assert.deepEqual(normalizeRouteTools(["video_gen", "create video", "bogus"]), ["video_gen"]);
+  // Canvas passes normalization so the send layer rejects it explicitly (400), never bare-sends.
+  assert.deepEqual(normalizeRouteTools(["canvas", "Canvas"]), ["canvas"]);
   assert.equal(sanitizeRequestedModel("Carbon"), "auto");
   assert.equal(sanitizeRequestedModel("neon"), "neon");
 });

@@ -78,7 +78,6 @@ export const UI_COPY = deepFreeze({
     takePhoto: "Take a photo",
     importCodeFolder: "Import a code folder",
     deepResearch: "Deep Research",
-    canvasCollab: "Canvas",
     generateImage: "Create image",
     generateVideo: "Create video",
     generateMusic: "Create music",
@@ -134,8 +133,6 @@ export const UI_COPY = deepFreeze({
   },
 
   canvasMedia: {
-    openCanvas: "Open canvas",
-    closeCanvas: "Close canvas",
     livePreview: "Live preview",
     sourceCode: "Source code",
     fullscreenView: "View fullscreen",
@@ -171,7 +168,6 @@ export const UI_COPY = deepFreeze({
     noSearchMatch: "No matching chats found",
     tempChatBanner: "Temporary chat: this conversation will not be saved to your history and will be cleared when you leave.",
     noImages: "No images yet. Try describing the picture you want to see.",
-    noCanvas: "No canvas content to show yet",
     noDailyBrief: "Today's brief has not been generated yet. Refresh now to get your summary.",
     noGems: "No custom Gems yet. Create your own assistant.",
     noSavedInfo: "No saved info yet",

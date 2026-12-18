@@ -231,13 +231,6 @@ export const X11_TOOL_SPECS = Object.freeze({
     chipWords: Object.freeze(["music", "音乐"]),
     chipPhrases: Object.freeze(["create music", "music", "创建音乐", "音乐", "生成音乐"]),
   }),
-  canvas: Object.freeze({
-    label: "Canvas",
-    itemRe: "^\\s*(?:canvas\\b|画布协作|协作画布|画布)",
-    excludeRe: "(?:upload|drive|photos|上传)",
-    chipWords: Object.freeze(["canvas", "画布"]),
-    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
-  }),
   deep_research: Object.freeze({
     label: "Deep Research",
     itemRe: "(?:deep\\s+research|深度研究|深入研究)",
@@ -251,6 +244,16 @@ export const X11_TOOL_SPECS = Object.freeze({
     excludeRe: "(?:upload|drive|photos|上传)",
     chipWords: Object.freeze(["guided learning", "learning", "引导式学习", "指导式学习"]),
     chipPhrases: Object.freeze(["guided learning", "引导式学习", "指导式学习"]),
+  }),
+});
+
+// Canvas was removed as a tool; this spec exists ONLY so a leftover
+// upstream Canvas chip is detected and removed before plain sends.
+export const X11_STALE_ONLY_TOOL_SPECS = Object.freeze({
+  canvas: Object.freeze({
+    label: "Canvas",
+    chipWords: Object.freeze(["canvas", "画布"]),
+    chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
   }),
 });
 
@@ -282,7 +285,7 @@ function toolActivationError(toolId, reason) {
  */
 export async function x11ReadActiveToolsOnPage(page) {
   if (!page || typeof page.evaluate !== "function") return [];
-  const specs = Object.entries(X11_TOOL_SPECS).map(([id, s]) => ({
+  const specs = Object.entries({ ...X11_TOOL_SPECS, ...X11_STALE_ONLY_TOOL_SPECS }).map(([id, s]) => ({
     id,
     chipWords: [...s.chipWords],
     chipPhrases: [...s.chipPhrases],
@@ -744,9 +747,6 @@ export async function x11EnableToolOnPage(
           });
         }
       }
-      if (!itemPt && toolId === "canvas") {
-        try { console.info("[canvas] menu_item_not_found", { attempt }); } catch {}
-      }
     }
     if (!itemPt) {
       lastReason = "tool_item_not_found";
@@ -788,7 +788,7 @@ export async function x11DisableToolOnPage(
   page,
   { display, toolId = "", cursor = { x: 240, y: 260 }, signal = null } = {}
 ) {
-  const spec = X11_TOOL_SPECS[toolId];
+  const spec = X11_TOOL_SPECS[toolId] || X11_STALE_ONLY_TOOL_SPECS[toolId];
   if (!display || !spec) return { ok: false, changed: false, cursor, toolId, reason: "unknown_tool" };
   if (!(await x11ReadActiveToolsOnPage(page)).includes(toolId)) {
     return { ok: true, changed: false, cursor, toolId };
@@ -1228,9 +1228,6 @@ export async function x11SubmitPromptOnPage(
       }
       if (requestedTools.length > 0) {
         logX11ToolOutcome("tools_ready", { tools: requestedTools, active: activeAfter });
-        if (requestedTools.includes("canvas")) {
-          try { console.info("[canvas] activation_verified", { active: activeAfter }); } catch {}
-        }
       }
     }
 

@@ -7,7 +7,7 @@
  * 4. 删除对话、删除自定义 Gem 严格走 M07 confirmHighRiskAction（取消零副作用）与内置 Gem 保护；
  * 5. 二级视图（图像创作台含流式上传与 POST SSE 防串台、每日简报）全链路与回滚；
  * 6. 个性化视图（Gems、已保存的信息、扩展应用）全链路与写失败原子回滚；
- * 7. 全部 9 类空态中文引导语与直接行动入口校验；
+ * 7. 全部 8 类空态中文引导语与直接行动入口校验；
  * 8. M12 生产文件静态合规、安全与解耦扫描（零 beforeunload、零原生弹窗、零重复全局 Escape 监听）。
  */
 
@@ -1370,12 +1370,12 @@ test("M12-6: 个性化视图 CRUD、使用此助手对话与扩展开关原子�
 });
 
 // ============================================================================
-// 7. 全部 9 类空态严格复用 UI_COPY.emptyStates 中文引导语与直接行动入口
+// 7. 全部 8 类空态严格复用 UI_COPY.emptyStates 中文引导语与直接行动入口
 // ============================================================================
-test("M12-7: 全部 9 类空态完整覆盖 UI_COPY.emptyStates 与直接行动入口", () => {
+test("M12-7: 全部 8 类空态完整覆盖 UI_COPY.emptyStates 与直接行动入口", () => {
   const { doc } = createFakeDom();
   const expectedKeys = Object.keys(UI_COPY.emptyStates);
-  assert.equal(expectedKeys.length, 9);
+  assert.equal(expectedKeys.length, 8);
 
   for (const key of expectedKeys) {
     assert.ok(WORKSPACE_EMPTY_STATE_SPECS[key], `缺少空态规格: ${key}`);

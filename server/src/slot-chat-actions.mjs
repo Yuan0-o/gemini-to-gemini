@@ -65,7 +65,6 @@ export const VALID_CHAT_MODES = Object.freeze(["chat"]);
 export const VALID_THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const VALID_CHAT_TOOLS = Object.freeze([
   "deep_research",
-  "canvas",
   "image_gen",
   "video_gen",
   "music_gen",
@@ -80,7 +79,6 @@ export const VALID_MODIFY_STYLES = Object.freeze([
 ]);
 export const VALID_FEEDBACK_RATINGS = Object.freeze(["up", "down", "none"]);
 export const VALID_SHARE_MODES = Object.freeze(["upstream_public", "internal_link"]);
-export const VALID_CANVAS_EXPORT_FORMATS = Object.freeze(["markdown", "html", "source", "document"]);
 export const VALID_RESEARCH_ACTIONS = Object.freeze(["start", "edit", "cancel"]);
 export const SHARE_VISIBILITY_LABELS = Object.freeze({
   upstream_public: "Public link, anyone can view",
@@ -94,7 +92,6 @@ export const CHAT_SSE_EVENTS = Object.freeze([
   "citations",
   "rich_cards",
   "media",
-  "canvas",
   "research_plan",
   "action_confirmation",
   "interactive_cards",
@@ -118,8 +115,8 @@ const THINKING_LEVEL_MATCHERS = Object.freeze({
 // matching scores exact phrases above bare substrings and excludes
 // upload/template-style entries (see configurePageComposer).
 const TOOL_LABEL_MATCHERS = Object.freeze({
+  canvas: ["canvas", "画布协作", "画布"], // stale-chip detection only; Canvas tool removed
   deep_research: ["deep_research", "deep research", "深度研究", "深入研究"],
-  canvas: ["canvas", "画布协作", "画布"],
   image_gen: [
     "image_gen",
     "create image",
@@ -145,13 +142,13 @@ const TOOL_LABEL_MATCHERS = Object.freeze({
 // button naming the tool, or a companion chip labelled with the tool. A bare
 // `input-companion-chip` from some other tool must never count.
 const TOOL_CHIP_SPECS = Object.freeze({
-  deep_research: Object.freeze({
-    chipWords: Object.freeze(["deep research", "research", "深度研究", "深入研究"]),
-    chipPhrases: Object.freeze(["deep research", "深度研究", "深入研究"]),
-  }),
   canvas: Object.freeze({
     chipWords: Object.freeze(["canvas", "画布"]),
     chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
+  }),
+  deep_research: Object.freeze({
+    chipWords: Object.freeze(["deep research", "research", "深度研究", "深入研究"]),
+    chipPhrases: Object.freeze(["deep research", "深度研究", "深入研究"]),
   }),
   image_gen: Object.freeze({
     chipWords: Object.freeze(["image", "images", "图片", "图像"]),
@@ -182,7 +179,7 @@ const TOOL_MENU_EXCLUDE_WORDS = Object.freeze([
 ]);
 
 export const MEDIA_GEN_TOOLS = Object.freeze(["image_gen", "video_gen", "music_gen"]);
-const LONG_RUNNING_CHAT_TOOLS = Object.freeze(["video_gen", "music_gen", "deep_research", "canvas"]);
+const LONG_RUNNING_CHAT_TOOLS = Object.freeze(["video_gen", "music_gen", "deep_research"]);
 
 /** Media kinds a tool request is expected to produce (music may arrive as MP4). */
 export function expectedMediaKindsForTools(tools = []) {
@@ -301,32 +298,6 @@ export function assessExpectedMediaWait({
     return { hold: false, fail: true, reason: "media_missing" };
   }
   return { hold: false, fail: false, reason: "text_answer_without_media" };
-}
-
-const OTHER_TOOL_REFUSAL_RE =
-  /(音乐生成|生成音乐|music generation|create music|视频生成|生成视频|video generation|图像生成|生成图像|image generation)/i;
-const REFUSAL_TEXT_RE =
-  /(beta|暂时|无法|不能|抱歉|避开|敏感|can'?t|cannot|unable|not able|policy|refus)/i;
-
-/**
- * Canvas completion contract. A canvas turn that settles with no canvas
- * artifact and an other-tool (music/video/image) refusal means the wrong
- * tool/context answered upstream — that must surface as an explicit
- * failure, never as a normal answer. Substantive text without a canvas
- * (e.g. a clarifying question) still settles.
- */
-export function assessCanvasCompletion({ requestedTools = [], canvases = [], markdown = "" } = {}) {
-  if (!Array.isArray(requestedTools) || !requestedTools.includes("canvas")) {
-    return { fail: false, reason: "not_requested" };
-  }
-  if (Array.isArray(canvases) && canvases.length > 0) {
-    return { fail: false, reason: "canvas_present" };
-  }
-  const text = String(markdown || "").trim();
-  if (text && OTHER_TOOL_REFUSAL_RE.test(text) && REFUSAL_TEXT_RE.test(text)) {
-    return { fail: true, reason: "other_tool_refusal" };
-  }
-  return { fail: false, reason: "text_without_canvas" };
 }
 
 // Confirmation-card button classification. One-time Allow is always preferred;
@@ -660,18 +631,6 @@ export function validateShareMode(mode) {
       400,
       "FORBIDDEN",
       `Unsupported share mode (allowed: ${VALID_SHARE_MODES.join(" / ")})`
-    );
-  }
-  return norm;
-}
-
-export function validateCanvasExportFormat(format) {
-  const norm = String(format ?? "").trim().toLowerCase();
-  if (!VALID_CANVAS_EXPORT_FORMATS.includes(norm)) {
-    throw createRelayError(
-      400,
-      "FORBIDDEN",
-      `Unsupported canvas export format (allowed: ${VALID_CANVAS_EXPORT_FORMATS.join(" / ")})`
     );
   }
   return norm;
@@ -1474,7 +1433,7 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
     richCards: snap.richCards?.length ? snap.richCards : base.richCards || [],
     media: snap.media?.length ? snap.media : base.media || [],
     generatedFiles: Array.isArray(base.generatedFiles) ? base.generatedFiles : [],
-    canvases: snap.canvases?.length ? snap.canvases : base.canvases || [],
+    canvases: [],
     userAttachments: [],
     drafts: snap.drafts || base.drafts || { activeIndex: 0, totalCount: 1, canSwitch: false },
     feedbackState: snap.feedbackState || base.feedbackState || "none",
@@ -1856,34 +1815,6 @@ export async function runPageStreamingLoop({
         // no stop button, no active spinner, turn unchanged. This
         // overrides isGenerating false positives (unmapped-blob pending
         // placeholder, stuck aria-busy) that spun until the deadline.
-        if (
-          Array.isArray(requestedTools) &&
-          requestedTools.includes("canvas") &&
-          hasObservedOutput &&
-          Boolean(snap.hasActionBar) &&
-          !snap.hasStopButton &&
-          !(Number(snap.activeSpinnerCount) > 0)
-        ) {
-          const canvasAssessment = assessCanvasCompletion({
-            requestedTools,
-            canvases: normalized?.canvases || activeRecord.latestTurn?.canvases || [],
-            markdown: normalized?.markdown || snap.rawTurn.markdown || "",
-          });
-          if (canvasAssessment.fail) {
-            try {
-              console.info("[canvas] completion_failed", {
-                reason: canvasAssessment.reason,
-                canvasCount: 0,
-                tools: requestedTools,
-              });
-            } catch {}
-            throw createRelayError(
-              502,
-              "UPSTREAM_BUSY",
-              "Canvas was not created upstream (a different tool answered instead). Please retry."
-            );
-          }
-        }
         const upstreamFinished =
           hasObservedOutput &&
           Boolean(snap.hasActionBar) &&
@@ -2818,7 +2749,7 @@ export async function configurePageComposer(
   const preservedTools = (Array.isArray(preserveTools) ? preserveTools : []).filter((t) =>
     VALID_CHAT_TOOLS.includes(t)
   );
-  const toolSpecs = VALID_CHAT_TOOLS.map((id) => ({
+  const toolSpecs = [...VALID_CHAT_TOOLS, "canvas"].map((id) => ({
     id,
     words: [...(TOOL_LABEL_MATCHERS[id] || [id])],
     chipWords: [...(TOOL_CHIP_SPECS[id]?.chipWords || [])],
@@ -3269,17 +3200,11 @@ export async function configurePageComposer(
     const staleNow = activeNow.filter((t) => !normTools.includes(t) && !preservedTools.includes(t));
     if (staleNow.length > 0) {
       logMediaToolOutcome("tool_activation", { tools: normTools, ok: false, reason: `stale_tool_still_active:${staleNow.join(",")}` });
-      if (normTools.includes("canvas")) {
-        try { console.info("[canvas] activation_blocked_stale_tool", { stale: staleNow }); } catch {}
-      }
       throw createRelayError(
         502,
         "UPSTREAM_BUSY",
         `A stale ${staleNow[0]} tool is still active upstream; the message was not sent. Please retry.`
       );
-    }
-    if (normTools.includes("canvas")) {
-      try { console.info("[canvas] activation_verified", { via: "dom", active: activeNow }); } catch {}
     }
   }
 
@@ -3882,6 +3807,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     );
   }
 
+  if (normalizeRpcTools(rawTools).includes("canvas")) {
+    throw createRelayError(400, "FORBIDDEN", "The Canvas tool has been removed. Please send without it.");
+  }
   const normalizedTools = normalizeRpcTools(rawTools).filter((t) => VALID_CHAT_TOOLS.includes(t));
   const normalizedUploads = normalizeUploadList(rawUploads);
   const validStagedFiles = Array.isArray(rawStagedFiles)
@@ -6043,886 +5971,6 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
     },
     { signal, userId: String(userId || ""), cid: cleanCid }
   );
-}
-
-// ============================================================================
-// 9. openCanvas / 10. syncCanvasEdit / 11. exportCanvas
-// ============================================================================
-
-async function extractOpenCanvasPanel(page, { fallbackTitle = "", fallbackKind = "", fallbackLanguage = "" } = {}) {
-  const raw = await evaluateWithExtractor(
-    page,
-    (extractor, opts) => {
-      const panel =
-        document.querySelector("immersive-panel") ||
-        document.querySelector("code-immersive-panel") ||
-        document.querySelector('[data-test-id="canvas-panel"]') ||
-        document.querySelector(".inline-preview-container");
-      if (!panel) return null;
-
-      const titleEl = panel.querySelector(
-        ".title-container .title, [data-test-id='canvas-title'], [data-test-id*='title'], header h2, .panel-title"
-      );
-      let title = "";
-      if (titleEl) {
-        const cl = titleEl.cloneNode(true);
-        cl.querySelectorAll("mat-icon, gem-icon, svg").forEach((n) => n.remove());
-        title = String(cl.textContent || "").trim();
-      }
-      if (!title) title = opts.fallbackTitle || "Canvas";
-
-      const canvasId = String(panel.getAttribute("data-canvas-id") || "").trim();
-      const attrLang = String(panel.getAttribute("data-language") || "").trim().toLowerCase();
-      const attrKind = String(panel.getAttribute("data-kind") || "").trim().toLowerCase();
-
-      const syncError =
-        String(panel.getAttribute("data-canvas-sync-error") || "").trim() ||
-        String(panel.querySelector('[data-test-id="canvas-error"]')?.textContent || "").trim();
-
-      const isBusy = Boolean(
-        panel.getAttribute("aria-busy") === "true" ||
-          panel.getAttribute("data-streaming") === "true" ||
-          panel.querySelector('mat-progress-spinner, mat-spinner, [role="progressbar"], .shimmer-loading')
-      );
-
-      // Check for genuine interactive iframe inside panel (ignore hidden/empty GenUI runtime shell)
-      const iframe = Array.from(panel.querySelectorAll("iframe")).find((ifr) => {
-        const sdoc = String(ifr.srcdoc || ifr.getAttribute("srcdoc") || "");
-        if (
-          /Neutralize 100vh/i.test(sdoc) &&
-          /<div\s+id=["']app-root["'][^>]*>\s*<\/div>/i.test(sdoc) &&
-          !/<svg\b/i.test(sdoc)
-        ) {
-          return false;
-        }
-        const ifrTitle = String(ifr.getAttribute("title") || "");
-        const rect = typeof ifr.getBoundingClientRect === "function" ? ifr.getBoundingClientRect() : null;
-        if (/Model Generated UI Container/i.test(ifrTitle) && rect && (rect.width < 10 || rect.height < 10)) {
-          return false;
-        }
-        return true;
-      });
-      if (iframe) {
-        const srcdoc = String(iframe.srcdoc || iframe.getAttribute("srcdoc") || "").trim();
-        if (srcdoc) {
-          return {
-            canvasId,
-            title,
-            language: attrLang || "html",
-            kindHint: attrKind || "genui",
-            content: srcdoc,
-            isBusy,
-            syncError,
-          };
-        }
-        let frameKey =
-          String(iframe.getAttribute("data-gem-genui-key") || "").trim() ||
-          String(iframe.getAttribute("data-gem-svg-key") || "").trim();
-        if (!frameKey) {
-          frameKey = `m04_cv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-          iframe.setAttribute("data-gem-genui-key", frameKey);
-        }
-        return {
-          canvasId,
-          title,
-          language: attrLang || "html",
-          kindHint: attrKind || "genui",
-          content: "",
-          frameKey,
-          isBusy,
-          syncError,
-        };
-      }
-
-      const textarea = panel.querySelector('textarea[data-test-id="canvas-editor"], textarea.canvas-editor');
-      if (textarea) {
-        return {
-          canvasId,
-          title,
-          language: attrLang || opts.fallbackLanguage || "",
-          kindHint: attrKind || opts.fallbackKind || "",
-          content: String(textarea.value || ""),
-          isBusy,
-          syncError,
-        };
-      }
-
-      const codePre = panel.querySelector("code-immersive-panel pre, .code-preview pre, pre");
-      const pmEl = panel.querySelector("immersive-editor .ProseMirror, .ProseMirror, [data-test-id='canvas-document']");
-
-      if (codePre && !pmEl) {
-        const codeNode = codePre.querySelector("code") || codePre;
-        const langMatch = String(codeNode.className || "").match(/language-([a-z0-9_+-]+)/i);
-        const language = attrLang || (langMatch ? langMatch[1].toLowerCase() : opts.fallbackLanguage || "");
-        const content = String(codeNode.innerText ?? codeNode.textContent ?? "").replace(/^\n+|\n+$/g, "");
-        return {
-          canvasId,
-          title,
-          language,
-          kindHint: attrKind || opts.fallbackKind || "code",
-          content,
-          isBusy,
-          syncError,
-        };
-      }
-
-      if (pmEl) {
-        const extracted = extractor.extractModelTurnElement(pmEl);
-        const content = String(extracted?.markdown || pmEl.innerText || pmEl.textContent || "").trim();
-        return {
-          canvasId,
-          title,
-          language: attrLang || opts.fallbackLanguage || "markdown",
-          kindHint: attrKind || opts.fallbackKind || "document",
-          content,
-          isBusy,
-          syncError,
-        };
-      }
-
-      const fallbackText = String(panel.innerText || panel.textContent || "").trim();
-      return {
-        canvasId,
-        title,
-        language: attrLang || opts.fallbackLanguage || "",
-        kindHint: attrKind || opts.fallbackKind || "",
-        content: fallbackText,
-        isBusy,
-        syncError,
-      };
-    },
-    { fallbackTitle, fallbackKind, fallbackLanguage }
-  );
-
-  if (!raw) return null;
-
-  let content = String(raw.content || "");
-  let language = String(raw.language || fallbackLanguage || "").trim().toLowerCase();
-  let kindHint = String(raw.kindHint || fallbackKind || "").trim().toLowerCase();
-  let title = String(raw.title || fallbackTitle || "Canvas").trim();
-
-  if (raw.frameKey && !content) {
-    const resolved = await resolveInteractiveGenUiFrames(page, [raw], {
-      timeoutMs: 2500,
-      maxContentBytes: MAX_CANVAS_CONTENT_BYTES,
-    });
-    if (resolved[0]) {
-      content = String(resolved[0].content || "");
-      language = String(resolved[0].language || language || "").trim().toLowerCase();
-      kindHint = String(resolved[0].kindHint || kindHint || "").trim().toLowerCase();
-      title = String(resolved[0].title || title || "Canvas").trim();
-    }
-  }
-
-  const classified = classifyCanvasArtifact({
-    content,
-    language,
-    kindHint,
-    title,
-    openable: true,
-  });
-
-  return {
-    canvasId: String(raw.canvasId || ""),
-    title,
-    language: classified.language || language,
-    kind: classified.kind,
-    content,
-    isInteractive: Boolean(classified.isInteractive),
-    openable: true,
-    isBusy: Boolean(raw.isBusy),
-    syncError: String(raw.syncError || ""),
-  };
-}
-
-async function clickCanvasChipIfNeeded(page, { canvasId = "", turnIndex = -1, blockIndex = 0, title = "" } = {}) {
-  const res = await page.evaluate(
-    ({ wantedId, tIdx, bIdx, wantedTitle }) => {
-      // Check if matching panel with explicit matching data-canvas-id is already open
-      const existingPanel = document.querySelector(
-        'immersive-panel, code-immersive-panel, [data-test-id="canvas-panel"]'
-      );
-      if (existingPanel) {
-        const openId = String(existingPanel.getAttribute("data-canvas-id") || "").trim();
-        if (openId && wantedId && openId === wantedId) {
-          return { ok: true, alreadyOpen: true };
-        }
-      }
-
-      const allTurns = Array.from(
-        document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
-      );
-      const modelTurns = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
-      let scope = document;
-      if (tIdx >= 0) {
-        const direct = allTurns[tIdx];
-        if (
-          direct &&
-          (direct.tagName.toLowerCase() === "model-response" ||
-            String(direct.getAttribute("data-role") || "").toLowerCase() === "model")
-        ) {
-          scope = direct;
-        } else if (modelTurns[tIdx]) {
-          scope = modelTurns[tIdx];
-        }
-      }
-
-      const chips = Array.from(
-        scope.querySelectorAll("immersive-entry-chip, gem-processing-card, [data-canvas-id], .canvas-chip")
-      );
-      let targetChip = null;
-      if (wantedId) {
-        targetChip =
-          chips.find((c) => String(c.getAttribute("data-canvas-id") || "").trim() === wantedId) ||
-          document.querySelector(`[data-canvas-id="${CSS.escape(wantedId)}"]`);
-      }
-      if (!targetChip && wantedTitle) {
-        const tLow = wantedTitle.trim().toLowerCase();
-        const matches = chips.filter((c) => String(c.textContent || "").toLowerCase().includes(tLow));
-        if (matches.length > 0) {
-          targetChip = tIdx >= 0 ? matches[0] : matches[matches.length - 1];
-        }
-      }
-      if (!targetChip && chips.length > 0) {
-        targetChip = chips[Math.max(0, bIdx)] || chips[0];
-      }
-      if (!targetChip) {
-        if (existingPanel) {
-          return { ok: true, alreadyOpen: true };
-        }
-        return { ok: false, message: "Could not locate the target canvas card in the upstream chat" };
-      }
-
-      const buttons = Array.from(targetChip.querySelectorAll("button"));
-      const openBtn =
-        buttons.find((b) => /open|canvas|打开/i.test(`${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`)) ||
-        buttons[buttons.length - 1] ||
-        targetChip;
-      openBtn.click();
-      return { ok: true, alreadyOpen: false };
-    },
-    {
-      wantedId: String(canvasId || "").trim(),
-      tIdx: Number.isInteger(turnIndex) ? turnIndex : -1,
-      bIdx: Number.isInteger(blockIndex) && blockIndex >= 0 ? blockIndex : 0,
-      wantedTitle: String(title || ""),
-    }
-  );
-  return res;
-}
-
-export async function openCanvas(
-  runtime,
-  {
-    userId = "",
-    cid = "",
-    canvasId = "",
-    turnIndex = -1,
-    blockIndex = 0,
-    title = "",
-    kind = "",
-    language = "",
-    signal = null,
-  } = {}
-) {
-  const cleanCid = assertNonEmptyCid(cid);
-  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
-
-  return runInRuntimeQueue(
-    runtime,
-    async (execRuntime = runtime) => {
-      const activeRt = execRuntime || runtime;
-      if (signal?.aborted) throw createAbortError(signal.reason);
-      assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
-      await activeRt.ensureReady?.();
-      const page = activeRt.page;
-      if (!page || isPageClosed(page)) {
-        throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
-      }
-
-      await navigatePageIfNeeded(page, runtime, {
-        cid: cleanCid,
-        waitSelector: "immersive-entry-chip, gem-processing-card, immersive-panel, model-response",
-        signal,
-      });
-
-      const clicked = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, blockIndex, title });
-      if (!clicked?.ok) {
-        throw createRelayError(404, "NOT_FOUND", clicked?.message || "Could not find the target canvas card");
-      }
-
-      if (typeof page.waitForFunction === "function") {
-        await page
-          .waitForFunction(
-            () => {
-              const p = document.querySelector(
-                'immersive-panel, code-immersive-panel, [data-test-id="canvas-panel"], .inline-preview-container'
-              );
-              if (!p) return false;
-              const ta = p.querySelector("textarea");
-              if (ta && ta.value.trim().length > 0) return true;
-              if (p.querySelector("iframe")) return true;
-              return String(p.textContent || "").trim().length > 0;
-            },
-            null,
-            { timeout: 5000 }
-          )
-          .catch(() => {});
-      }
-
-      const extracted = await extractOpenCanvasPanel(page, {
-        fallbackTitle: title,
-        fallbackKind: kind,
-        fallbackLanguage: language,
-      });
-
-      if (!extracted) {
-        throw createRelayError(404, "NOT_FOUND", "Could not read the canvas content. Please try again.");
-      }
-
-      const resolvedCanvasId =
-        String(canvasId || extracted.canvasId || "").trim() ||
-        createStableId("cv", `${cleanCid}|${turnIndex}|${blockIndex}|${extracted.title}`);
-
-      const canvas = {
-        canvasId: resolvedCanvasId,
-        title: extracted.title,
-        language: extracted.language,
-        kind: extracted.kind,
-        content: extracted.content,
-        isInteractive: extracted.isInteractive,
-        openable: true,
-      };
-
-      return {
-        ok: true,
-        cid: cleanCid,
-        canvas,
-        ...canvas,
-      };
-    },
-    { signal, userId: String(userId || ""), cid: cleanCid }
-  );
-}
-
-export async function syncCanvasEdit(
-  runtime,
-  {
-    userId = "",
-    cid = "",
-    requestId: rawRequestId = "",
-    canvasId = "",
-    title = "",
-    kind = "",
-    language = "",
-    content = "",
-    previousContent = "",
-    instruction = "",
-    turnIndex = -1,
-    signal = null,
-    timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
-    pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
-    heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
-  } = {},
-  emit
-) {
-  const cleanCid = assertNonEmptyCid(cid);
-  const cleanInstruction = String(instruction ?? "").trim();
-  const hasContent = typeof content === "string" && content.length > 0;
-  if (!cleanInstruction && !hasContent) {
-    throw createRelayError(400, "FORBIDDEN", "Please provide canvas edit content or an inline edit instruction");
-  }
-  assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
-
-  const requestId = String(rawRequestId || "").trim() || generateRequestId("canvas");
-  const state = getRuntimeState(runtime);
-  const tripletEmitter = createTripletEmitter(emit, { userId, cid: cleanCid, requestId });
-  const { controller, cleanup: cleanupLink } = createLinkedController(signal);
-  const tracker = new TurnDeltaTracker({
-    meta: { cid: cleanCid, action: "canvas_sync", canvasId: String(canvasId || "") },
-  });
-
-  const activeRecord = createActiveStreamRecord({
-    requestId,
-    userId,
-    tripletEmitter,
-    controller,
-    tracker,
-    usesPage: true,
-    turnIndex: Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : 0,
-  });
-  state.activeStreams.set(requestId, activeRecord);
-  runtime.registerAbort?.(requestId, controller);
-
-  const heartbeat = startSseHeartbeat(emit, {
-    intervalMs: heartbeatIntervalMs,
-    signal: controller.signal,
-  });
-
-  let observerHandle = null;
-  let wakeup = null;
-
-  try {
-    const result = await runInRuntimeQueue(
-      runtime,
-      async (execRuntime = runtime) => {
-        const activeRt = execRuntime || runtime;
-        if (controller.signal.aborted) throw createAbortError("USER_STOP");
-        assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
-        await activeRt.ensureReady?.();
-        const page = activeRt.page;
-        if (!page || isPageClosed(page)) {
-          throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
-        }
-
-        activeRecord.startedOnPage = true;
-        activeRecord.page = page;
-        try {
-          await navigatePageIfNeeded(page, runtime, {
-            cid: cleanCid,
-            waitSelector: "immersive-panel, code-immersive-panel, immersive-entry-chip, [data-test-id='canvas-panel']",
-            signal: controller.signal,
-          });
-
-          const opened = await clickCanvasChipIfNeeded(page, { canvasId, turnIndex, title });
-          if (!opened?.ok) {
-            throw createRelayError(404, "NOT_FOUND", opened?.message || "Could not find the target canvas panel");
-          }
-
-          const beforePanel = await extractOpenCanvasPanel(page, {
-            fallbackTitle: title,
-            fallbackKind: kind,
-            fallbackLanguage: language,
-          });
-          const baselineContent = String(beforePanel?.content ?? previousContent ?? "");
-
-          wakeup = createWakeupChannel();
-          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
-
-          tripletEmitter.emitEvent("status", {
-            stage: "syncing_canvas",
-            message: "Syncing edits to the upstream canvas…",
-          });
-
-          // Write instruction and/or inline edited content back to upstream Canvas panel
-          const writeRes = await page.evaluate(
-            ({ nextContent, hasNextContent, nextInstruction }) => {
-              const panel =
-                document.querySelector("immersive-panel") ||
-                document.querySelector("code-immersive-panel") ||
-                document.querySelector('[data-test-id="canvas-panel"]') ||
-                document.querySelector(".inline-preview-container");
-              if (!panel) return { ok: false, status: 404, code: "NOT_FOUND", message: "The upstream canvas panel is not open" };
-
-              panel.removeAttribute("data-canvas-sync-error");
-
-              let touched = false;
-              if (hasNextContent) {
-                const editor =
-                  panel.querySelector('textarea[data-test-id="canvas-editor"], textarea.canvas-editor') ||
-                  panel.querySelector('immersive-editor .ProseMirror[contenteditable="true"], .ProseMirror[contenteditable="true"]') ||
-                  panel.querySelector('[contenteditable="true"]');
-                if (editor) {
-                  editor.focus?.();
-                  if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
-                    editor.value = nextContent;
-                    editor.dispatchEvent(new Event("input", { bubbles: true }));
-                    editor.dispatchEvent(new Event("change", { bubbles: true }));
-                  } else {
-                    editor.textContent = nextContent;
-                    editor.dispatchEvent(new Event("input", { bubbles: true }));
-                  }
-                  touched = true;
-                }
-              }
-
-              if (nextInstruction) {
-                const instrInput =
-                  panel.querySelector('[data-test-id="canvas-instruction-input"]') ||
-                  panel.querySelector('input[aria-label*="Ask Gemini" i], input[aria-label*="修改"], textarea[data-test-id*="instruction"]') ||
-                  document.querySelector('rich-textarea .ql-editor[contenteditable="true"], textarea[data-test-id="composer-input"]');
-                if (instrInput) {
-                  instrInput.focus?.();
-                  if (instrInput.tagName === "TEXTAREA" || instrInput.tagName === "INPUT") {
-                    instrInput.value = nextInstruction;
-                    instrInput.dispatchEvent(new Event("input", { bubbles: true }));
-                    instrInput.dispatchEvent(new Event("change", { bubbles: true }));
-                  } else {
-                    instrInput.textContent = nextInstruction;
-                    instrInput.dispatchEvent(new Event("input", { bubbles: true }));
-                  }
-                  touched = true;
-                }
-              }
-
-              const submitBtn =
-                panel.querySelector('button[data-test-id="canvas-sync-submit"]') ||
-                panel.querySelector('button[data-test-id="canvas-save"]') ||
-                panel.querySelector('button[aria-label*="Sync" i], button[aria-label*="Apply" i], button[aria-label*="Save" i], button[aria-label*="同步"], button[aria-label*="应用"], button[aria-label*="保存"]') ||
-                document.querySelector('button[data-test-id="send-button"], button[aria-label="Send message"]');
-              if (submitBtn && !submitBtn.disabled) {
-                submitBtn.click();
-                touched = true;
-              }
-
-              if (!touched) {
-                return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "The upstream canvas has no writable edit control" };
-              }
-              return { ok: true };
-            },
-            { nextContent: content, hasNextContent: hasContent, nextInstruction: cleanInstruction }
-          );
-
-          if (!writeRes?.ok) {
-            throw createRelayError(
-              writeRes?.status || 502,
-              writeRes?.code || "PROXY_10808_ERROR",
-              writeRes?.message || "Canvas write-back failed"
-            );
-          }
-
-          const safePollMs = Math.max(15, Number(pollIntervalMs) || MUTATION_FALLBACK_POLL_MS);
-          const deadline = Date.now() + Math.max(500, Number(timeoutMs) || DEFAULT_CHAT_TIMEOUT_MS);
-          let latestCanvas = null;
-          let lastEmittedContent = "";
-          let stableTicks = 0;
-          let hasObservedChange = false;
-
-          while (!controller.signal.aborted) {
-            if (Date.now() > deadline) {
-              throw createRelayError(504, "UPSTREAM_TIMEOUT", "Canvas sync timed out. Please try again.");
-            }
-            if (isPageClosed(page)) {
-              throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page was closed. Please try again.");
-            }
-
-            const panelSnap = await extractOpenCanvasPanel(page, {
-              fallbackTitle: title || beforePanel?.title,
-              fallbackKind: kind || beforePanel?.kind,
-              fallbackLanguage: language || beforePanel?.language,
-            });
-            if (!panelSnap) {
-              throw createRelayError(502, "PROXY_10808_ERROR", "The upstream canvas panel closed unexpectedly");
-            }
-            if (panelSnap.syncError) {
-              throw createRelayError(502, "PROXY_10808_ERROR", panelSnap.syncError);
-            }
-
-            const resolvedCanvasId =
-              String(canvasId || panelSnap.canvasId || beforePanel?.canvasId || "").trim() ||
-              createStableId("cv", `${cleanCid}|${panelSnap.title}`);
-
-            const canvasDto = {
-              canvasId: resolvedCanvasId,
-              title: panelSnap.title,
-              language: panelSnap.language,
-              kind: panelSnap.kind,
-              content: panelSnap.content,
-              isInteractive: panelSnap.isInteractive,
-              openable: true,
-            };
-
-            if (panelSnap.isBusy || panelSnap.content !== baselineContent || hasContent) {
-              hasObservedChange = true;
-            }
-
-            if (hasObservedChange) {
-              latestCanvas = canvasDto;
-              const diff = tracker.push({
-                markdown: canvasDto.content,
-                canvases: [canvasDto],
-              });
-
-              if (diff.deltaText || diff.textReset) {
-                tripletEmitter.emitEvent("delta", {
-                  delta: diff.deltaText,
-                  reset: diff.textReset,
-                  replaceFrom: diff.replaceFrom,
-                });
-              }
-
-              if (canvasDto.content !== lastEmittedContent || diff.canvasesChanged) {
-                lastEmittedContent = canvasDto.content;
-                tripletEmitter.emitEvent("canvas", {
-                  canvas: canvasDto,
-                  canvases: [canvasDto],
-                });
-                stableTicks = 0;
-              }
-
-              if (!panelSnap.isBusy) {
-                stableTicks += 1;
-                if (stableTicks >= 2) break;
-              } else {
-                stableTicks = 0;
-              }
-            }
-
-            if (controller.signal.aborted) break;
-            await wakeup.wait(safePollMs, controller.signal);
-          }
-
-          const stopped = controller.signal.aborted;
-          const finalCanvas = latestCanvas || {
-            canvasId: String(canvasId || beforePanel?.canvasId || createStableId("cv", `${cleanCid}|${title}`)),
-            title: title || beforePanel?.title || "Canvas",
-            language: language || beforePanel?.language || "",
-            kind: kind || beforePanel?.kind || "code",
-            content: hasContent ? content : baselineContent,
-            isInteractive: Boolean(beforePanel?.isInteractive),
-            openable: true,
-          };
-
-          // Try reading latest model turn for client reconciliation
-          let syncedTurn = null;
-          if (!isPageClosed(page)) {
-            const turnSnap = await readModelTurnSnapshotFromPage(page, {
-              targetMode: turnIndex >= 0 ? "byTurnIndex" : "latest",
-              turnIndex,
-              beforeModelCount: 0,
-            }).catch(() => null);
-            if (turnSnap?.found && turnSnap?.rawTurn) {
-              syncedTurn = await normalizeTurnWithGenUi(page, turnSnap.rawTurn, {
-                runtime,
-                userId,
-                cid: cleanCid,
-                turnIndex: turnSnap.turnIndex,
-                resolveFrames: !stopped,
-              }).catch(() => null);
-            }
-          }
-
-          safeInvalidateConvCache(runtime, cleanCid);
-
-          const donePayload = activeRecord.emitDoneOnce({
-            stopped,
-            turn: syncedTurn,
-            extra: {
-              canvas: finalCanvas,
-              content: finalCanvas.content,
-            },
-          });
-
-          return {
-            ok: true,
-            cid: cleanCid,
-            requestId,
-            stopped,
-            canvas: finalCanvas,
-            content: finalCanvas.content,
-            turn: donePayload?.turn || syncedTurn,
-          };
-        } finally {
-          activeRecord.startedOnPage = false;
-        }
-      },
-      {
-        signal: controller.signal,
-        userId: String(userId || ""),
-        cid: cleanCid,
-        requestId,
-        timeoutMs,
-        onQueuePosition: createQueuePositionHandler(tripletEmitter),
-      }
-    );
-
-    activeRecord.markSettled(result.turn);
-    return result;
-  } catch (err) {
-    if (isAbortError(err) || controller.signal.aborted) {
-      safeInvalidateConvCache(runtime, cleanCid);
-      const partialTurn = buildPartialTurnFromTracker(tracker, {
-        turnIndex: activeRecord.turnIndex,
-        latestTurn: activeRecord.latestTurn,
-      });
-      const donePayload = activeRecord.emitDoneOnce({ stopped: true, turn: partialTurn });
-      activeRecord.markSettled(donePayload?.turn || partialTurn);
-      return {
-        ok: true,
-        cid: cleanCid,
-        requestId,
-        stopped: true,
-        canvas: partialTurn.canvases?.[0] || null,
-        content: partialTurn.markdown || "",
-        turn: donePayload?.turn || partialTurn,
-      };
-    }
-
-    const normalizedErr = normalizeActionError(err);
-    tripletEmitter.emitEvent("error", {
-      code: normalizedErr.code,
-      status: normalizedErr.status,
-      message: normalizedErr.message,
-    });
-    activeRecord.markSettled(null);
-    throw normalizedErr;
-  } finally {
-    wakeup?.dispose();
-    if (observerHandle) await observerHandle.disconnect().catch(() => {});
-    heartbeat.stop();
-    cleanupLink();
-    state.activeStreams.delete(requestId);
-    if (activeRecord.stopRequested || controller.signal.aborted) {
-      markStoppedRequestId(state, requestId);
-    }
-    try {
-      runtime.clearAbort?.(requestId);
-    } catch {}
-  }
-}
-
-function escapeHtml(text) {
-  return String(text ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function buildDynamicCodeFence(content, language) {
-  const matches = String(content).match(/`{3,}/g) || [];
-  let maxLen = 2;
-  for (const m of matches) {
-    if (m.length > maxLen) maxLen = m.length;
-  }
-  const fence = "`".repeat(maxLen + 1);
-  const lang = String(language || "").replace(/[^a-z0-9_+-]/gi, "");
-  return `${fence}${lang}\n${content}\n${fence}`;
-}
-
-function resolveBaseStem(title, canvasId) {
-  const cleaned = sanitizeMediaFilename(title || canvasId || "canvas", "canvas");
-  return cleaned.replace(/\.[a-z0-9]{1,8}$/i, "") || "canvas";
-}
-
-export async function exportCanvas(
-  runtime,
-  {
-    userId = "",
-    cid = "",
-    canvasId = "",
-    title = "",
-    language = "",
-    kind = "",
-    format = "",
-    content = undefined,
-    signal = null,
-  } = {}
-) {
-  // Strict 4-format enum validation BEFORE any upstream call
-  const validFormat = validateCanvasExportFormat(format);
-
-  let resolvedContent = typeof content === "string" ? content : "";
-  let resolvedTitle = String(title || "").trim();
-  let resolvedLanguage = String(language || "").trim().toLowerCase();
-  let resolvedKind = String(kind || "").trim().toLowerCase();
-  let resolvedCanvasId = String(canvasId || "").trim();
-
-  if (!resolvedContent && cid && runtime) {
-    const opened = await openCanvas(runtime, {
-      userId,
-      cid,
-      canvasId: resolvedCanvasId,
-      title: resolvedTitle,
-      kind: resolvedKind,
-      language: resolvedLanguage,
-      signal,
-    });
-    resolvedContent = String(opened?.canvas?.content || opened?.content || "");
-    resolvedTitle = resolvedTitle || String(opened?.canvas?.title || "");
-    resolvedLanguage = resolvedLanguage || String(opened?.canvas?.language || "").toLowerCase();
-    resolvedKind = resolvedKind || String(opened?.canvas?.kind || "").toLowerCase();
-    resolvedCanvasId = resolvedCanvasId || String(opened?.canvas?.canvasId || "");
-  }
-
-  if (!resolvedContent) {
-    throw createRelayError(400, "NOT_FOUND", "Missing canvas content to export");
-  }
-
-  const stem = resolveBaseStem(resolvedTitle, resolvedCanvasId);
-  const trimmed = resolvedContent.trim();
-  let filename = "";
-  let mimeType = "";
-  let output = "";
-
-  if (validFormat === "markdown") {
-    filename = sanitizeMediaFilename(`${stem}.md`, "canvas.md");
-    mimeType = "text/markdown; charset=utf-8";
-    const isAlreadyMarkdown =
-      resolvedKind === "document" ||
-      resolvedKind === "markdown" ||
-      resolvedLanguage === "markdown" ||
-      resolvedLanguage === "md";
-    output = isAlreadyMarkdown ? resolvedContent : buildDynamicCodeFence(resolvedContent, resolvedLanguage || resolvedKind);
-  } else if (validFormat === "html") {
-    filename = sanitizeMediaFilename(`${stem}.html`, "canvas.html");
-    mimeType = "text/html; charset=utf-8";
-    if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
-      output = resolvedContent;
-    } else if (resolvedKind === "svg" || /^<svg\b/i.test(trimmed)) {
-      output = [
-        "<!DOCTYPE html>",
-        '<html lang="en">',
-        "<head>",
-        '  <meta charset="utf-8">',
-        `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
-        "  <style>body{margin:0;padding:24px;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#fff;}</style>",
-        "</head>",
-        `<body>${resolvedContent}</body>`,
-        "</html>",
-      ].join("\n");
-    } else {
-      output = [
-        "<!DOCTYPE html>",
-        '<html lang="en">',
-        "<head>",
-        '  <meta charset="utf-8">',
-        `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
-        "  <style>body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:32px auto;padding:0 20px;line-height:1.65;color:#1f1f1f;}pre{background:#f5f7fa;padding:16px;border-radius:8px;overflow:auto;}</style>",
-        "</head>",
-        `<body><h1>${escapeHtml(resolvedTitle || stem)}</h1><pre><code>${escapeHtml(resolvedContent)}</code></pre></body>`,
-        "</html>",
-      ].join("\n");
-    }
-  } else if (validFormat === "source") {
-    const spec = SOURCE_FORMAT_TABLE[resolvedLanguage] || SOURCE_FORMAT_TABLE[resolvedKind] || {
-      ext: "txt",
-      mime: "text/plain; charset=utf-8",
-    };
-    filename = sanitizeMediaFilename(`${stem}.${spec.ext}`, `canvas.${spec.ext}`);
-    mimeType = spec.mime;
-    output = resolvedContent;
-  } else {
-    // document format: UTF-8 Word-compatible Office HTML document (pure memory, zero disk writes)
-    filename = sanitizeMediaFilename(`${stem}.doc`, "canvas.doc");
-    mimeType = "application/msword; charset=utf-8";
-    const paragraphs = resolvedContent
-      .split(/\r?\n\r?\n/)
-      .map((block) => `<p>${escapeHtml(block).replace(/\r?\n/g, "<br>")}</p>`)
-      .join("\n");
-    output = [
-      '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">',
-      "<head>",
-      '  <meta charset="utf-8">',
-      `  <title>${escapeHtml(resolvedTitle || stem)}</title>`,
-      "  <style>body{font-family:'Segoe UI',Calibri,sans-serif;font-size:11pt;line-height:1.6;color:#202124;}h1{font-size:18pt;margin-bottom:12pt;}</style>",
-      "</head>",
-      `<body><h1>${escapeHtml(resolvedTitle || stem)}</h1>${paragraphs}</body>`,
-      "</html>",
-    ].join("\n");
-  }
-
-  return {
-    ok: true,
-    cid: normalizeCid(cid),
-    canvasId: resolvedCanvasId,
-    format: validFormat,
-    filename,
-    mimeType,
-    content: output,
-    byteLength: Buffer.byteLength(output, "utf8"),
-  };
 }
 
 // ============================================================================

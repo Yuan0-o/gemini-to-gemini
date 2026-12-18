@@ -1082,8 +1082,6 @@ export function parseStreamGenerateEnvelope(outerFrame, options = {}) {
       const med = extractMediaFromCandidate(candidate, options, seedPrefix);
       if (med.length > 0) media = med;
 
-      const cvs = extractCanvasesFromCandidate(candidate, seedPrefix);
-      if (cvs.length > 0) canvases = cvs;
 
       const plan = extractResearchPlanFromCandidate(candidate);
       if (plan) deepResearchPlan = plan;
@@ -1662,27 +1660,9 @@ export class TurnDeltaTracker {
     }
     const mediaChanged = newMedia.length > 0;
 
-    // 6. Canvases upsert delta (supports live streaming updates to same canvasId!)
+    // Canvas removed: never diff/emit canvas artifacts.
     const updatedCanvases = [];
-    if (Array.isArray(src.canvases)) {
-      for (const cv of src.canvases) {
-        if (!cv || typeof cv !== "object") continue;
-        const id = String(cv.canvasId || cv.id || "").trim();
-        if (!id) continue;
-        const fp = stableJsonKey(cv);
-        if (this._canvasFingerprints.get(id) === fp) continue;
-        this._canvasFingerprints.set(id, fp);
-        const clone = { ...cv, canvasId: id };
-        const existingIdx = this._canvases.findIndex((item) => item.canvasId === id);
-        if (existingIdx >= 0) {
-          this._canvases[existingIdx] = clone;
-        } else {
-          this._canvases.push(clone);
-        }
-        updatedCanvases.push(clone);
-      }
-    }
-    const canvasesChanged = updatedCanvases.length > 0;
+    const canvasesChanged = false;
 
     // 7. Deep Research Plan change detection
     let researchPlanChanged = false;
@@ -1836,17 +1816,6 @@ export class TurnDeltaTracker {
           ...triplet,
           media: diff.media,
           added: diff.newMedia,
-        },
-      });
-    }
-
-    if (diff.canvasesChanged) {
-      events.push({
-        event: "canvas",
-        data: {
-          ...triplet,
-          canvases: diff.canvases,
-          updated: diff.updatedCanvases,
         },
       });
     }

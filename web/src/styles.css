@@ -152,7 +152,6 @@ body {
 .gem-turn-markdown,
 .gem-user-bubble,
 .gem-think-content,
-.gem-canvas-body,
 .gem-att-preview-markdown,
 .gem-att-preview-code,
 .gem-att-preview-table-wrap,
@@ -797,8 +796,6 @@ html.dark .desktop-top-right {
 .mobile-header {
   display: none;
 }
-
-/* Workspace Body (Chat + optional Split Remote Browser / Canvas Drawer — NO trapped stacking context!) */
 .workspace-split {
   position: relative;
   flex: 1;
@@ -1377,58 +1374,6 @@ html.dark .gem-table-scroll code {
   background: #2b2d30;
   color: #e3e3e3;
 }
-
-/* =========================================================================
-   1:1 OFFICIAL GEMINI INLINE CANVAS CARD (.gem-inline-canvas — Image 2 & step_264_shot_1..3.png)
-   ========================================================================= */
-.ai-segments-slot {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  width: 100%;
-  min-width: 0;
-}
-.gem-inline-canvas {
-  width: 100%;
-  max-width: 708px;
-  box-sizing: border-box;
-  margin: 16px 0 22px;
-  background: var(--surface-bright);
-  border-radius: 28px;
-  border: 1px solid rgba(0, 0, 0, 0.055);
-  box-shadow: 0 2px 18px rgba(0, 0, 0, 0.035), 0 1px 2px rgba(0, 0, 0, 0.02);
-  padding: 18px 32px 32px;
-}
-html.dark .gem-inline-canvas {
-  background: #1e1f20;
-  border-color: rgba(255, 255, 255, 0.08);
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
-}
-/* NO horizontal border-bottom line between header and body (Exact Image 2 match!) */
-.gem-inline-canvas-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0 0 14px;
-  border-bottom: none;
-}
-.gem-inline-canvas-title {
-  font-family: var(--font-sans);
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface-variant);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.gem-inline-canvas-tools {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
 .gem-ic-btn {
   width: 34px;
   height: 34px;
@@ -1466,46 +1411,6 @@ html.dark .gem-inline-canvas {
 .gem-ic-export-pill:hover,
 .gem-ic-export-pill.open {
   background: var(--surface-active-pill);
-}
-.gem-inline-canvas-doc h1 {
-  font-family: var(--font-display);
-  font-size: 24px;
-  line-height: 1.38;
-  font-weight: 500;
-  margin: 6px 0 18px;
-  color: var(--on-surface);
-}
-.gem-inline-canvas-doc h2 {
-  font-family: var(--font-display);
-  font-size: 18.5px;
-  line-height: 1.44;
-  font-weight: 500;
-  margin: 22px 0 12px;
-  color: var(--on-surface);
-}
-.gem-inline-canvas-doc h3 {
-  font-family: var(--font-display);
-  font-size: 16.5px;
-  line-height: 1.45;
-  font-weight: 500;
-  margin: 18px 0 10px;
-  color: var(--on-surface);
-}
-.gem-inline-canvas-doc p,
-.gem-inline-canvas-doc li {
-  font-size: 15.5px;
-  line-height: 1.72;
-  color: var(--on-surface);
-}
-.gem-inline-canvas-doc a {
-  color: var(--primary);
-  text-decoration: underline solid var(--primary);
-  text-underline-offset: 3px;
-}
-.gem-canvas-loading-shimmer {
-  padding: 20px 0;
-  font-size: 14px;
-  color: var(--on-surface-muted);
 }
 
 /* 1:1 Official Gemini Inline SVG Diagram Card (div.svg-preview — step_289_shot_1.png, Pure Native <svg>!) */
@@ -1722,15 +1627,7 @@ html.dark .gem-gen-img-btn:hover {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
 }
 
-@media (max-width: 600px) {
-  .gem-inline-canvas {
-    padding: 14px 18px 22px;
-    border-radius: 22px;
-  }
-  .gem-inline-canvas-tools .gem-ic-hist:disabled {
-    display: none;
-  }
-  .gem-ic-btn {
+@media (max-width: 600px) {  .gem-ic-btn {
     width: 30px;
     height: 30px;
   }
@@ -1740,14 +1637,7 @@ html.dark .gem-gen-img-btn:hover {
     margin: 0 2px;
     font-size: 12.5px;
     gap: 4px;
-  }
-  .gem-inline-canvas-doc h1 {
-    font-size: 20px;
-  }
-  .gem-inline-canvas-doc h2 {
-    font-size: 17px;
-  }
-  .gem-gen-image-card,
+  }  .gem-gen-image-card,
   .gem-gen-img,
   .gem-gen-image-shimmer {
     border-radius: 22px;
@@ -2230,72 +2120,6 @@ html.dark .popover-menu, html.dark .popover-submenu { border-color: rgba(255, 25
   margin: 4px 0 4px 14px;
   padding-left: 8px;
   border-left: 2px solid var(--outline-low);
-}
-
-/* ========= Canvas Right / Fullscreen Drawer ========= */
-.canvas-drawer {
-  width: 50%;
-  max-width: 720px;
-  background: var(--surface-bright);
-  border-left: 1px solid var(--outline-low);
-  display: flex;
-  flex-direction: column;
-  position: relative;
-  z-index: 40;
-}
-.canvas-hdr {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 58px;
-  padding: 8px 16px 8px 20px;
-  border-bottom: 1px solid var(--outline-low);
-  font-size: 14.5px;
-  font-weight: 500;
-}
-.canvas-hdr-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.canvas-hdr-tools {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.canvas-body {
-  flex: 1;
-  overflow: auto;
-  padding: 22px 28px 32px;
-}
-.canvas-body pre {
-  margin: 0;
-  background: var(--code-bg);
-  color: var(--code-text);
-  padding: 16px;
-  border-radius: 14px;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  overflow-x: auto;
-}
-.canvas-editor-ta {
-  width: 100%;
-  min-height: 66dvh;
-  background: var(--surface-low);
-  color: var(--on-surface);
-  border: 1px solid var(--outline-low);
-  border-radius: 16px;
-  padding: 16px;
-  font-family: var(--font-mono);
-  font-size: 14px;
-  line-height: 1.62;
-  resize: vertical;
 }
 
 /* Lightbox & Toast */
@@ -3157,28 +2981,6 @@ table.m3-table th {
   .mobile-model-btn svg {
     color: var(--on-surface-muted);
   }
-
-  /* 1:1 Narrow/Mobile Remote Browser & Canvas Card — Flows Cleanly BELOW .mobile-header (ZERO Scrim, ZERO Overlap!) */
-  
-  .workspace-split.has-canvas  {
-    background: var(--surface-low);
-  }
-  
-  .workspace-split.has-canvas .chat-pane  {
-    display: none !important;
-  }
-  
-  .canvas-drawer {
-    flex: 1;
-    width: calc(100% - 32px);
-    max-width: none;
-    margin: 12px 16px 16px;
-    border-radius: 24px;
-    border: 1px solid var(--outline-low);
-    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.05);
-    overflow: hidden;
-  }
-
   .thread-scroll {
     padding: 20px 20px 20px;
   }
@@ -3641,10 +3443,6 @@ table.m3-table th {
 
 .gem-split-panel-slot[hidden] {
   display: none !important;
-}
-
-.gem-canvas-host {
-  flex: 0 0 auto;
 }
 
 .gem-view-host {
@@ -4223,66 +4021,6 @@ html.dark #app .gem-composer-pill {
   border-radius: 50%;
 }
 
-/* 5. Split-Pane Canvas Drawer (Zero Right Void, Rounded Card, Unclipped Toolbar) */
-.workspace-split.has-canvas {
-  background: var(--stage-surface);
-}
-
-html.dark .workspace-split.has-canvas {
-  background: #131314;
-}
-
-.gem-canvas-host {
-  flex: 0 0 var(--gem-canvas-width, 52%);
-  width: var(--gem-canvas-width, 52%);
-  min-width: 380px;
-  max-width: 72%;
-  padding: 12px 16px 12px 6px;
-  box-sizing: border-box;
-}
-
-.gem-canvas-host > .gem-canvas-workbench {
-  flex: 1 1 100%;
-  width: 100% !important;
-  max-width: 100% !important;
-  min-width: 0;
-  height: 100%;
-  border-radius: 24px;
-  border: 1px solid var(--outline-low, #e3e3e3);
-  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.05);
-}
-
-.gem-canvas-workbench .gem-canvas-header {
-  gap: 8px;
-  padding: 8px 12px 8px 16px;
-  flex-wrap: nowrap;
-}
-
-.gem-canvas-workbench .gem-canvas-title-group {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.gem-canvas-workbench .gem-canvas-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 15px;
-}
-
-.gem-canvas-workbench .gem-canvas-toolbar {
-  flex-shrink: 0;
-  gap: 4px;
-}
-
-.gem-canvas-workbench .gem-canvas-sync-btn {
-  padding: 0 10px;
-  height: 32px;
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
 
 .gem-ws-brief-showcase {
   max-width: 560px;
@@ -4447,16 +4185,6 @@ html.dark .workspace-split.has-canvas {
   #app .gem-ws-conv-menu-btn {
     opacity: 0.72;
   }
-
-  
-  .gem-canvas-host  {
-    flex: 1 1 100%;
-    max-width: 100%;
-    width: 100%;
-    min-width: 0;
-    padding: 8px 12px 12px;
-  }
-
   .gem-chat-scroll {
     padding: 12px 16px 24px;
   }
@@ -4629,10 +4357,6 @@ html.dark .workspace-split.has-canvas {
   transform-origin: top right;
 }
 
-.gem-canvas-workbench {
-  animation: gemDrawerSlideIn 240ms cubic-bezier(0.2, 0, 0, 1) both;
-}
-
 .gem-mg-img,
 .gem-img-result-img,
 .gem-img-tpl-img,
@@ -4641,32 +4365,4 @@ html.dark .workspace-split.has-canvas {
   animation: gemImageReveal 260ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .gem-ws-view-shell,
-  .gem-admin-shell,
-  .gem-admin-panel,
-  .gem-rlogin-card,
-  .zero-state-wrap,
-  .gem-chat-scroll,
-  .gem-ws-modal-backdrop,
-  .gem-admin-modal-backdrop,
-  .modal-backdrop,
-  .gem-confirm-backdrop,
-  .gem-lb-backdrop,
-  .gem-ws-modal-card,
-  .gem-admin-modal-card,
-  .modal-card,
-  .gem-confirm-dialog,
-  .gem-ws-popover,
-  .popover-menu,
-  .gem-popover-menu,
-  .gem-studio-opt-popover,
-  .gem-canvas-workbench,
-  .gem-mg-img,
-  .gem-img-result-img,
-  .gem-img-tpl-img,
-  .gem-lb-img,
-  .gem-gen-image-card img   {
-    animation: none !important;
-  }
-}
+@media (prefers-reduced-motion: reduce) {}

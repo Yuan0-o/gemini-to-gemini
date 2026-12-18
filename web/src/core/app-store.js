@@ -19,7 +19,6 @@ export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const CHAT_MODES = Object.freeze(["chat"]);
 export const SUPPORTED_TOOLS = Object.freeze([
   "deep_research",
-  "canvas",
   "image_gen",
   "video_gen",
   "music_gen",
@@ -40,7 +39,6 @@ export const WORKSPACE_VIEWS = Object.freeze([
 ]);
 export const PANEL_MODES = Object.freeze({
   NONE: "none",
-  CANVAS: "canvas",
 });
 
 const THEME_COLOR_LIGHT = "#ffffff";
@@ -58,23 +56,6 @@ function createIdleStream(epoch = 0) {
     startedAt: 0,
   };
 }
-
-function createInitialCanvasState() {
-  return {
-    open: false,
-    canvasId: "",
-    title: "",
-    language: "",
-    kind: "document",
-    content: "",
-    upstreamContent: "",
-    isInteractive: false,
-    mode: "preview",
-    fullscreen: false,
-    dirty: false,
-  };
-}
-
 
 export function normalizeThinkingLevel(raw) {
   const val = String(raw ?? "").trim().toLowerCase();
@@ -241,11 +222,6 @@ export function createAppStore(options = {}) {
   let destroyed = false;
 
   const listeners = new Set();
-  const canvasCloseHooks = new Set();
-
-  if (typeof options.onBeforeCloseCanvas === "function") {
-    canvasCloseHooks.add(options.onBeforeCloseCanvas);
-  }
 
   const storedTheme = safeReadThemeStorage(themeStorage);
   const initial = options.initialState && typeof options.initialState === "object" ? options.initialState : {};
@@ -387,7 +363,6 @@ export function createAppStore(options = {}) {
       : [],
     activeGemId: initial.activeGemId ? normalizeId(initial.activeGemId) : null,
     activePanel: PANEL_MODES.NONE,
-    canvasState: createInitialCanvasState(),
   };
 
   function emit(prevState) {
@@ -627,28 +602,7 @@ export function createAppStore(options = {}) {
     commit({ relay: relay && typeof relay === "object" ? { ...state.relay, ...relay } : state.relay });
   }
 
-  function closeCanvasPanel({ reason = "user" } = {}) {
-    if (!state.canvasState.open) return;
-    const snapshot = {
-      cid: state.cid,
-      canvasState: { ...state.canvasState },
-      reason,
-    };
-    invokeHooks(canvasCloseHooks, snapshot);
-    const nextCanvas = {
-      ...state.canvasState,
-      open: false,
-      fullscreen: false,
-    };
-    commit({
-      canvasState: nextCanvas,
-      activePanel: state.activePanel === PANEL_MODES.CANVAS ? PANEL_MODES.NONE : state.activePanel,
-    });
-  }
-
-
   function clearSession() {
-    closeCanvasPanel({ reason: "logout" });
     streamEpoch += 1;
     commit({
       user: null,
@@ -674,8 +628,7 @@ export function createAppStore(options = {}) {
       queueState: null,
       activeGemId: null,
       activePanel: PANEL_MODES.NONE,
-      canvasState: createInitialCanvasState(),
-      });
+        });
   }
 
   function setThemeMode(mode) {
@@ -697,7 +650,6 @@ export function createAppStore(options = {}) {
       throw new RangeError(`Unsupported workspace view: ${String(view)}`);
     }
     if (view !== "chat") {
-      closeCanvasPanel({ reason: "route_change" });
     }
     commit({
       view,
@@ -720,9 +672,6 @@ export function createAppStore(options = {}) {
     const nextTempId = nextTemp ? (normalizeId(tempId) || nextCid || generateFallbackId("temp")) : null;
     const cidChanged = nextCid !== state.cid || nextTemp !== state.isTemporary;
 
-    if (cidChanged && state.canvasState.open) {
-      closeCanvasPanel({ reason: "conversation_change" });
-    }
 
     streamEpoch += 1;
     const patch = {
@@ -741,9 +690,6 @@ export function createAppStore(options = {}) {
   }
 
   function startNewConversation({ temporary = false, tempId = null } = {}) {
-    if (state.canvasState.open) {
-      closeCanvasPanel({ reason: "new_conversation" });
-    }
     const isTemp = Boolean(temporary);
     const resolvedTempId = isTemp ? (normalizeId(tempId) || generateFallbackId("temp")) : null;
     streamEpoch += 1;
@@ -1035,74 +981,6 @@ export function createAppStore(options = {}) {
     commit({ activeGemId: gemId ? normalizeId(gemId) : null });
   }
 
-  function registerPanelLifecycleHooks({ onBeforeCloseCanvas } = {}) {
-    if (typeof onBeforeCloseCanvas === "function") canvasCloseHooks.add(onBeforeCloseCanvas);
-    return () => {
-      if (typeof onBeforeCloseCanvas === "function") canvasCloseHooks.delete(onBeforeCloseCanvas);
-    };
-  }
-
-  function openCanvasPanel(canvasPayload = {}) {
-    const content = String(canvasPayload.content ?? "");
-    const upstreamContent =
-      canvasPayload.upstreamContent !== undefined
-        ? String(canvasPayload.upstreamContent ?? "")
-        : content;
-    const nextCanvas = {
-      open: true,
-      canvasId: normalizeId(canvasPayload.canvasId) || generateFallbackId("canvas"),
-      title: String(canvasPayload.title ?? ""),
-      language: String(canvasPayload.language ?? ""),
-      kind: String(canvasPayload.kind ?? "document"),
-      content,
-      upstreamContent,
-      isInteractive: Boolean(canvasPayload.isInteractive),
-      mode: canvasPayload.mode === "code" ? "code" : "preview",
-      fullscreen: Boolean(canvasPayload.fullscreen),
-      dirty: canvasPayload.dirty !== undefined ? Boolean(canvasPayload.dirty) : content !== upstreamContent,
-    };
-    commit({
-      activePanel: PANEL_MODES.CANVAS,
-      canvasState: nextCanvas,
-    });
-  }
-
-  function updateCanvasContent(content, { markDirty = true } = {}) {
-    const nextContent = String(content ?? "");
-    const nextDirty = markDirty ? nextContent !== state.canvasState.upstreamContent : false;
-    commit({
-      canvasState: {
-        ...state.canvasState,
-        content: nextContent,
-        upstreamContent: markDirty ? state.canvasState.upstreamContent : nextContent,
-        dirty: nextDirty,
-      },
-    });
-  }
-
-  function setCanvasMode(mode) {
-    const normalized = mode === "code" ? "code" : "preview";
-    commit({
-      canvasState: {
-        ...state.canvasState,
-        mode: normalized,
-      },
-    });
-  }
-
-  function setCanvasFullscreen(fullscreen) {
-    commit({
-      canvasState: {
-        ...state.canvasState,
-        fullscreen: Boolean(fullscreen),
-      },
-    });
-  }
-
-
-
-
-
   function destroy() {
     destroyed = true;
     if (mediaQueryList && mediaQueryListener) {
@@ -1114,7 +992,6 @@ export function createAppStore(options = {}) {
     }
     mediaQueryListener = null;
     listeners.clear();
-    canvasCloseHooks.clear();
   }
 
   setupSystemThemeListener();
@@ -1162,12 +1039,6 @@ export function createAppStore(options = {}) {
     toggleTool,
     setTools,
     setActiveGem,
-    registerPanelLifecycleHooks,
-    openCanvasPanel,
-    updateCanvasContent,
-    setCanvasMode,
-    setCanvasFullscreen,
-    closeCanvasPanel,
     destroy,
   };
 }

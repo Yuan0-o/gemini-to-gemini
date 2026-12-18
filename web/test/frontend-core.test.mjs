@@ -199,7 +199,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking depth: Fast / Balanced / Deep",
     "Thinking depth", "Fast", "Balanced", "Deep thinking",
     "Add files and tools", "Upload a file", "Upload an image", "Import a code folder",
-    "Deep Research", "Canvas", "Create image", "Create video",
+    "Deep Research", "Create image", "Create video",
     "Create music", "Guided Learning", "Send", "Stop generating",
     "Uploading ({progress}%)", "Cancel", "Retry", "Remove attachment",
     // Streaming state and reply controls (37)
@@ -214,7 +214,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Turn on word wrap", "Turn off word wrap", "Start research", "Edit research plan",
     "Cancel research",
     // Canvas preview and media (17)
-    "Open canvas", "Close canvas", "Live preview", "Source code",
+    "Live preview", "Source code",
     "View fullscreen", "Download original image", "Copy image", "Image copied",
     "Download video", "Download audio", "Export file", "Sync changes to chat",
     "Discard unsynced changes", "Unsynced changes stashed", "Remix from this image", "Go to original chat",
@@ -225,7 +225,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Close",
     // Empty states and guidance (9)
     "Hi, what would you like to chat about today?", "No chats yet. Send your first message to get started.", "No matching chats found", "Temporary chat: this conversation will not be saved to your history and will be cleared when you leave.",
-    "No images yet. Try describing the picture you want to see.", "No canvas content to show yet", "Today's brief has not been generated yet. Refresh now to get your summary.", "No custom Gems yet. Create your own assistant.",
+    "No images yet. Try describing the picture you want to see.", "Today's brief has not been generated yet. Refresh now to get your summary.", "No custom Gems yet. Create your own assistant.",
     "No saved info yet",
     // Queue and error feedback (12)
     "Lots of people are using this right now. You are in the queue ({count} ahead of you). You can cancel anytime.", "Cancel queue", "Connection interrupted. Reconnecting...", "This response timed out. Click to retry.",
@@ -248,7 +248,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     assert.ok(allCopy.has(phrase), `UI_COPY 缺少既定英文词条: ${phrase}`);
   }
 
-  assert.equal(Object.keys(UI_COPY.emptyStates).length, 9);
+  assert.equal(Object.keys(UI_COPY.emptyStates).length, 8);
   assert.equal(HIGH_RISK_ACTION_KEYS.length, 5);
   assert.equal(ERROR_CODES.length, 8);
   assert.equal(Object.isFrozen(UI_COPY), true);
@@ -356,37 +356,17 @@ test("app-store: 防串台三元组 isActiveStreamValid 严格拦截 userId/cid/
   store.destroy();
 });
 
-test("app-store: 画布面板开关、切离路由自动收起及三态主题同步", () => {
+test("app-store: 三态主题同步", () => {
   const mockEnv = createMockDocumentAndWindow({ systemDark: false });
   const themeStorage = createMockStorage();
-  const canvasClosedEvents = [];
 
   const store = createAppStore({
     doc: mockEnv.doc,
     win: mockEnv.win,
     themeStorage,
-    onBeforeCloseCanvas: (ev) => canvasClosedEvents.push(ev),
   });
 
   store.setActiveConversation("cid-panel");
-
-  // 1) 打开画布 -> 关闭触发暂存钩子
-  store.openCanvasPanel({ canvasId: "cv-1", title: "Demo", content: "v1", upstreamContent: "v0" });
-  assert.equal(store.getState().activePanel, PANEL_MODES.CANVAS);
-  assert.equal(store.getState().canvasState.open, true);
-  store.closeCanvasPanel({ reason: "user" });
-  assert.equal(store.getState().canvasState.open, false);
-  assert.equal(store.getState().activePanel, PANEL_MODES.NONE);
-  assert.equal(canvasClosedEvents.length, 1);
-  assert.equal(canvasClosedEvents[0].reason, "user");
-
-  // 2) 再次打开画布 -> 切离 chat 路由到 images 自动收起
-  store.openCanvasPanel({ canvasId: "cv-2", title: "Demo 2", content: "x" });
-  store.setView("images");
-  assert.equal(store.getState().view, "images");
-  assert.equal(store.getState().canvasState.open, false);
-  assert.equal(canvasClosedEvents.length, 2);
-  assert.equal(canvasClosedEvents[1].reason, "route_change");
 
   // 3) 三态主题（light / dark / system）+ matchMedia 动态联动
   assert.deepEqual(THEME_MODES, ["light", "dark", "system"]);
@@ -436,14 +416,6 @@ test("draft-store: 按 cid 隔离存取、消毒剥离文件正文、一键放�
       file: { raw: true },
     },
   ]);
-  store.saveCanvasDraft("cid-1", {
-    canvasId: "cv-10",
-    title: "报告",
-    language: "markdown",
-    kind: "document",
-    content: "本地修改版",
-    upstreamContent: "上游原版",
-  });
 
   store.saveInputText("cid-2", "草稿正文二");
   store.saveInputText("", "新对话草稿");
@@ -455,17 +427,9 @@ test("draft-store: 按 cid 隔离存取、消毒剥离文件正文、一键放�
   assert.equal("base64" in d1.attachments[0], false);
   assert.equal("dataUrl" in d1.attachments[0], false);
   assert.equal("file" in d1.attachments[0], false);
-  assert.equal(store.hasUnsyncedCanvasEdit("cid-1", "cv-10"), true);
   assert.equal(store.loadDraft("cid-2").text, "草稿正文二");
   assert.equal(store.loadDraft("").text, "新对话草稿");
 
-  // 一键放弃画布修改仅清除 canvasEdits，完整保留未发送输入正文与附件胶囊
-  const disc = store.discardCanvasDraft("cid-1", "cv-10");
-  assert.equal(disc.discarded, true);
-  assert.equal(store.hasUnsyncedCanvasEdit("cid-1"), false);
-  const d1After = store.loadDraft("cid-1");
-  assert.equal(d1After.text, "草稿正文一");
-  assert.equal(d1After.attachments.length, 1);
 
   // 新对话草稿迁移至正式 cid
   const migrated = store.migrateNewDraftToCid("cid-new-1");
@@ -481,14 +445,8 @@ test("draft-store: 按 cid 隔离存取、消毒剥离文件正文、一键放�
   store.markTemporary("custom-ephemeral");
   const tempRes1 = store.saveInputText("temp_abc123", "绝不落盘");
   const tempRes2 = store.saveDraft("cid-flag", { text: "无痕草稿" }, { isTemporary: true });
-  const tempRes3 = store.saveCanvasDraft("custom-ephemeral", {
-    canvasId: "cv-temp",
-    content: "changed",
-    upstreamContent: "orig",
-  });
   assert.equal(tempRes1.skippedTemporary, true);
   assert.equal(tempRes2.skippedTemporary, true);
-  assert.equal(tempRes3.skippedTemporary, true);
   assert.equal(storage.getItem(store.getStorageKey("temp_abc123")), null);
   assert.equal(storage.getItem(store.getStorageKey("cid-flag")), null);
   assert.equal(storage.getItem(store.getStorageKey("custom-ephemeral")), null);
@@ -629,7 +587,6 @@ test("api-client: 变更型 POST SSE 绝对禁止自动重放写请求且保留�
     (client, opts) => client.editTurn("c1", 0, { requestId: "r2", prompt: "edited" }, opts),
     (client, opts) => client.regenerateTurn("c1", 1, { requestId: "r3" }, opts),
     (client, opts) => client.modifyTurn("c1", 1, { requestId: "r4", style: "shorter" }, opts),
-    (client, opts) => client.syncCanvas("c1", { canvasId: "cv1", content: "new" }, opts),
     (client, opts) => client.approveResearchPlan("c1", { requestId: "r6", action: "start" }, opts),
     (client, opts) => client.confirmTurnAction("c1", 1, { requestId: "r7", decision: "allow" }, opts),
     (client, opts) => client.generateStudioImage({ prompt: "sunset" }, opts),

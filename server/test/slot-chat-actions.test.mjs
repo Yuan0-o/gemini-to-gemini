@@ -22,14 +22,12 @@ import {
   VALID_MODIFY_STYLES,
   VALID_FEEDBACK_RATINGS,
   VALID_SHARE_MODES,
-  VALID_CANVAS_EXPORT_FORMATS,
   VALID_RESEARCH_ACTIONS,
   SHARE_VISIBILITY_LABELS,
   CHAT_SSE_EVENTS,
   validateModifyStyle,
   validateFeedbackRating,
   validateShareMode,
-  validateCanvasExportFormat,
   validateResearchAction,
   startSseHeartbeat,
   runPageStreamingLoop,
@@ -41,9 +39,6 @@ import {
   modifyResponse,
   submitFeedback,
   createShareLink,
-  openCanvas,
-  syncCanvasEdit,
-  exportCanvas,
   approveDeepResearch,
 } from "../src/slot-chat-actions.mjs";
 
@@ -642,7 +637,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     assert.ok(collector.events.some((e) => e.event === "citations"));
     assert.ok(collector.events.some((e) => e.event === "rich_cards"));
     assert.ok(collector.events.some((e) => e.event === "media"));
-    assert.ok(collector.events.some((e) => e.event === "canvas"));
+    assert.ok(!collector.events.some((e) => e.event === "canvas"));
     assert.ok(collector.events.some((e) => e.event === "research_plan"));
     const doneEvt = collector.events.find((e) => e.event === "done");
     assert.ok(doneEvt);
@@ -664,9 +659,8 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     assert.equal(verified.s, runtime.slotId);
     assert.equal(verified.url, "https://lh3.googleusercontent.com/rd-gg/m04-img-01=s0");
 
-    // Verify dynamic GenUI iframe content was resolved by M02 resolveInteractiveGenUiFrames
-    assert.ok(res.turn.canvases.length >= 1);
-    assert.ok(res.turn.canvases[0].content.includes("window.__ok=1"));
+    // Canvas removed: no canvas artifacts surface.
+    assert.deepEqual(res.turn.canvases, []);
 
     // Verify heartbeat fired during stream and STOPPED cleanly in finally
     const beatsAtFinish = collector.comments.length;
@@ -832,7 +826,7 @@ test("M04.2 streamChatMessage with uploadPath streams zero-buffering RPC via SOC
         prompt: "总结这份上传报告",
         model: "gemini-2.5-pro",
         thinkingLevel: "deep",
-        tools: ["canvas", "deep_research"],
+        tools: ["deep_research"],
         gemId: "gem-analyst",
         temporary: false,
         uploads: [
@@ -1588,215 +1582,6 @@ test("M04.8 createShareLink enforces mode enum, visibility labels, temp isolatio
   }
 });
 
-// ============================================================================
-// 9. openCanvas / syncCanvasEdit / exportCanvas (4 Formats, Pure Memory)
-// ============================================================================
-
-test("M04.9 openCanvas, syncCanvasEdit SSE write-back & exportCanvas all 4 formats without disk I/O", async () => {
-  const context = await sharedBrowser.newContext();
-  const page = await context.newPage();
-
-  await page.setContent(`<!DOCTYPE html>
-<html><body>
-  <main>
-    <div class="conversation-container">
-      <user-query><div class="query-text">写一段排序算法</div></user-query>
-      <model-response>
-        <div class="markdown"><p>已在画布中创建排序代码。</p></div>
-        <immersive-entry-chip data-canvas-id="cv-sort-01">
-          <button aria-label="Open Canvas">quicksort.py</button>
-        </immersive-entry-chip>
-      </model-response>
-    </div>
-    <div id="panel-host"></div>
-  </main>
-  <script>
-    window.__failNextCanvasSync = false;
-    window.__canvasCode = "def quicksort(arr):\\n    return sorted(arr)";
-
-    document.querySelector("immersive-entry-chip button").addEventListener("click", () => {
-      const host = document.getElementById("panel-host");
-      host.innerHTML = \`
-        <immersive-panel data-canvas-id="cv-sort-01" data-language="python" data-kind="code">
-          <div class="title-container"><span class="title">quicksort.py</span></div>
-          <textarea data-test-id="canvas-editor"></textarea>
-          <input data-test-id="canvas-instruction-input" value="">
-          <button data-test-id="canvas-sync-submit">同步修改</button>
-        </immersive-panel>
-      \`;
-      const panel = host.querySelector("immersive-panel");
-      const editor = panel.querySelector('[data-test-id="canvas-editor"]');
-      editor.value = window.__canvasCode;
-
-      panel.querySelector('[data-test-id="canvas-sync-submit"]').addEventListener("click", () => {
-        if (window.__failNextCanvasSync) {
-          panel.setAttribute("data-canvas-sync-error", "上游画布写入冲突");
-          return;
-        }
-        const instr = panel.querySelector('[data-test-id="canvas-instruction-input"]').value;
-        panel.setAttribute("aria-busy", "true");
-        setTimeout(() => {
-          const base = editor.value;
-          editor.value = base + "\\n# synced: " + instr;
-          window.__canvasCode = editor.value;
-          panel.setAttribute("aria-busy", "false");
-        }, 40);
-      });
-    });
-  </script>
-</body></html>`);
-
-  try {
-    const runtime = createMockSlotRuntime({ page });
-
-    // 9a. openCanvas clicks collapsed chip and returns normalized Canvas DTO
-    const opened = await openCanvas(runtime, {
-      userId: "u-cv",
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      turnIndex: 1,
-    });
-    assert.equal(opened.ok, true);
-    assert.equal(opened.canvas.canvasId, "cv-sort-01");
-    assert.equal(opened.canvas.title, "quicksort.py");
-    assert.equal(opened.canvas.language, "python");
-    assert.ok(opened.canvas.content.includes("def quicksort"));
-
-    // 9b. syncCanvasEdit writes inline edit + instruction back via SSE with triplet & invalidates cache
-    const syncCollector = createEventCollector();
-    const syncRes = await syncCanvasEdit(
-      runtime,
-      {
-        userId: "u-cv",
-        cid: "cid-cv-1",
-        requestId: "req-cv-sync-1",
-        canvasId: "cv-sort-01",
-        title: "quicksort.py",
-        language: "python",
-        kind: "code",
-        content: "def quicksort(arr):\n    if len(arr) <= 1: return arr\n    return sorted(arr)",
-        instruction: "补充类型注释",
-        pollIntervalMs: 35,
-      },
-      syncCollector.emit
-    );
-
-    assert.equal(syncRes.ok, true);
-    assert.ok(syncRes.content.includes("if len(arr) <= 1"));
-    assert.ok(syncRes.content.includes("# synced: 补充类型注释"));
-    assert.ok(runtime.invalidatedCids.includes("cid-cv-1"));
-    const cvEvt = syncCollector.events.find((e) => e.event === "canvas");
-    assert.ok(cvEvt && cvEvt.data.canvas && Array.isArray(cvEvt.data.canvases));
-    assertAllTripletsMatch(syncCollector.events, {
-      userId: "u-cv",
-      cid: "cid-cv-1",
-      requestId: "req-cv-sync-1",
-    });
-
-    // 9c. Upstream canvas sync failure emits error triplet and throws
-    await page.evaluate(() => {
-      window.__failNextCanvasSync = true;
-    });
-    const failCollector = createEventCollector();
-    await assert.rejects(
-      () =>
-        syncCanvasEdit(
-          runtime,
-          {
-            userId: "u-cv",
-            cid: "cid-cv-1",
-            requestId: "req-cv-sync-err",
-            canvasId: "cv-sort-01",
-            instruction: "冲突修改",
-          },
-          failCollector.emit
-        ),
-      (err) => err.message.includes("上游画布写入冲突")
-    );
-    const errEvt = failCollector.events.find((e) => e.event === "error");
-    assert.ok(errEvt);
-    assert.equal(errEvt.data.requestId, "req-cv-sync-err");
-
-    // 9d. exportCanvas validates 4 formats strictly (400 on invalid) and exports all 4 in pure RAM
-    assert.throws(() => validateCanvasExportFormat("pdf"), (err) => err.status === 400);
-    await assert.rejects(
-      () => exportCanvas(runtime, { cid: "cid-cv-1", format: "docx", content: "hi" }),
-      (err) => err.status === 400
-    );
-
-    const expMd = await exportCanvas(runtime, {
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      title: "quicksort.py",
-      language: "python",
-      kind: "code",
-      format: "markdown",
-      content: syncRes.content,
-    });
-    assert.equal(expMd.filename, "quicksort.md");
-    assert.equal(expMd.mimeType, "text/markdown; charset=utf-8");
-    assert.ok(expMd.content.startsWith("```python\n"));
-    assert.ok(expMd.byteLength > 0);
-
-    const expHtml = await exportCanvas(runtime, {
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      title: "quicksort.py",
-      language: "python",
-      kind: "code",
-      format: "html",
-      content: syncRes.content,
-    });
-    assert.equal(expHtml.filename, "quicksort.html");
-    assert.equal(expHtml.mimeType, "text/html; charset=utf-8");
-    assert.ok(expHtml.content.includes("<!DOCTYPE html>"));
-
-    const expSource = await exportCanvas(runtime, {
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      title: "quicksort.py",
-      language: "python",
-      kind: "code",
-      format: "source",
-      content: syncRes.content,
-    });
-    assert.equal(expSource.filename, "quicksort.py");
-    assert.equal(expSource.mimeType, "text/x-python; charset=utf-8");
-    assert.equal(expSource.content, syncRes.content);
-
-    // Also test on-demand content pull from openCanvas when content is omitted
-    const expDoc = await exportCanvas(runtime, {
-      userId: "u-cv-export",
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      title: "quicksort.py",
-      format: "document",
-    });
-    assert.equal(expDoc.filename, "quicksort.doc");
-    assert.equal(expDoc.mimeType, "application/msword; charset=utf-8");
-    assert.ok(expDoc.content.includes("urn:schemas-microsoft-com:office:word"));
-    assert.ok(expDoc.content.includes("def quicksort"));
-
-    // Verify G3: exportCanvas forwards userId to openCanvas fallback
-    const lastExportEnqueue = runtime.enqueueCalls[runtime.enqueueCalls.length - 1];
-    assert.equal(lastExportEnqueue.userId, "u-cv-export");
-    assert.equal(lastExportEnqueue.cid, "cid-cv-1");
-    const expDocHolder = await exportCanvas(runtime, {
-      userId: "u-cv-holder",
-      cid: "cid-cv-1",
-      canvasId: "cv-sort-01",
-      title: "quicksort.py",
-      format: "document",
-    });
-    assert.equal(expDocHolder.ok, true);
-    assert.ok(expDocHolder.content.includes("def quicksort"));
-  } finally {
-    await context.close();
-  }
-});
-
-// ============================================================================
-// 10. approveDeepResearch: start / edit / cancel State Transitions
 // ============================================================================
 
 test("M04.10 approveDeepResearch validates actions and handles start, edit & cancel state transitions", async () => {

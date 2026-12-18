@@ -4,7 +4,7 @@
  *   with no in-memory transcoding or external relay dependency.
  * - Cancelling a single upload immediately calls DELETE /api/gemini/upload/:uploadId and removes only that attachment,
  *   fully preserving the typed text and other finished attachments; single-file failures retry independently (fresh uploadId).
- * - Two-way sync with the M07 draft-store (temporary chats are never persisted); submitting clears only the input draft and keeps unsynced canvas edits.
+ * - Two-way sync with the M07 draft-store (temporary chats are never persisted); submitting clears only the input draft.
  * - All popup menus are managed solely by the M07 overlay-manager; no global keyboard/leave interception or native dialogs.
  */
 
@@ -69,7 +69,6 @@ export function attachmentStageLabel(item) {
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
   Object.freeze({ id: "deep_research", label: UI_COPY.composer.deepResearch, icon: "deepResearch" }),
-  Object.freeze({ id: "canvas", label: UI_COPY.composer.canvasCollab, icon: "canvas" }),
   Object.freeze({ id: "image_gen", label: UI_COPY.composer.generateImage, icon: "images" }),
   Object.freeze({ id: "video_gen", label: UI_COPY.composer.generateVideo, icon: "video" }),
   Object.freeze({ id: "music_gen", label: UI_COPY.composer.generateMusic, icon: "music" }),
@@ -1839,7 +1838,7 @@ export function createComposer(options = {}) {
         }
       }
 
-      // On successful submit: clear input text and attachments, keep blob previewUrls for user-bubble thumbnails, and fully preserve same-session canvasEdits
+      // On successful submit: clear input text and attachments, keep blob previewUrls for user-bubble thumbnails,
       clearDraftTimer();
       text = "";
       attachments = [];

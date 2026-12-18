@@ -34,9 +34,6 @@ import {
   modifyResponse,
   submitFeedback,
   createShareLink,
-  openCanvas,
-  syncCanvasEdit,
-  exportCanvas,
   approveDeepResearch,
   confirmTurnAction,
   triggerInteractiveCardAction,
@@ -814,9 +811,6 @@ export function createWorkspaceRouter({
     modifyResponse: chatActionsMod?.modifyResponse || modifyResponse,
     submitFeedback: chatActionsMod?.submitFeedback || submitFeedback,
     createShareLink: chatActionsMod?.createShareLink || createShareLink,
-    openCanvas: chatActionsMod?.openCanvas || openCanvas,
-    syncCanvasEdit: chatActionsMod?.syncCanvasEdit || syncCanvasEdit,
-    exportCanvas: chatActionsMod?.exportCanvas || exportCanvas,
     approveDeepResearch: chatActionsMod?.approveDeepResearch || approveDeepResearch,
     confirmTurnAction: chatActionsMod?.confirmTurnAction || confirmTurnAction,
     triggerInteractiveCardAction: chatActionsMod?.triggerInteractiveCardAction || triggerInteractiveCardAction,
@@ -3557,126 +3551,12 @@ export function createWorkspaceRouter({
     }
   });
 
-  // ================= CANVAS ROUTES =================
-
-  geminiSubRouter.post("/conversations/:cid/canvas/open", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await chatApi.openCanvas(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        canvasId: body.canvasId,
-        turnIndex: body.turnIndex,
-        blockIndex: body.blockIndex,
-        title: body.title,
-        kind: body.kind,
-        language: body.language,
-        signal: tracker.signal,
-      });
-      res.json({
-        ok: true,
-        ...result,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/conversations/:cid/canvas/sync", async (req, res) => {
-    const body = req.body && typeof req.body === "object" ? req.body : {};
-    let ctx;
-    try {
-      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-      return;
-    }
-
-    const requestId = String(body.requestId || "").trim() || generateRequestId("canvas");
-    if (typeof slotPool.registerRequestOwner === "function") {
-      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
-    }
-
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
-      pinCid: hasMigratedAlias(ctx),
-      requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
-            slotId: ctx.slotId,
-            userId: ctx.userId,
-            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
-          });
-        }
-      },
+  // Canvas was removed: old clients get an explicit refusal.
+  for (const action of ["open", "sync", "export"]) {
+    geminiSubRouter.post(`/conversations/:cid/canvas/${action}`, (req, res) => {
+      res.status(410).json({ ok: false, error: { code: "CANVAS_REMOVED", message: "Canvas has been removed." } });
     });
-
-    const upstreamCid = resolveUpstreamCid(ctx);
-    try {
-      await chatApi.syncCanvasEdit(
-        ctx.runtime,
-        {
-          userId: ctx.userId,
-          cid: upstreamCid,
-          requestId,
-          canvasId: body.canvasId,
-          title: body.title,
-          kind: body.kind,
-          language: body.language,
-          content: body.content,
-          previousContent: body.previousContent,
-          instruction: body.instruction,
-          turnIndex: body.turnIndex,
-          signal: sse.signal,
-          heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        },
-        sse.emit
-      );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
-    } catch (err) {
-      sse.emitErrorOnce(err);
-    } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
-      slotPool.clearRequestOwner?.(requestId);
-      sse.close();
-    }
-  });
-
-  geminiSubRouter.post("/conversations/:cid/canvas/export", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await chatApi.exportCanvas(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        canvasId: body.canvasId,
-        title: body.title,
-        language: body.language,
-        kind: body.kind,
-        format: body.format,
-        content: body.content,
-        signal: tracker.signal,
-      });
-      res.json({
-        ok: true,
-        ...result,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
+  }
 
   // ================= M05 SECONDARY WORKSPACE FEATURES =================
 
