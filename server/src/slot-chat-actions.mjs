@@ -309,6 +309,43 @@ export function assessExpectedMediaWait({
   return { hold: false, fail: false, reason: "text_answer_without_media" };
 }
 
+export const OBSERVED_MEDIA_GRACE_MS = 20_000;
+
+/**
+ * Plain-chat (tools=[]) counterpart: Gemini may generate media autonomously
+ * from the prompt. Only observed media evidence holds settlement; grace
+ * expiry settles with text, never fails (unlike explicit tool mode).
+ */
+export function assessObservedMediaWait({
+  media = [],
+  hasPendingGenMedia = false,
+  droppedUnresolvedBlob = 0,
+  unresolvedBlobMedia = 0,
+  hasActiveGenerationSignal = false,
+  graceElapsedMs = 0,
+  graceMs = OBSERVED_MEDIA_GRACE_MS,
+  awaitingConfirmation = false,
+} = {}) {
+  if (awaitingConfirmation) return { hold: false, fail: false, reason: "awaiting_confirmation" };
+  const pending = Boolean(hasPendingGenMedia);
+  const dropped = Number(droppedUnresolvedBlob) > 0;
+  const unresolved = Number(unresolvedBlobMedia) > 0 && !(Array.isArray(media) && media.length > 0);
+  if (Array.isArray(media) && media.length > 0 && !dropped && !pending) {
+    return { hold: false, fail: false, reason: "media_present" };
+  }
+  if (!pending && !dropped && !unresolved) {
+    return { hold: false, fail: false, reason: "no_observed_media" };
+  }
+  if (pending && hasActiveGenerationSignal) {
+    return { hold: true, fail: false, reason: "observed_pending_media" };
+  }
+  const graceLimit = Math.max(Number(graceMs) || OBSERVED_MEDIA_GRACE_MS, 0);
+  if (Number(graceElapsedMs) < graceLimit) {
+    return { hold: true, fail: false, reason: "observed_media_grace" };
+  }
+  return { hold: false, fail: false, reason: "observed_media_grace_expired" };
+}
+
 // Confirmation-card button classification. One-time Allow is always preferred;
 // "Always allow" is only chosen when it is the sole allow option, so a single
 // user approval never silently grants a standing permission upstream.
@@ -1522,11 +1559,17 @@ function fingerprintRawTurn(rawTurn) {
         .join(",")
     : "";
   const wu = rawTurn.waitingForUser?.active ? `w:${rawTurn.waitingForUser.message || ""}` : "";
-  const med = Array.isArray(rawTurn.media) ? rawTurn.media.length : 0;
+  const med = Array.isArray(rawTurn.media)
+    ? rawTurn.media
+        .map((m) => `${m?.kind || ""}:${String(m?.upstreamUrl || m?.url || "").slice(-48)}`)
+        .join(",")
+    : "";
+  const pend = Number(rawTurn.pendingMedia?.total) || 0;
+  const unres = Number(rawTurn.unresolvedBlobMedia?.total) || 0;
   const cv = Array.isArray(rawTurn.canvases)
     ? rawTurn.canvases.map((c) => `${c.title || ""}:${String(c.content || "").length}`).join(",")
     : "";
-  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}:${thActive}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|c=${cv}`;
+  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}:${thActive}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|p=${pend}|u=${unres}|c=${cv}`;
 }
 
 const MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS = 60 * 60_000;
@@ -1554,6 +1597,7 @@ export async function runPageStreamingLoop({
   // until matching media is extracted, instead of done with media=[].
   expectMediaKinds = [],
   mediaGraceMs = 0,
+  observedMediaGraceMs = OBSERVED_MEDIA_GRACE_MS,
   requestedTools = [],
 }) {
   const loopStartedAt = Date.now();
@@ -1583,6 +1627,8 @@ export async function runPageStreamingLoop({
   let lastNormalizedFp = null;
   let lastNormalizedWasGenerating = null;
   let mediaWaitSince = null;
+  let observedMediaWaitSince = null;
+  let lastNormalizedHadUnresolvedBlob = false;
   const emittedPendingStages = new Set();
 
   while (!controller.signal.aborted) {
@@ -1675,6 +1721,9 @@ export async function runPageStreamingLoop({
         }
 
         const canSkipNormalize =
+          !lastNormalizedHadUnresolvedBlob &&
+          !(Number(snap.rawTurn.unresolvedBlobMedia?.total) > 0) &&
+          !snap.hasPendingGenMedia &&
           snap.isGenerating &&
           lastNormalizedFp !== null &&
           fp === lastNormalizedFp &&
@@ -1693,6 +1742,8 @@ export async function runPageStreamingLoop({
         if (!canSkipNormalize) {
           lastNormalizedFp = fp;
           lastNormalizedWasGenerating = Boolean(snap.isGenerating);
+          lastNormalizedHadUnresolvedBlob =
+            Number(normalized?.mediaStats?.droppedUnresolvedBlob || 0) > 0;
         }
 
         let tickHasChanges = false;
@@ -1825,6 +1876,45 @@ export async function runPageStreamingLoop({
               logMediaToolOutcome("media_completion_text_only", { tools: requestedTools });
             }
             mediaWaitSince = null;
+          }
+        }
+
+        // Plain chat: Gemini may generate media from the prompt alone.
+        // Hold settlement only on observed media evidence (pending card /
+        // unresolved blob), bounded grace, never fail the turn.
+        if (
+          !(Array.isArray(expectMediaKinds) && expectMediaKinds.length > 0) &&
+          !snap.awaitingConfirmation
+        ) {
+          const mediaNow = normalized?.media || activeRecord.latestTurn?.media || [];
+          const assessment = assessObservedMediaWait({
+            media: mediaNow,
+            hasPendingGenMedia: Boolean(
+              snap.hasPendingGenMedia ||
+                snap.hasPendingGenImage ||
+                Number(snap.rawTurn.pendingMedia?.total) > 0
+            ),
+            droppedUnresolvedBlob: Number(
+              normalized?.mediaStats?.droppedUnresolvedBlob ??
+                activeRecord.latestTurn?.mediaStats?.droppedUnresolvedBlob ??
+                0
+            ),
+            unresolvedBlobMedia: Number(snap.rawTurn.unresolvedBlobMedia?.total) || 0,
+            hasActiveGenerationSignal: Boolean(snap.hasActiveGenerationSignal),
+            graceElapsedMs: observedMediaWaitSince ? Date.now() - observedMediaWaitSince : 0,
+            graceMs: observedMediaGraceMs,
+            awaitingConfirmation: Boolean(snap.awaitingConfirmation),
+          });
+          if (assessment.hold) {
+            if (assessment.reason === "observed_pending_media") observedMediaWaitSince = null;
+            else if (!observedMediaWaitSince) observedMediaWaitSince = Date.now();
+            mediaHold = true;
+            hasObservedOutput = true;
+          } else {
+            if (assessment.reason === "observed_media_grace_expired" && observedMediaWaitSince) {
+              console.log("[slot-chat] observed_media_grace_expired");
+            }
+            observedMediaWaitSince = null;
           }
         }
 
@@ -1981,6 +2071,14 @@ export async function runPageStreamingLoop({
         resolveFrames: true,
       });
       if (norm) {
+        if (
+          Array.isArray(activeRecord.latestTurn?.media) &&
+          activeRecord.latestTurn.media.length > 0 &&
+          !(Array.isArray(norm.media) && norm.media.length > 0) &&
+          Number(norm.mediaStats?.droppedUnresolvedBlob || 0) > 0
+        ) {
+          norm.media = activeRecord.latestTurn.media;
+        }
         finalTurn = norm;
         activeRecord.latestTurn = norm;
         const finalDiff = tracker.push(norm);
@@ -2243,7 +2341,7 @@ async function readModelTurnSnapshotFromPage(
 
       let hasPendingGenImage = Boolean(
         targetEl &&
-          Array.from(targetEl.querySelectorAll("generated-image")).some((gi) => {
+          Array.from(targetEl.querySelectorAll("generated-image, single-image")).some((gi) => {
             const rect = gi.getBoundingClientRect();
             if (!rect || rect.width < 40 || rect.height < 40) return false;
             const cls = (gi.className || "").toString().toLowerCase();
@@ -2322,6 +2420,9 @@ async function readModelTurnSnapshotFromPage(
           String(m?.kind || "").toLowerCase(),
         ),
       );
+      if (Number(rawTurn?.pendingMedia?.image) > 0) hasPendingGenImage = true;
+      if (Number(rawTurn?.pendingMedia?.video) > 0) hasPendingGenVideo = true;
+      if (Number(rawTurn?.pendingMedia?.audio) > 0) hasPendingGenAudio = true;
       if (extractedKinds.has("image")) hasPendingGenImage = false;
       if (extractedKinds.has("video")) hasPendingGenVideo = false;
       if (extractedKinds.has("audio") || extractedKinds.has("video")) hasPendingGenAudio = false;

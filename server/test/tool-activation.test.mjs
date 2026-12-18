@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   assessExpectedMediaWait,
+  assessObservedMediaWait,
   attachFilesOnPage,
   chooseConfirmationButtonIndex,
   configurePageComposer,
@@ -91,6 +92,76 @@ test("assessExpectedMediaWait holds, fails, or settles correctly", () => {
   );
   // No media expected: never hold.
   assert.equal(assessExpectedMediaWait({ expectKinds: [], graceElapsedMs: 999_999 }).hold, false);
+});
+
+
+test("assessObservedMediaWait plain-chat holds only on observed media, never fails", () => {
+  assert.equal(assessObservedMediaWait({}).reason, "no_observed_media");
+  assert.equal(assessObservedMediaWait({ hasPendingGenMedia: true, hasActiveGenerationSignal: true, graceElapsedMs: 999_999 }).hold, true);
+  assert.equal(assessObservedMediaWait({ droppedUnresolvedBlob: 1, graceElapsedMs: 1000 }).hold, true);
+  assert.equal(assessObservedMediaWait({ unresolvedBlobMedia: 1, graceElapsedMs: 1000 }).hold, true);
+  assert.equal(assessObservedMediaWait({ media: [{ kind: "image" }] }).reason, "media_present");
+  const expired = assessObservedMediaWait({ droppedUnresolvedBlob: 1, graceElapsedMs: 21_000 });
+  assert.deepEqual([expired.hold, expired.fail, expired.reason], [false, false, "observed_media_grace_expired"]);
+});
+
+function plainLoopHarness(readSnapshot, extra = {}) {
+  let cid = "cid-plain";
+  const emitted = [];
+  return {
+    emitted,
+    run: () => runPageStreamingLoop({
+      runtime: { slotId: "slot-p", bindCidPage: () => {}, signMediaToken: () => "/api/gemini/media/tok", resolveBlobMediaMeta: extra.resolveBlobMediaMeta },
+      page: { isClosed: () => false },
+      tripletEmitter: { getCid: () => cid, setCid: (v) => { cid = v; }, getTriplet: () => ({ userId: "u-p", cid, requestId: "req-p" }), emitEvent: (event, data) => emitted.push({ event, data }) },
+      controller: new AbortController(),
+      tracker: new TurnDeltaTracker(),
+      activeRecord: { turnIndex: 1, latestTurn: null },
+      wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+      pollIntervalMs: 15, timeoutMs: 5000, stallTimeoutMs: 0, stableTicksRequired: 2,
+      expectMediaKinds: [], requestedTools: [], readSnapshot, ...extra.loop,
+    }),
+  };
+}
+
+test("plain chat holds for pending single-image after text+action bar, returns image", async () => {
+  const t0 = Date.now();
+  const { run } = plainLoopHarness(async () => {
+    if (Date.now() - t0 < 150) return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasPendingGenImage: true, hasPendingGenMedia: true, hasActiveGenerationSignal: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+      rawTurn: { role: "model", markdown: "Here is a photo:", media: [], pendingMedia: { image: 1, video: 0, audio: 0, total: 1 } } };
+    return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasPendingGenMedia: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+      rawTurn: { role: "model", markdown: "Here is a photo:", media: [{ kind: "image", upstreamUrl: "https://lh3.googleusercontent.com/rd-gg/p1", url: "https://lh3.googleusercontent.com/rd-gg/p1", mimeType: "image/png" }] } };
+  });
+  const res = await run();
+  assert.ok(Date.now() - t0 >= 150);
+  assert.ok(res.turn.media.some((m) => m.kind === "image"));
+});
+
+test("plain chat delayed blob binding re-normalizes and returns image", async () => {
+  const t0 = Date.now();
+  const { run, emitted } = plainLoopHarness(async () => ({
+    found: true, turnIndex: 1, cid: "cid-plain", isGenerating: Date.now() - t0 < 200, hasPendingGenMedia: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+    rawTurn: { role: "model", markdown: "Photo:", media: [{ kind: "image", upstreamUrl: "blob:https://gemini.google.com/abc", url: "blob:https://gemini.google.com/abc", mimeType: "image/png" }], unresolvedBlobMedia: { image: 1, video: 0, audio: 0, total: 1 } },
+  }), { resolveBlobMediaMeta: () => (Date.now() - t0 < 150 ? null : { url: "https://lh3.googleusercontent.com/gg/bound", mimeType: "image/png" }) });
+  const res = await run();
+  assert.ok(res.turn.media.some((m) => m.kind === "image"), JSON.stringify(res.turn.media));
+});
+
+test("plain chat unresolved blob grace expiry settles with text, plain text settles fast", async () => {
+  const t0 = Date.now();
+  const { run } = plainLoopHarness(async () => ({ found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasPendingGenMedia: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+    rawTurn: { role: "model", markdown: "Photo description.", media: [{ kind: "image", upstreamUrl: "blob:https://gemini.google.com/xyz", url: "blob:https://gemini.google.com/xyz" }], unresolvedBlobMedia: { image: 1, video: 0, audio: 0, total: 1 } } }),
+    { loop: { observedMediaGraceMs: 120 } });
+  const res = await run();
+  assert.equal(res.stopped, false);
+  assert.match(res.turn.markdown, /Photo description/);
+  assert.ok(Date.now() - t0 < 2000);
+
+  const t1 = Date.now();
+  const fast = plainLoopHarness(async () => ({ found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 0,
+    rawTurn: { role: "model", markdown: "Hello.", media: [] } }));
+  await fast.run();
+  assert.ok(Date.now() - t1 < 500, "text-only must not wait media grace");
 });
 
 test("chooseConfirmationButtonIndex prefers one-time Allow over Always allow", () => {
