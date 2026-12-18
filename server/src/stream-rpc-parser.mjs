@@ -1547,6 +1547,8 @@ export class TurnDeltaTracker {
     this._mediaFingerprints = new Map();
     this._canvases = [];
     this._canvasFingerprints = new Map();
+    this._generatedFiles = [];
+    this._generatedFileFingerprints = new Map();
     this._deepResearchPlan = null;
     this._deepResearchPlanKey = "";
     this._drafts = { activeIndex: 0, totalCount: 1, canSwitch: false };
@@ -1684,6 +1686,35 @@ export class TurnDeltaTracker {
     }
     const canvasesChanged = updatedCanvases.length > 0;
 
+    // 6b. Generated files upsert delta (late-mounting file chips must
+    // stream live, not only appear in done).
+    const updatedGeneratedFiles = [];
+    if (Array.isArray(src.generatedFiles)) {
+      for (const gf of src.generatedFiles) {
+        if (!gf || typeof gf !== "object") continue;
+        const key = String(gf.fileId || gf.mediaId || gf.filename || gf.name || "").trim();
+        if (!key) continue;
+        const clone = { ...gf };
+        const fpObj = {
+          ...clone,
+          streamUrl:
+            typeof clone.streamUrl === "string"
+              ? clone.streamUrl.replace(/^\/api\/gemini\/media\/[^?]+/, "/api/gemini/media/__signed__")
+              : clone.streamUrl,
+        };
+        const fp = stableJsonKey(fpObj);
+        if (this._generatedFileFingerprints.get(key) === fp) continue;
+        this._generatedFileFingerprints.set(key, fp);
+        const existingIdx = this._generatedFiles.findIndex(
+          (item) => String(item.fileId || item.mediaId || item.filename || item.name || "").trim() === key
+        );
+        if (existingIdx >= 0) this._generatedFiles[existingIdx] = clone;
+        else this._generatedFiles.push(clone);
+        updatedGeneratedFiles.push(clone);
+      }
+    }
+    const generatedFilesChanged = updatedGeneratedFiles.length > 0;
+
     // 7. Deep Research Plan change detection
     let researchPlanChanged = false;
     if (src.deepResearchPlan && typeof src.deepResearchPlan === "object") {
@@ -1731,6 +1762,7 @@ export class TurnDeltaTracker {
         richCardsChanged ||
         mediaChanged ||
         canvasesChanged ||
+        generatedFilesChanged ||
         researchPlanChanged ||
         metaChanged
     );
@@ -1761,6 +1793,9 @@ export class TurnDeltaTracker {
       canvasesChanged,
       updatedCanvases,
       canvases: this._canvases.map((cv) => ({ ...cv })),
+      generatedFilesChanged,
+      updatedGeneratedFiles,
+      generatedFiles: this._generatedFiles.map((gf) => ({ ...gf })),
       researchPlanChanged,
       deepResearchPlan: this._deepResearchPlan
         ? { ...this._deepResearchPlan, steps: [...this._deepResearchPlan.steps] }
@@ -1840,6 +1875,17 @@ export class TurnDeltaTracker {
       });
     }
 
+    if (diff.generatedFilesChanged) {
+      events.push({
+        event: "generated_files",
+        data: {
+          ...triplet,
+          generatedFiles: diff.generatedFiles,
+          updated: diff.updatedGeneratedFiles,
+        },
+      });
+    }
+
     if (diff.canvasesChanged) {
       events.push({
         event: "canvas",
@@ -1876,6 +1922,7 @@ export class TurnDeltaTracker {
       richCards: this._richCards.map((rc) => ({ ...rc, meta: rc.meta ? { ...rc.meta } : {} })),
       media: this._media.map((m) => ({ ...m })),
       canvases: this._canvases.map((cv) => ({ ...cv })),
+      generatedFiles: this._generatedFiles.map((gf) => ({ ...gf })),
       drafts: { ...this._drafts },
       feedbackState: this._feedbackState,
       deepResearchPlan: this._deepResearchPlan
@@ -1899,6 +1946,7 @@ export class TurnDeltaTracker {
       citations: snap.citations,
       richCards: snap.richCards,
       media: snap.media,
+      generatedFiles: snap.generatedFiles,
       canvases: snap.canvases,
       userAttachments: [],
       drafts: snap.drafts,

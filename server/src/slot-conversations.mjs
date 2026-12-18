@@ -482,6 +482,13 @@ function stripSignedMediaFromRawTurns(rawTurns) {
         }
       }
     }
+    if (Array.isArray(cloned.generatedFiles)) {
+      for (const gf of cloned.generatedFiles) {
+        if (gf && typeof gf === "object" && typeof gf.streamUrl === "string" && gf.streamUrl.startsWith("/api/gemini/media/")) {
+          delete gf.streamUrl;
+        }
+      }
+    }
     if (Array.isArray(cloned.richCards)) {
       for (const card of cloned.richCards) {
         if (card && typeof card === "object" && typeof card.thumbnailUrl === "string" && card.thumbnailUrl.startsWith("/api/gemini/media/")) {
@@ -1631,6 +1638,23 @@ function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTur
             slotId: runtime.slotId,
             userId,
             record: { ...rec, turnIndex: tIdx, slotKind: "userAttachment", itemIndex: aIdx },
+          });
+        }
+      }
+    }
+
+    if (Array.isArray(turn.generatedFiles)) {
+      for (let fIdx = 0; fIdx < turn.generatedFiles.length; fIdx++) {
+        const gf = turn.generatedFiles[fIdx];
+        const rec = registeredById.get(gf.mediaId || gf.fileId);
+        if (rec) {
+          matchedIds.add(rec.mediaId);
+          registerMediaOwnership(state, {
+            isTemp,
+            cid,
+            slotId: runtime.slotId,
+            userId,
+            record: { ...rec, turnIndex: tIdx, slotKind: "generatedFile", itemIndex: fIdx },
           });
         }
       }
@@ -2889,17 +2913,23 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
   if (!isAllowedGoogleUrl(upstreamUrl)) {
     throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
   }
-  if (kind !== "image" && kind !== "video" && kind !== "audio") {
+  if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "file") {
     throw createRelayError(400, "UNSUPPORTED_FILE", "Unsupported media type");
   }
 
   const filename = sanitizeMediaFilename(
     meta?.filename,
-    kind === "video" ? "video.mp4" : kind === "audio" ? "audio.mp3" : "image.png"
+    kind === "video" ? "video.mp4" : kind === "audio" ? "audio.mp3" : kind === "file" ? "file.bin" : "image.png"
   );
   const mimeType = sanitizeMimeType(
     meta?.mimeType,
-    kind === "video" ? "video/mp4" : kind === "audio" ? "audio/mpeg" : "image/png"
+    kind === "video"
+      ? "video/mp4"
+      : kind === "audio"
+        ? "audio/mpeg"
+        : kind === "file"
+          ? "application/octet-stream"
+          : "image/png"
   );
 
   let signed;
@@ -2984,6 +3014,14 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
           }
         });
       }
+      if (Array.isArray(rt.generatedFiles)) {
+        rt.generatedFiles.forEach((gf, fIdx) => {
+          const rawUrl = String(gf?.upstreamUrl || gf?.url || gf?.href || "").trim();
+          if (rawUrl && !rawUrl.startsWith("blob:") && !isAllowedGoogleUrl(rawUrl)) {
+            disallowedBySlot.set(`${tIdx}|generatedFile|${fIdx}`, rawUrl);
+          }
+        });
+      }
       if (Array.isArray(rt.richCards)) {
         rt.richCards.forEach((card, cIdx) => {
           const rawThumb = String(card?.thumbnailUrl || card?.thumbnail || "").trim();
@@ -3039,6 +3077,13 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
       for (let aIdx = 0; aIdx < turn.userAttachments.length; aIdx++) {
         const rec = registeredById.get(turn.userAttachments[aIdx].mediaId);
         if (rec) pushCandidate(rec, tIdx, "userAttachment", aIdx);
+      }
+    }
+    if (Array.isArray(turn.generatedFiles)) {
+      for (let fIdx = 0; fIdx < turn.generatedFiles.length; fIdx++) {
+        const gf = turn.generatedFiles[fIdx];
+        const rec = registeredById.get(gf.mediaId || gf.fileId);
+        if (rec) pushCandidate(rec, tIdx, "generatedFile", fIdx);
       }
     }
     if (Array.isArray(turn.richCards) && Array.isArray(rawTurn?.richCards)) {
@@ -3293,7 +3338,9 @@ export function getConversationMediaUrls(runtime, cid) {
       url,
       kind: String(rec?.kind || "image"),
       filename: String(rec?.filename || "media"),
-      mimeType: String(rec?.mimeType || "image/png"),
+      mimeType: String(
+        rec?.mimeType || (rec?.kind === "file" ? "application/octet-stream" : "image/png")
+      ),
     });
   }
   return map;

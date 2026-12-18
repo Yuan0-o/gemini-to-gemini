@@ -18,7 +18,7 @@ import {
 } from "../src/proxy-net.mjs";
 import { buildSanitizedRelayConfig, updateRelayConfig } from "../src/relay-provider.mjs";
 import { createSlotPool, resolveSlotStorageStatePath } from "../src/slot-pool.mjs";
-import { createLocalTextCacheStore } from "../src/local-text-cache.mjs";
+import { createLocalTextCacheStore, sanitizeTurnsForLocalTextCache, rehydrateCachedTurns } from "../src/local-text-cache.mjs";
 
 test("HTTP proxy with IP+port+optional username/password, direct mode & password masking", () => {
   // 1. Direct mode
@@ -869,4 +869,48 @@ test("SlotRuntime.runConcurrentPageTask never double-checks-out primary page whe
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("local text cache preserves generated-file _upstreamUrl and re-signs streamUrl", () => {
+  const upstream = "https://contribution.usercontent.google.com/download/report.docx";
+  const { turns: stored, hasMedia } = sanitizeTurnsForLocalTextCache([
+    {
+      turnIndex: 1,
+      role: "model",
+      markdown: "done",
+      generatedFiles: [{
+        fileId: "gfile_1",
+        mediaId: "gfile_1",
+        fileIndex: 0,
+        name: "report",
+        filename: "report.docx",
+        fileType: "DOCX",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        size: 2048,
+        downloadUrl: "/api/gemini/conversations/c1/generated-file?turnIndex=1&fileIndex=0",
+        _upstreamUrl: upstream,
+      }],
+    },
+  ]);
+  assert.equal(hasMedia, true);
+  assert.equal(stored[0].generatedFiles[0]._upstreamUrl, upstream);
+  const signCalls = [];
+  const { turns: pub } = rehydrateCachedTurns(stored, {
+    userId: "u1",
+    slotId: "slot-1",
+    runtime: {
+      slotId: "slot-1",
+      signMediaToken: (userId, meta) => {
+        signCalls.push({ userId, meta });
+        return { streamUrl: "/api/gemini/media/fresh-token" };
+      },
+    },
+  });
+  const gf = pub[0].generatedFiles[0];
+  assert.equal(gf.streamUrl, "/api/gemini/media/fresh-token");
+  assert.equal(gf._upstreamUrl, undefined, "upstream URL must not leak publicly");
+  assert.equal(gf.mediaId, "gfile_1");
+  assert.equal(gf.filename, "report.docx");
+  assert.equal(signCalls[0].meta.kind, "file");
+  assert.equal(signCalls[0].meta.url, upstream);
 });

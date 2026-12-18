@@ -140,14 +140,29 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       const safeName = String(f?.name || f?.filename || f?.label || "file");
       const safeFilename = String(f?.filename || f?.name || f?.label || "file");
       const safeDownloadUrl = stripDataUrl(f?.downloadUrl || f?.downloadHref || "");
+      const fileId = String(f?.fileId || f?.mediaId || f?.id || `gf_${safeFileIndex}`);
+      const reg = mediaUrlMap instanceof Map ? mediaUrlMap.get(fileId) : null;
+      const candidateUpstream = String(reg?.url || f?._upstreamUrl || "").trim();
+      const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
+      if (safeUpstream) hasMedia = true;
       return {
-        fileId: String(f?.fileId || f?.id || `gf_${safeFileIndex}`),
+        fileId,
+        mediaId: fileId,
         fileIndex: safeFileIndex,
         name: safeName,
         filename: safeFilename,
         fileType: String(f?.fileType || f?.kind || "").toUpperCase() || "FILE",
-        mimeType: String(f?.mimeType || "application/octet-stream"),
+        mimeType: String(f?.mimeType || reg?.mimeType || "application/octet-stream"),
+        size: Number.isFinite(Number(f?.size)) ? Number(f.size) : null,
         downloadUrl: safeDownloadUrl,
+        extractionState: safeUpstream
+          ? "ready"
+          : ["ready", "pending", "unresolved"].includes(f?.extractionState)
+            ? f.extractionState
+            : safeDownloadUrl
+              ? "ready"
+              : "pending",
+        ...(safeUpstream ? { _upstreamUrl: safeUpstream } : {}),
         ...(f?.sizeLabel ? { sizeLabel: String(f.sizeLabel) } : {}),
         ...(f?.previewTable && typeof f.previewTable === "object" ? { previewTable: f.previewTable } : {}),
       };
@@ -237,7 +252,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           slotId: slotId || runtime.slotId || "",
           url: upstream,
           kind: ["image", "video", "audio", "file"].includes(publicItem.kind) ? publicItem.kind : "image",
-          filename: publicItem.name || "media",
+          filename: publicItem.filename || publicItem.name || "media",
           mimeType: publicItem.mimeType || "application/octet-stream",
         });
         const streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
@@ -282,6 +297,17 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           if (a?._upstreamUrl) return signOne(a);
           const { _upstreamUrl, ...rest } = a || {};
           return { ...rest, streamUrl: "" };
+        })
+      : [],
+    generatedFiles: Array.isArray(t?.generatedFiles)
+      ? t.generatedFiles.map((gf) => {
+          if (gf?._upstreamUrl) {
+            const signed = signOne({ ...gf, kind: "file" });
+            const { kind: _kind, ...rest } = signed;
+            return { ...rest, mediaId: rest.mediaId || rest.fileId || "" };
+          }
+          const { _upstreamUrl, ...rest } = gf || {};
+          return { ...rest, mediaId: rest.mediaId || rest.fileId || "", streamUrl: "" };
         })
       : [],
   }));

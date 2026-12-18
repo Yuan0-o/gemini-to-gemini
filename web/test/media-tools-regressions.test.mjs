@@ -17,9 +17,12 @@ import {
 import {
   applyTurnSseDelta,
   createTtsController,
+  deriveErrorRetryMode,
   extractStreamErrorMessage,
+  fetchGeneratedFileBlob,
   mediaToolFailureMessage,
 } from "../src/render/turn-renderer.js";
+import { createApiClient } from "../src/core/api-client.js";
 
 test("composer tools are mutually exclusive (single-select)", () => {
   const store = createAppStore({ storage: null });
@@ -140,4 +143,109 @@ test("SSE tool/media failures and empty media done are surfaced, not success", (
     "",
   );
   assert.equal(mediaToolFailureMessage(["canvas"], { media: [] }), "");
+});
+
+test("generated_files SSE delta preserves streamUrl/mediaId/size/state", () => {
+  const turn = { turnIndex: 1, role: "model", markdown: "done", generatedFiles: [] };
+  const next = applyTurnSseDelta(turn, "generated_files", {
+    generatedFiles: [{
+      fileId: "gfile_1",
+      mediaId: "gfile_1",
+      filename: "report.docx",
+      fileType: "DOCX",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size: 2048,
+      streamUrl: "/api/gemini/media/tok1",
+      downloadUrl: "/api/gemini/conversations/c1/generated-file?turnIndex=1&fileIndex=0",
+      extractionState: "ready",
+    }],
+  });
+  assert.equal(next.generatedFiles.length, 1);
+  assert.equal(next.generatedFiles[0].streamUrl, "/api/gemini/media/tok1");
+  assert.equal(next.generatedFiles[0].mediaId, "gfile_1");
+  assert.equal(next.generatedFiles[0].size, 2048);
+  assert.equal(next.generatedFiles[0].extractionState, "ready");
+});
+
+test("fetchGeneratedFileBlob prefers streamUrl?download=1 via fetchMediaWithRecovery, falls back", async () => {
+  const calls = [];
+  const api = {
+    fetchMediaWithRecovery: async (opts) => {
+      calls.push(opts);
+      return { response: new Response("docx"), url: opts.url, refreshed: false };
+    },
+  };
+  const file = {
+    fileId: "gfile_1",
+    mediaId: "gfile_1",
+    filename: "report.docx",
+    streamUrl: "/api/gemini/media/tok1",
+    downloadUrl: "/api/gemini/conversations/c1/generated-file?turnIndex=1&fileIndex=0",
+  };
+  const blob = await fetchGeneratedFileBlob(file, { api, cid: "c1" });
+  assert.equal(await blob.text(), "docx");
+  assert.equal(calls[0].url, "/api/gemini/media/tok1?download=1");
+  assert.equal(calls[0].cid, "c1");
+  assert.equal(calls[0].mediaId, "gfile_1");
+
+  const fallbackApi = {
+    fetchMediaWithRecovery: async () => {
+      throw new Error("expired");
+    },
+  };
+  const blob2 = await fetchGeneratedFileBlob(file, {
+    api: fallbackApi,
+    cid: "c1",
+    fetchImpl: async (url) => {
+      assert.match(String(url), /generated-file/);
+      return new Response("fallback-bytes", { status: 200 });
+    },
+  });
+  assert.equal(await blob2.text(), "fallback-bytes");
+});
+
+test("deriveErrorRetryMode: fetch for extraction/expired with cid, generate otherwise", () => {
+  assert.equal(deriveErrorRetryMode({ retryMode: "fetch", cid: "c1" }), "fetch");
+  assert.equal(deriveErrorRetryMode({ retryMode: "generate", code: "MEDIA_TOKEN_EXPIRED", cid: "c1" }), "generate");
+  assert.equal(deriveErrorRetryMode({ code: "MEDIA_TOKEN_EXPIRED", cid: "c1" }), "fetch");
+  assert.equal(deriveErrorRetryMode({ message: "The generated file could not be extracted", cid: "c1" }), "fetch");
+  assert.equal(deriveErrorRetryMode({ code: "MEDIA_TOKEN_EXPIRED" }), "generate");
+  assert.equal(deriveErrorRetryMode({ code: "UPSTREAM_TIMEOUT", message: "timed out", cid: "c1" }), "generate");
+  // SSE error delta stores retry mode on the turn.
+  const turn = applyTurnSseDelta(
+    { turnIndex: 1, role: "model", markdown: "" },
+    "error",
+    { code: "MEDIA_TOKEN_EXPIRED", retryMode: "fetch", cid: "c1", message: "expired" }
+  );
+  assert.equal(turn.errorRetryMode, "fetch");
+  assert.equal(turn.errorCode, "MEDIA_TOKEN_EXPIRED");
+});
+
+test("fetchMediaWithRecovery preserves ?download=1 across token refresh", async () => {
+  const urls = [];
+  const client = createApiClient({
+    fetchImpl: async (url, init) => {
+      urls.push(String(url));
+      if (String(url) === "/api/gemini/media/refresh" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ ok: true, items: [{ mediaId: "gfile_1", streamUrl: "/api/gemini/media/tok-fresh" }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (String(url).includes("tok-expired")) {
+        return new Response(JSON.stringify({ ok: false, code: "MEDIA_TOKEN_EXPIRED", error: "expired" }), {
+          status: 410,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    },
+  });
+  const res = await client.fetchMediaWithRecovery({
+    url: "/api/gemini/media/tok-expired?download=1",
+    cid: "c1",
+    mediaId: "gfile_1",
+  });
+  assert.equal(res.refreshed, true);
+  assert.ok(urls.includes("/api/gemini/media/tok-fresh?download=1"), urls.join(","));
 });

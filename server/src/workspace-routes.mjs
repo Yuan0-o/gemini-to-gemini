@@ -209,7 +209,7 @@ export function parseMediaRefreshDescriptors(body = {}) {
     const kind = String(entry.kind || "").trim().toLowerCase();
     descriptors.push({
       mediaId,
-      kind: ["image", "video", "audio"].includes(kind) ? kind : "",
+      kind: ["image", "video", "audio", "file"].includes(kind) ? kind : "",
       turnIndex: Number.isInteger(Number(entry.turnIndex)) && Number(entry.turnIndex) >= 0 ? Number(entry.turnIndex) : -1,
       itemIndex: Number.isInteger(Number(entry.itemIndex)) && Number(entry.itemIndex) >= 0 ? Number(entry.itemIndex) : -1,
       filename: String(entry.filename || entry.name || "").trim().slice(0, 240),

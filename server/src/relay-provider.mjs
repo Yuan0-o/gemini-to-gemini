@@ -54,7 +54,7 @@ const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MEDIA_TOKEN_VERSION = 0x01;
 const MEDIA_TOKEN_AAD = Buffer.from("gemini-media-token-v1", "utf8");
-const ALLOWED_MEDIA_KINDS = new Set(["image", "video", "audio"]);
+const ALLOWED_MEDIA_KINDS = new Set(["image", "video", "audio", "file"]);
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const MIME_BASE_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i;
@@ -243,7 +243,13 @@ export function signMediaToken(params = {}) {
   const exp = now + effectiveTtlMs;
 
   const defaultFilename =
-    resolvedKind === "video" ? "video.mp4" : resolvedKind === "audio" ? "audio.bin" : "image.bin";
+    resolvedKind === "video"
+      ? "video.mp4"
+      : resolvedKind === "audio"
+        ? "audio.bin"
+        : resolvedKind === "file"
+          ? "file.bin"
+          : "image.bin";
   const payload = {
     u: resolvedUserId,
     s: resolvedSlotId,

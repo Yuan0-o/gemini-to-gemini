@@ -17,6 +17,7 @@ import {
   classifyCanvasArtifact,
   createStableId,
   hydrateMultiStepElicitationCard,
+  inferMimeFromFilename,
   normalizeExtractedTurn,
   resolveInteractiveGenUiFrames,
 } from "./turn-extractor.mjs";
@@ -93,6 +94,7 @@ export const CHAT_SSE_EVENTS = Object.freeze([
   "citations",
   "rich_cards",
   "media",
+  "generated_files",
   "canvas",
   "research_plan",
   "action_confirmation",
@@ -316,6 +318,7 @@ export const OBSERVED_MEDIA_GRACE_BY_KIND_MS = Object.freeze({
   image: OBSERVED_MEDIA_GRACE_MS,
   video: 90_000,
   audio: 90_000,
+  file: OBSERVED_MEDIA_GRACE_MS,
 });
 
 /**
@@ -325,7 +328,10 @@ export const OBSERVED_MEDIA_GRACE_BY_KIND_MS = Object.freeze({
  */
 export function assessObservedMediaWait({
   media = [],
+  generatedFiles = [],
   hasPendingGenMedia = false,
+  pendingFileMedia = 0,
+  unresolvedFileMedia = 0,
   droppedUnresolvedBlob = 0,
   unresolvedBlobMedia = 0,
   hasActiveGenerationSignal = false,
@@ -335,11 +341,26 @@ export function assessObservedMediaWait({
   awaitingConfirmation = false,
 } = {}) {
   if (awaitingConfirmation) return { hold: false, fail: false, reason: "awaiting_confirmation" };
-  const pending = Boolean(hasPendingGenMedia);
+  const pending = Boolean(hasPendingGenMedia) || Number(pendingFileMedia) > 0;
   const dropped = Number(droppedUnresolvedBlob) > 0;
-  const unresolved = Number(unresolvedBlobMedia) > 0 && !(Array.isArray(media) && media.length > 0);
-  if (Array.isArray(media) && media.length > 0 && !dropped && !pending) {
+  const unresolvedFile = Number(unresolvedFileMedia) > 0;
+  const unresolved =
+    (Number(unresolvedBlobMedia) > 0 && !(Array.isArray(media) && media.length > 0)) ||
+    unresolvedFile;
+  const hasReadyFile =
+    Array.isArray(generatedFiles) &&
+    generatedFiles.some((f) => f && (f.streamUrl || f.downloadUrl) && f.extractionState !== "pending" && f.extractionState !== "unresolved");
+  if (
+    Array.isArray(media) &&
+    media.length > 0 &&
+    !dropped &&
+    !pending &&
+    !unresolvedFile
+  ) {
     return { hold: false, fail: false, reason: "media_present" };
+  }
+  if (hasReadyFile && !pending && !unresolvedFile && !dropped) {
+    return { hold: false, fail: false, reason: "generated_file_present" };
   }
   if (!pending && !dropped && !unresolved) {
     return { hold: false, fail: false, reason: "no_observed_media" };
@@ -1505,7 +1526,11 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
     citations: snap.citations?.length ? snap.citations : base.citations || [],
     richCards: snap.richCards?.length ? snap.richCards : base.richCards || [],
     media: snap.media?.length ? snap.media : base.media || [],
-    generatedFiles: Array.isArray(base.generatedFiles) ? base.generatedFiles : [],
+    generatedFiles: snap.generatedFiles?.length
+      ? snap.generatedFiles
+      : Array.isArray(base.generatedFiles)
+        ? base.generatedFiles
+        : [],
     canvases: snap.canvases?.length ? snap.canvases : base.canvases || [],
     userAttachments: [],
     drafts: snap.drafts || base.drafts || { activeIndex: 0, totalCount: 1, canSwitch: false },
@@ -1550,7 +1575,7 @@ async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, tur
   });
 }
 
-function fingerprintRawTurn(rawTurn) {
+export function fingerprintRawTurn(rawTurn) {
   if (!rawTurn || typeof rawTurn !== "object") return "";
   const md = String(rawTurn.markdown ?? rawTurn.text ?? "");
   const th = String(rawTurn.thinking?.text ?? "");
@@ -1581,10 +1606,20 @@ function fingerprintRawTurn(rawTurn) {
     : "";
   const pend = Number(rawTurn.pendingMedia?.total) || 0;
   const unres = Number(rawTurn.unresolvedBlobMedia?.total) || 0;
+  const gf = Array.isArray(rawTurn.generatedFiles)
+    ? rawTurn.generatedFiles
+        .map(
+          (g) =>
+            `${g?.filename || g?.name || ""}:${String(g?.upstreamUrl || g?.url || g?.href || "").slice(-48)}:${g?.extractionState || ""}`
+        )
+        .join(",")
+    : "";
+  const pendFile = Number(rawTurn.pendingMedia?.file) || 0;
+  const unresFile = Number(rawTurn.unresolvedBlobMedia?.file) || 0;
   const cv = Array.isArray(rawTurn.canvases)
     ? rawTurn.canvases.map((c) => `${c.title || ""}:${String(c.content || "").length}`).join(",")
     : "";
-  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}:${thActive}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|p=${pend}|u=${unres}|c=${cv}`;
+  return `${md.length}:${md.slice(-48)}|${th.length}:${thTitle}:${thSteps}:${thActive}|${dAct}/${dTot}|${rp}|${ac}|ic=${ic}|${wu}|m=${med}|p=${pend}|u=${unres}|gf=${gf}|pf=${pendFile}|uf=${unresFile}|c=${cv}`;
 }
 
 const MAX_ACTIVE_TASK_EXTENDED_TIMEOUT_MS = 60 * 60_000;
@@ -1741,6 +1776,7 @@ export async function runPageStreamingLoop({
         const canSkipNormalize =
           !lastNormalizedHadUnresolvedBlob &&
           !(Number(snap.rawTurn.unresolvedBlobMedia?.total) > 0) &&
+          !(Number(snap.rawTurn.pendingMedia?.file) > 0) &&
           !snap.hasPendingGenMedia &&
           snap.isGenerating &&
           lastNormalizedFp !== null &&
@@ -1882,13 +1918,23 @@ export async function runPageStreamingLoop({
               reason: assessment.reason,
               mediaCount: Array.isArray(mediaNow) ? mediaNow.length : 0,
             });
-            throw createRelayError(
+            const mediaErr = createRelayError(
               504,
               "UPSTREAM_TIMEOUT",
               assessment.reason === "media_extraction_failed"
                 ? "The media was generated upstream but could not be extracted. Please open the chat again or retry."
                 : "The requested media did not finish generating upstream. Please retry."
             );
+            if (assessment.reason === "media_extraction_failed") {
+              // Upstream already generated it: retry must re-fetch /
+              // re-extract from the existing cid, never resend the prompt.
+              mediaErr.retryMode = "fetch";
+              mediaErr.cid = tripletEmitter.getCid() || "";
+              mediaErr.turnIndex = lastTurnIndex;
+            } else {
+              mediaErr.retryMode = "generate";
+            }
+            throw mediaErr;
           } else if (assessment.reason === "text_answer_without_media") {
             if (mediaWaitSince) {
               logMediaToolOutcome("media_completion_text_only", { tools: requestedTools });
@@ -1909,10 +1955,14 @@ export async function runPageStreamingLoop({
             ...(snap.hasPendingGenImage || Number(snap.rawTurn.pendingMedia?.image) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.image) > 0 ? ["image"] : []),
             ...(snap.hasPendingGenVideo || Number(snap.rawTurn.pendingMedia?.video) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.video) > 0 ? ["video"] : []),
             ...(snap.hasPendingGenAudio || Number(snap.rawTurn.pendingMedia?.audio) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.audio) > 0 ? ["audio"] : []),
+            ...(Number(snap.rawTurn.pendingMedia?.file) > 0 || Number(snap.rawTurn.unresolvedBlobMedia?.file) > 0 ? ["file"] : []),
             ...(Array.isArray(snap.rawTurn.media) ? snap.rawTurn.media.map((m) => String(m?.kind || "").toLowerCase()) : []),
           ];
           const assessment = assessObservedMediaWait({
             media: mediaNow,
+            generatedFiles: normalized?.generatedFiles || activeRecord.latestTurn?.generatedFiles || [],
+            pendingFileMedia: Number(snap.rawTurn.pendingMedia?.file) || 0,
+            unresolvedFileMedia: Number(snap.rawTurn.unresolvedBlobMedia?.file) || 0,
             hasPendingGenMedia: Boolean(
               snap.hasPendingGenMedia ||
                 snap.hasPendingGenImage ||
@@ -2086,6 +2136,41 @@ export async function runPageStreamingLoop({
         });
       }
     }
+    // Generated-file chips can mount after text/action-bar settle; when the
+    // turn references a downloadable/generated file (or code ran) and no
+    // file was extracted yet, briefly poll for the chip/anchor.
+    if (
+      !controller.signal.aborted &&
+      typeof page.evaluate === "function" &&
+      !(Array.isArray(activeRecord.latestTurn?.generatedFiles) && activeRecord.latestTurn.generatedFiles.length > 0)
+    ) {
+      const latestMdForFile = String(activeRecord.latestTurn?.markdown || "");
+      const latestStepsForFile = Array.isArray(activeRecord.latestTurn?.thinking?.steps)
+        ? activeRecord.latestTurn.thinking.steps.map((st) => String(st?.label || st?.detail || st?.text || "")).join(" ")
+        : "";
+      const referencesFile =
+        /\b(?:download|generated file|attached file|file (?:is )?ready|\.zip|\.pdf|\.docx|\.xlsx|\.csv)\b/i.test(latestMdForFile) ||
+        /code execution|ran (?:the )?code|terminal/i.test(latestStepsForFile);
+      if (referencesFile) {
+        const fileSettleDeadline = Date.now() + 2600;
+        while (Date.now() < fileSettleDeadline && !controller.signal.aborted && !isPageClosed(page)) {
+          const hasFileChip = await page
+            .evaluate(() =>
+              Boolean(
+                document.querySelector(
+                  "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]"
+                )
+              )
+            )
+            .catch(() => false);
+          if (hasFileChip) break;
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, 180);
+            t.unref?.();
+          });
+        }
+      }
+    }
     const finalSnap = await readSnapshot().catch(() => null);
     if (finalSnap?.cid && !tripletEmitter.getCid()) {
       tripletEmitter.setCid(finalSnap.cid);
@@ -2109,6 +2194,13 @@ export async function runPageStreamingLoop({
           Number(norm.mediaStats?.droppedUnresolvedBlob || 0) > 0
         ) {
           norm.media = activeRecord.latestTurn.media;
+        }
+        if (
+          Array.isArray(activeRecord.latestTurn?.generatedFiles) &&
+          activeRecord.latestTurn.generatedFiles.length > 0 &&
+          !(Array.isArray(norm.generatedFiles) && norm.generatedFiles.length > 0)
+        ) {
+          norm.generatedFiles = activeRecord.latestTurn.generatedFiles;
         }
         finalTurn = norm;
         activeRecord.latestTurn = norm;
@@ -4647,6 +4739,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -5106,6 +5201,9 @@ export async function editUserTurn(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -5339,6 +5437,9 @@ export async function regenerateTurn(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -5744,6 +5845,9 @@ export async function modifyResponse(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -6817,6 +6921,9 @@ export async function syncCanvasEdit(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -7439,6 +7546,9 @@ export async function approveDeepResearch(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -7751,6 +7861,9 @@ export async function confirmTurnAction(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -9002,6 +9115,9 @@ export async function triggerInteractiveCardAction(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
+      ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
+      ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
     });
     activeRecord.markSettled(null);
     throw normalizedErr;
@@ -9018,6 +9134,19 @@ export async function triggerInteractiveCardAction(
       runtime.clearAbort?.(requestId);
     } catch {}
   }
+}
+
+/** Map a direct generated-file stream failure: only 401/login-wall is auth
+ * expiry; expired ephemeral URLs are 410 fetch-retry, never 401. */
+export function classifyGeneratedFileStreamFailure(status, { authExpired = false } = {}) {
+  const st = Number(status) || 0;
+  if (authExpired || st === 401) {
+    return { status: 401, code: "SLOT_AUTH_EXPIRED", retryMode: "generate" };
+  }
+  if (st === 403 || st === 404 || st === 410) {
+    return { status: 410, code: "MEDIA_TOKEN_EXPIRED", retryMode: "fetch" };
+  }
+  return { status: 502, code: "UPSTREAM_BUSY", retryMode: "fetch" };
 }
 
 /**
@@ -9040,6 +9169,7 @@ export async function downloadGeneratedFile(
     signal = null,
     timeoutMs = 60_000,
     onStreamReady = null,
+    _streamRequest = proxyStreamRequest,
   } = {}
 ) {
   const cleanCid = normalizeCid(cid);
@@ -9055,40 +9185,70 @@ export async function downloadGeneratedFile(
   const { controller, cleanup: cleanupLink } = createLinkedController(signal);
 
   const streamDirectHttpsUrl = async (upstreamDlUrl, suggestedFilename, fallbackMime) => {
-    const cookieHeader = (await runtime.getGoogleCookieHeader?.(upstreamDlUrl).catch(() => "")) || "";
     const proxyUrl = runtime.getProxyUrl?.() || DEFAULT_LOCAL_PROXY_URL;
-    const upstream = await proxyStreamRequest(
-      upstreamDlUrl,
-      {
-        method: "GET",
-        headers: {
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-          Referer: "https://gemini.google.com/",
-          Accept: "*/*",
+    const doFetch = async (cookieHeader) =>
+      _streamRequest(
+        upstreamDlUrl,
+        {
+          method: "GET",
+          headers: {
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            Referer: "https://gemini.google.com/",
+            Accept: "*/*",
+          },
+          timeoutMs: Math.min(timeoutMs, 45_000),
+          maxRedirects: 5,
+          isAllowedRedirectHost: (h) => isAllowedGoogleHost(h),
+          isSameSiteHost: (a, b) => isSameGoogleSite(a, b),
+          signal: controller.signal,
         },
-        timeoutMs: Math.min(timeoutMs, 45_000),
-        maxRedirects: 5,
-        isAllowedRedirectHost: (h) => isAllowedGoogleHost(h),
-        isSameSiteHost: (a, b) => isSameGoogleSite(a, b),
-        signal: controller.signal,
-      },
-      proxyUrl
-    );
-    try {
-      if (upstream.status < 200 || upstream.status >= 300) {
-        upstream.abort();
-        return { ok: false, status: upstream.status };
+        proxyUrl
+      );
+    let cookieHeader = (await runtime.getGoogleCookieHeader?.(upstreamDlUrl).catch(() => "")) || "";
+    let upstream = await doFetch(cookieHeader);
+    // Stale cookie snapshot: one force-refreshed retry on 403/404, same as
+    // the media relay, before declaring the ephemeral URL expired.
+    if (
+      (upstream.status === 403 || upstream.status === 404) &&
+      typeof runtime.getGoogleCookieHeader === "function" &&
+      !controller.signal.aborted
+    ) {
+      upstream.abort();
+      const freshCookies =
+        (await runtime.getGoogleCookieHeader(upstreamDlUrl, { forceRefresh: true }).catch(() => "")) || "";
+      if (freshCookies) {
+        cookieHeader = freshCookies;
+        upstream = await doFetch(cookieHeader);
       }
-      const upCt = Array.isArray(upstream.headers["content-type"])
-        ? upstream.headers["content-type"][0]
-        : upstream.headers["content-type"];
+    }
+    try {
+      const headerVal = (name) => {
+        const v = upstream.headers?.[name];
+        return Array.isArray(v) ? v[0] : v;
+      };
+      const upCt = String(headerVal("content-type") || "").toLowerCase();
+      const upDisposition = String(headerVal("content-disposition") || "").toLowerCase();
+      const isHtmlFile =
+        String(fallbackMime || "").toLowerCase().includes("text/html") ||
+        /\.html?$/i.test(String(suggestedFilename || "")) ||
+        upDisposition.includes("attachment");
+      if (
+        upstream.status === 401 ||
+        (upstream.status >= 200 && upstream.status < 300 && upCt.includes("text/html") && !isHtmlFile)
+      ) {
+        upstream.abort();
+        return { ok: false, status: 401, authExpired: true };
+      }
+      if (upstream.status < 200 || upstream.status >= 300) {
+        const status = upstream.status;
+        upstream.abort();
+        return { ok: false, status };
+      }
       const resolvedMime =
-        upCt && !/^application\/octet-stream/i.test(String(upCt))
+        upCt && !/^application\/octet-stream/i.test(upCt)
           ? sanitizeMimeType(upCt, fallbackMime)
           : fallbackMime;
-      const rawLen = Array.isArray(upstream.headers["content-length"])
-        ? upstream.headers["content-length"][0]
-        : upstream.headers["content-length"];
+      const rawLen = headerVal("content-length");
       const contentLength = rawLen && /^\d+$/.test(String(rawLen).trim()) ? String(rawLen).trim() : "";
 
       if (typeof onStreamReady === "function") {
@@ -9137,7 +9297,13 @@ export async function downloadGeneratedFile(
           );
           if (warmMatch) {
             const hasChip = await warmMatch
-              .evaluate(() => Boolean(document.querySelector("generated-file")))
+              .evaluate(() =>
+                Boolean(
+                  document.querySelector(
+                    "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]"
+                  )
+                )
+              )
               .catch(() => false);
             if (hasChip) {
               page = warmMatch;
@@ -9150,13 +9316,15 @@ export async function downloadGeneratedFile(
         }
         await navigatePageIfNeeded(page, activeRt, {
           cid: cleanCid,
-          waitSelector: "generated-file",
+          waitSelector: "generated-file, generated-file-chip, a[download]",
           signal: controller.signal,
         });
 
         // Brief wait if model-response mounted before <generated-file> finished hydrating
         if (typeof page.waitForSelector === "function") {
-          await page.waitForSelector("generated-file", { timeout: 6000 }).catch(() => {});
+          await page
+            .waitForSelector("generated-file, generated-file-chip, a[download]", { timeout: 6000 })
+            .catch(() => {});
         }
 
         const tagId = `gem-dl-${crypto.randomBytes(6).toString("hex")}`;
@@ -9165,44 +9333,115 @@ export async function downloadGeneratedFile(
             const allTurns = Array.from(
               document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
             );
-            const pickFromScope = (scope) => {
+            const chipSelector =
+              "generated-file, generated-file-chip, [data-test-id*='generated-file'], a[download]";
+            const collectChips = (scope) =>
+              Array.from(scope.querySelectorAll(chipSelector)).filter((ch) => {
+                // Anchors inside a chip are the chip's own link, not a
+                // separate file; standalone a[download] must look Google/blob.
+                if (ch.tagName && ch.tagName.toLowerCase() === "a") {
+                  if (ch.closest("generated-file, generated-file-chip")) return false;
+                  const href = String(ch.getAttribute("href") || ch.href || "");
+                  return (
+                    href.startsWith("blob:") ||
+                    /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com)\//i.test(href)
+                  );
+                }
+                return true;
+              });
+            const chipName = (ch) => {
+              const nameEl = ch.querySelector?.(".file-name-lr, [class*='file-name']");
+              return String(
+                ch.getAttribute?.("download") ||
+                  nameEl?.getAttribute("title") ||
+                  nameEl?.textContent ||
+                  ch.getAttribute?.("title") ||
+                  (ch.tagName && ch.tagName.toLowerCase() === "a" ? ch.textContent : "") ||
+                  ""
+              ).trim();
+            };
+            const stemOf = (name) => String(name || "").trim().toLowerCase().replace(/\.[^.]+$/, "");
+            const pickFromScope = (scope, { filenameOnly = false } = {}) => {
               if (!scope) return null;
-              const chips = Array.from(scope.querySelectorAll("generated-file"));
+              const chips = collectChips(scope);
               if (chips.length === 0) return null;
               if (fName) {
-                const normReq = fName.toLowerCase().replace(/\.[^.]+$/, "");
+                const normReq = stemOf(fName);
                 const matched = chips.find((ch) => {
-                  const nameEl = ch.querySelector(".file-name-lr, [class*='file-name']");
-                  const raw = String(nameEl?.getAttribute("title") || nameEl?.textContent || "").trim().toLowerCase();
-                  const stem = raw.replace(/\.[^.]+$/, "");
-                  return raw === fName.toLowerCase() || (normReq && stem === normReq);
+                  const raw = chipName(ch).toLowerCase();
+                  return raw === fName.toLowerCase() || (normReq && stemOf(raw) === normReq);
                 });
                 if (matched) return matched;
+                if (filenameOnly) return null;
               }
-              return chips[fIdx] || chips[0] || null;
+              return filenameOnly ? null : chips[fIdx] || chips[0] || null;
             };
 
-            let targetChip = tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null;
-            if (!targetChip) {
-              targetChip = pickFromScope(document);
-            }
+            // Filename-stem match first (turn scope, then whole document)
+            // so index drift never downloads the wrong file / 404s.
+            let targetChip =
+              (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx], { filenameOnly: Boolean(fName) }) : null) ||
+              (fName ? pickFromScope(document, { filenameOnly: true }) : null) ||
+              (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null) ||
+              pickFromScope(document);
             if (!targetChip) {
               return { ok: false, message: "Could not find the corresponding generated-file download card" };
             }
+            const isAnchor = targetChip.tagName && targetChip.tagName.toLowerCase() === "a";
+            const anchorEl = isAnchor
+              ? targetChip
+              : targetChip.querySelector(
+                  "a[download][href], a[href*='googleusercontent.com'], a[href*='usercontent.google.com'], a[href^='blob:']"
+                );
+            let directUrl = String(
+              targetChip.getAttribute?.("data-download-url") ||
+                targetChip.getAttribute?.("data-url") ||
+                anchorEl?.getAttribute?.("data-download-url") ||
+                anchorEl?.getAttribute?.("href") ||
+                anchorEl?.href ||
+                ""
+            ).trim();
+            if (directUrl.startsWith("blob:") && window.__gemBlobUrlMap) {
+              const mapped = window.__gemBlobUrlMap.get(directUrl);
+              if (mapped && String(mapped).startsWith("https://")) directUrl = String(mapped).trim();
+            }
             const clickTarget =
+              (isAnchor ? targetChip : null) ||
               targetChip.querySelector("button[aria-label*='Download' i], button[aria-label*='下载'], .download-icon-button button, .chip-lr.clickable") ||
+              anchorEl ||
               targetChip;
             clickTarget.setAttribute("data-gem-dl-target", tag);
             clickTarget.scrollIntoView?.({ block: "center", behavior: "instant" });
-            const nameEl = targetChip.querySelector(".file-name-lr, [class*='file-name']");
-            const fallbackName = String(nameEl?.getAttribute("title") || nameEl?.textContent || "").trim();
-            return { ok: true, fallbackName };
+            return { ok: true, fallbackName: chipName(targetChip), directUrl };
           },
           { tIdx: reqTurnIdx, fIdx: reqFileIdx, fName: reqName, tag: tagId }
         );
 
         if (!located?.ok) {
           throw createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
+        }
+
+        // Direct allowlisted href / blob-mapped URL: stream it without a
+        // Chromium download click (click can consume one-time URLs).
+        if (located.directUrl && isAllowedGoogleUrl(located.directUrl)) {
+          await page
+            .evaluate((tag) => {
+              document.querySelectorAll(`[data-gem-dl-target="${tag}"]`).forEach((el) => {
+                el.removeAttribute("data-gem-dl-target");
+              });
+            }, tagId)
+            .catch(() => {});
+          const directName = sanitizeMediaFilename(
+            reqName || located.fallbackName || "file.bin",
+            "file.bin"
+          );
+          return {
+            mode: "https",
+            upstreamDlUrl: located.directUrl,
+            suggestedFilename: directName,
+            mimeType: sanitizeMimeType(inferMimeFromFilename(directName), "application/octet-stream"),
+            download: null,
+          };
         }
 
         const locator = page.locator(`[data-gem-dl-target="${tagId}"]`).first();
@@ -9224,40 +9463,21 @@ export async function downloadGeneratedFile(
         }
 
         const suggestedFilename = sanitizeMediaFilename(
-          download.suggestedFilename?.() || reqName || located.fallbackName || "gemini-file.zip",
-          "gemini-file.zip"
+          download.suggestedFilename?.() || reqName || located.fallbackName || "file.bin",
+          "file.bin"
         );
-        const lowerName = suggestedFilename.toLowerCase();
         const mimeType = sanitizeMimeType(
-          lowerName.endsWith(".zip")
-            ? "application/zip"
-            : lowerName.endsWith(".pdf")
-              ? "application/pdf"
-              : lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")
-                ? "application/gzip"
-                : lowerName.endsWith(".md")
-                  ? "text/markdown; charset=utf-8"
-                  : lowerName.endsWith(".json")
-                    ? "application/json; charset=utf-8"
-                    : "application/octet-stream",
+          inferMimeFromFilename(suggestedFilename),
           "application/octet-stream"
         );
 
         const upstreamDlUrl = String(download.url?.() || "").trim();
         if (isAllowedGoogleUrl(upstreamDlUrl)) {
-          // Cancel Chromium's duplicate temp file asynchronously without delaying our direct stream!
-          void Promise.resolve(download.cancel?.())
-            .catch(() => {})
-            .then(() => download.delete?.())
-            .catch(() => {});
-          resolvedGeneratedFileUrlCache.set(cacheKey, {
-            url: upstreamDlUrl,
-            filename: suggestedFilename,
-            mimeType,
-            at: Date.now(),
-          });
-          // Return immediately so the browser tab & cid lock are released BEFORE streaming the file body!
-          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType };
+          // Do NOT cancel Chromium's download yet: if the direct re-fetch
+          // fails (one-time URL consumed by the click), the outer handler
+          // streams download.createReadStream() instead. Cancel+delete
+          // only after a successful direct stream / fallback.
+          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType, download };
         }
 
         // Fallback path (blob: URLs or local synthetic tests): stream from RAM tmpfs (/dev/shm) and immediately delete
@@ -9305,15 +9525,69 @@ export async function downloadGeneratedFile(
         resolved.upstreamDlUrl,
         resolved.suggestedFilename,
         resolved.mimeType
-      );
-      if (!directRes?.ok) {
-        resolvedGeneratedFileUrlCache.delete(cacheKey);
-        if (directRes?.status === 401 || directRes?.status === 403) {
-          throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
+      ).catch((err) => ({ ok: false, status: 0, error: err }));
+      if (directRes?.ok) {
+        resolvedGeneratedFileUrlCache.set(cacheKey, {
+          url: resolved.upstreamDlUrl,
+          filename: resolved.suggestedFilename,
+          mimeType: resolved.mimeType,
+          at: Date.now(),
+        });
+        if (resolved.download) {
+          void Promise.resolve(resolved.download.cancel?.())
+            .catch(() => {})
+            .then(() => resolved.download.delete?.())
+            .catch(() => {});
         }
-        throw createRelayError(502, "UPSTREAM_BUSY", `The upstream file stream returned status ${directRes?.status || 502}`);
+        return directRes;
       }
-      return directRes;
+      resolvedGeneratedFileUrlCache.delete(cacheKey);
+      // One-time URL consumed by Chromium: stream its download instead of
+      // misreporting auth expiry.
+      if (resolved.download && typeof resolved.download.createReadStream === "function") {
+        try {
+          const readStream = await resolved.download.createReadStream();
+          if (readStream) {
+            try {
+              if (typeof onStreamReady === "function") {
+                await onStreamReady({
+                  stream: readStream,
+                  filename: resolved.suggestedFilename,
+                  mimeType: resolved.mimeType,
+                  pipeline,
+                });
+              } else {
+                readStream.destroy();
+              }
+            } finally {
+              await resolved.download.delete?.().catch(() => {});
+            }
+            return {
+              ok: true,
+              filename: resolved.suggestedFilename,
+              mimeType: resolved.mimeType,
+              zeroDiskDirectStream: false,
+            };
+          }
+        } catch {}
+        await resolved.download.delete?.().catch(() => {});
+      }
+      const classified = classifyGeneratedFileStreamFailure(directRes?.status, {
+        authExpired: Boolean(directRes?.authExpired),
+      });
+      const failErr = createRelayError(
+        classified.status,
+        classified.code,
+        classified.code === "SLOT_AUTH_EXPIRED"
+          ? "The bound account's sign-in has expired. Please ask an administrator to verify it again."
+          : classified.code === "MEDIA_TOKEN_EXPIRED"
+            ? "The generated file link has expired. Fetching it again…"
+            : `The upstream file stream returned status ${directRes?.status || 502}`
+      );
+      failErr.retryMode = classified.retryMode;
+      failErr.cid = cleanCid;
+      failErr.turnIndex = reqTurnIdx;
+      throw failErr;
     }
 
     return { ok: true, filename: resolved?.filename || reqName, mimeType: resolved?.mimeType || "application/octet-stream" };

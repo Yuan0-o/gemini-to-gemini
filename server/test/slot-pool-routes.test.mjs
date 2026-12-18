@@ -3095,3 +3095,62 @@ test("blob media binding classifies and matches video/audio as well as image", (
     null
   );
 });
+
+test("classifyGoogleMediaResponse: generated-file types, attachment disposition, download hosts", () => {
+  for (const [url, ct] of [
+    ["https://lh3.googleusercontent.com/rd-gg-dl/a.pdf", "application/pdf"],
+    ["https://lh3.googleusercontent.com/rd-gg-dl/a.zip", "application/zip"],
+    ["https://contribution.usercontent.google.com/download/a.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    ["https://drive.usercontent.google.com/download?id=x", "text/csv"],
+  ]) {
+    assert.equal(classifyGoogleMediaResponse({ url, ct, cl: 100 })?.kind, "file", ct);
+  }
+  // Attachment disposition wins even for HTML/JSON generated files.
+  assert.equal(
+    classifyGoogleMediaResponse({
+      url: "https://lh3.googleusercontent.com/rd-gg-dl/page.html",
+      ct: "text/html",
+      cl: 100,
+      contentDisposition: 'attachment; filename="page.html"',
+    })?.kind,
+    "file"
+  );
+  assert.equal(
+    classifyGoogleMediaResponse({
+      url: "https://storage.googleapis.com/bucket/data.json",
+      ct: "application/json",
+      cl: 100,
+      contentDisposition: 'attachment; filename="data.json"',
+    })?.kind,
+    "file"
+  );
+  // Ordinary page/RPC responses are not files.
+  assert.equal(classifyGoogleMediaResponse({ url: "https://gemini.google.com/app", ct: "text/html", cl: 100 }), null);
+  assert.equal(
+    classifyGoogleMediaResponse({ url: "https://gemini.google.com/_/BardChatUi/data/batchexecute", ct: "application/json", cl: 100 }),
+    null
+  );
+  // Blob binding: file blob matches recorded Google file response.
+  const hit = matchRecentGoogleMediaForBlob(
+    [{
+      url: "https://lh3.googleusercontent.com/rd-gg-dl/a.pdf",
+      kind: "file",
+      ct: "application/pdf",
+      cl: 100,
+      total: 100,
+      isGenPath: true,
+      usedCount: 0,
+      recordedAt: Date.now(),
+    }],
+    { ct: "application/pdf", cl: 100 }
+  );
+  assert.equal(hit?.kind, "file");
+  // formatSafeErrorResponse passes retryMode through.
+  const err = createSlotError(410, "MEDIA_TOKEN_EXPIRED", "expired");
+  err.retryMode = "fetch";
+  err.cid = "cid1";
+  err.turnIndex = 1;
+  const body = formatSafeErrorResponse(err);
+  assert.equal(body.body.retryMode, "fetch");
+  assert.equal(body.body.cid, "cid1");
+});

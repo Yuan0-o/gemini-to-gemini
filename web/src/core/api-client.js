@@ -1623,7 +1623,7 @@ export function createApiClient({
       });
     }
 
-    const nextUrl = String(refreshedItem?.streamUrl ?? "").trim();
+    let nextUrl = String(refreshedItem?.streamUrl ?? "").trim();
     if (!nextUrl) {
       throw new ApiError(UI_COPY.feedback.mediaLoadFailed, {
         status: 410,
@@ -1632,6 +1632,10 @@ export function createApiClient({
         adminDetail: "Media token refresh response returned no new streamUrl",
         retriable: true,
       });
+    }
+    // Preserve ?download=1 across token refresh (generated-file downloads).
+    if (/[?&]download=(?:1|true)\b/.test(initialUrl) && !/[?&]download=/.test(nextUrl)) {
+      nextUrl = `${nextUrl}${nextUrl.includes("?") ? "&" : "?"}download=1`;
     }
 
     const secondRes = await fetchFn(resolveUrl(nextUrl), {

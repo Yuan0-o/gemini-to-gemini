@@ -376,8 +376,16 @@ export function createMediaStreamRelay({
 
       const upStatus = Number(upstream.status || 0);
       const upContentType = String(getHeaderSingle(upstream.headers, "content-type") || "").toLowerCase();
+      const upDisposition = String(getHeaderSingle(upstream.headers, "content-disposition") || "").toLowerCase();
+      // A generated .html file legitimately returns 200 text/html; only a
+      // login-wall HTML page (non-file kind, or file kind whose declared
+      // type is not HTML and which is not an attachment) is auth expiry.
+      const isGeneratedHtmlFile =
+        payload?.k === "file" &&
+        (String(payload?.ct || "").toLowerCase().includes("text/html") ||
+          upDisposition.includes("attachment"));
 
-      if (upStatus === 401 || (upStatus === 200 && upContentType.includes("text/html"))) {
+      if (upStatus === 401 || (upStatus === 200 && upContentType.includes("text/html") && !isGeneratedHtmlFile)) {
         upstream.abort();
         try {
           slotCtx?.markAuthExpired?.("The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
@@ -385,9 +393,11 @@ export function createMediaStreamRelay({
         sendJsonError(req, res, 401, "SLOT_AUTH_EXPIRED", "The linked Gemini account's sign-in has expired. Ask an administrator to verify it again.");
         return;
       }
-      const isEphemeralGoogleMediaUrl = /googleusercontent\.com\/(?:rd-gg(?:-dl)?|gg(?:-dl)?|rd-gg-film)\//i.test(
-        targetUrl
-      );
+      const isEphemeralGoogleMediaUrl =
+        /googleusercontent\.com\/(?:rd-gg(?:-dl)?|gg(?:-dl)?|rd-gg-film)\//i.test(targetUrl) ||
+        /\b(?:contribution|drive)\.usercontent\.google\.com\b/i.test(targetUrl) ||
+        (payload?.k === "file" &&
+          /googleusercontent\.com\/(?:rd-gg-dl|gg-dl)\//i.test(targetUrl));
       if (upStatus === 403) {
         upstream.abort();
         if (isEphemeralGoogleMediaUrl) {
@@ -434,7 +444,11 @@ export function createMediaStreamRelay({
       if (!res.getHeader("content-type") && upStatus !== 304) {
         res.setHeader("Content-Type", sanitizeMimeType(payload.ct, "application/octet-stream"));
       }
-      if (isDownloadRequested(req)) {
+      // Generated files are ALWAYS attachments (never inline on the app
+      // origin, so HTML/SVG/JS payloads cannot execute); security headers
+      // (nosniff + private,no-store) were set above.
+      if (payload?.k === "file" || isDownloadRequested(req)) {
+        setSecurityHeaders(res);
         res.setHeader("Content-Disposition", buildContentDisposition(payload.fn, { attachment: true }));
       }
 

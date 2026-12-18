@@ -19,6 +19,7 @@ import { registerDefaultLightbox } from "./features/media-gallery.js";
 import { renderMarkdownPipeline } from "./render/markdown-katex.js";
 import {
   createTurnRenderer,
+  deriveErrorRetryMode,
   extractStreamErrorMessage,
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
@@ -1561,7 +1562,7 @@ function createAppController() {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "gem-chat-error-retry";
-      btn.textContent = UI_COPY.feedback.clickToRetry;
+      btn.textContent = chatErrorState.retryLabel || UI_COPY.feedback.clickToRetry;
       btn.addEventListener("click", () => {
         const fn = chatErrorState?.retryAction;
         chatErrorState = null;
@@ -2595,7 +2596,7 @@ function createAppController() {
           return;
         }
         if (ev === "error") {
-          handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "Generation interrupted"));
+          handleChatStreamFailure(reqId, modelTurnIndex, String(data?.message || data?.error || "Generation interrupted"), data);
           return;
         }
         turnRenderer.applyStreamEvent(modelTurnIndex, ev, data);
@@ -2680,6 +2681,62 @@ function createAppController() {
   // A finished turn that was asked to create media but produced none (or that
   // carries a server tool/media failure) must not read as success: mark the
   // turn and show the retryable error bar. Returns true when surfaced.
+  /**
+   * Fetch-retry: upstream already generated the turn/file; only extraction
+   * or download failed. Re-extract from the existing cid (and refresh media
+   * tokens when ids are known) — NEVER handleChatSubmit / resend prompt /
+   * regenerate.
+   */
+  async function retryFetchTurn(cid, turnIndex, mediaIds = []) {
+    const cleanCid = String(cid || appStore.getState().cid || "").trim();
+    if (!cleanCid) return false;
+    try {
+      const data = await api.getConversation(cleanCid, { force: true });
+      let turns = Array.isArray(data?.turns) ? data.turns : [];
+      const ids = (Array.isArray(mediaIds) ? mediaIds : []).map((id) => String(id || "").trim()).filter(Boolean);
+      if (ids.length > 0 && typeof api.refreshMediaTokens === "function") {
+        try {
+          const refreshed = await api.refreshMediaTokens({ cid: cleanCid, mediaIds: ids });
+          const byId = new Map(
+            (Array.isArray(refreshed?.items) ? refreshed.items : []).map((it) => [it.mediaId, it])
+          );
+          if (byId.size > 0) {
+            turns = turns.map((t) => ({
+              ...t,
+              media: (Array.isArray(t.media) ? t.media : []).map((m) =>
+                byId.has(m.mediaId) ? { ...m, streamUrl: byId.get(m.mediaId).streamUrl || m.streamUrl } : m
+              ),
+              generatedFiles: (Array.isArray(t.generatedFiles) ? t.generatedFiles : []).map((gf) => {
+                const hit = byId.get(gf.mediaId || gf.fileId);
+                return hit ? { ...gf, streamUrl: hit.streamUrl || gf.streamUrl, extractionState: "ready" } : gf;
+              }),
+            }));
+          }
+        } catch {
+          // Re-extracted turns already carry fresh signed URLs; refresh is best-effort.
+        }
+      }
+      chatErrorState = null;
+      renderChatErrorBar();
+      appStore.setActiveTurns(turns);
+      turnRenderer?.setConversation?.({ cid: cleanCid, isTemporary: false, turns });
+      syncChatEmptyState(turns);
+      return true;
+    } catch (err) {
+      const translated = translateError(err, { role: appStore.getState().role });
+      chatErrorState = {
+        message: translated.message,
+        canRetry: true,
+        retryLabel: "Retry fetch",
+        retryAction: () => {
+          void retryFetchTurn(cleanCid, turnIndex, mediaIds);
+        },
+      };
+      renderChatErrorBar();
+      return false;
+    }
+  }
+
   function surfaceMediaToolFailure({ tools = [], modelTurnIndex, data = {} } = {}) {
     const serverError = extractStreamErrorMessage(data);
     const turn = (turnRenderer?.getTurns?.() || []).find(
@@ -2688,16 +2745,45 @@ function createAppController() {
     const failure =
       serverError || mediaToolFailureMessage(tools, turn || data?.turn || {});
     if (!failure) return false;
+    const cid = String(data?.cid || appStore.getState().cid || "").trim();
+    let retryMode = deriveErrorRetryMode({
+      retryMode: data?.retryMode,
+      code: data?.code,
+      message: failure,
+      cid,
+      turn,
+    });
+    // A generated file/media chip exists but extraction/download failed:
+    // re-fetch, do not regenerate.
+    if (
+      cid &&
+      retryMode !== "fetch" &&
+      ((Array.isArray(turn?.generatedFiles) && turn.generatedFiles.length > 0) ||
+        (Array.isArray(data?.turn?.generatedFiles) && data.turn.generatedFiles.length > 0))
+    ) {
+      retryMode = "fetch";
+    }
     turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => ({
       ...prev,
       isStreaming: false,
       error: failure,
+      errorRetryMode: retryMode,
+      ...(data?.code ? { errorCode: String(data.code) } : {}),
       thinking: { ...(prev.thinking || {}), isThinking: false },
     }));
+    const mediaIds = [
+      ...(Array.isArray(turn?.generatedFiles) ? turn.generatedFiles.map((gf) => gf.mediaId || gf.fileId) : []),
+      ...(Array.isArray(turn?.media) ? turn.media.map((m) => m.mediaId) : []),
+    ].filter(Boolean);
     chatErrorState = {
       message: failure,
-      canRetry: Boolean(lastFailedSubmitPayload),
+      canRetry: retryMode === "fetch" ? Boolean(cid) : Boolean(lastFailedSubmitPayload),
+      retryLabel: retryMode === "fetch" ? "Retry fetch" : UI_COPY.feedback.clickToRetry,
       retryAction: () => {
+        if (retryMode === "fetch" && cid) {
+          void retryFetchTurn(cid, modelTurnIndex, mediaIds);
+          return;
+        }
         if (!lastFailedSubmitPayload) return;
         const retryPayload = {
           ...lastFailedSubmitPayload,
@@ -2945,6 +3031,7 @@ function createAppController() {
               requestId,
               modelTurnIndex,
               showDetailedTimeout ? rawServerMsg : translated.message,
+              data,
             );
             return;
           }
@@ -3058,11 +3145,7 @@ function createAppController() {
             : showDetailedTimeout
               ? rawErrMsg
               : translated.message;
-          handleChatStreamFailure(
-            requestId,
-            modelTurnIndex,
-            displayErrMsg,
-          );
+          handleChatStreamFailure(requestId, modelTurnIndex, displayErrMsg, err);
         },
         onDone: () => {
           if (activeChatStream?.requestId === requestId) {
@@ -3177,7 +3260,7 @@ function createAppController() {
     }
   }
 
-  function handleChatStreamFailure(requestId, modelTurnIndex, message) {
+  function handleChatStreamFailure(requestId, modelTurnIndex, message, meta = {}) {
     detachedPendingJobs.delete(String(requestId || "").trim());
     const isCurrentlyAttached = activeChatStream?.requestId === requestId;
     if (!isCurrentlyAttached) {
@@ -3199,6 +3282,12 @@ function createAppController() {
       };
     }
 
+    const retryMode = deriveErrorRetryMode({
+      retryMode: meta?.retryMode,
+      code: meta?.code,
+      message: message || "",
+      cid: meta?.cid || failedCid,
+    });
     // Keep all partial output (including smooth rendering of unclosed formulas/code and finished images); never auto-replay the write request
     turnRenderer?.updateTurn?.(modelTurnIndex, (prev) => {
       const hasRealThinking = Boolean(prev.thinking?.text || prev.thinking?.steps?.length);
@@ -3206,6 +3295,8 @@ function createAppController() {
         ...prev,
         isStreaming: false,
         error: message || UI_COPY.feedback.serviceUnavailable,
+        errorRetryMode: retryMode,
+        ...(meta?.code ? { errorCode: String(meta.code) } : {}),
         stopped: Boolean(prev.markdown || hasRealThinking || prev.media?.length),
         thinking: {
           ...(prev.thinking || {}),
@@ -3218,8 +3309,21 @@ function createAppController() {
 
     chatErrorState = {
       message: message || UI_COPY.feedback.serviceUnavailable,
-      canRetry: Boolean(lastFailedSubmitPayload),
+      canRetry: retryMode === "fetch" ? Boolean(failedCid) : Boolean(lastFailedSubmitPayload),
+      retryLabel: retryMode === "fetch" ? "Retry fetch" : UI_COPY.feedback.clickToRetry,
       retryAction: () => {
+        if (retryMode === "fetch" && failedCid) {
+          const turnsNow = turnRenderer?.getTurns?.() || [];
+          const failedTurn = turnsNow.find((t) => Number(t.turnIndex) === Number(modelTurnIndex));
+          const mediaIds = [
+            ...(Array.isArray(failedTurn?.generatedFiles)
+              ? failedTurn.generatedFiles.map((gf) => gf.mediaId || gf.fileId)
+              : []),
+            ...(Array.isArray(failedTurn?.media) ? failedTurn.media.map((m) => m.mediaId) : []),
+          ].filter(Boolean);
+          void retryFetchTurn(failedCid, modelTurnIndex, mediaIds);
+          return;
+        }
         if (!lastFailedSubmitPayload) return;
         const turnsNow = turnRenderer?.getTurns?.() || [];
         let fallbackReplaceIdx = lastFailedSubmitPayload.replaceFromTurnIndex;
@@ -3510,6 +3614,36 @@ function createAppController() {
           syncViewVisibility(appStore.getState());
         },
         onRetryTurn: (turnIdxOrObj, turnSnapshot) => {
+          const retryCid = String(appStore.getState().cid || "").trim();
+          const snapshotTurn =
+            turnSnapshot && typeof turnSnapshot === "object"
+              ? turnSnapshot
+              : turnIdxOrObj && typeof turnIdxOrObj === "object"
+                ? turnIdxOrObj
+                : null;
+          const retryMode = deriveErrorRetryMode({
+            retryMode: snapshotTurn?.errorRetryMode,
+            code: snapshotTurn?.errorCode,
+            message: snapshotTurn?.error || "",
+            cid: retryCid,
+            turn: snapshotTurn,
+          });
+          if (retryMode === "fetch" && retryCid) {
+            const targetTurnIndex =
+              turnIdxOrObj && typeof turnIdxOrObj === "object"
+                ? Number(turnIdxOrObj.turnIndex)
+                : Number(turnIdxOrObj);
+            const mediaIds = [
+              ...(Array.isArray(snapshotTurn?.generatedFiles)
+                ? snapshotTurn.generatedFiles.map((gf) => gf.mediaId || gf.fileId)
+                : []),
+              ...(Array.isArray(snapshotTurn?.media)
+                ? snapshotTurn.media.map((m) => m.mediaId)
+                : []),
+            ].filter(Boolean);
+            void retryFetchTurn(retryCid, targetTurnIndex, mediaIds);
+            return;
+          }
           let retryPrompt = "";
           let matchedUserTurnIndex = null;
           const turnsList = turnRenderer?.getTurns?.() || [];

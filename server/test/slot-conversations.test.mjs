@@ -1055,6 +1055,56 @@ describe("M03 slot-conversations engine", () => {
     }
   });
 
+  test("refreshMediaTokens: generated file token refreshes, cross-user/cross-cid rejected", async () => {
+    const { context, page } = await createOfflineTestPage(browser);
+    let assetVersion = 1;
+    await page.route("https://gemini.google.com/**", async (route) => {
+      const html = `<!DOCTYPE html><html><body>
+        <div class="conversation-container">
+          <user-query><div class="query-text">make a report</div></user-query>
+          <model-response>
+            <div class="markdown"><p>Report ready</p>
+              <a download="report.docx" href="https://contribution.usercontent.google.com/download/report.docx?auth=v${assetVersion}">report.docx</a>
+            </div>
+          </model-response>
+        </div></body></html>`;
+      return route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: html });
+    });
+    try {
+      const runtime = buildMockRuntime(page, { slotId: "slot-file-01" });
+      const initial = await conv.getConversation(runtime, { userId: "user-owner", cid: "conv_file_01" });
+      const gf = initial.turns[1].generatedFiles[0];
+      assert.ok(gf, "generated file extracted");
+      assert.equal(gf.filename, "report.docx");
+      assert.match(gf.streamUrl, /^\/api\/gemini\/media\//);
+      const verified = relay.verifyMediaToken(extractTokenFromStreamUrl(gf.streamUrl));
+      assert.equal(verified.k, "file");
+      assert.equal(verified.url, "https://contribution.usercontent.google.com/download/report.docx?auth=v1");
+
+      await assert.rejects(
+        () => conv.refreshMediaTokens(runtime, { userId: "user-attacker", cid: "conv_file_01", mediaIds: [gf.mediaId] }),
+        (err) => err.status === 403 && err.code === "FORBIDDEN"
+      );
+      await assert.rejects(
+        () => conv.refreshMediaTokens(runtime, { userId: "user-owner", cid: "conv_other_99", mediaIds: [gf.mediaId] }),
+        (err) => err.status === 403 && err.code === "FORBIDDEN"
+      );
+
+      assetVersion = 2;
+      const refreshed = await conv.refreshMediaTokens(runtime, {
+        userId: "user-owner",
+        cid: "conv_file_01",
+        mediaIds: [gf.mediaId],
+      });
+      assert.equal(refreshed.items.length, 1);
+      const verifiedNew = relay.verifyMediaToken(extractTokenFromStreamUrl(refreshed.items[0].streamUrl));
+      assert.equal(verifiedNew.k, "file");
+      assert.equal(verifiedNew.url, "https://contribution.usercontent.google.com/download/report.docx?auth=v2");
+    } finally {
+      await context.close();
+    }
+  });
+
   test("concurrency guards (login lock, auth expiry, concurrent getConversation coalescing) & static compliance", async () => {
     const { context, page } = await createOfflineTestPage(browser);
 

@@ -37,6 +37,7 @@ import {
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { openAttachmentPreview } from "../features/attachment-preview.js";
 import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
+import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import {
   RENDER_EXTENDED_COPY,
   isStartingCurrencyDollar,
@@ -271,6 +272,9 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
   if (!name && !filename) return null;
   const rawUrl = String(raw.downloadUrl ?? "").trim();
   const safeDownloadUrl = rawUrl.startsWith("/api/gemini/") ? rawUrl : "";
+  const rawStreamUrl = String(raw.streamUrl ?? "").trim();
+  const safeStreamUrl = rawStreamUrl.startsWith("/api/gemini/media/") ? rawStreamUrl : "";
+  const fileId = String(raw.fileId ?? raw.mediaId ?? `gfile_${idx}`).trim() || `gfile_${idx}`;
   const rawPreview = raw.previewTable && typeof raw.previewTable === "object" ? raw.previewTable : null;
   const previewTable =
     rawPreview && Array.isArray(rawPreview.headers) && Array.isArray(rawPreview.rows) && rawPreview.headers.length > 0
@@ -280,15 +284,93 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
         }
       : null;
   return {
-    fileId: String(raw.fileId ?? `gfile_${idx}`).trim() || `gfile_${idx}`,
+    fileId,
+    mediaId: String(raw.mediaId ?? fileId).trim() || fileId,
     fileIndex: Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : idx,
     name: name || filename,
     filename: filename || name,
     fileType: String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
     mimeType: String(raw.mimeType ?? "").trim(),
+    size: Number.isFinite(Number(raw.size)) && Number(raw.size) >= 0 ? Number(raw.size) : null,
+    streamUrl: safeStreamUrl,
     downloadUrl: safeDownloadUrl,
+    extractionState: ["ready", "pending", "unresolved"].includes(raw.extractionState)
+      ? raw.extractionState
+      : safeStreamUrl || safeDownloadUrl
+        ? "ready"
+        : "pending",
     ...(previewTable ? { previewTable } : {}),
   };
+}
+
+export function appendDownloadParam(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  if (/[?&]download=/.test(raw)) return raw;
+  return `${raw}${raw.includes("?") ? "&" : "?"}download=1`;
+}
+
+/**
+ * Fetch a generated file's blob: signed streamUrl first (410 recovery via
+ * fetchMediaWithRecovery -> media/refresh), Playwright downloadUrl as
+ * fallback. Never resends a prompt.
+ */
+export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetchImpl = null } = {}) {
+  const streamUrl = String(file?.streamUrl ?? "").trim();
+  if (streamUrl && api && typeof api.fetchMediaWithRecovery === "function") {
+    try {
+      const { response } = await api.fetchMediaWithRecovery({
+        url: appendDownloadParam(streamUrl),
+        cid,
+        mediaId: file.mediaId || file.fileId || "",
+      });
+      return await response.blob();
+    } catch (err) {
+      if (!file?.downloadUrl) throw err;
+      // Refresh missing/failed: fall through to generated-file route.
+    }
+  }
+  const downloadUrl = String(file?.downloadUrl ?? "").trim();
+  if (!downloadUrl) {
+    throw new Error("This file is not ready to download yet. Please retry fetching it.");
+  }
+  const doFetch =
+    fetchImpl || (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
+  if (!doFetch) throw new Error("File download is unavailable in this browser.");
+  const res = await doFetch(downloadUrl, { method: "GET", credentials: "same-origin" });
+  if (!res.ok) {
+    let errMsg = `File download failed (HTTP ${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.error || errJson?.message) errMsg = String(errJson.error || errJson.message);
+    } catch {}
+    const err = new Error(errMsg);
+    err.status = res.status;
+    throw err;
+  }
+  return await res.blob();
+}
+
+/**
+ * Retry semantics: "fetch" = upstream already generated the turn/file, only
+ * extraction/download failed (re-extract from cid, NEVER resend prompt);
+ * "generate" = generation itself failed (regenerate/resend).
+ */
+export function deriveErrorRetryMode({ retryMode = "", code = "", message = "", cid = "", turn = null } = {}) {
+  const explicit = String(retryMode || turn?.errorRetryMode || "").trim().toLowerCase();
+  if (explicit === "fetch" || explicit === "generate") return explicit;
+  const codeUpper = String(code || turn?.errorCode || "").trim().toUpperCase();
+  const msg = String(message || turn?.error || "");
+  const hasCid = Boolean(String(cid || "").trim());
+  if (
+    hasCid &&
+    (codeUpper === "MEDIA_EXTRACTION_FAILED" ||
+      codeUpper === "MEDIA_TOKEN_EXPIRED" ||
+      /could not be extracted|generated upstream but|file link has expired|media token expired/i.test(msg))
+  ) {
+    return "fetch";
+  }
+  return "generate";
 }
 
 function normalizeThinkingStepsList(rawSteps) {
@@ -405,6 +487,10 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
           ).trim(),
         }
       : {}),
+    ...(["fetch", "generate"].includes(src.errorRetryMode)
+      ? { errorRetryMode: src.errorRetryMode }
+      : {}),
+    ...(src.errorCode ? { errorCode: String(src.errorCode) } : {}),
   };
 }
 
@@ -731,6 +817,22 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     return next;
   }
 
+  if (ev === "generated_files") {
+    if (Array.isArray(payload.generatedFiles)) {
+      next.generatedFiles = payload.generatedFiles
+        .map((gf, idx) => normalizeGeneratedFileItem(gf, idx))
+        .filter(Boolean);
+    } else if (Array.isArray(payload.updated)) {
+      const byId = new Map(next.generatedFiles.map((gf) => [gf.fileId, gf]));
+      payload.updated.forEach((raw, idx) => {
+        const norm = normalizeGeneratedFileItem(raw, idx);
+        if (norm) byId.set(norm.fileId, norm);
+      });
+      next.generatedFiles = Array.from(byId.values());
+    }
+    return next;
+  }
+
   if (ev === "canvas") {
     if (Array.isArray(payload.canvases)) {
       next.canvases = payload.canvases
@@ -777,6 +879,14 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
 
   if (ev === "error") {
     next.error = extractStreamErrorMessage(payload) || "Generation interrupted";
+    if (payload.code) next.errorCode = String(payload.code);
+    next.errorRetryMode = deriveErrorRetryMode({
+      retryMode: payload.retryMode,
+      code: payload.code,
+      message: next.error,
+      cid: payload.cid,
+      turn: next,
+    });
     next.thinking.isThinking = false;
     next.isStreaming = false;
     return next;
@@ -797,6 +907,16 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       merged.isStreaming = false;
       merged.stopped = Boolean(payload.stopped);
       if (doneError && !merged.error) merged.error = doneError;
+      if (payload.retryMode || payload.code || merged.error) {
+        if (payload.code) merged.errorCode = String(payload.code);
+        merged.errorRetryMode = deriveErrorRetryMode({
+          retryMode: payload.retryMode || merged.errorRetryMode,
+          code: payload.code || merged.errorCode,
+          message: merged.error || doneError,
+          cid: payload.cid,
+          turn: merged,
+        });
+      }
       return merged;
     }
     next.thinking.isThinking = false;
@@ -1584,14 +1704,18 @@ export function createTurnRenderer(options = {}) {
     wrap.className = "gem-generated-file-list";
     wrap.setAttribute("role", "list");
     for (const file of files) {
-      const hasUrl = Boolean(file.downloadUrl);
+      const primaryUrl = file.streamUrl ? appendDownloadParam(file.streamUrl) : file.downloadUrl;
+      const hasUrl = Boolean(primaryUrl);
       const card = hasUrl ? doc.createElement("a") : doc.createElement("div");
       card.className = "gem-generated-file-card";
       card.setAttribute("role", "listitem");
       card.setAttribute("data-generated-file-id", file.fileId);
+      if (file.extractionState) {
+        card.setAttribute("data-extraction-state", file.extractionState);
+      }
       if (hasUrl) {
-        card.href = file.downloadUrl;
-        card.setAttribute("href", file.downloadUrl);
+        card.href = primaryUrl;
+        card.setAttribute("href", primaryUrl);
         card.setAttribute("download", file.filename);
       }
 
@@ -1608,7 +1732,10 @@ export function createTurnRenderer(options = {}) {
 
       const typeEl = doc.createElement("div");
       typeEl.className = "gem-generated-file-type";
-      typeEl.textContent = file.fileType || "FILE";
+      typeEl.textContent =
+        file.size != null && Number(file.size) > 0
+          ? `${file.fileType || "FILE"} · ${formatByteSize(file.size)}`
+          : file.fileType || "FILE";
       card.appendChild(typeEl);
 
       const dlBtn = doc.createElement("span");
@@ -1620,8 +1747,8 @@ export function createTurnRenderer(options = {}) {
 
       if (hasUrl) {
         let downloading = false;
-        card.addEventListener("click", async (ev) => {
-          ev.preventDefault();
+        let retryBtn = null;
+        const runDownload = async () => {
           if (downloading) return;
           downloading = true;
           card.classList.add("is-downloading");
@@ -1629,46 +1756,83 @@ export function createTurnRenderer(options = {}) {
           dlBtn.innerHTML = Icons.spinnerRing;
           overlays?.toast?.(`Preparing download of ${file.filename}…`, { type: "info", duration: 2400 });
           try {
-            const fetchImpl = typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
-            const res = await fetchImpl(file.downloadUrl, {
-              method: "GET",
-              credentials: "same-origin",
+            const fetchImpl =
+              typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
+            const blob = await fetchGeneratedFileBlob(file, {
+              api,
+              cid: currentCid,
+              fetchImpl,
             });
-            if (!res.ok) {
-              let errMsg = `File download failed (HTTP ${res.status})`;
+            const androidBridge =
+              win?.AndroidDownloadBridge ||
+              win?.__geminiAndroidDownload ||
+              win?.GeminiAndroidBridge ||
+              null;
+            if (
+              androidBridge &&
+              (typeof androidBridge.saveBase64FileAsync === "function" ||
+                typeof androidBridge.saveBase64File === "function")
+            ) {
+              const buf = new Uint8Array(await blob.arrayBuffer());
+              let binary = "";
+              const chunk = 0x8000;
+              for (let i = 0; i < buf.length; i += chunk) {
+                binary += String.fromCharCode(...buf.subarray(i, i + chunk));
+              }
+              const b64 = (win?.btoa || globalThis.btoa)(binary);
+              await saveBase64ViaAndroidBridge(androidBridge, {
+                filename: file.filename || file.name || "download",
+                mimeType: file.mimeType || blob.type || "application/octet-stream",
+                base64: b64,
+                win: win ?? globalThis.window ?? null,
+              });
+            } else {
+              const blobUrl = (win?.URL || globalThis.URL).createObjectURL(blob);
               try {
-                const errJson = await res.json();
-                if (errJson?.error || errJson?.message) {
-                  errMsg = String(errJson.error || errJson.message);
-                }
-              } catch {}
-              throw new Error(errMsg);
+                const tmpLink = doc.createElement("a");
+                tmpLink.href = blobUrl;
+                tmpLink.download = file.filename || file.name || "download";
+                tmpLink.style.display = "none";
+                doc.body?.appendChild?.(tmpLink);
+                tmpLink.click();
+                tmpLink.remove?.();
+              } finally {
+                setTimeout(() => {
+                  try {
+                    (win?.URL || globalThis.URL).revokeObjectURL(blobUrl);
+                  } catch {}
+                }, 8000);
+              }
             }
-            const blob = await res.blob();
-            const blobUrl = (win?.URL || globalThis.URL).createObjectURL(blob);
-            try {
-              const tmpLink = doc.createElement("a");
-              tmpLink.href = blobUrl;
-              tmpLink.download = file.filename || file.name || "download";
-              tmpLink.style.display = "none";
-              doc.body?.appendChild?.(tmpLink);
-              tmpLink.click();
-              tmpLink.remove?.();
-            } finally {
-              setTimeout(() => {
-                try {
-                  (win?.URL || globalThis.URL).revokeObjectURL(blobUrl);
-                } catch {}
-              }, 8000);
-            }
+            if (retryBtn) retryBtn.style.display = "none";
           } catch (err) {
             overlays?.toast?.(String(err?.message || "File download failed. Please try again"), { type: "error" });
+            // Inline retry on the file card itself: re-fetch this file
+            // only, never touch the turn / resend the prompt.
+            if (!retryBtn) {
+              retryBtn = doc.createElement("button");
+              retryBtn.type = "button";
+              retryBtn.className = "gem-generated-file-retry";
+              retryBtn.setAttribute("data-generated-file-action", "retry-download");
+              retryBtn.textContent = "Retry download";
+              retryBtn.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                void runDownload();
+              });
+              card.appendChild(retryBtn);
+            }
+            retryBtn.style.display = "";
           } finally {
             downloading = false;
             card.classList.remove("is-downloading");
             card.removeAttribute("aria-busy");
             dlBtn.innerHTML = Icons.download;
           }
+        };
+        card.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          await runDownload();
         });
       }
 
@@ -2126,7 +2290,8 @@ export function createTurnRenderer(options = {}) {
       errRetryBtn.type = "button";
       errRetryBtn.className = "gem-stopped-retry-btn";
       errRetryBtn.setAttribute("data-turn-action", "retry-error");
-      errRetryBtn.textContent = UI_COPY.feedback.clickToRetry;
+      errRetryBtn.textContent =
+        turn.errorRetryMode === "fetch" ? "Retry fetch" : UI_COPY.feedback.clickToRetry;
       errRetryBtn.addEventListener("click", () => {
         if (typeof onRetryTurn === "function") {
           onRetryTurn(turnIdx, cloneTurnSnapshot(turn));

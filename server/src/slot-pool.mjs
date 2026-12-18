@@ -558,6 +558,11 @@ export function formatSafeErrorResponse(err, { isAdmin = false, fallbackStatus, 
   if (isAdmin && mapped.adminMessage && mapped.adminMessage !== mapped.message) {
     body.detail = mapped.adminMessage;
   }
+  if (err && (err.retryMode === "fetch" || err.retryMode === "generate")) {
+    body.retryMode = err.retryMode;
+    if (err.cid) body.cid = String(err.cid);
+    if (Number.isInteger(err.turnIndex)) body.turnIndex = err.turnIndex;
+  }
   return {
     status: mapped.status,
     code: mapped.code,
@@ -627,6 +632,21 @@ export function mediaKindFromContentType(ct) {
   return "";
 }
 
+// Non-AV generated-file MIME types (documents/archives/data). Scripts and
+// HTML are only "file" when explicitly an attachment / download path, so
+// ordinary page/script responses never bind as generated files.
+const GENERATED_FILE_MIME_RE =
+  /^(?:application\/(?:pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-excel|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.[a-z]+|epub\+zip|rtf|sql)|text\/(?:csv))$/i;
+export function isGeneratedFileContentType(ct) {
+  const clean = String(ct || "").split(";")[0].trim().toLowerCase();
+  return GENERATED_FILE_MIME_RE.test(clean);
+}
+export function isGeneratedFileDownloadUrl(rawUrl) {
+  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl)\/|(?:contribution|drive)\.usercontent\.google\.com\//i.test(
+    String(rawUrl || "")
+  );
+}
+
 export function mediaKindFromUrlExtension(rawUrl) {
   const m = String(rawUrl || "").match(
     /\.(png|jpe?g|webp|gif|avif|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)(?:[?#]|$)/i
@@ -642,17 +662,39 @@ export function mediaKindFromUrlExtension(rawUrl) {
 // Returns { kind, isGenPath } or null. Avatars/icons/UI chrome are excluded;
 // generated-path and video/audio responses are always recordable, plain
 // images are recorded regardless of size (exact ct+cl matching guards binds).
-export function classifyGoogleMediaResponse({ url = "", ct = "", cl = 0 } = {}) {
+export function classifyGoogleMediaResponse({ url = "", ct = "", cl = 0, contentDisposition = "" } = {}) {
   const cleanCt = String(ct || "").split(";")[0].trim().toLowerCase();
+  const disposition = String(contentDisposition || "").toLowerCase();
+  const isAttachment = disposition.includes("attachment");
   const isGenPath = /\/(?:rd-gg|rd-gg-dl|gg|gg-dl)\//i.test(String(url || ""));
+  const isFilePath = isGeneratedFileDownloadUrl(url);
   let kind = mediaKindFromContentType(cleanCt);
   if (!kind && (cleanCt === "application/octet-stream" || cleanCt === "binary/octet-stream")) {
     // Generated video/audio is sometimes served as octet-stream; only trust
     // it on a generated-media path or with a media file extension.
     kind = mediaKindFromUrlExtension(url);
+    if (!kind && (isAttachment || isFilePath)) kind = "file";
     if (!kind) return null;
   }
-  if (!kind) return null;
+  if (!kind) {
+    // Generated files: explicit attachment (any type incl. .html/.json),
+    // a generated-file download path with a non-HTML/non-RPC payload, or a
+    // known document/archive/data MIME type.
+    if (isAttachment) {
+      kind = "file";
+    } else if (
+      isFilePath &&
+      cleanCt &&
+      cleanCt !== "text/html" &&
+      !/json-rpc|batchexecute/i.test(String(url || ""))
+    ) {
+      kind = "file";
+    } else if (isGeneratedFileContentType(cleanCt)) {
+      kind = "file";
+    } else {
+      return null;
+    }
+  }
   if (kind === "image") {
     const isAvatarOrIcon =
       /\/(?:a|ogw)\//i.test(url) ||
@@ -660,7 +702,7 @@ export function classifyGoogleMediaResponse({ url = "", ct = "", cl = 0 } = {}) 
       /=s(?:16|24|32|36|40|48|64|72|96)(?:-|$)/i.test(url);
     if (isAvatarOrIcon) return null;
   }
-  return { kind, isGenPath, cl: Number(cl) || 0 };
+  return { kind, isGenPath: isGenPath || isFilePath, cl: Number(cl) || 0 };
 }
 
 export function parseContentRangeTotal(rawContentRange) {
@@ -681,7 +723,13 @@ export function matchRecentGoogleMediaForBlob(
 ) {
   if (!Array.isArray(recent) || recent.length === 0) return null;
   const cleanCt = String(ct || "").split(";")[0].trim().toLowerCase();
-  const kind = mediaKindFromContentType(cleanCt);
+  const kind =
+    mediaKindFromContentType(cleanCt) ||
+    (isGeneratedFileContentType(cleanCt) ||
+    (cleanCt.startsWith("application/") && !cleanCt.includes("javascript")) ||
+    (cleanCt.startsWith("text/") && cleanCt !== "text/javascript" && cleanCt !== "text/html")
+      ? "file"
+      : "");
   const fresh = recent.filter((item) => item && now - (item.recordedAt || 0) <= 120_000);
   const kindMatches = (item) => !kind || !item.kind || item.kind === kind;
   const lengthMatches = (item) => {
@@ -2376,6 +2424,9 @@ export class GeminiSlotRuntime {
               .trim()
               .toLowerCase();
             const cl = Number.parseInt(String(headers["content-length"] || headers["Content-Length"] || "0"), 10) || 0;
+            const contentDisposition = String(
+              headers["content-disposition"] || headers["Content-Disposition"] || ""
+            );
             let respPage = null;
             try {
               respPage = typeof resp.frame === "function" ? resp.frame()?.page?.() || null : null;
@@ -2389,7 +2440,13 @@ export class GeminiSlotRuntime {
             // image/video/audio back to its Google HTTPS origin URL. Video/audio
             // players issue range requests against the blob, so 206 counts too.
             if (finalUrl.startsWith("blob:https://gemini.google.com/")) {
-              const blobKind = mediaKindFromContentType(ct);
+              const blobKind =
+                mediaKindFromContentType(ct) ||
+                (isGeneratedFileContentType(ct) ||
+                (ct.startsWith("application/") && !ct.includes("javascript")) ||
+                (ct.startsWith("text/") && ct !== "text/javascript" && ct !== "text/html")
+                  ? "file"
+                  : "");
               if ((st === 200 || st === 206) && (blobKind || !ct)) {
                 const now = this.pool?.nowFn?.() ?? Date.now();
                 if (!Array.isArray(this._recentGoogleMedia)) this._recentGoogleMedia = [];
@@ -2422,7 +2479,8 @@ export class GeminiSlotRuntime {
               // Media on a non-allowlisted host (e.g. a future googlevideo.com
               // delivery host) can never be signed; log the hostname only so
               // the allowlist gap is visible instead of media vanishing.
-              const kind = mediaKindFromContentType(ct);
+              const kind =
+                mediaKindFromContentType(ct) || (isGeneratedFileContentType(ct) ? "file" : "");
               if (kind && (st === 200 || st === 206)) {
                 let host = "";
                 try {
@@ -2434,7 +2492,7 @@ export class GeminiSlotRuntime {
             }
 
             if (st === 200 || st === 206) {
-              const classified = classifyGoogleMediaResponse({ url: finalUrl, ct, cl });
+              const classified = classifyGoogleMediaResponse({ url: finalUrl, ct, cl, contentDisposition });
               if (classified) {
                 if (!Array.isArray(this._recentGoogleMedia)) {
                   this._recentGoogleMedia = [];

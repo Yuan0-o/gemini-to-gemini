@@ -1517,6 +1517,47 @@ EOF</code></pre>
     assert.equal(turn.canvases[0].blockIndex, 0);
     assert.equal(turn.deepResearchPlan.turnIndex, 4);
   });
+
+  it("extracts generated files from chips, a[download] Google hosts and blob anchors; ignores citations/thinking", async () => {
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <div class="conversation-container">
+        <user-query><div class="query-text">make files</div></user-query>
+        <model-response>
+          <div class="markdown"><p>Files ready</p>
+            <a download="report.docx" href="https://contribution.usercontent.google.com/download/report.docx">report.docx</a>
+            <a download="data.csv" href="blob:https://gemini.google.com/abc-123">data.csv</a>
+            <a href="https://example.com/source">citation</a>
+          </div>
+          <generated-file-chip><span class="file-name">slides.pptx</span><span class="file-size">12 KB</span>
+            <a download="slides.pptx" href="https://drive.usercontent.google.com/download?id=xyz">Download</a>
+          </generated-file-chip>
+          <div class="thinking"><a download="nope.pdf" href="https://lh3.googleusercontent.com/rd-gg-dl/nope.pdf">nope</a></div>
+        </model-response>
+      </div>
+      <script>window.__gemBlobUrlMap = new Map([["blob:https://gemini.google.com/abc-123", "https://lh3.googleusercontent.com/rd-gg-dl/data.csv"]]);</script>
+    </body></html>`);
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+    const turns = normalizeConversationTurns(rawTurns, {
+      userId: TEST_USER_ID,
+      slotId: TEST_SLOT_ID,
+      cid: "conv-files",
+      secretHex: TEST_SECRET_HEX,
+    });
+    const model = turns.find((t) => t.role === "model");
+    assert.ok(model);
+    const names = model.generatedFiles.map((gf) => gf.filename).sort();
+    assert.deepEqual(names, ["data.csv", "report.docx", "slides.pptx"]);
+    for (const gf of model.generatedFiles) {
+      assert.match(gf.streamUrl, /^\/api\/gemini\/media\//, `${gf.filename} signed streamUrl`);
+      assert.equal(gf.mediaId, gf.fileId);
+      assert.equal(gf.extractionState, "ready");
+      assert.match(gf.downloadUrl, /generated-file/);
+    }
+    assert.ok(!model.markdown.includes("contribution.usercontent"), "download URLs stripped from prose");
+  });
 });
 
 describe("M02 StreamGenerate Request Builder & Zero-Buffering UTF-8 Streaming Parser", () => {
@@ -2172,5 +2213,64 @@ describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concu
     const d4 = tracker.push({ media: [{ ...mCompleted }] });
     assert.equal(d4.hasChanges, false);
     assert.deepEqual(tracker.toSseEvents(d4, ctx), []);
+  });
+});
+
+describe("generated-file normalization & tracker SSE", () => {
+  it("signs streamUrl, registers kind file, keeps fallback, pending/unresolved counts", () => {
+    const registered = [];
+    const turn = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "done",
+        generatedFiles: [
+          {
+            name: "report",
+            filename: "report.docx",
+            upstreamUrl: "https://contribution.usercontent.google.com/download/report.docx",
+            size: "2 KB",
+          },
+          { name: "blob", filename: "data.csv", upstreamUrl: "blob:https://gemini.google.com/abc" },
+        ],
+        pendingMedia: { file: 1, total: 1 },
+        unresolvedBlobMedia: { file: 1, total: 1 },
+      },
+      {
+        userId: TEST_USER_ID,
+        slotId: TEST_SLOT_ID,
+        cid: "conv-files",
+        turnIndex: 1,
+        secretHex: TEST_SECRET_HEX,
+        onMediaRegistered: (r) => registered.push(r),
+        runtime: { slotId: TEST_SLOT_ID, resolveBlobMediaMeta: () => null },
+      }
+    );
+    assert.equal(turn.generatedFiles.length, 2);
+    assert.match(turn.generatedFiles[0].streamUrl, /^\/api\/gemini\/media\//);
+    assert.match(turn.generatedFiles[0].downloadUrl, /generated-file/);
+    assert.equal(turn.generatedFiles[0].size, 2048);
+    assert.equal(turn.generatedFiles[0].extractionState, "ready");
+    assert.equal(turn.generatedFiles[1].extractionState, "unresolved");
+    assert.equal(turn.pendingMedia.file, 1);
+    assert.equal(turn.unresolvedBlobMedia.file, 1);
+    assert.equal(registered.length, 1);
+    assert.equal(registered[0].kind, "file");
+    assert.equal(registered[0].mediaId, turn.generatedFiles[0].fileId);
+  });
+
+  it("TurnDeltaTracker emits generated_files once, again on update, snapshot includes files", () => {
+    const tracker = new TurnDeltaTracker();
+    const ctx = { userId: "u1", cid: "cid1", requestId: "r1" };
+    const gf = { fileId: "gfile_1", mediaId: "gfile_1", filename: "a.pdf", streamUrl: "/api/gemini/media/tok1", extractionState: "ready" };
+    const d1 = tracker.push({ markdown: "hi", generatedFiles: [gf] });
+    assert.equal(d1.generatedFilesChanged, true);
+    const e1 = tracker.toSseEvents(d1, ctx);
+    assert.ok(e1.some((e) => e.event === "generated_files" && e.data.generatedFiles.length === 1));
+    const d2 = tracker.push({ markdown: "hi", generatedFiles: [{ ...gf, streamUrl: "/api/gemini/media/tok2" }] });
+    assert.equal(d2.generatedFilesChanged, false, "re-signing alone is not a change");
+    const d3 = tracker.push({ markdown: "hi", generatedFiles: [{ ...gf, extractionState: "pending" }] });
+    assert.equal(d3.generatedFilesChanged, true);
+    assert.equal(tracker.getSnapshot().generatedFiles.length, 1);
+    assert.equal(tracker.finalize({}).data.turn.generatedFiles.length, 1);
   });
 });

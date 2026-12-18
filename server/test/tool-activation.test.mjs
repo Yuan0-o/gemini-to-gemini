@@ -7,6 +7,9 @@ import path from "node:path";
 import {
   assessExpectedMediaWait,
   assessObservedMediaWait,
+  classifyGeneratedFileStreamFailure,
+  downloadGeneratedFile,
+  fingerprintRawTurn,
   attachFilesOnPage,
   chooseConfirmationButtonIndex,
   configurePageComposer,
@@ -634,4 +637,144 @@ test("image_gen verifies via menu_checked with no companion chip (no UPSTREAM_BU
   } finally {
     await browser.close().catch(() => {});
   }
+});
+
+// ---------- generated-file settle / fingerprint / download hardening ----------
+
+test("assessObservedMediaWait holds for pending/unresolved file, settles ready file", () => {
+  const pending = assessObservedMediaWait({ pendingFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 1000 });
+  assert.equal(pending.hold, true);
+  assert.equal(pending.graceLimitMs, 20_000);
+  assert.equal(
+    assessObservedMediaWait({ unresolvedFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 1000 }).hold,
+    true
+  );
+  // Media present must not bypass a pending file.
+  assert.equal(
+    assessObservedMediaWait({ media: [{ kind: "image" }], pendingFileMedia: 1, graceElapsedMs: 1000 }).hold,
+    true
+  );
+  assert.equal(
+    assessObservedMediaWait({
+      generatedFiles: [{ filename: "a.pdf", streamUrl: "/api/gemini/media/t", extractionState: "ready" }],
+    }).reason,
+    "generated_file_present"
+  );
+  const expired = assessObservedMediaWait({ pendingFileMedia: 1, observedKinds: ["file"], graceElapsedMs: 21_000 });
+  assert.equal(expired.hold, false);
+  assert.equal(expired.fail, false);
+});
+
+test("fingerprintRawTurn changes when a generated file mounts or resolves", () => {
+  const base = { markdown: "done", generatedFiles: [], pendingMedia: { file: 1, total: 1 } };
+  const mounted = {
+    markdown: "done",
+    generatedFiles: [{ filename: "a.pdf", upstreamUrl: "https://lh3.googleusercontent.com/rd-gg-dl/a.pdf", extractionState: "ready" }],
+    pendingMedia: { file: 0, total: 0 },
+  };
+  assert.notEqual(fingerprintRawTurn(base), fingerprintRawTurn(mounted));
+  assert.equal(fingerprintRawTurn(mounted), fingerprintRawTurn({ ...mounted }));
+});
+
+test("classifyGeneratedFileStreamFailure maps expired links to 410 fetch, auth to 401", () => {
+  assert.deepEqual(classifyGeneratedFileStreamFailure(403), { status: 410, code: "MEDIA_TOKEN_EXPIRED", retryMode: "fetch" });
+  assert.deepEqual(classifyGeneratedFileStreamFailure(404), { status: 410, code: "MEDIA_TOKEN_EXPIRED", retryMode: "fetch" });
+  assert.deepEqual(classifyGeneratedFileStreamFailure(401), { status: 401, code: "SLOT_AUTH_EXPIRED", retryMode: "generate" });
+  assert.deepEqual(classifyGeneratedFileStreamFailure(200, { authExpired: true }), { status: 401, code: "SLOT_AUTH_EXPIRED", retryMode: "generate" });
+});
+
+function fakeDownloadRuntime({ slotId, directUrl, cookieCalls }) {
+  const page = {
+    url: () => "https://gemini.google.com/app/cidfile1",
+    isClosed: () => false,
+    waitForSelector: async () => {},
+    evaluate: async (fn, arg) => {
+      if (arg && typeof arg === "object" && "fName" in arg) {
+        return { ok: true, fallbackName: "report.docx", directUrl };
+      }
+      if (typeof arg === "string") return undefined;
+      return true;
+    },
+    locator: () => {
+      throw new Error("direct href path must not click");
+    },
+    waitForEvent: async () => {
+      throw new Error("direct href path must not wait for download");
+    },
+  };
+  return {
+    slotId,
+    page,
+    context: { pages: () => [page] },
+    ensureReady: async () => true,
+    enqueue: (fn) => fn(),
+    getProxyUrl: () => "",
+    getGoogleCookieHeader: async (url, opts) => {
+      cookieCalls.push(opts || {});
+      return opts?.forceRefresh ? "fresh=1" : "stale=1";
+    },
+  };
+}
+
+test("downloadGeneratedFile streams direct href, force-refreshes cookie once on 403", async () => {
+  const { Readable } = await import("node:stream");
+  const cookieCalls = [];
+  const runtime = fakeDownloadRuntime({
+    slotId: "slot-dl-direct",
+    directUrl: "https://contribution.usercontent.google.com/download/report.docx",
+    cookieCalls,
+  });
+  let streamCalls = 0;
+  const chunks = [];
+  const result = await downloadGeneratedFile(runtime, {
+    userId: "u1",
+    cid: "cidfile1",
+    turnIndex: 1,
+    fileIndex: 0,
+    filename: "report.docx",
+    onStreamReady: async ({ stream, filename, mimeType }) => {
+      assert.equal(filename, "report.docx");
+      assert.match(mimeType, /wordprocessingml/);
+      for await (const c of stream) chunks.push(c);
+    },
+    _streamRequest: async (url, opts) => {
+      streamCalls += 1;
+      if (opts.headers.Cookie === "stale=1") {
+        return { status: 403, headers: {}, stream: Readable.from([]), abort: () => {} };
+      }
+      return {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+        stream: Readable.from([Buffer.from("docx-bytes")]),
+        abort: () => {},
+      };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(streamCalls, 2);
+  assert.equal(cookieCalls.filter((c) => c.forceRefresh).length, 1);
+  assert.equal(Buffer.concat(chunks).toString(), "docx-bytes");
+});
+
+test("downloadGeneratedFile expired direct URL returns 410 fetch, not 401", async () => {
+  const { Readable } = await import("node:stream");
+  const cookieCalls = [];
+  const runtime = fakeDownloadRuntime({
+    slotId: "slot-dl-expired",
+    directUrl: "https://drive.usercontent.google.com/download?id=gone",
+    cookieCalls,
+  });
+  await assert.rejects(
+    () =>
+      downloadGeneratedFile(runtime, {
+        userId: "u1",
+        cid: "cidfile1",
+        turnIndex: 1,
+        fileIndex: 0,
+        filename: "report.docx",
+        onStreamReady: async () => {},
+        _streamRequest: async () => ({ status: 403, headers: {}, stream: Readable.from([]), abort: () => {} }),
+      }),
+    (err) => err.status === 410 && err.code === "MEDIA_TOKEN_EXPIRED" && err.retryMode === "fetch"
+  );
 });

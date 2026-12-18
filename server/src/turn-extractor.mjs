@@ -99,6 +99,32 @@ const EXT_TO_MIME = Object.freeze({
   ts: "text/typescript",
   py: "text/x-python",
   zip: "application/zip",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  doc: "application/msword",
+  xls: "application/vnd.ms-excel",
+  ppt: "application/vnd.ms-powerpoint",
+  tar: "application/x-tar",
+  gz: "application/gzip",
+  tgz: "application/gzip",
+  "7z": "application/x-7z-compressed",
+  rar: "application/vnd.rar",
+  xml: "application/xml",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+  sh: "text/x-shellscript",
+  sql: "application/sql",
+  rtf: "application/rtf",
+  epub: "application/epub+zip",
+  tex: "application/x-tex",
+  htm: "text/html",
+  css: "text/css",
+  java: "text/x-java-source",
+  c: "text/x-c",
+  cpp: "text/x-c++",
+  rs: "text/rust",
+  go: "text/x-go",
 });
 
 // Concise, throttled media-extraction diagnostics: counts/kinds/hostnames only,
@@ -488,7 +514,9 @@ function truncateUtf8Bytes(str, maxBytes) {
   return buf.subarray(0, Math.max(0, end)).toString("utf8");
 }
 
-function inferMimeFromFilename(filename, fallback = "application/octet-stream") {
+export function inferMimeFromFilename(filename, fallback = "application/octet-stream") {
+  // Compound archive suffixes first (report.tar.gz -> gzip, not octet).
+  if (/\.tar\.gz$/i.test(String(filename || "").trim())) return "application/gzip";
   const clean = String(filename || "").trim().toLowerCase();
   const dot = clean.lastIndexOf(".");
   if (dot >= 0 && dot < clean.length - 1) {
@@ -530,15 +558,21 @@ function invokeMediaTokenSigner(meta, options) {
   const kind = String(meta?.kind || "image").trim().toLowerCase();
 
   if (!isAllowedGoogleUrl(upstreamUrl)) return "";
-  if (kind !== "image" && kind !== "video" && kind !== "audio") return "";
+  if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "file") return "";
 
   const filename = sanitizeMediaFilename(
     meta?.filename,
-    kind === "video" ? "video.mp4" : kind === "audio" ? "audio.mp3" : "image.png"
+    kind === "video" ? "video.mp4" : kind === "audio" ? "audio.mp3" : kind === "file" ? "file.bin" : "image.png"
   );
   const mimeType = sanitizeMimeType(
     meta?.mimeType,
-    kind === "video" ? "video/mp4" : kind === "audio" ? "audio/mpeg" : "image/png"
+    kind === "video"
+      ? "video/mp4"
+      : kind === "audio"
+        ? "audio/mpeg"
+        : kind === "file"
+          ? "application/octet-stream"
+          : "image/png"
   );
 
   let result = null;
@@ -1957,8 +1991,8 @@ function __createBrowserTurnExtractor() {
         citations: [],
         richCards: [],
         media: [],
-        pendingMedia: { image: 0, video: 0, audio: 0, total: 0 },
-        unresolvedBlobMedia: { image: 0, video: 0, audio: 0, total: 0 },
+        pendingMedia: { image: 0, video: 0, audio: 0, file: 0, total: 0 },
+        unresolvedBlobMedia: { image: 0, video: 0, audio: 0, file: 0, total: 0 },
         canvases: [],
         drafts: { activeIndex: 0, totalCount: 1, canSwitch: false },
         feedbackState: "none",
@@ -1976,8 +2010,8 @@ function __createBrowserTurnExtractor() {
     // (video/music/image card mounted while upstream is still rendering), and
     // blob: media whose upstream URL still has to be bound Node-side. Callers
     // (streaming settle logic) must not treat either as "finished, no media".
-    const pendingMedia = { image: 0, video: 0, audio: 0 };
-    const unresolvedBlobMedia = { image: 0, video: 0, audio: 0 };
+    const pendingMedia = { image: 0, video: 0, audio: 0, file: 0 };
+    const unresolvedBlobMedia = { image: 0, video: 0, audio: 0, file: 0 };
     const noteMediaUrlState = (kind, upstreamUrl) => {
       if (!upstreamUrl) {
         pendingMedia[kind] += 1;
@@ -1993,25 +2027,131 @@ function __createBrowserTurnExtractor() {
     const visitedMediaNodes = new WeakSet();
     const visitedRichCards = new WeakSet();
 
+    const GOOGLE_FILE_DOWNLOAD_RE =
+      /googleusercontent\.com\/(?:rd-gg-dl|gg-dl)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.googleapis\.com\//i;
+    const resolveBlobMapUrl = (rawUrl) => {
+      const src = String(rawUrl || "").trim();
+      if (!src.startsWith("blob:")) return src;
+      try {
+        const win =
+          (rootEl.ownerDocument && rootEl.ownerDocument.defaultView) ||
+          (typeof window !== "undefined" ? window : null);
+        const mapped = win && win.__gemBlobUrlMap && win.__gemBlobUrlMap.get(src);
+        if (mapped && String(mapped).startsWith("https://")) return String(mapped).trim();
+      } catch {}
+      return src;
+    };
+    const parseFileSizeText = (text) => {
+      const m = String(text || "").match(/(\d+(?:\.\d+)?)\s*(bytes?|b|kib|kb|mib|mb|gib|gb|tib|tb)\b/i);
+      if (!m) return null;
+      const mult = { b: 1, byte: 1, bytes: 1, kb: 1024, kib: 1024, mb: 1024 ** 2, mib: 1024 ** 2, gb: 1024 ** 3, gib: 1024 ** 3, tb: 1024 ** 4, tib: 1024 ** 4 };
+      const val = Number(m[1]) * (mult[m[2].toLowerCase()] || 1);
+      return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+    };
+    const filenameFromUrl = (rawUrl) => {
+      try {
+        const u = new URL(String(rawUrl || ""));
+        const base = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+        return /\.[a-z0-9]{1,10}$/i.test(base) ? base : "";
+      } catch {
+        return "";
+      }
+    };
+    const isGeneratedFileAnchor = (node) => {
+      if (!node || safeLowerTag(node) !== "a") return false;
+      const href = String(node.getAttribute("href") || node.href || "").trim();
+      if (!href) return false;
+      if (node.closest && node.closest("generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, thinking-overlay, .thinking, [class*='thinking'], sources-carousel, grounding-sources, generated-image, generated-video, generated-audio, music-card, youtube-card, base-video, workspace-card, drive-card, rich-card")) {
+        return false;
+      }
+      const downloadName = String(node.getAttribute("download") || "").trim();
+      if (href.startsWith("blob:")) return Boolean(downloadName) || /\.[a-z0-9]{1,10}$/i.test(downloadName);
+      if (GOOGLE_FILE_DOWNLOAD_RE.test(href)) return true;
+      // a[download] to a Google host with a real filename (code-exec output).
+      if (node.hasAttribute("download") && /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com)\//i.test(href)) {
+        return Boolean(downloadName || filenameFromUrl(href));
+      }
+      return false;
+    };
+
     const extractGeneratedFile = (fileNode) => {
       if (!fileNode || visitedGeneratedFiles.has(fileNode)) return;
       visitedGeneratedFiles.add(fileNode);
-      const nameEl = fileNode.querySelector(".file-name-lr, [class*='file-name'], .title");
-      const typeEl = fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
-      const btnEl = fileNode.querySelector("button[aria-label]");
-      const iconImg = fileNode.querySelector("img.file-icon-lr, img");
+      const isAnchor = safeLowerTag(fileNode) === "a";
+      const nameEl = isAnchor ? null : fileNode.querySelector(".file-name-lr, [class*='file-name'], .title");
+      const typeEl = isAnchor ? null : fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
+      const btnEl = isAnchor ? null : fileNode.querySelector("button[aria-label]");
+      const iconImg = isAnchor ? null : fileNode.querySelector("img.file-icon-lr, img");
       if (iconImg) visitedMediaNodes.add(iconImg);
 
+      // Direct download URL: child anchor / data attrs / the anchor itself.
+      const anchorEl = isAnchor
+        ? fileNode
+        : fileNode.querySelector(
+            "a[download][href], a[href*='googleusercontent.com'], a[href*='usercontent.google.com'], a[href^='blob:'], a[href]"
+          );
+      let upstreamUrl = String(
+        fileNode.getAttribute?.("data-download-url") ||
+          fileNode.getAttribute?.("data-url") ||
+          fileNode.getAttribute?.("href") ||
+          anchorEl?.getAttribute?.("data-download-url") ||
+          anchorEl?.getAttribute?.("href") ||
+          anchorEl?.href ||
+          ""
+      ).trim();
+      // Only keep URLs that can become a signed stream or a blob binding;
+      // never leak arbitrary hrefs into the DTO.
+      if (
+        upstreamUrl &&
+        !upstreamUrl.startsWith("blob:") &&
+        !/^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com|google\.com)\//i.test(upstreamUrl)
+      ) {
+        upstreamUrl = "";
+      }
+      upstreamUrl = resolveBlobMapUrl(upstreamUrl);
+
+      const downloadAttrName = String(
+        fileNode.getAttribute?.("download") || anchorEl?.getAttribute?.("download") || ""
+      ).trim();
       const displayName =
         (nameEl ? cleanTextNoIcons(nameEl) : "") ||
-        String(btnEl?.getAttribute("aria-label") || "").replace(/^Download\s+/i, "").trim();
-      const titleFilename = String(nameEl?.getAttribute("title") || "").trim();
+        String(btnEl?.getAttribute("aria-label") || "").replace(/^Download\s+/i, "").trim() ||
+        downloadAttrName ||
+        (isAnchor ? cleanTextNoIcons(fileNode) : "") ||
+        filenameFromUrl(upstreamUrl);
+      const titleFilename = String(
+        nameEl?.getAttribute("title") || fileNode.getAttribute?.("title") || anchorEl?.getAttribute?.("title") || ""
+      ).trim();
       const fileType = (typeEl ? cleanTextNoIcons(typeEl) : "").toUpperCase();
-      let filename = titleFilename || displayName;
+      let filename = downloadAttrName || titleFilename || displayName || filenameFromUrl(upstreamUrl);
+      // Anchor label text may be prose ("Download report"); prefer URL name then.
+      if (filename && !filename.includes(".") && filenameFromUrl(upstreamUrl)) {
+        filename = filenameFromUrl(upstreamUrl);
+      }
       if (filename && fileType && !filename.includes(".") && /^[A-Z0-9]{2,6}$/.test(fileType)) {
         filename = `${filename}.${fileType.toLowerCase()}`;
       }
-      if (!displayName && !filename) return;
+
+      // Pending/hydrating placeholder: spinner, disabled download, no name yet.
+      const hasSpinner = Boolean(
+        !isAnchor &&
+          fileNode.querySelector(
+            "mat-spinner, .spinner, [class*='spinner'], [class*='loading'], [aria-busy='true']"
+          )
+      );
+      const downloadDisabled = Boolean(
+        btnEl && (btnEl.disabled || btnEl.getAttribute("aria-disabled") === "true")
+      );
+      if (!displayName && !filename) {
+        pendingMedia.file += 1;
+        return;
+      }
+      if (hasSpinner || downloadDisabled) {
+        pendingMedia.file += 1;
+      }
+      if (upstreamUrl.startsWith("blob:")) {
+        unresolvedBlobMedia.file += 1;
+      }
 
       let mimeType = "";
       if (iconImg) {
@@ -2019,12 +2159,18 @@ function __createBrowserTurnExtractor() {
         const tm = iconSrc.match(/\/type\/([a-z0-9.+-]+\/[a-z0-9.+-]+)/i);
         if (tm && tm[1]) mimeType = tm[1].toLowerCase();
       }
-      const dedupeKey = `${filename || displayName}|${fileType}`.toLowerCase();
-      if (seenGeneratedFileKeys.has(dedupeKey)) return;
+      const sizeEl = isAnchor ? null : fileNode.querySelector(".file-size, .filesize, .size, [class*='file-size']");
+      const size = parseFileSizeText(sizeEl ? cleanTextNoIcons(sizeEl) : "");
+      const dedupeKey = `${filename || displayName}|${fileType}|${upstreamUrl.slice(-64)}`.toLowerCase();
+      const nameKey = `${filename || displayName}|${fileType}`.toLowerCase();
+      if (seenGeneratedFileKeys.has(dedupeKey) || seenGeneratedFileKeys.has(nameKey)) return;
       seenGeneratedFileKeys.add(dedupeKey);
+      seenGeneratedFileKeys.add(nameKey);
 
       let previewTable = null;
-      const sennaTbl = fileNode.querySelector("generated-file-senna-preview table, .senna-preview-container table");
+      const sennaTbl = isAnchor
+        ? null
+        : fileNode.querySelector("generated-file-senna-preview table, .senna-preview-container table");
       if (sennaTbl) {
         const rawRows = Array.from(sennaTbl.querySelectorAll("tr"))
           .slice(0, 26)
@@ -2035,7 +2181,6 @@ function __createBrowserTurnExtractor() {
           )
           .filter((r) => r.some(Boolean));
         if (rawRows.length >= 2) {
-          // Strip leading spreadsheet column-letter row (["", "A", "B", ...]) and row-number col ("1", "2", ...) if present
           const looksLikeColHeader =
             rawRows[0][0] === "" && rawRows[0].slice(1).every((c) => /^[A-Z]{1,2}$/.test(c));
           const dataRows = (looksLikeColHeader ? rawRows.slice(1) : rawRows).map((r) =>
@@ -2056,6 +2201,13 @@ function __createBrowserTurnExtractor() {
         filename: filename || displayName,
         fileType: fileType || (filename.includes(".") ? filename.split(".").pop().toUpperCase() : "FILE"),
         mimeType,
+        size,
+        upstreamUrl,
+        extractionState: upstreamUrl.startsWith("blob:")
+          ? "unresolved"
+          : hasSpinner || downloadDisabled
+            ? "pending"
+            : "ready",
         ...(previewTable ? { previewTable } : {}),
       });
     };
@@ -2909,7 +3061,16 @@ function __createBrowserTurnExtractor() {
       }
 
       // Generated downloadable file chips (<generated-file>, e.g. ZIP archives) — NEVER treat as image!
-      if (!insideCanvas && tag === "generated-file") {
+      if (
+        !insideCanvas &&
+        (tag === "generated-file" ||
+          tag === "generated-file-chip" ||
+          String(node.getAttribute("data-test-id") || "").includes("generated-file"))
+      ) {
+        extractGeneratedFile(node);
+        return "";
+      }
+      if (!insideCanvas && tag === "a" && isGeneratedFileAnchor(node)) {
         extractGeneratedFile(node);
         return "";
       }
@@ -3343,8 +3504,13 @@ function __createBrowserTurnExtractor() {
     )) {
       extractRichCard(extraCard);
     }
-    for (const extraGenFile of rootEl.querySelectorAll("generated-file")) {
+    for (const extraGenFile of rootEl.querySelectorAll(
+      "generated-file, generated-file-chip, [data-test-id*='generated-file']"
+    )) {
       extractGeneratedFile(extraGenFile);
+    }
+    for (const extraAnchor of rootEl.querySelectorAll("a[download], a[href]")) {
+      if (isGeneratedFileAnchor(extraAnchor)) extractGeneratedFile(extraAnchor);
     }
     for (const extraMedia of rootEl.querySelectorAll(
       "generated-image, single-image, generated-video, single-video, video, generated-audio, music-card, generated-music, audio, .generated-video, .video-card, .generated-audio, .music-card, .audio-player, .music-player"
@@ -3810,11 +3976,15 @@ function __createBrowserTurnExtractor() {
       media,
       pendingMedia: {
         ...pendingMedia,
-        total: pendingMedia.image + pendingMedia.video + pendingMedia.audio,
+        total: pendingMedia.image + pendingMedia.video + pendingMedia.audio + pendingMedia.file,
       },
       unresolvedBlobMedia: {
         ...unresolvedBlobMedia,
-        total: unresolvedBlobMedia.image + unresolvedBlobMedia.video + unresolvedBlobMedia.audio,
+        total:
+          unresolvedBlobMedia.image +
+          unresolvedBlobMedia.video +
+          unresolvedBlobMedia.audio +
+          unresolvedBlobMedia.file,
       },
       generatedFiles,
       canvases,
@@ -4595,7 +4765,7 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && typeof options?.onMediaRegistered === "function") {
       options.onMediaRegistered({
         mediaId,
-        kind: kind === "file" ? "image" : kind,
+        kind,
         upstreamUrl,
         posterUpstreamUrl: "",
         filename: name,
@@ -4677,16 +4847,63 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const fileType =
       String(raw.fileType || "").trim().toUpperCase() ||
       (filename.includes(".") ? filename.split(".").pop().toUpperCase() : "FILE");
-    const mimeType = sanitizeMimeType(raw.mimeType || inferMimeFromFilename(filename, "application/octet-stream"));
     const fileIndex = Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : i;
     const dedupeKey = `${filename}|${fileIndex}`.toLowerCase();
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const fileId = String(raw.fileId || "").trim() || createStableId("gfile", `${turnSeed}|${fileIndex}|${filename}`);
+    const fileId =
+      String(raw.fileId || raw.mediaId || "").trim() ||
+      createStableId("gfile", `${turnSeed}|${fileIndex}|${filename}`);
     const downloadUrl = cleanCid
       ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}`
       : "";
+
+    // Resolve the direct upstream URL when extraction captured one
+    // (a[download] / googleusercontent / data-download-url / blob: bound
+    // Node-side). Signing it as kind:"file" gives a refreshable
+    // /api/gemini/media/:token streamUrl; the Playwright generated-file
+    // route stays as fallback for click-only chips.
+    const rawUpstream = String(
+      raw.upstreamUrl || raw.url || raw.href || raw._upstreamUrl || ""
+    ).trim();
+    const blobResolution = resolveBlobUpstream(rawUpstream, options);
+    const upstreamUrl = blobResolution.url;
+    const blobMime = blobResolution.resolved ? blobResolution.mimeType : "";
+    const mimeType = sanitizeMimeType(
+      raw.mimeType || blobMime || inferMimeFromFilename(filename, "application/octet-stream")
+    );
+    const size = parseHumanByteSize(raw.size);
+    const existingStreamUrl =
+      typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/")
+        ? raw.streamUrl
+        : "";
+    let streamUrl = "";
+    let extractionState = "pending";
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
+      streamUrl = invokeMediaTokenSigner(
+        { url: upstreamUrl, kind: "file", filename, mimeType },
+        options
+      );
+      extractionState = "ready";
+      if (typeof options?.onMediaRegistered === "function") {
+        options.onMediaRegistered({
+          mediaId: fileId,
+          kind: "file",
+          upstreamUrl,
+          posterUpstreamUrl: "",
+          filename,
+          mimeType,
+        });
+      }
+    } else if (existingStreamUrl) {
+      streamUrl = existingStreamUrl;
+      extractionState = "ready";
+    } else if (rawUpstream.startsWith("blob:") || String(raw.extractionState || "") === "unresolved") {
+      extractionState = "unresolved";
+    } else if (String(raw.extractionState || "") === "ready" && downloadUrl) {
+      extractionState = "ready";
+    }
 
     const rawPreview = raw.previewTable && typeof raw.previewTable === "object" ? raw.previewTable : null;
     const previewTable =
@@ -4702,12 +4919,16 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
 
     out.push({
       fileId,
+      mediaId: fileId,
       fileIndex,
       name: displayName,
       filename,
       fileType,
       mimeType,
+      size,
+      streamUrl,
       downloadUrl,
+      extractionState,
       ...(previewTable ? { previewTable } : {}),
     });
   }
@@ -5054,14 +5275,14 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
           },
         };
   const sanitizePendingCounts = (rawCounts) => {
-    const counts = { image: 0, video: 0, audio: 0 };
+    const counts = { image: 0, video: 0, audio: 0, file: 0 };
     if (rawCounts && typeof rawCounts === "object") {
       for (const kind of Object.keys(counts)) {
         const n = Number(rawCounts[kind]);
         if (Number.isFinite(n) && n > 0) counts[kind] = Math.min(64, Math.trunc(n));
       }
     }
-    return { ...counts, total: counts.image + counts.video + counts.audio };
+    return { ...counts, total: counts.image + counts.video + counts.audio + counts.file };
   };
   const pendingMedia =
     role === "model" ? sanitizePendingCounts(src.pendingMedia) : sanitizePendingCounts(null);

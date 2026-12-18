@@ -555,3 +555,107 @@ test("media/refresh rejects kind-mismatched positional substitutes and clears ex
     await srv.close();
   }
 });
+
+// ---------- generated-file return (kind:"file") ----------
+
+test("sign/verify accept kind file for Google URLs, reject SSRF", () => {
+  const signed = signMediaToken({
+    userId: "user-a",
+    slotId: "slot-1",
+    url: "https://lh3.googleusercontent.com/rd-gg-dl/report.docx",
+    kind: "file",
+    filename: "report.docx",
+    mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    secretHex: SECRET,
+  });
+  const payload = relayMod.verifyMediaToken(signed.token, { secretHex: SECRET });
+  assert.equal(payload.k, "file");
+  assert.equal(payload.fn, "report.docx");
+  assert.throws(
+    () =>
+      signMediaToken({
+        userId: "user-a",
+        slotId: "slot-1",
+        url: "https://evil.example.com/report.docx",
+        kind: "file",
+        secretHex: SECRET,
+      }),
+    (err) => err.status === 403 && err.code === "FORBIDDEN"
+  );
+  assert.equal(
+    parseMediaRefreshDescriptors({ mediaIds: [{ mediaId: "f1", kind: "file" }] })[0].kind,
+    "file"
+  );
+});
+
+test("media relay serves generated .html file as attachment, not auth expiry", async () => {
+  let markAuthExpiredCalls = 0;
+  const relay = createMediaStreamRelay({
+    getSlotContext: async () => ({
+      getProxyUrl: () => "",
+      getGoogleCookieHeader: async () => "",
+      markAuthExpired: () => {
+        markAuthExpiredCalls += 1;
+      },
+    }),
+    getSecretHex: () => SECRET,
+    logOutcome: () => {},
+    streamRequest: async () => ({
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", "content-length": "13" },
+      stream: Readable.from([Buffer.from("<h1>hi</h1>\n")]),
+      abort: () => {},
+    }),
+    store: configStore,
+  });
+  const signed = signMediaToken({
+    userId: "user-a",
+    slotId: "slot-1",
+    url: "https://lh3.googleusercontent.com/rd-gg-dl/page.html",
+    kind: "file",
+    filename: "page.html",
+    mimeType: "text/html",
+    secretHex: SECRET,
+  });
+  const res = new FakeRes();
+  await relay.handleMediaRequest(fakeReq({ token: signed.token }), res);
+  assert.equal(res.statusCode, 200);
+  assert.match(String(res.headers["content-disposition"] || ""), /^attachment; filename="page\.html"/);
+  assert.equal(res.headers["x-content-type-options"], "nosniff");
+  assert.equal(res.headers["cache-control"], "private, no-store");
+  assert.equal(Buffer.concat(res.chunks).toString(), "<h1>hi</h1>\n");
+  assert.equal(markAuthExpiredCalls, 0);
+});
+
+test("media relay maps expired contribution/drive file URL 403 to 410", async () => {
+  const relay = createMediaStreamRelay({
+    getSlotContext: async () => ({
+      getProxyUrl: () => "",
+      getGoogleCookieHeader: async () => "cookie=1",
+      markAuthExpired: () => {
+        throw new Error("must not mark auth expired");
+      },
+    }),
+    getSecretHex: () => SECRET,
+    logOutcome: () => {},
+    streamRequest: async () => ({
+      status: 403,
+      headers: { "content-type": "text/html" },
+      stream: Readable.from([]),
+      abort: () => {},
+    }),
+    store: configStore,
+  });
+  const signed = signMediaToken({
+    userId: "user-a",
+    slotId: "slot-1",
+    url: "https://drive.usercontent.google.com/download?id=abc",
+    kind: "file",
+    filename: "a.pdf",
+    mimeType: "application/pdf",
+    secretHex: SECRET,
+  });
+  const res = new FakeRes();
+  await relay.handleMediaRequest(fakeReq({ token: signed.token }), res);
+  assert.equal(res.statusCode, 410);
+});
