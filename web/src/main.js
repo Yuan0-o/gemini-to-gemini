@@ -7,6 +7,7 @@ import "./styles/canvas.css";
 import "./styles/composer-task.css";
 import "./styles/workspace-views.css";
 import "./styles/admin.css";
+import "./styles/beautify.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";

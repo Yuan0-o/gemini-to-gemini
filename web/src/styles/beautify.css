@@ -1,0 +1,237 @@
+/* =========================================================================
+   Beautification layer — Opus scheme A (refined native) + B (aurora:
+   gradient greeting, home glow, frosted glass). Jessica's pick 2026-12-18.
+   HARD RULES: color/background/shadow/border-color/radius/transition only.
+   No layout properties on structural containers; glow/focus-ring pseudo
+   elements are absolutely positioned, pointer-events none, fixed px size.
+   This file is imported LAST and EAGERLY in main.js — never lazy-load CSS
+   (workspace-views.css sidebar-layout regression, 2026-12-18).
+   ========================================================================= */
+
+/* ---------- A: refined native tokens ---------- */
+:root {
+  --surface: #f8f9fb;
+  --stage-surface: #f8f9fb;
+  --user-bubble-bg: #e9eef6;
+  --surface-active-pill: #e3e8f2;
+  --composer-shadow: 0 2px 12px rgba(0, 0, 0, 0.06), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --composer-mobile-shadow: 0 2px 14px rgba(0, 0, 0, 0.06), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --menu-shadow: 0 4px 20px rgba(0, 0, 0, 0.09), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  /* B glow alphas: light <= 0.35 */
+  --glow-chat-1: rgba(147, 205, 255, 0.35);
+  --glow-chat-2: rgba(155, 114, 203, 0.22);
+  --gem-aurora: linear-gradient(90deg, #4285f4, #9b72cb, #d96570);
+  --menu-bg-glass: rgba(255, 255, 255, 0.82);
+  --menu-bg-solid92: rgba(255, 255, 255, 0.92);
+}
+
+html.dark {
+  /* B: blue-tinted night base (overrides A's #131314) */
+  --surface: #0e0f13;
+  --stage-surface: #0e0f13;
+  --sidebar-bg: #111113;
+  --user-bubble-bg: #2a2b2f;
+  --surface-active-pill: #383c44;
+  --composer-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --menu-shadow: 0 8px 28px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  /* B glow alphas: dark <= 0.14 */
+  --glow-chat-1: rgba(66, 133, 244, 0.14);
+  --glow-chat-2: rgba(155, 114, 203, 0.1);
+  --menu-bg-glass: rgba(36, 37, 39, 0.78);
+  --menu-bg-solid92: rgba(36, 37, 39, 0.92);
+}
+
+/* Composer dock scroll-fade must match the new stage color */
+.chat-pane.has-messages .composer-dock::before {
+  background: linear-gradient(to bottom, rgba(248, 249, 251, 0) 0%, var(--stage-surface) 92%);
+}
+html.dark .chat-pane.has-messages .composer-dock::before {
+  background: linear-gradient(to bottom, rgba(14, 15, 19, 0) 0%, var(--stage-surface) 92%);
+}
+
+/* ---------- A: user bubble + Recent active pill ---------- */
+.gem-user-bubble {
+  background: var(--user-bubble-bg);
+}
+html.dark .gem-user-bubble {
+  background: var(--user-bubble-bg);
+}
+.conv-item.active,
+html.dark .conv-item.active {
+  background: var(--surface-active-pill);
+}
+.gem-ws-conv-item.is-active {
+  background: var(--surface-active-pill);
+  color: var(--on-surface);
+}
+html.dark .gem-ws-conv-item.is-active {
+  background: var(--surface-active-pill);
+  color: var(--on-surface);
+}
+
+/* ---------- A: radius tiers (menu 16 / card+code 12 / buttons pill) ---------- */
+.popover-menu,
+.popover-submenu,
+.gem-popover-menu,
+.gem-ws-popover,
+.gem-studio-opt-popover {
+  border-radius: 16px;
+}
+.gem-code-block {
+  border-radius: 12px;
+}
+.gem-attach-capsule {
+  border-radius: 12px;
+}
+
+/* ---------- A: unified 150ms motion ---------- */
+.conv-item,
+.pop-item,
+.pop-radio-item,
+.top-pill-btn,
+.gem-ws-conv-item,
+.gem-images-tool-pill {
+  transition-duration: 150ms;
+}
+.gem-ws-popover,
+.popover-menu,
+.gem-popover-menu,
+.gem-studio-opt-popover {
+  animation-duration: 150ms;
+}
+
+/* Composer shadow: #app rule in styles.css hardcodes it, match spec here */
+#app .gem-composer-pill {
+  box-shadow: var(--composer-shadow);
+}
+html.dark #app .gem-composer-pill {
+  box-shadow: var(--composer-shadow);
+}
+
+/* ---------- B: gradient greeting ---------- */
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .zero-title {
+    background: var(--gem-aurora);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+  }
+}
+
+/* ---------- B: home glow (fixed px, fades out in conversation) ---------- */
+.chat-pane::before,
+.chat-pane::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 520px;
+  height: 520px;
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 600ms ease;
+}
+.chat-pane::before {
+  top: -200px;
+  left: -140px;
+  background: radial-gradient(circle, var(--glow-chat-1) 0%, transparent 70%);
+}
+.chat-pane::after {
+  top: -240px;
+  right: -160px;
+  width: 460px;
+  height: 460px;
+  background: radial-gradient(circle, var(--glow-chat-2) 0%, transparent 70%);
+}
+.chat-pane.is-empty::before,
+.chat-pane.is-empty::after {
+  opacity: 1;
+}
+
+/* ---------- B: composer focus gradient ring (A's 1px ring, aurora) ---------- */
+.gem-composer-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--gem-aurora);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 150ms ease;
+  pointer-events: none;
+}
+.gem-composer-pill:focus-within::after {
+  opacity: 1;
+}
+
+/* ---------- B: send button gradient when active ---------- */
+.gem-composer-action-btn.send-ready,
+.composer-action-btn.send-ready,
+.gem-composer-action-btn.send-ready:hover:not(:disabled),
+.composer-action-btn.send-ready:hover {
+  background: linear-gradient(135deg, #4285f4, #9b72cb);
+  color: #ffffff;
+}
+html.dark .gem-composer-action-btn.send-ready,
+html.dark .composer-action-btn.send-ready {
+  color: #ffffff;
+}
+
+/* ---------- B: frosted glass (desktop) / 92% solid (mobile) ---------- */
+@media (min-width: 960px) {
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .popover-menu,
+    .popover-submenu,
+    .gem-popover-menu,
+    .gem-ws-popover,
+    .gem-studio-opt-popover {
+      background: var(--menu-bg-glass);
+      -webkit-backdrop-filter: blur(16px) saturate(1.4);
+      backdrop-filter: blur(16px) saturate(1.4);
+    }
+    .desktop-top-right {
+      background: rgba(248, 249, 251, 0.72);
+      -webkit-backdrop-filter: blur(16px) saturate(1.4);
+      backdrop-filter: blur(16px) saturate(1.4);
+    }
+    html.dark .desktop-top-right {
+      background: rgba(14, 15, 19, 0.72);
+    }
+  }
+}
+
+@media (max-width: 959px) {
+  /* No backdrop blur on mobile (WeChat / low-end Android): 92% opaque solid */
+  .popover-menu,
+  .popover-submenu,
+  .gem-popover-menu,
+  .gem-ws-popover,
+  .gem-studio-opt-popover {
+    background: var(--menu-bg-solid92);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  #app .gem-composer-pill {
+    box-shadow: var(--composer-mobile-shadow) !important;
+  }
+  .mobile-header {
+    background: rgba(248, 249, 251, 0.92);
+  }
+  html.dark .mobile-header {
+    background: rgba(14, 15, 19, 0.92);
+  }
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .chat-pane::before,
+  .chat-pane::after,
+  .gem-composer-pill::after {
+    transition: none;
+  }
+}
