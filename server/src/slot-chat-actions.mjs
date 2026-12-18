@@ -123,6 +123,9 @@ const TOOL_LABEL_MATCHERS = Object.freeze({
     "create images",
     "generate image",
     "generate images",
+    "image generation",
+    "make image",
+    "draw image",
     "images",
     "image",
     "生成图像",
@@ -131,10 +134,13 @@ const TOOL_LABEL_MATCHERS = Object.freeze({
     "创建图像",
     "图片生成",
     "图像生成",
+    "生成图",
+    "绘图",
+    "作图",
     "画图",
   ],
-  video_gen: ["video_gen", "create video", "generate video", "video", "生成视频", "创建视频", "视频生成"],
-  music_gen: ["music_gen", "create music", "generate music", "music", "生成音乐", "创建音乐", "音乐生成"],
+  video_gen: ["video_gen", "create video", "create videos", "generate video", "generate videos", "video generation", "videos", "video", "生成视频", "创建视频", "制作视频", "视频生成"],
+  music_gen: ["music_gen", "create music", "generate music", "music generation", "music", "生成音乐", "创建音乐", "制作音乐", "音乐生成"],
   guided_learning: ["guided_learning", "guided learning", "引导式学习", "指导式学习"],
 });
 
@@ -2760,122 +2766,320 @@ export async function configurePageComposer(
   // Shared in-page helpers, serialized into each evaluate below.
   // In-page tool helpers are inlined into each evaluate below (no eval()).
 
-  if (reconcileTools) {
-    // 4a. Remove stale tools that were not requested (previous turn/user).
-    const staleRes = await page
-      .evaluate(
-        async ({ specs, keep }) => {
-          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    const isVis = (el) => {
-      if (!el) return false;
-      const st = window.getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-      const r = el.getBoundingClientRect();
-      return r.width >= 2 && r.height >= 2;
-    };
-    const inTurnOrNav = (el) => Boolean(el.closest?.(
-      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
-    ));
-    const composerRoot = () =>
-      document.querySelector("input-area-v2, .input-area-container, form") ||
-      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
-      document.body;
-    const isChecked = (el) => Boolean(el) && (
-      el.getAttribute("aria-checked") === "true" ||
-      el.getAttribute("aria-pressed") === "true" ||
-      el.getAttribute("data-active") === "true" ||
-      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
-    );
-    const directToggle = (id) => {
-      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
-      return el && !inTurnOrNav(el) ? el : null;
-    };
-    const deselectButton = (spec) => {
-      const root = composerRoot();
-      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
-        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
-        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
-        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
-      }) || null;
-    };
-    const chipActive = (spec) => {
-      if (isChecked(directToggle(spec.id))) return true;
-      if (deselectButton(spec)) return true;
-      const root = composerRoot();
-      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
-        .filter((c) => isVis(c) && !inTurnOrNav(c))
-        .some((c) => {
-          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
+  // One in-page dispatch for stale-removal / activation / verification so
+  // the matching helpers exist exactly once. Logic mirrors
+  // tool-menu-match.mjs (scored labels, icon-ligature stripping, cross-tool
+  // and upload guards, filename-chip exclusion); keep them in sync.
+  const toolDomAction = async (action, payload = {}) =>
+    page.evaluate(
+      async ({ action, specs, spec, keep, excludeWords }) => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 2 && r.height >= 2;
+        };
+        const inTurnOrNav = (el) =>
+          Boolean(
+            el.closest?.(
+              "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
+            )
+          );
+        const inMenu = (el) => Boolean(el.closest?.(".cdk-overlay-container, [role='menu']"));
+        // Never a bare first <form>: an unrelated form earlier in the DOM
+        // would scope chip search away from the real composer.
+        const composerRoot = () =>
+          document.querySelector("input-area-v2, .input-area-container") ||
+          document.querySelector("rich-textarea")?.closest("form, div.input-area, div[class*='input']") ||
+          document.body;
+        const ICONS = new Set([
+          "imagesmode", "photo_library", "add_photo_alternate", "movie", "videocam",
+          "smart_display", "music_note", "library_music", "queue_music",
+          "travel_explore", "menu_book", "auto_awesome", "close", "check",
+          "expand_more", "arrow_drop_down",
+        ]);
+        const norm = (v) => {
+          let text = String(v || "").replace(/\s+/g, " ").trim().toLowerCase();
+          for (let i = 0; i < 2; i += 1) {
+            const space = text.indexOf(" ");
+            if (space <= 0 || !ICONS.has(text.slice(0, space))) break;
+            const rest = text.slice(space + 1).trim();
+            if (!rest) break;
+            text = rest;
+          }
+          return text;
+        };
+        const fileRe = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|mov|mp3|wav|pdf|docx?|xlsx?|pptx?|txt|md|csv|zip)\b/i;
+        const phraseHit = (hay, phrase) => {
+          const p = String(phrase || "").toLowerCase();
+          if (!hay || !p) return 0;
+          if (hay === p) return 100 + p.length;
+          const firstSegment = hay.split(/[·|•\-–—:：]/)[0].trim();
+          if (firstSegment === p) return 95 + p.length;
+          if (hay.startsWith(p + " ") || hay.startsWith(p + "·")) return 85 + p.length;
+          if (/[㐀-鿿]/.test(p)) return hay.includes(p) ? 70 + p.length : 0;
+          const idx = hay.indexOf(p);
+          if (idx < 0) return 0;
+          const before = idx === 0 ? " " : hay[idx - 1];
+          const after = hay[idx + p.length] || " ";
+          return /[\s·|•\-–—:：,，()（）/]/.test(before) && /[\s·|•\-–—:：,，()（）/]/.test(after)
+            ? 60 + p.length
+            : 0;
+        };
+        const isChecked = (el) =>
+          Boolean(el) &&
+          (el.getAttribute("aria-checked") === "true" ||
+            el.getAttribute("aria-pressed") === "true" ||
+            el.getAttribute("data-active") === "true" ||
+            Boolean(el.querySelector?.('[aria-checked="true"]')));
+        const directToggle = (id) => {
+          const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
+          return el && !inTurnOrNav(el) && !inMenu(el) ? el : null;
+        };
+        const chipSel =
+          "input-companion-chip, .input-companion-chip, [class*='companion-chip'], [data-test-id*='companion-chip']";
+        const collect = (scope) => ({
+          buttons: Array.from(scope.querySelectorAll("button")).filter(
+            (b) => isVis(b) && !inTurnOrNav(b) && !inMenu(b)
+          ),
+          chips: Array.from(scope.querySelectorAll(chipSel)).filter(
+            (c) => isVis(c) && !inTurnOrNav(c) && !inMenu(c)
+          ),
         });
-      if (chipLabel) return true;
-      // The aspect-ratio companion only exists while the image tool is on.
-      if (spec.id === "image_gen") {
-        return Array.from(root.querySelectorAll("button")).some((b) =>
-          isVis(b) && !inTurnOrNav(b) &&
-          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
-        );
-      }
-      return false;
-    };
-    const plusButton = () => document.querySelector(
-      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
-      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
-      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
-      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
-    );
-    const closeOverlay = async (wait) => {
-      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-      if (backdrop) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await wait(80);
-        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-        if (still) { still.click(); await wait(80); }
-      }
-    };
-    const findMenuItem = (spec, excludeWords) => {
-      const items = Array.from(document.querySelectorAll(
-        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
-      )).filter((el) => isVis(el) && !inTurnOrNav(el));
-      let best = null;
-      let bestScore = 0;
-      for (const el of items) {
-        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
-        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
-        if (attr === spec.id) return el;
-        const hay = txt || aria;
-        if (!hay) continue;
-        if (excludeWords.some((w) => hay.includes(w))) continue;
-        let score = 0;
-        const firstLine = hay.split(/[\n·|]/)[0].trim();
-        for (const w of spec.words) {
-          const word = w.toLowerCase();
-          if (hay === word || firstLine === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
-        }
-        if (score > bestScore) { bestScore = score; best = el; }
-      }
-      return best;
-    };
+        const scoped = () => {
+          const root = composerRoot();
+          const found = collect(root);
+          if (root !== document.body && found.chips.length === 0) return collect(document.body);
+          return found;
+        };
+        const deselectButton = (sp) => {
+          const { buttons } = scoped();
+          return (
+            buttons.find((b) => {
+              const aria = norm(b.getAttribute("aria-label"));
+              if (!/(deselect|remove|clear|close|取消选择|移除|清除|关闭)/.test(aria)) return false;
+              if (fileRe.test(aria)) return false;
+              return sp.chipWords.some((w) => aria.includes(w.toLowerCase()));
+            }) || null
+          );
+        };
+        const chipActive = (sp) => {
+          if (isChecked(directToggle(sp.id))) return true;
+          if (deselectButton(sp)) return true;
+          const { buttons, chips } = scoped();
+          const chipLabel = chips.some((c) => {
+            const hays = [norm(c.textContent), norm(c.getAttribute("aria-label"))].filter(Boolean);
+            return hays.some((hay) => {
+              if (fileRe.test(hay)) return false;
+              let score = 0;
+              for (const phrase of sp.chipPhrases) score = Math.max(score, phraseHit(hay, phrase));
+              if (score === 0) return false;
+              for (const other of specs) {
+                if (other.id === sp.id) continue;
+                for (const phrase of other.chipPhrases) {
+                  if (String(phrase).length >= 4 && phraseHit(hay, phrase) > score) return false;
+                }
+              }
+              return true;
+            });
+          });
+          if (chipLabel) return true;
+          // The aspect-ratio companion only exists while the image tool is on.
+          if (sp.id === "image_gen") {
+            return buttons.some((b) =>
+              /aspect ratio|画幅比例|画幅/i.test(
+                String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || "")
+              )
+            );
+          }
+          return false;
+        };
+        const plusButton = () =>
+          document.querySelector(
+            'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
+              'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
+              'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
+              'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
+          );
+        const closeOverlay = async () => {
+          const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+          if (backdrop) {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            await wait(80);
+            const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
+            if (still) {
+              still.click();
+              await wait(80);
+            }
+          }
+        };
+        const menuItems = () =>
+          Array.from(
+            document.querySelectorAll(
+              '[role="menuitemcheckbox"], [role="menuitemradio"], [role="menuitem"], gem-menu-item, .mat-mdc-menu-item, button[data-tool]'
+            )
+          ).filter((el) => isVis(el) && !inTurnOrNav(el));
+        const menuLabels = () =>
+          menuItems()
+            .map((el) => norm(el.textContent) || norm(el.getAttribute("aria-label")))
+            .filter(Boolean)
+            .map((t) => t.slice(0, 40))
+            .slice(0, 12);
+        const findMenuItem = (sp) => {
+          let best = null;
+          let bestScore = 0;
+          for (const el of menuItems()) {
+            const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
+            if (attr === sp.id) return { el, score: 1000 };
+            const hays = [norm(el.textContent), norm(el.getAttribute("aria-label")), norm(el.getAttribute("title"))].filter(
+              Boolean
+            );
+            for (const hay of hays) {
+              if (/^(upload|add files?|attach|上传|添加文件|添加附件)/.test(hay)) continue;
+              let score = 0;
+              for (const w of sp.words) score = Math.max(score, phraseHit(hay, w));
+              if (score === 0) continue;
+              for (const other of specs) {
+                if (other.id === sp.id) continue;
+                for (const w of other.words) {
+                  if (String(w).length >= 4 && phraseHit(hay, w) > score) {
+                    score = 0;
+                    break;
+                  }
+                }
+                if (score === 0) break;
+              }
+              if (score > bestScore) {
+                bestScore = score;
+                best = el;
+              }
+            }
+          }
+          return best ? { el: best, score: bestScore } : null;
+        };
+        const openMenuAndFind = async (sp) => {
+          const plus = plusButton();
+          if (!plus) return { item: null, reason: "tools_button_not_found", labels: [] };
+          plus.click();
+          let found = null;
+          for (let i = 0; i < 12 && !found; i += 1) {
+            await wait(150);
+            found = findMenuItem(sp);
+          }
+          if (!found) {
+            const moreTools = Array.from(
+              document.querySelectorAll('[role="menuitem"], gem-menu-item, button')
+            ).find((el) => isVis(el) && /more tools|更多工具/i.test(el.textContent || ""));
+            if (moreTools) {
+              moreTools.click();
+              for (let i = 0; i < 8 && !found; i += 1) {
+                await wait(150);
+                found = findMenuItem(sp);
+              }
+            }
+          }
+          return { item: found?.el || null, score: found?.score || 0, labels: menuLabels() };
+        };
+        const waitChip = async (sp, ticks = 12) => {
+          for (let i = 0; i < ticks; i += 1) {
+            await wait(250);
+            if (chipActive(sp)) return true;
+          }
+          return false;
+        };
+
+        if (action === "removeStale") {
           const removed = [];
           const stillActive = [];
-          for (const spec of specs) {
-            if (keep.includes(spec.id)) continue;
-            if (!chipActive(spec)) continue;
-            const btn = deselectButton(spec) || (isChecked(directToggle(spec.id)) ? directToggle(spec.id) : null);
+          for (const sp of specs) {
+            if (keep.includes(sp.id)) continue;
+            if (!chipActive(sp)) continue;
+            const btn = deselectButton(sp) || (isChecked(directToggle(sp.id)) ? directToggle(sp.id) : null);
             if (btn) {
               btn.click();
               await wait(220);
             }
-            if (chipActive(spec)) stillActive.push(spec.id);
-            else removed.push(spec.id);
+            if (chipActive(sp)) stillActive.push(sp.id);
+            else removed.push(sp.id);
           }
           return { removed, stillActive };
-        },
-        { specs: toolSpecs, keep: [...normTools, ...preservedTools] }
-      )
-      .catch(() => ({ removed: [], stillActive: [] }));
+        }
+
+        if (action === "verify") {
+          const wanted = specs.filter((s) => keep.includes(s.id));
+          const missingIds = wanted.filter((s) => !chipActive(s)).map((s) => s.id);
+          if (missingIds.length === 0) return { missing: [] };
+          // Checked menu entry also verifies (chip rendering may differ).
+          const stillMissing = [];
+          for (const sp of wanted.filter((s) => missingIds.includes(s.id))) {
+            const { item } = await openMenuAndFind(sp);
+            if (!item || !isChecked(item)) stillMissing.push(sp.id);
+            await closeOverlay();
+          }
+          return { missing: stillMissing };
+        }
+
+        // action === "activate"
+        if (chipActive(spec)) return { ok: true, via: "already_active", signal: "chip" };
+        const direct = directToggle(spec.id);
+        if (direct) {
+          if (isChecked(direct)) return { ok: true, via: "direct_toggle", signal: "menu_checked" };
+          direct.click();
+          if (await waitChip(spec, 8)) return { ok: true, via: "direct_toggle", signal: "chip" };
+          return { ok: false, reason: "tool_not_verified" };
+        }
+        let { item, labels, reason } = await openMenuAndFind(spec);
+        if (!item) {
+          await closeOverlay();
+          return { ok: false, reason: reason || "tool_item_not_found", menuLabels: labels };
+        }
+        const label = (norm(item.textContent) || norm(item.getAttribute("aria-label"))).slice(0, 60);
+        if (isChecked(item)) {
+          // Already on upstream; clicking would toggle it OFF.
+          await closeOverlay();
+          return { ok: true, via: "menu", signal: "menu_checked", label, menuLabels: labels };
+        }
+        item.scrollIntoView?.({ block: "nearest" });
+        item.click();
+        if (await waitChip(spec)) {
+          await closeOverlay();
+          return { ok: true, via: "menu", signal: "chip", label, menuLabels: labels };
+        }
+        await closeOverlay();
+        // Reopen once: checked entry proves it is on; unchecked gets one
+        // more click before failing this attempt.
+        const reopened = await openMenuAndFind(spec);
+        if (reopened.item && isChecked(reopened.item)) {
+          await closeOverlay();
+          return { ok: true, via: "menu", signal: "menu_checked_reopen", label, menuLabels: reopened.labels };
+        }
+        if (reopened.item) {
+          reopened.item.scrollIntoView?.({ block: "nearest" });
+          reopened.item.click();
+          if (await waitChip(spec, 8)) {
+            await closeOverlay();
+            return { ok: true, via: "menu", signal: "chip_after_reclick", label, menuLabels: reopened.labels };
+          }
+        }
+        await closeOverlay();
+        return { ok: false, reason: "tool_not_verified", label, menuLabels: reopened.labels || labels };
+      },
+      {
+        action,
+        specs: toolSpecs,
+        spec: payload.spec || null,
+        keep: payload.keep || [],
+        excludeWords: [...TOOL_MENU_EXCLUDE_WORDS],
+      }
+    );
+
+  if (reconcileTools) {
+    // 4a. Remove stale tools that were not requested (previous turn/user).
+    const staleRes = await toolDomAction("removeStale", {
+      keep: [...normTools, ...preservedTools],
+    }).catch(() => ({ removed: [], stillActive: [] }));
     for (const id of staleRes?.removed || []) {
       logMediaToolOutcome("tool_deactivation", { tool: id, ok: true, via: "dom" });
     }
@@ -2884,7 +3088,7 @@ export async function configurePageComposer(
       logMediaToolOutcome("tool_deactivation", { tool: staleId, ok: false, via: "dom" });
       throw createRelayError(
         502,
-        "UPSTREAM_BUSY",
+        "TOOL_ACTIVATION_FAILED",
         `A stale ${staleId} tool is still active upstream and could not be removed; the message was not sent. Please retry.`
       );
     }
@@ -2892,284 +3096,20 @@ export async function configurePageComposer(
 
   const activateToolDom = async (toolId) => {
     const spec = toolSpecs.find((s) => s.id === toolId);
-    return page
-      .evaluate(
-        async ({ spec, excludeWords }) => {
-          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    const isVis = (el) => {
-      if (!el) return false;
-      const st = window.getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-      const r = el.getBoundingClientRect();
-      return r.width >= 2 && r.height >= 2;
-    };
-    const inTurnOrNav = (el) => Boolean(el.closest?.(
-      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
-    ));
-    const composerRoot = () =>
-      document.querySelector("input-area-v2, .input-area-container, form") ||
-      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
-      document.body;
-    const isChecked = (el) => Boolean(el) && (
-      el.getAttribute("aria-checked") === "true" ||
-      el.getAttribute("aria-pressed") === "true" ||
-      el.getAttribute("data-active") === "true" ||
-      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
-    );
-    const directToggle = (id) => {
-      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
-      return el && !inTurnOrNav(el) ? el : null;
-    };
-    const deselectButton = (spec) => {
-      const root = composerRoot();
-      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
-        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
-        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
-        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
-      }) || null;
-    };
-    const chipActive = (spec) => {
-      if (isChecked(directToggle(spec.id))) return true;
-      if (deselectButton(spec)) return true;
-      const root = composerRoot();
-      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
-        .filter((c) => isVis(c) && !inTurnOrNav(c))
-        .some((c) => {
-          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
-        });
-      if (chipLabel) return true;
-      // The aspect-ratio companion only exists while the image tool is on.
-      if (spec.id === "image_gen") {
-        return Array.from(root.querySelectorAll("button")).some((b) =>
-          isVis(b) && !inTurnOrNav(b) &&
-          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
-        );
-      }
-      return false;
-    };
-    const plusButton = () => document.querySelector(
-      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
-      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
-      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
-      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
-    );
-    const closeOverlay = async (wait) => {
-      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-      if (backdrop) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await wait(80);
-        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-        if (still) { still.click(); await wait(80); }
-      }
-    };
-    const findMenuItem = (spec, excludeWords) => {
-      const items = Array.from(document.querySelectorAll(
-        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
-      )).filter((el) => isVis(el) && !inTurnOrNav(el));
-      let best = null;
-      let bestScore = 0;
-      for (const el of items) {
-        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
-        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
-        if (attr === spec.id) return el;
-        const hay = txt || aria;
-        if (!hay) continue;
-        if (excludeWords.some((w) => hay.includes(w))) continue;
-        let score = 0;
-        const firstLine = hay.split(/[\n·|]/)[0].trim();
-        for (const w of spec.words) {
-          const word = w.toLowerCase();
-          if (hay === word || firstLine === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
-        }
-        if (score > bestScore) { bestScore = score; best = el; }
-      }
-      return best;
-    };
-          if (chipActive(spec)) return { ok: true, via: "already_active" };
-          const direct = directToggle(spec.id);
-          if (direct) {
-            direct.click();
-            for (let i = 0; i < 8; i += 1) {
-              await wait(150);
-              if (chipActive(spec)) return { ok: true, via: "direct_toggle" };
-            }
-            return { ok: false, reason: "tool_not_verified" };
-          }
-          const plus = plusButton();
-          if (!plus) return { ok: false, reason: "tools_button_not_found" };
-          plus.click();
-          let item = null;
-          for (let i = 0; i < 7; i += 1) {
-            await wait(120);
-            item = findMenuItem(spec, excludeWords);
-            if (item) break;
-          }
-          if (!item) {
-            const moreTools = Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item, button')).find(
-              (el) => /more tools|更多工具/i.test(el.textContent || "")
-            );
-            if (moreTools) {
-              moreTools.click();
-              for (let i = 0; i < 6; i += 1) {
-                await wait(120);
-                item = findMenuItem(spec, excludeWords);
-                if (item) break;
-              }
-            }
-          }
-          if (!item) {
-            await closeOverlay(wait);
-            return { ok: false, reason: "tool_item_not_found" };
-          }
-          if (!isChecked(item)) item.click();
-          for (let i = 0; i < 10; i += 1) {
-            await wait(150);
-            if (chipActive(spec)) {
-              await closeOverlay(wait);
-              return { ok: true, via: "menu_chip" };
-            }
-          }
-          // Only chip-less tools may verify via a checked menu entry.
-          // Canvas/media require their specific chip, no exceptions.
-          const recheck = (spec.id === "deep_research" || spec.id === "guided_learning")
-            ? findMenuItem(spec, excludeWords) : null;
-          if (recheck && isChecked(recheck)) {
-            await closeOverlay(wait);
-            return { ok: true, via: "menu_checked" };
-          }
-          await closeOverlay(wait);
-          return { ok: false, reason: "tool_not_verified" };
-        },
-        { spec, excludeWords: [...TOOL_MENU_EXCLUDE_WORDS] }
-      )
-      .catch((err) => ({ ok: false, reason: `evaluate_failed:${String(err?.message || err).slice(0, 80)}` }));
+    return toolDomAction("activate", { spec }).catch((err) => ({
+      ok: false,
+      reason: `evaluate_failed:${String(err?.message || err).slice(0, 80)}`,
+    }));
   };
 
   const verifyToolsDom = async (toolIds) => {
     if (toolIds.length === 0) return [];
-    const specs = toolSpecs.filter((s) => toolIds.includes(s.id));
-    const missing = await page
-      .evaluate(
-        async ({ specs, excludeWords }) => {
-          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    const isVis = (el) => {
-      if (!el) return false;
-      const st = window.getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-      const r = el.getBoundingClientRect();
-      return r.width >= 2 && r.height >= 2;
-    };
-    const inTurnOrNav = (el) => Boolean(el.closest?.(
-      "model-response, user-query, [data-role='model'], [data-role='user'], bard-sidenav, side-navigation-v2, mat-sidenav, nav"
-    ));
-    const composerRoot = () =>
-      document.querySelector("input-area-v2, .input-area-container, form") ||
-      document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
-      document.body;
-    const isChecked = (el) => Boolean(el) && (
-      el.getAttribute("aria-checked") === "true" ||
-      el.getAttribute("aria-pressed") === "true" ||
-      el.getAttribute("data-active") === "true" ||
-      el.querySelector?.('[aria-checked="true"]') !== null && el.querySelector?.('[aria-checked="true"]') !== undefined
-    );
-    const directToggle = (id) => {
-      const el = document.querySelector('button[data-tool="' + id + '"], [data-test-id="tool-' + id + '"]');
-      return el && !inTurnOrNav(el) ? el : null;
-    };
-    const deselectButton = (spec) => {
-      const root = composerRoot();
-      return Array.from(root.querySelectorAll("button")).filter((b) => isVis(b) && !inTurnOrNav(b)).find((b) => {
-        const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
-        if (!/(deselect|remove|取消选择|移除)/.test(aria)) return false;
-        return spec.chipWords.some((w) => aria.includes(w.toLowerCase()));
-      }) || null;
-    };
-    const chipActive = (spec) => {
-      if (isChecked(directToggle(spec.id))) return true;
-      if (deselectButton(spec)) return true;
-      const root = composerRoot();
-      const chipLabel = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip"))
-        .filter((c) => isVis(c) && !inTurnOrNav(c))
-        .some((c) => {
-          const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-          return spec.chipPhrases.some((p) => txt === p.toLowerCase() || txt.startsWith(p.toLowerCase() + " "));
-        });
-      if (chipLabel) return true;
-      // The aspect-ratio companion only exists while the image tool is on.
-      if (spec.id === "image_gen") {
-        return Array.from(root.querySelectorAll("button")).some((b) =>
-          isVis(b) && !inTurnOrNav(b) &&
-          /aspect ratio|画幅比例|画幅/i.test(String(b.getAttribute("aria-label") || "") + " " + String(b.textContent || ""))
-        );
-      }
-      return false;
-    };
-    const plusButton = () => document.querySelector(
-      'button[aria-label="Upload & tools"], button[aria-label*="Upload & tools" i], ' +
-      'button[aria-label*="Open upload" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i], ' +
-      'button[aria-label*="上传和工具"], button[aria-label*="上传与工具"], button[aria-label*="添加"], ' +
-      'button[aria-label*="上传"], button[data-test-id="tools-menu-button"]'
-    );
-    const closeOverlay = async (wait) => {
-      const backdrop = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-      if (backdrop) {
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        await wait(80);
-        const still = document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing");
-        if (still) { still.click(); await wait(80); }
-      }
-    };
-    const findMenuItem = (spec, excludeWords) => {
-      const items = Array.from(document.querySelectorAll(
-        '[role="menuitemcheckbox"], [role="menuitem"], gem-menu-item, button[data-tool]'
-      )).filter((el) => isVis(el) && !inTurnOrNav(el));
-      let best = null;
-      let bestScore = 0;
-      for (const el of items) {
-        const attr = String(el.getAttribute("data-tool") || "").toLowerCase();
-        const txt = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-        const aria = String(el.getAttribute("aria-label") || "").trim().toLowerCase();
-        if (attr === spec.id) return el;
-        const hay = txt || aria;
-        if (!hay) continue;
-        if (excludeWords.some((w) => hay.includes(w))) continue;
-        let score = 0;
-        const firstLine = hay.split(/[\n·|]/)[0].trim();
-        for (const w of spec.words) {
-          const word = w.toLowerCase();
-          if (hay === word || firstLine === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
-        }
-        if (score > bestScore) { bestScore = score; best = el; }
-      }
-      return best;
-    };
-          const missingIds = specs.filter((s) => !chipActive(s)).map((s) => s.id);
-          if (missingIds.length === 0) return [];
-          // Fall back to checked menu entries for chip-less tools.
-          const plus = plusButton();
-          if (!plus) return missingIds;
-          plus.click();
-          await wait(300);
-          const stillMissing = [];
-          for (const spec of specs.filter((s) => missingIds.includes(s.id))) {
-            if (spec.id !== "deep_research" && spec.id !== "guided_learning") {
-              stillMissing.push(spec.id);
-              continue;
-            }
-            const item = findMenuItem(spec, excludeWords);
-            if (!item || !isChecked(item)) stillMissing.push(spec.id);
-          }
-          await closeOverlay(wait);
-          return stillMissing;
-        },
-        { specs, excludeWords: [...TOOL_MENU_EXCLUDE_WORDS] }
-      )
-      .catch(() => [...toolIds]);
-    return Array.isArray(missing) ? missing : [...toolIds];
+    const res = await toolDomAction("verify", { keep: toolIds }).catch(() => null);
+    // verify checks every spec; intersect with the requested ids. Specs for
+    // unrequested tools are inactive by design after stale removal, so
+    // filter to toolIds only.
+    const missing = Array.isArray(res?.missing) ? res.missing.filter((id) => toolIds.includes(id)) : [...toolIds];
+    return missing;
   };
 
   for (const toolId of normTools) {
@@ -3180,7 +3120,10 @@ export async function configurePageComposer(
         tool: toolId,
         ok: Boolean(res?.ok),
         via: res?.via || undefined,
+        signal: res?.signal || undefined,
         reason: res?.reason || undefined,
+        label: res?.label || undefined,
+        menuLabels: res?.menuLabels || undefined,
         attempt,
       });
       if (res?.ok) break;
@@ -3189,7 +3132,7 @@ export async function configurePageComposer(
     if (!res?.ok) {
       throw createRelayError(
         502,
-        "UPSTREAM_BUSY",
+        "TOOL_ACTIVATION_FAILED",
         `Could not enable the requested ${toolId} tool upstream (${res?.reason || "unknown"}); the message was not sent as plain chat. Please retry.`
       );
     }
@@ -3202,7 +3145,7 @@ export async function configurePageComposer(
       logMediaToolOutcome("tool_activation", { tools: normTools, ok: false, reason: `stale_tool_still_active:${staleNow.join(",")}` });
       throw createRelayError(
         502,
-        "UPSTREAM_BUSY",
+        "TOOL_ACTIVATION_FAILED",
         `A stale ${staleNow[0]} tool is still active upstream; the message was not sent. Please retry.`
       );
     }
@@ -3220,7 +3163,7 @@ export async function configurePageComposer(
         logMediaToolOutcome("tool_activation", { tools: normTools, ok: false, reason: `mutual_exclusion:${missing.join(",")}` });
         throw createRelayError(
           502,
-          "UPSTREAM_BUSY",
+          "TOOL_ACTIVATION_FAILED",
           `The requested tools (${normTools.join(", ")}) cannot all be active upstream at once (${missing.join(", ")} was dropped); the message was not sent. Please select one tool and retry.`
         );
       }

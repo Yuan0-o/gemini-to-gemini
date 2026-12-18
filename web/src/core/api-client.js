@@ -74,6 +74,9 @@ export function normalizeErrorCode({ status = 0, code = "", message = "", contex
   const httpStatus = Number(status) || 0;
   const msg = String(message ?? "").toLowerCase();
 
+  if (msg.includes("tool_activation_failed") || msg.includes("could not enable the requested")) {
+    return "TOOL_ACTIVATION_FAILED";
+  }
   if (httpStatus === 410 || msg.includes("media_token_expired") || msg.includes("token expired")) {
     return "MEDIA_TOKEN_EXPIRED";
   }
@@ -210,6 +213,10 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         break;
       case "UPSTREAM_BUSY":
         message = UI_COPY.feedback.upstreamBusy;
+        showRetry = true;
+        break;
+      case "TOOL_ACTIVATION_FAILED":
+        message = UI_COPY.feedback.toolActivationFailed;
         showRetry = true;
         break;
       case "UNSUPPORTED_FILE":

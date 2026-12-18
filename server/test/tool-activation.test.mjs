@@ -480,3 +480,100 @@ test("Canvas tool removed: not enableable, stale chip still detected", async (t)
     await browser.close().catch(() => {});
   }
 });
+
+// ---------------------------------------------------------------------------
+// Regression: f46ea16 strict matching + menu_checked removal broke image_gen
+// (tool_not_verified x3, 2026-12-18). Menu labels with icon ligatures /
+// descriptions must match, upload/other-tool decoys must not, and a checked
+// menu entry verifies media tools when the chip signal is missed.
+// ---------------------------------------------------------------------------
+
+test("tool-menu-match scores real-world menu labels and rejects decoys", async () => {
+  const { pickToolMenuItem, chipMatchesTool, normalizeToolLabel } = await import(
+    "../src/tool-menu-match.mjs"
+  );
+  const image = { id: "image_gen", words: [...X11_TOOL_SPECS.image_gen.words], chipWords: [...X11_TOOL_SPECS.image_gen.chipWords], chipPhrases: [...X11_TOOL_SPECS.image_gen.chipPhrases] };
+  const others = ["video_gen", "music_gen", "deep_research", "guided_learning"].map((id) => ({
+    id, words: [...X11_TOOL_SPECS[id].words], chipWords: [...X11_TOOL_SPECS[id].chipWords], chipPhrases: [...X11_TOOL_SPECS[id].chipPhrases],
+  }));
+  const pick = (cands) => pickToolMenuItem(cands, image, others)?.candidate?.text;
+  assert.equal(pick([{ text: "photo_library Create image" }]), "photo_library Create image");
+  assert.equal(pick([{ text: "Create images · Describe what you want to see" }]), "Create images · Describe what you want to see");
+  assert.equal(pick([{ text: "", aria: "生成图片" }]), "");
+  assert.equal(pick([{ text: "生成图片使用文字描述创作" }]), "生成图片使用文字描述创作");
+  assert.equal(pick([{ text: "Upload image" }, { text: "Create video from an image" }]), undefined);
+  assert.equal(pick([{ text: "上传图片" }, { text: "生成视频" }]), undefined);
+  assert.equal(normalizeToolLabel("photo_library  Create   image"), "create image");
+
+  assert.ok(chipMatchesTool({ text: "image Create image close" }, image, others));
+  assert.ok(chipMatchesTool({ text: "", aria: "Create image, deselect" }, image, others));
+  assert.ok(chipMatchesTool({ text: "生成图片" }, image, others));
+  assert.ok(!chipMatchesTool({ text: "Create video" }, image, others));
+  assert.ok(!chipMatchesTool({ text: "image.png", aria: "Remove image.png" }, image, others));
+});
+
+const IMAGE_MENU_HTML = `<!DOCTYPE html><html><body>
+<form id="search-form"><input type="search"></form>
+<main>
+  <div class="input-area-container">
+    <div id="chips"></div>
+    <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+    <button aria-label="Upload & tools" id="plus">+</button>
+    <button data-test-id="bard-mode-menu-button">Auto</button>
+  </div>
+  <div id="menu" style="display:none">
+    <button role="menuitem" id="item-upload">Upload image</button>
+    <button role="menuitemcheckbox" aria-checked="false" id="item-image">photo_library Create image · Describe it</button>
+  </div>
+</main>
+<script>
+  const menu = document.getElementById('menu');
+  document.getElementById('plus').addEventListener('click', () => {
+    menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
+  });
+  // Upstream marks the entry checked but renders no recognizable chip:
+  // menu_checked must verify (this is what f46ea16 removed for media).
+  document.getElementById('item-image').addEventListener('click', (e) => {
+    const el = e.currentTarget;
+    el.setAttribute('aria-checked', el.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+    window.__imageClicks = (window.__imageClicks || 0) + 1;
+  });
+</script>
+</body></html>`;
+
+test("configurePageComposer: icon+description image label verifies via checked entry, no toggle-off", async (t) => {
+  const browser = await launchChromium(t);
+  if (!browser) return;
+  try {
+    const page = await browser.newPage();
+    await page.setContent(IMAGE_MENU_HTML);
+    const res = await configurePageComposer(page, { tools: ["image_gen"], model: "auto" });
+    assert.equal(res.tools.image_gen.ok, true);
+    assert.match(res.tools.image_gen.signal, /menu_checked/);
+    // Second configure (retry / next turn): entry already checked, must
+    // NOT click again and toggle the tool off.
+    const res2 = await configurePageComposer(page, { tools: ["image_gen"], model: "auto" });
+    assert.equal(res2.tools.image_gen.ok, true);
+    const clicks = await page.evaluate(() => window.__imageClicks || 0);
+    assert.equal(clicks, 1);
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});
+
+test("tool activation failure carries TOOL_ACTIVATION_FAILED, not UPSTREAM_BUSY", async (t) => {
+  const { RELAY_ERROR_CODES } = await import("../src/relay-provider.mjs");
+  assert.ok(RELAY_ERROR_CODES.includes("TOOL_ACTIVATION_FAILED"));
+  const browser = await launchChromium(t);
+  if (!browser) return;
+  try {
+    const page = await browser.newPage();
+    await page.setContent(COMPOSER_HTML);
+    await assert.rejects(
+      () => configurePageComposer(page, { tools: ["music_gen"], model: "auto" }),
+      (err) => err?.code === "TOOL_ACTIVATION_FAILED"
+    );
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});
