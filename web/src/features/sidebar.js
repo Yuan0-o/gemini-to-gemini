@@ -2362,7 +2362,11 @@ export function createSidebar(options = {}) {
     tierLine.textContent = tierText;
     metaCol.appendChild(nameLine);
     if (tierText) metaCol.appendChild(tierLine);
-    profileLeft.appendChild(avatarEl);
+    // Google Pro rainbow halo ring, same as the top-right avatar.
+    const avatarRing = doc.createElement("span");
+    avatarRing.className = "gem-ws-profile-avatar-ring";
+    avatarRing.appendChild(avatarEl);
+    profileLeft.appendChild(avatarRing);
     profileLeft.appendChild(metaCol);
 
     footerRow.appendChild(profileLeft);

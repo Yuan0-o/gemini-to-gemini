@@ -2235,6 +2235,11 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*-webkit-tap-highlight-color: transparent;/s);
     assert.ok(!stylesCss.includes(".gem-ws-profile-left:hover"), "no hover effect on profile footer");
     assert.ok(!stylesCss.includes(".gem-ws-profile-left:active"), "no active effect on profile footer");
+    // Sidebar avatar carries the same Google Pro rainbow halo as top-right.
+    const ring = profile.querySelector(".gem-ws-profile-avatar-ring");
+    assert.ok(ring, `${role} sidebar avatar halo ring present`);
+    assert.ok(ring.querySelector(".gem-ws-profile-avatar"), `${role} halo wraps avatar`);
+    assert.match(stylesCss, /\.gem-ws-profile-avatar-ring \{[^}]*conic-gradient\(/s);
 
     // Top-right avatar popover (includeTheme: true).
     sidebar.openSettingsMenu(null, { includeTheme: true });

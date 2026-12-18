@@ -3934,9 +3934,30 @@ html.dark .gem-ws-conv-item.is-active {
   -webkit-user-select: none;
 }
 
-.gem-ws-profile-avatar {
+/* Google Pro rainbow halo, matching .mobile-avatar-ring-btn (top-right). */
+.gem-ws-profile-avatar-ring {
   width: 32px;
   height: 32px;
+  padding: 2px;
+  border-radius: 50%;
+  background: conic-gradient(
+    #ea4335 0deg 85deg,
+    #4285f4 85deg 210deg,
+    #34a853 210deg 300deg,
+    #fbbc05 300deg 360deg
+  );
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.gem-ws-profile-avatar {
+  width: 100%;
+  height: 100%;
+  border: 1.5px solid var(--stage-surface, #faf9f9);
+  box-sizing: border-box;
   border-radius: 50%;
   background: #2b2d30;
   color: #ffffff;
