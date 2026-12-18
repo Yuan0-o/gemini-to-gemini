@@ -1898,7 +1898,6 @@ test("M04.11 enforces multi-slot concurrency isolation, login lock guards & stri
     assert.deepEqual([...VALID_MODIFY_STYLES], ["shorter", "longer", "simpler", "casual", "professional"]);
     assert.deepEqual([...VALID_FEEDBACK_RATINGS], ["up", "down", "none"]);
     assert.deepEqual([...VALID_SHARE_MODES], ["upstream_public", "internal_link"]);
-    assert.deepEqual([...VALID_CANVAS_EXPORT_FORMATS], ["markdown", "html", "source", "document"]);
     assert.deepEqual([...VALID_RESEARCH_ACTIONS], ["start", "edit", "cancel"]);
 
     // Static compliance gate on server/src/slot-chat-actions.mjs

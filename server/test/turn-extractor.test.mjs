@@ -814,7 +814,7 @@ EOF</code></pre>
       document.getElementById("dyn-t1").getAttribute("data-gem-genui-key"),
       document.getElementById("dyn-t2").getAttribute("data-gem-genui-key"),
     ]);
-    assert.ok(k1 && k2 && k1 !== k2, `Expected distinct multi-turn iframe keys, got ${k1} vs ${k2}`);
+    assert.equal(k1, null); assert.equal(k2, null); // Canvas/GenUI extraction removed
 
     rawTurns[1].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[1].canvases, { timeoutMs: 2000 });
     rawTurns[3].canvases = await resolveInteractiveGenUiFrames(page, rawTurns[3].canvases, { timeoutMs: 2000 });
@@ -2060,7 +2060,7 @@ describe("M02 TurnDeltaTracker incremental diffing, SSE triplet contract & concu
     assert.equal(doneEv.data.requestId, "req-100");
     assert.equal(doneEv.data.turn.markdown, "Hi 🛸a!");
     assert.equal(doneEv.data.turn.thinking.text, "步骤一：完成推理。");
-    assert.equal(doneEv.data.turn.canvases[0].content, "<h1>v2</h1>");
+    assert.deepEqual(doneEv.data.turn.canvases, []);
   });
 
   it("isolates concurrent TurnDeltaTracker instances across interleaved users with zero leakage", () => {
