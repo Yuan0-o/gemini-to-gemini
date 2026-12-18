@@ -1382,3 +1382,5 @@ html.dark .gem-lb-info-prompt {
 button.gem-user-file-pill { cursor: pointer; font: inherit; text-align: left; }
 .gem-user-photo-thumb { cursor: zoom-in; }
 .gem-attach-capsule.is-staged .gem-attach-sub { color: var(--amber, #e37400); }
+.gem-att-preview-pdf-pages { height: 100%; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; align-items: center; box-sizing: border-box; }
+.gem-att-preview-pdf-page { max-width: 900px; height: auto; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.25); }

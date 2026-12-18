@@ -3766,7 +3766,9 @@ export function createWorkspaceRouter({
           if (contentLength && /^\d+$/.test(String(contentLength))) {
             res.setHeader("Content-Length", String(contentLength));
           }
-          res.setHeader("Content-Disposition", `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`);
+          const wantInline = String(req.query?.inline || "") === "1" &&
+            /^(application\/pdf|image\/(png|jpeg|gif|webp)|text\/plain|audio\/|video\/)/.test(String(mimeType || ""));
+          res.setHeader("Content-Disposition", `${wantInline ? "inline" : "attachment"}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`);
           res.setHeader("Cache-Control", "private, no-store");
           res.setHeader("X-Content-Type-Options", "nosniff");
           await pipeline(stream, res);

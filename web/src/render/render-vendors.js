@@ -12,6 +12,8 @@ let katexImpl = null;
 let hljsImpl = null;
 let katexPromise = null;
 let hljsPromise = null;
+let pdfjsImpl = null;
+let pdfjsPromise = null;
 
 export const RENDER_VENDORS_READY_EVENT = "gem:render-vendors-ready";
 
@@ -70,4 +72,21 @@ export function ensureHljs() {
 /** Load both vendors (tests / attachment preview). */
 export function ensureRenderVendors() {
   return Promise.all([ensureKatex(), ensureHljs()]);
+}
+
+export function ensurePdfjs() {
+  if (pdfjsImpl) return Promise.resolve(pdfjsImpl);
+  if (!pdfjsPromise) {
+    pdfjsPromise = Promise.all([
+      import("pdfjs-dist/build/pdf.min.mjs"),
+      import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+    ]).then(([mod, worker]) => {
+      const pdfjs = mod?.default || mod;
+      if (pdfjs?.GlobalWorkerOptions) pdfjs.GlobalWorkerOptions.workerSrc = worker?.default || worker;
+      pdfjsImpl = pdfjs;
+      notifyReady("pdfjs");
+      return pdfjsImpl;
+    }).catch(() => { pdfjsPromise = null; return null; });
+  }
+  return pdfjsPromise;
 }

@@ -15,7 +15,7 @@
  * files preview as code (never executed), PDF in a sandboxed iframe,
  * SVG only through <img> (scripts do not run in image context).
  */
-import { ensureHljs } from "../render/render-vendors.js";
+import { ensureHljs, ensurePdfjs } from "../render/render-vendors.js";
 import { Icons } from "../icons.js";
 import { overlayManager as defaultOverlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
 import { apiClient as defaultApiClient } from "../core/api-client.js";
@@ -540,16 +540,56 @@ export function openAttachmentPreview({
         setStatus("Loading PDF…");
         const blob = await fetchBlob();
         if (destroyed) return;
-        const src = URL.createObjectURL(
-          blob.type === "application/pdf" ? blob : new Blob([blob], { type: "application/pdf" }),
-        );
+        const data = new Uint8Array(await blob.arrayBuffer());
+        if (destroyed) return;
+        if (String.fromCharCode(...data.slice(0, 4)) !== "%PDF") {
+          throw new Error("This file is not a valid PDF. Download it to check.");
+        }
+        // Android Chrome has no inline PDF viewer: an iframe/blob PDF
+        // shows a UUID placeholder + Open (or fails outright), and a
+        // sandboxed iframe blocks the desktop plugin too. Render pages
+        // to canvas with lazy PDF.js instead; iframe only as fallback.
+        const pdfjs = await ensurePdfjs();
+        if (destroyed) return;
+        if (pdfjs?.getDocument) {
+          const pdf = await pdfjs.getDocument({ data }).promise;
+          if (destroyed) { try { await pdf.destroy(); } catch {} return; }
+          bodyEl.replaceChildren();
+          const pages = doc.createElement("div");
+          pages.className = "gem-att-preview-pdf-pages";
+          bodyEl.appendChild(pages);
+          const width = Math.min(pages.clientWidth || bodyEl.clientWidth || 800, 900);
+          const dpr = Math.min(win?.devicePixelRatio || 1, 2);
+          const maxPages = Math.min(pdf.numPages, 100);
+          for (let n = 1; n <= maxPages; n += 1) {
+            if (destroyed) break;
+            const page = await pdf.getPage(n);
+            const base = page.getViewport({ scale: 1 });
+            const scale = (width / base.width) * dpr;
+            const viewport = page.getViewport({ scale });
+            const canvas = doc.createElement("canvas");
+            canvas.className = "gem-att-preview-pdf-page";
+            canvas.width = Math.floor(viewport.width);
+            canvas.height = Math.floor(viewport.height);
+            canvas.style.width = "100%";
+            canvas.setAttribute("aria-label", `Page ${n} of ${pdf.numPages}`);
+            pages.appendChild(canvas);
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+          }
+          if (pdf.numPages > maxPages && !destroyed) {
+            const note = doc.createElement("div");
+            note.className = "gem-att-preview-status";
+            note.textContent = `Showing first ${maxPages} of ${pdf.numPages} pages. Download for the full file.`;
+            pages.appendChild(note);
+          }
+          return;
+        }
+        const src = URL.createObjectURL(new Blob([data], { type: "application/pdf" }));
         objectUrls.push(src);
         bodyEl.replaceChildren();
         const frame = doc.createElement("iframe");
         frame.className = "gem-att-preview-pdf";
         frame.title = name;
-        // Sandboxed: PDF viewer runs, embedded scripts/forms do not.
-        frame.setAttribute("sandbox", "allow-same-origin allow-scripts");
         frame.src = src;
         bodyEl.appendChild(frame);
         return;

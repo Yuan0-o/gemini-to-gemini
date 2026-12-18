@@ -106,3 +106,13 @@ test("attachmentsMeta fallback keeps history attachments visible", () => {
   assert.equal(fromReal.fileAttachments.length, 1);
   assert.equal(fromReal.fileAttachments[0].name, "a.txt");
 });
+
+test("PDF preview renders via PDF.js canvas, not sandboxed iframe (Android Chrome)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/features/attachment-preview.js", import.meta.url), "utf8");
+  assert.match(src, /ensurePdfjs/);
+  assert.match(src, /gem-att-preview-pdf-page/);
+  assert.doesNotMatch(src, /sandbox.*allow-same-origin allow-scripts/);
+  const vendors = readFileSync(new URL("../src/render/render-vendors.js", import.meta.url), "utf8");
+  assert.match(vendors, /pdf\.worker\.min\.mjs\?url/);
+});

@@ -12,7 +12,8 @@
     "dompurify": "^3.2.4",
     "highlight.js": "^11.11.1",
     "katex": "^0.16.21",
-    "marked": "^15.0.7"
+    "marked": "^15.0.7",
+    "pdfjs-dist": "^4.10.38"
   },
   "devDependencies": {
     "vite": "^6.2.0"
