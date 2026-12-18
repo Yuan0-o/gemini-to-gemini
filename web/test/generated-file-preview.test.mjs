@@ -4,15 +4,15 @@ import fs from "node:fs";
 import { detectPreviewType } from "../src/features/attachment-preview.js";
 import { applyTurnSseDelta } from "../src/render/turn-renderer.js";
 
-test("preview types cover canvas file formats; office is info+download", () => {
+test("preview types cover canvas file formats; office previews inline by subtype", () => {
   assert.equal(detectPreviewType({ name: "r.pdf" }).type, "pdf");
   assert.equal(detectPreviewType({ name: "r.md" }).type, "markdown");
   assert.equal(detectPreviewType({ name: "r.csv" }).type, "csv");
   assert.equal(detectPreviewType({ name: "main.py" }).type, "code");
   assert.equal(detectPreviewType({ name: "photo.png" }).type, "image");
   assert.equal(detectPreviewType({ name: "clip.mp4" }).type, "video");
-  for (const name of ["r.docx", "r.doc", "r.xlsx", "r.pptx"]) {
-    assert.equal(detectPreviewType({ name }).type, "office", name);
+  for (const [name, subtype] of [["r.docx","docx"],["r.doc","doc"],["r.xlsx","xlsx"],["r.pptx","pptx"],["r.odt","other"]]) {
+    assert.deepEqual(detectPreviewType({ name }), { type: "office", subtype }, name);
   }
 });
 
@@ -63,4 +63,5 @@ test("file chip: click previews via attachment preview, download button download
   );
   assert.match(preview, /fetchBlobOverride/);
   assert.match(preview, /Preview is not available for office documents/);
+  assert.match(preview, /import\("\.\/office-preview\.js"\)/);
 });

@@ -10,8 +10,10 @@
   },
   "dependencies": {
     "dompurify": "^3.2.4",
+    "fflate": "^0.8.4",
     "highlight.js": "^11.11.1",
     "katex": "^0.16.21",
+    "mammoth": "^1.13.1",
     "marked": "^15.0.7",
     "pdfjs-dist": "^4.10.38"
   },

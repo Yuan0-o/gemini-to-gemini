@@ -14,6 +14,10 @@ let katexPromise = null;
 let hljsPromise = null;
 let pdfjsImpl = null;
 let pdfjsPromise = null;
+let mammothImpl = null;
+let mammothPromise = null;
+let fflateImpl = null;
+let fflatePromise = null;
 
 export const RENDER_VENDORS_READY_EVENT = "gem:render-vendors-ready";
 
@@ -89,4 +93,32 @@ export function ensurePdfjs() {
     }).catch(() => { pdfjsPromise = null; return null; });
   }
   return pdfjsPromise;
+}
+
+export function ensureMammoth() {
+  if (mammothImpl) return Promise.resolve(mammothImpl);
+  if (!mammothPromise) {
+    mammothPromise = import("mammoth/mammoth.browser.js")
+      .then((mod) => {
+        mammothImpl = mod?.default || mod;
+        notifyReady("mammoth");
+        return mammothImpl;
+      })
+      .catch(() => { mammothPromise = null; return null; });
+  }
+  return mammothPromise;
+}
+
+export function ensureFflate() {
+  if (fflateImpl) return Promise.resolve(fflateImpl);
+  if (!fflatePromise) {
+    fflatePromise = import("fflate")
+      .then((mod) => {
+        fflateImpl = mod?.default || mod;
+        notifyReady("fflate");
+        return fflateImpl;
+      })
+      .catch(() => { fflatePromise = null; return null; });
+  }
+  return fflatePromise;
 }

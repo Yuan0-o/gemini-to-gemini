@@ -33,6 +33,17 @@ test("heavy render vendors stay out of the first-paint bundle", () => {
   assert.doesNotMatch(main, /import\("\.\/styles\//);
   const vendors = read("src/render/render-vendors.js");
   assert.doesNotMatch(vendors, /\.css/);
+  // Office vendors + glue stay lazy, never statically imported up front.
+  for (const src of [main, pipeline, preview]) {
+    assert.doesNotMatch(src, /from\s+["']mammoth/);
+    assert.doesNotMatch(src, /from\s+["']fflate["']/);
+    assert.doesNotMatch(src, /from\s+["']\.\/office-preview\.js["']/);
+  }
+  assert.match(preview, /import\("\.\/office-preview\.js"\)/);
+  assert.match(vendors, /import\("mammoth\/mammoth\.browser\.js"\)/);
+  assert.match(vendors, /import\("fflate"\)/);
+  const office = read("src/features/office-preview.js");
+  assert.doesNotMatch(office, /\.css/);
 });
 
 test("index.html ships an inline loading shell for instant first paint", () => {

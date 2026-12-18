@@ -2,9 +2,10 @@
  * Attachment preview overlay.
  * Clicking an uploaded attachment in the conversation (or a staged composer
  * capsule) opens a full-screen preview: image / video / audio / PDF /
- * markdown / CSV table / syntax-highlighted code & text. Office documents
- * and unknown binaries get a file-info state with download (no heavy
- * client-side office parser, no external CDN — must work from China).
+ * markdown / CSV table / syntax-highlighted code & text / Office
+ * documents (docx/xlsx/pptx + HTML-encoded legacy doc/xls/ppt, parsed
+ * client-side in a lazy chunk, no external CDN — must work from China).
+ * Other binaries get a file-info state with download.
  *
  * Back behavior: opening pushes a history entry with the same URL, so the
  * phone/browser back button closes the preview and returns to the exact
@@ -80,7 +81,15 @@ export function detectPreviewType({ name = "", mimeType = "" } = {}) {
   if (ext === "pdf" || mime === "application/pdf") return { type: "pdf" };
   if (OFFICE_EXTENSIONS.has(ext) ||
       /officedocument|msword|ms-excel|ms-powerpoint|opendocument/.test(mime)) {
-    return { type: "office" };
+    let subtype = "other";
+    if (["docx", "xlsx", "pptx", "doc", "xls", "ppt"].includes(ext)) subtype = ext;
+    else if (mime.includes("wordprocessingml")) subtype = "docx";
+    else if (mime.includes("spreadsheetml")) subtype = "xlsx";
+    else if (mime.includes("presentationml")) subtype = "pptx";
+    else if (mime === "application/msword") subtype = "doc";
+    else if (mime === "application/vnd.ms-excel") subtype = "xls";
+    else if (mime === "application/vnd.ms-powerpoint") subtype = "ppt";
+    return { type: "office", subtype };
   }
   if (ARCHIVE_EXTENSIONS.has(ext)) return { type: "archive" };
   if (CODE_LANGUAGES[ext]) return { type: "code", language: CODE_LANGUAGES[ext] };
@@ -264,7 +273,7 @@ export function openAttachmentPreview({
     typeof attachment.fetchBlob === "function" ? attachment.fetchBlob : null;
   const localUrl = typeof attachment.previewUrl === "string" && /^(blob:|data:image\/)/.test(attachment.previewUrl)
     ? attachment.previewUrl : "";
-  const { type, language = "", delimiter = "," } = detectPreviewType({ name, mimeType });
+  const { type, language = "", delimiter = ",", subtype = "other" } = detectPreviewType({ name, mimeType });
 
   const abort = typeof AbortController === "function" ? new AbortController() : null;
   const objectUrls = [];
@@ -457,7 +466,7 @@ export function openAttachmentPreview({
         downloadBtn.disabled = true;
         return;
       }
-      if (type === "office" || type === "archive" || type === "unknown") {
+      if (type === "archive" || type === "unknown" || (type === "office" && subtype === "other")) {
         infoState(
           type === "office"
             ? "Preview is not available for office documents. Download the file to open it."
@@ -467,9 +476,38 @@ export function openAttachmentPreview({
         );
         return;
       }
-      if (!localBlob && !streamUrl && !localUrl && !fetchBlobOverride) {
-        infoState("This attachment is no longer available. It may have expired upstream.");
-        downloadBtn.disabled = true;
+      if (type === "office") {
+        setStatus("Loading document…");
+        let blob;
+        try {
+          blob = await fetchBlob();
+        } catch (err) {
+          if (destroyed || err?.name === "AbortError") return;
+          infoState("Could not load this document. It may have expired upstream — try downloading instead.");
+          return;
+        }
+        if (destroyed) return;
+        try {
+          const { renderOfficePreview, PREVIEW_OFFICE_MAX_BYTES } = await import("./office-preview.js");
+          if (destroyed) return;
+          if (blob.size > PREVIEW_OFFICE_MAX_BYTES) {
+            infoState("This document is too large to preview. Download the file to open it.");
+            return;
+          }
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          if (destroyed) return;
+          await renderOfficePreview({
+            subtype, bytes, doc, bodyEl,
+            onObjectUrl: (u) => objectUrls.push(u),
+            isDestroyed: () => destroyed,
+          });
+        } catch (err) {
+          if (destroyed) return;
+          const reason = err?.unsupported && err.reason
+            ? err.reason
+            : "Preview is not available for office documents.";
+          infoState(`${reason} Download the file to open it.`);
+        }
         return;
       }
 
