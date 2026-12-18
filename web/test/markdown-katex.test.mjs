@@ -19,6 +19,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { UI_COPY } from "../src/core/ui-copy.js";
+import { ensureRenderVendors } from "../src/render/render-vendors.js";
+
+// KaTeX/highlight.js are lazy chunks in production; load them for sync pipeline tests.
+await ensureRenderVendors();
 import { createAppStore } from "../src/core/app-store.js";
 import { createOverlayManager, OVERLAY_TYPES } from "../src/core/overlay-manager.js";
 import {

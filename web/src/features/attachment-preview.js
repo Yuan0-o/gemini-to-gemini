@@ -15,7 +15,7 @@
  * files preview as code (never executed), PDF in a sandboxed iframe,
  * SVG only through <img> (scripts do not run in image context).
  */
-import hljs from "highlight.js/lib/common";
+import { ensureHljs } from "../render/render-vendors.js";
 import { Icons } from "../icons.js";
 import { overlayManager as defaultOverlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
 import { apiClient as defaultApiClient } from "../core/api-client.js";
@@ -569,7 +569,9 @@ export function openAttachmentPreview({
         pre.className = "gem-att-preview-code";
         const code = doc.createElement("code");
         const joined = lines.join("\n");
-        if (language && hljs.getLanguage(language)) {
+        const hljs = language ? await ensureHljs() : null;
+        if (destroyed) return;
+        if (language && hljs?.getLanguage(language)) {
           // highlight.js escapes the source; output is span markup only.
           code.innerHTML = hljs.highlight(joined, { language }).value;
           code.className = `hljs language-${language}`;

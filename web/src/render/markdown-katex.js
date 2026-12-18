@@ -17,9 +17,8 @@
  */
 
 import { Marked, Renderer } from "marked";
-import katex from "katex";
 import DOMPurify from "dompurify";
-import hljs from "highlight.js/lib/common";
+import { getKatex, getHljs, ensureKatex, ensureHljs } from "./render-vendors.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import { overlayManager } from "../core/overlay-manager.js";
 import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
@@ -933,7 +932,14 @@ export function isLikelyCurrencyExpression(inner, fullText = "", openIdx = 0, cl
 }
 
 function renderKatexFormula(tex, displayMode, katexImpl) {
-  const engine = katexImpl && typeof katexImpl.renderToString === "function" ? katexImpl : katex;
+  const engine =
+    katexImpl && typeof katexImpl.renderToString === "function" ? katexImpl : getKatex();
+  if (!engine) {
+    // KaTeX chunk not loaded yet: show the TeX source and load it; the UI
+    // re-renders on gem:render-vendors-ready.
+    void ensureKatex();
+    return renderStreamingMathFallback(tex, displayMode);
+  }
   const rendered = engine.renderToString(tex, {
     displayMode: Boolean(displayMode),
     output: "htmlAndMathml",
@@ -961,7 +967,7 @@ function renderStreamingMathFallback(rawTex, displayMode) {
  */
 export function extractAndRenderLatex(
   text,
-  { nonce = undefined, katexImpl = katex, streaming = true } = {},
+  { nonce = undefined, katexImpl = undefined, streaming = true } = {},
 ) {
   const input = String(text ?? "");
   const safeNonce =
@@ -1268,7 +1274,9 @@ export function extractAndRenderLatex(
 function highlightCodeSafe(code, lang) {
   const raw = String(code ?? "");
   const normalizedLang = String(lang ?? "").trim().toLowerCase();
-  if (normalizedLang && hljs.getLanguage(normalizedLang)) {
+  const hljs = getHljs();
+  if (!hljs && normalizedLang) void ensureHljs();
+  if (normalizedLang && hljs?.getLanguage(normalizedLang)) {
     try {
       return {
         highlightedHtml: hljs.highlight(raw, {
@@ -1783,7 +1791,7 @@ export function renderMarkdownPipeline(markdown, options = {}) {
     citations = [],
     sanitizer = null,
     domPurifyImpl = DOMPurify,
-    katexImpl = katex,
+    katexImpl = undefined,
     allowCanvasAction = false,
   } = options || {};
 

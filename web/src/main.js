@@ -1,12 +1,7 @@
-import "katex/dist/katex.min.css";
-import "highlight.js/styles/github-dark.min.css";
 import "./styles.css";
 import "./styles/media.css";
 import "./styles/render.css";
-import "./styles/canvas.css";
 import "./styles/composer-task.css";
-import "./styles/workspace-views.css";
-import "./styles/admin.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
@@ -25,7 +20,10 @@ import {
 import { createComposer, resolveAvailableModels, tierFromComposerState } from "./features/composer.js";
 import { coerceModelForTier, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
-import { createSecondaryViews, SECONDARY_VIEWS } from "./features/secondary-views.js";
+import { RENDER_VENDORS_READY_EVENT } from "./render/render-vendors.js";
+
+// Secondary views (Images Studio / Daily Brief) load on first open, not first paint.
+const SECONDARY_VIEWS = Object.freeze(["images", "daily-brief"]);
 
 const PERSONALIZATION_VIEWS = Object.freeze(["gems", "saved-info", "extensions"]);
 
@@ -404,7 +402,7 @@ function createAppController() {
   }
 
   function ensureBackgroundTaskPoller() {
-    const desiredInterval = hasAnyUnresolvedPendingJob() ? 2500 : 5000;
+    const desiredInterval = hasAnyUnresolvedPendingJob() ? 4000 : 8000;
     if (bgRunningPollTimer && bgRunningPollIntervalMs === desiredInterval) return;
     if (bgRunningPollTimer) {
       clearInterval(bgRunningPollTimer);
@@ -413,6 +411,7 @@ function createAppController() {
     }
     bgRunningPollIntervalMs = desiredInterval;
     bgRunningPollTimer = setInterval(async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       if (currentMode !== "workspace" || !sidebarCtrl) {
         clearInterval(bgRunningPollTimer);
         bgRunningPollTimer = null;
@@ -443,7 +442,7 @@ function createAppController() {
         return;
       }
       void sidebarCtrl.loadConversations({ force: true, silent: true });
-      const nextDesired = hasAnyUnresolvedPendingJob() ? 2500 : 5000;
+      const nextDesired = hasAnyUnresolvedPendingJob() ? 4000 : 8000;
       if (nextDesired !== bgRunningPollIntervalMs) {
         ensureBackgroundTaskPoller();
       }
@@ -959,7 +958,7 @@ function createAppController() {
 
   async function ensureCanvasDrawer() {
     if (canvasDrawer) return canvasDrawer;
-    const mod = await import("./features/canvas-drawer.js");
+    const mod = await Promise.all([import("./features/canvas-drawer.js"), import("./styles/canvas.css")]).then(([m]) => m);
     canvasDrawer = mod.createCanvasDrawer({
       store: appStore,
       drafts: draftStore,
@@ -977,6 +976,33 @@ function createAppController() {
       canvasDrawer.mount(dom.canvasHostEl, dom.workspaceSplitEl);
     }
     return canvasDrawer;
+  }
+
+  async function ensureSecondaryViews() {
+    if (secondaryViewsCtrl) return secondaryViewsCtrl;
+    const [mod] = await Promise.all([import("./features/secondary-views.js"), import("./styles/workspace-views.css")]);
+    secondaryViewsCtrl = mod.createSecondaryViews({
+      store: appStore,
+      drafts: draftStore,
+      overlays: overlayManager,
+      api,
+      lightbox: sharedLightbox,
+      autoLoad: false,
+      onJumpToChat: (payload) => {
+        const targetCid = typeof payload === "string" ? payload : payload?.cid;
+        void openConversation(targetCid);
+      },
+      onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
+      onNewChat: () => {
+        resetToNewChat();
+      },
+      onBack: () => {
+        activateView("chat");
+      },
+    });
+    if (dom?.secondaryHostEl) {
+    }
+    return secondaryViewsCtrl;
   }
 
   async function ensurePersonalizationViews() {
@@ -1002,7 +1028,7 @@ function createAppController() {
 
   async function ensureAdminConsole() {
     if (adminConsoleCtrl) return adminConsoleCtrl;
-    const mod = await import("./features/admin-console.js");
+    const [mod] = await Promise.all([import("./features/admin-console.js"), import("./styles/admin.css")]);
     adminConsoleCtrl = mod.createAdminConsole({
       store: appStore,
       overlays: overlayManager,
@@ -2185,12 +2211,15 @@ function createAppController() {
     }
 
     if (SECONDARY_VIEWS.includes(view)) {
-      void secondaryViewsCtrl?.setView?.(view, params);
-      if (view === "images") {
-        void secondaryViewsCtrl?.loadImagesStudio?.();
-      } else if (view === "daily-brief") {
-        void secondaryViewsCtrl?.loadDailyBrief?.();
-      }
+      void ensureSecondaryViews().then((ctrl) => {
+        if (!ctrl || appStore.getState().view !== view) return;
+        void ctrl.setView?.(view, params);
+        if (view === "images") {
+          void ctrl.loadImagesStudio?.();
+        } else if (view === "daily-brief") {
+          void ctrl.loadDailyBrief?.();
+        }
+      });
     } else if (PERSONALIZATION_VIEWS.includes(view)) {
       void ensurePersonalizationViews().then((ctrl) => {
         if (!ctrl || appStore.getState().view !== view) return;
@@ -3548,25 +3577,6 @@ function createAppController() {
         },
       });
 
-      secondaryViewsCtrl = createSecondaryViews({
-        store: appStore,
-        drafts: draftStore,
-        overlays: overlayManager,
-        api,
-        lightbox: sharedLightbox,
-        autoLoad: false,
-        onJumpToChat: (payload) => {
-          const targetCid = typeof payload === "string" ? payload : payload?.cid;
-          void openConversation(targetCid);
-        },
-        onSubmitToChat: (studioPayload) => handleStudioSubmitToChat(studioPayload),
-        onNewChat: () => {
-          resetToNewChat();
-        },
-        onBack: () => {
-          activateView("chat");
-        },
-      });
 
       // Lazy-load canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl on demand for faster first paint
       if (!appStore.getState().model) {
@@ -3576,8 +3586,16 @@ function createAppController() {
       // Explicitly mount all core workspace controllers into their real DOM hosts
       composerCtrl.mount(dom.composerMountEl, { ambientGlowEl: dom.ambientGlowEl });
       turnRenderer.mount(dom.turnsHostEl);
+      if (typeof window !== "undefined" && !window.__gemRenderVendorsListener) {
+        window.__gemRenderVendorsListener = true;
+        window.addEventListener(RENDER_VENDORS_READY_EVENT, () => {
+          // KaTeX/highlight.js chunk arrived: upgrade plain fallbacks in place.
+          try {
+            if (turnRenderer) turnRenderer.setTurns(turnRenderer.getTurns(), { cid: appStore.getState().cid || "" });
+          } catch {}
+        });
+      }
       await sidebarCtrl.mount(dom.sidebarHostEl, dom.tempBannerHostEl);
-      await secondaryViewsCtrl.mount(dom.secondaryHostEl);
 
       unsubscribeWorkspaceStore = appStore.subscribe((nextState) => {
         setThemeMetaColor(nextState.resolvedTheme);

@@ -8,7 +8,7 @@
   <title>Gemini</title>
 </head>
 <body>
-  <div id="app"></div>
+  <div id="app"><div style="min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#faf9f9"><svg width="44" height="44" viewBox="0 0 28 28" aria-label="Loading Gemini"><path d="M14 1.2C14.7 8.4 19.6 13.3 26.8 14C19.6 14.7 14.7 19.6 14 26.8C13.3 19.6 8.4 14.7 1.2 14C8.4 13.3 13.3 8.4 14 1.2Z" fill="#3186FF"><animate attributeName="opacity" values="1;.35;1" dur="1.2s" repeatCount="indefinite"/></path></svg></div></div>
   <script>
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister())).catch(() => {});
