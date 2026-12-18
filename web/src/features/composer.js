@@ -2034,9 +2034,20 @@ export function createComposer(options = {}) {
 
   function autoResizeTextarea() {
     if (!textareaEl || !textareaEl.style) return;
+    // Single-line height follows the CSS breakpoint (38px desktop,
+    // 36px phone, matching the +/mic buttons). Hardcoding 38 here
+    // forced the phone textarea taller than its text line and pushed
+    // "Ask Gemini" above the pill center.
+    let singleLine = 38;
+    try {
+      const v = parseFloat(
+        getComputedStyle(textareaEl).getPropertyValue("--gem-composer-single-line")
+      );
+      if (Number.isFinite(v) && v > 0) singleLine = v;
+    } catch {}
     textareaEl.style.height = "auto";
-    const sh = Number(textareaEl.scrollHeight) || 38;
-    const clamped = Math.min(168, Math.max(38, sh));
+    const sh = Number(textareaEl.scrollHeight) || singleLine;
+    const clamped = Math.min(168, Math.max(singleLine, sh));
     textareaEl.style.height = `${clamped}px`;
     if (pillEl && pillEl.classList) {
       pillEl.classList.toggle("is-multiline", clamped > 48 || text.includes("\n"));

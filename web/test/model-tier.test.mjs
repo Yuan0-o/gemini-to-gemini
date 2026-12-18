@@ -80,7 +80,8 @@ test("no New badge in model menu definitions or rendering", () => {
 test("composer textarea single-line height matches 38px buttons (vertical centering)", () => {
   const css = fs.readFileSync(new URL("../src/styles/composer-task.css", import.meta.url), "utf8");
   const ta = css.match(/\.gem-composer-ta \{([^}]*)\}/)?.[1] || "";
-  assert.match(ta, /min-height:\s*38px/);
+  assert.match(ta, /--gem-composer-single-line:\s*38px/);
+  assert.match(ta, /min-height:\s*var\(--gem-composer-single-line\)/);
   assert.match(ta, /padding:\s*7px 4px/);
   assert.match(ta, /line-height:\s*24px/);
 });

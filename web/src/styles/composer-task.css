@@ -365,10 +365,15 @@ html.dark .gem-images-tool-pill {
 .gem-composer-ta {
   flex: 1;
   min-width: 0;
-  /* Single line must match the 38px +/mic buttons exactly so the
+  /* Single line must match the +/mic button height exactly so the
      placeholder/text sits vertically centered in the pill:
-     7px top + 24px line-height + 7px bottom = 38px. */
-  min-height: 38px;
+     7px top + 24px line-height + 7px bottom = 38px. The JS
+     auto-resize reads --gem-composer-single-line for its minimum
+     height; the phone media query below overrides both together
+     (36px buttons), otherwise JS forcing 38px on a 30px mobile
+     textarea pushed the text 4px above center. */
+  --gem-composer-single-line: 38px;
+  min-height: var(--gem-composer-single-line);
   max-height: 168px;
   border: 0 !important;
   box-shadow: none !important;
@@ -931,13 +936,17 @@ html.dark .gem-popover-thinking-btn.is-active {
   }
 
   .gem-composer-ta {
-    min-height: 28px;
-    padding: 4px 4px;
+    /* 7 + 22 + 7 = 36px, exactly the phone button height, so the
+       single-line text/placeholder center == button center. */
+    --gem-composer-single-line: 36px;
+    min-height: var(--gem-composer-single-line);
+    padding: 7px 4px;
     font-size: 15px;
     line-height: 22px;
   }
 
   .gem-plus-btn,
+  #app .gem-composer-mic-btn,
   .gem-composer-action-btn {
     width: 36px;
     height: 36px;

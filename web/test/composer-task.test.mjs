@@ -1162,3 +1162,16 @@ test("Group2-#9: cancelQueue sends strictly 1 stop request, never claims cancell
   overlays.destroy();
   store.destroy();
 });
+
+test("10. composer single-line centering: phone 36px / desktop 38px shared CSS var + JS", async () => {
+  const css = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
+  const js = await fs.readFile(path.join(WEB_ROOT, "src/features/composer.js"), "utf8");
+  // Desktop: 7 + 24 + 7 = 38 == button height.
+  assert.match(css, /--gem-composer-single-line:\s*38px/);
+  // Phone: 7 + 22 + 7 = 36 == phone button height (mic included, ID specificity).
+  assert.match(css, /--gem-composer-single-line:\s*36px/);
+  assert.match(css, /#app \.gem-composer-mic-btn,\s*\n\s*\.gem-composer-action-btn \{\s*\n\s*width: 36px;/);
+  // JS auto-resize must read the breakpoint var, never hardcode the 38 floor.
+  assert.match(js, /getPropertyValue\("--gem-composer-single-line"\)/);
+  assert.doesNotMatch(js, /Math\.max\(38, sh\)/);
+});
