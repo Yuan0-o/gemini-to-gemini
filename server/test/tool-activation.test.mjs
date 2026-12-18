@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  assessCanvasCompletion,
   assessExpectedMediaWait,
   attachFilesOnPage,
   chooseConfirmationButtonIndex,
@@ -462,4 +463,110 @@ test("runPageStreamingLoop settles substantive canvas turn despite stuck generat
   });
   assert.equal(res.stopped, false);
   assert.ok(Date.now() - startedAt < 3000);
+});
+
+test("assessCanvasCompletion flags other-tool refusal, settles real canvas/text", () => {
+  const musicRefusal = "这首曲子暂时只能先按下暂停键啦。目前音乐生成功能还在 Beta 阶段，我会格外谨慎，暂时避开涉及政治、宗教或可能敏感主题的内容。";
+  assert.deepEqual(
+    assessCanvasCompletion({ requestedTools: ["canvas"], canvases: [], markdown: musicRefusal }),
+    { fail: true, reason: "other_tool_refusal" }
+  );
+  assert.equal(
+    assessCanvasCompletion({ requestedTools: ["canvas"], canvases: [{ title: "Doc" }], markdown: musicRefusal }).fail,
+    false
+  );
+  assert.equal(
+    assessCanvasCompletion({ requestedTools: ["canvas"], canvases: [], markdown: "What should the document cover?" }).fail,
+    false
+  );
+  assert.equal(
+    assessCanvasCompletion({ requestedTools: ["music_gen"], canvases: [], markdown: musicRefusal }).fail,
+    false
+  );
+});
+
+test("X11 canvas menu label is anchored (no substring hijack)", () => {
+  const re = new RegExp(X11_TOOL_SPECS.canvas.itemRe, "i");
+  assert.ok(re.test("Canvas"));
+  assert.ok(re.test("Canvas Create and edit documents"));
+  assert.ok(re.test("画布协作"));
+  assert.ok(re.test("画布"));
+  assert.ok(!re.test("Create music with canvas art"));
+  assert.ok(!re.test("生成音乐"));
+});
+
+test("configurePageComposer: checked Canvas menu item without chip must not send", async (t) => {
+  const browser = await launchChromium(t);
+  if (!browser) return;
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<!DOCTYPE html><html><body><main>
+      <div class="input-area-container">
+        <div id="chips"></div>
+        <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+        <button aria-label="上传和工具" id="plus">+</button>
+        <button data-test-id="bard-mode-menu-button">Auto</button>
+      </div>
+      <div id="menu" style="display:none">
+        <button role="menuitemcheckbox" aria-checked="true" id="item-canvas">Canvas</button>
+        <button role="menuitem" id="item-music">Create music canvas art</button>
+      </div></main>
+      <script>
+        const menu = document.getElementById('menu');
+        document.getElementById('plus').addEventListener('click', () => {
+          menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
+        });
+        // Clicking Canvas creates NO chip (activation silently failed upstream).
+        document.getElementById('item-canvas').addEventListener('click', () => { menu.style.display='none'; });
+      </script></body></html>`);
+    await assert.rejects(
+      () => configurePageComposer(page, { tools: ["canvas"], model: "auto" }),
+      (err) => /canvas/.test(err.message) && /not sent as plain chat/.test(err.message)
+    );
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});
+
+test("runPageStreamingLoop: canvas turn answered by music refusal fails explicitly", async () => {
+  let cid = "cid-canvas-music";
+  const emitter = {
+    getCid: () => cid,
+    setCid: (v) => { cid = v; },
+    getTriplet: () => ({ userId: "u-c", cid, requestId: "req-cm" }),
+    emitEvent: () => {},
+  };
+  await assert.rejects(
+    () =>
+      runPageStreamingLoop({
+        runtime: { slotId: "slot-c", bindCidPage: () => {} },
+        page: { isClosed: () => false },
+        tripletEmitter: emitter,
+        controller: new AbortController(),
+        tracker: new TurnDeltaTracker(),
+        activeRecord: { turnIndex: 1, latestTurn: null },
+        wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+        pollIntervalMs: 15,
+        timeoutMs: 5000,
+        stableTicksRequired: 2,
+        expectMediaKinds: [],
+        requestedTools: ["canvas"],
+        readSnapshot: async () => ({
+          found: true,
+          turnIndex: 1,
+          cid,
+          isGenerating: false,
+          hasActionBar: true,
+          hasStopButton: false,
+          activeSpinnerCount: 0,
+          rawTurn: {
+            role: "model",
+            markdown: "目前音乐生成功能还在 Beta 阶段，暂时避开涉及政治、宗教或可能敏感主题的内容。",
+            media: [],
+            canvases: [],
+          },
+        }),
+      }),
+    (err) => /Canvas was not created upstream/.test(err.message)
+  );
 });

@@ -2722,6 +2722,13 @@ function createAppController() {
     };
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
+    // Tools are one-shot: clear the composer chip as soon as the send is
+    // accepted (success or failure). The payload copy below and
+    // lastFailedSubmitPayload retain the tools, so retry re-sends with
+    // the original tool without a residual chip.
+    if (Array.isArray(payload.tools) && payload.tools.length > 0) {
+      appStore.setTools([]);
+    }
 
     // Cancel any in-flight conversation load or background watch so it can never overwrite the newly submitted turn
     abortActiveWatchStream();

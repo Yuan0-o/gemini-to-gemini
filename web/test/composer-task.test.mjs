@@ -901,6 +901,17 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   assert.equal("inlineFiles" in submittedPayloads[0], false);
   assert.equal(drafts.hasUnsyncedCanvasEdit("conv-draft", "cv-1"), true);
   assert.equal(drafts.loadDraft("conv-draft").text, "");
+  // Tools are one-shot: payload carried image_gen, chip cleared after send.
+  assert.deepEqual(submittedPayloads[0].tools, ["image_gen"]);
+  assert.deepEqual(store.getState().tools, []);
+  // Same for Canvas: next send carries it once, then plain chat default.
+  composer.toggleTool("canvas");
+  composer.setText("make a doc");
+  const subRes2 = await composer.submit();
+  assert.equal(subRes2.submitted, true);
+  assert.deepEqual(submittedPayloads[1].tools, ["canvas"]);
+  assert.deepEqual(store.getState().tools, []);
+  assert.equal("tools" in drafts.loadDraft("conv-draft"), false);
 
   // 5) 多用户共享槽位排队提示条与“取消排队” + 流式回复“停止生成”
   const streamMeta = store.beginStream({ userId: "u4", cid: "conv-draft", requestId: "req-queue-1" });

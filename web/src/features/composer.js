@@ -1849,14 +1849,11 @@ export function createComposer(options = {}) {
       if (!isCurrentTemporary()) {
         drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
       }
-      // After sending an image message on mobile, auto-collapse to the official single-line compact pill (desktop keeps the compact three-row image card; 1:1 with both official clients)
-      if (
-        st.tools.includes("image_gen") &&
-        typeof win !== "undefined" &&
-        Number(win?.innerWidth) > 0 &&
-        Number(win?.innerWidth) <= 768
-      ) {
-        store.setTools(st.tools.filter((t) => t !== "image_gen"));
+      // Tools are one-shot: after sending, clear every tool chip so the
+      // next message is plain chat unless the user re-selects a tool.
+      // (Payload already captured the tools; retry carries them itself.)
+      if (st.tools.length > 0) {
+        store.setTools([]);
       }
       closeAllMenus({ unregisterOverlays: true });
       render();

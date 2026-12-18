@@ -215,25 +215,25 @@ export const X11_TOOL_SPECS = Object.freeze({
       "(?:create\\s+images?|generate\\s+images?|^images?$|^image$|生成图像|生成图片|创建图片|创建图像|图片生成|图像生成|画图)",
     excludeRe: "(?:upload|drive|photos|notebook|canvas|video|music|deep\\s+research|上传|画布|视频|音乐|深度研究)",
     chipWords: Object.freeze(["image", "images", "图片", "图像"]),
-    chipPhrases: Object.freeze(["images", "image", "图片", "图像", "生成图像", "生成图片"]),
+    chipPhrases: Object.freeze(["create image", "create images", "images", "image", "创建图片", "创建图像", "图片", "图像", "生成图像", "生成图片"]),
   }),
   video_gen: Object.freeze({
     label: "Create video",
     itemRe: "(?:create\\s+videos?|generate\\s+videos?|^videos?$|^video$|生成视频|创建视频|视频生成)",
     excludeRe: "(?:upload|template|drive|photos|image|music|canvas|上传|模板|图片|图像|音乐|画布)",
     chipWords: Object.freeze(["video", "videos", "视频"]),
-    chipPhrases: Object.freeze(["video", "videos", "视频", "生成视频"]),
+    chipPhrases: Object.freeze(["create video", "video", "videos", "创建视频", "视频", "生成视频"]),
   }),
   music_gen: Object.freeze({
     label: "Create music",
     itemRe: "(?:create\\s+music|generate\\s+music|^music$|生成音乐|创建音乐|音乐生成)",
     excludeRe: "(?:upload|template|drive|photos|image|video|canvas|上传|模板|图片|图像|视频|画布)",
     chipWords: Object.freeze(["music", "音乐"]),
-    chipPhrases: Object.freeze(["music", "音乐", "生成音乐"]),
+    chipPhrases: Object.freeze(["create music", "music", "创建音乐", "音乐", "生成音乐"]),
   }),
   canvas: Object.freeze({
     label: "Canvas",
-    itemRe: "(?:^canvas$|canvas\\b|画布协作|画布)",
+    itemRe: "^\\s*(?:canvas\\b|画布协作|协作画布|画布)",
     excludeRe: "(?:upload|drive|photos|上传)",
     chipWords: Object.freeze(["canvas", "画布"]),
     chipPhrases: Object.freeze(["canvas", "画布协作", "画布"]),
@@ -700,7 +700,7 @@ export async function x11EnableToolOnPage(
     await sleep(450, signal);
 
     const overlaySel =
-      '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button';
+      '.cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button, [role="menu"] [role="menuitemcheckbox"], [role="menu"] [role="menuitem"], [role="menu"] gem-menu-item, [role="menu"] button, gem-menu-item';
     let itemPt = null;
     for (let i = 0; i < 6; i += 1) {
       itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
@@ -714,16 +714,38 @@ export async function x11EnableToolOnPage(
       if (morePt) {
         await smoothMouseMove(display, cursor.x, cursor.y, morePt.x, morePt.y, { steps: 4, signal });
         cursor = { x: morePt.x, y: morePt.y };
-        await sleep(90, signal);
-        await xdo(display, ["click", "1"], signal);
-        await sleep(360, signal);
-        for (let i = 0; i < 5; i += 1) {
+        await sleep(420, signal); // hover may open the submenu
+        for (let i = 0; i < 3 && !itemPt; i += 1) {
           itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
             excludeRegexSource: spec.excludeRe,
           });
-          if (itemPt) break;
-          await sleep(120, signal);
+          if (!itemPt) await sleep(120, signal);
         }
+        if (!itemPt) {
+          await xdo(display, ["click", "1"], signal);
+          await sleep(420, signal);
+          for (let i = 0; i < 6 && !itemPt; i += 1) {
+            itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+              excludeRegexSource: spec.excludeRe,
+            });
+            if (!itemPt) {
+              await xdo(display, ["click", "5"], signal).catch(() => {}); // wheel down
+              await sleep(160, signal);
+            }
+          }
+        }
+      } else {
+        // No More-tools entry: item may be below the fold in the main menu.
+        for (let i = 0; i < 4 && !itemPt; i += 1) {
+          await xdo(display, ["click", "5"], signal).catch(() => {});
+          await sleep(160, signal);
+          itemPt = await queryScreenPointByRegex(page, overlaySel, spec.itemRe, {
+            excludeRegexSource: spec.excludeRe,
+          });
+        }
+      }
+      if (!itemPt && toolId === "canvas") {
+        try { console.info("[canvas] menu_item_not_found", { attempt }); } catch {}
       }
     }
     if (!itemPt) {
@@ -1200,8 +1222,15 @@ export async function x11SubmitPromptOnPage(
           throw toolActivationError(missing[0], `mutual_exclusion:${missing.join(",")}`);
         }
       }
+      const staleAfter = activeAfter.filter((t) => !requestedTools.includes(t));
+      if (staleAfter.length > 0) {
+        throw toolActivationError(staleAfter[0], `stale_tool_still_active:${staleAfter.join(",")}`);
+      }
       if (requestedTools.length > 0) {
         logX11ToolOutcome("tools_ready", { tools: requestedTools, active: activeAfter });
+        if (requestedTools.includes("canvas")) {
+          try { console.info("[canvas] activation_verified", { active: activeAfter }); } catch {}
+        }
       }
     }
 

@@ -27,7 +27,7 @@ import {
   normalizeRpcTools,
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
+import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage, x11ReadActiveToolsOnPage } from "./x11-native-input.mjs";
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
 import { startAttachProgress } from "./attach-progress.mjs";
@@ -155,15 +155,15 @@ const TOOL_CHIP_SPECS = Object.freeze({
   }),
   image_gen: Object.freeze({
     chipWords: Object.freeze(["image", "images", "图片", "图像"]),
-    chipPhrases: Object.freeze(["images", "image", "图片", "图像", "生成图像", "生成图片"]),
+    chipPhrases: Object.freeze(["create image", "create images", "images", "image", "创建图片", "创建图像", "图片", "图像", "生成图像", "生成图片"]),
   }),
   video_gen: Object.freeze({
     chipWords: Object.freeze(["video", "videos", "视频"]),
-    chipPhrases: Object.freeze(["video", "videos", "视频", "生成视频"]),
+    chipPhrases: Object.freeze(["create video", "video", "videos", "创建视频", "视频", "生成视频"]),
   }),
   music_gen: Object.freeze({
     chipWords: Object.freeze(["music", "音乐"]),
-    chipPhrases: Object.freeze(["music", "音乐", "生成音乐"]),
+    chipPhrases: Object.freeze(["create music", "music", "创建音乐", "音乐", "生成音乐"]),
   }),
   guided_learning: Object.freeze({
     chipWords: Object.freeze(["guided learning", "learning", "引导式学习", "指导式学习"]),
@@ -301,6 +301,32 @@ export function assessExpectedMediaWait({
     return { hold: false, fail: true, reason: "media_missing" };
   }
   return { hold: false, fail: false, reason: "text_answer_without_media" };
+}
+
+const OTHER_TOOL_REFUSAL_RE =
+  /(音乐生成|生成音乐|music generation|create music|视频生成|生成视频|video generation|图像生成|生成图像|image generation)/i;
+const REFUSAL_TEXT_RE =
+  /(beta|暂时|无法|不能|抱歉|避开|敏感|can'?t|cannot|unable|not able|policy|refus)/i;
+
+/**
+ * Canvas completion contract. A canvas turn that settles with no canvas
+ * artifact and an other-tool (music/video/image) refusal means the wrong
+ * tool/context answered upstream — that must surface as an explicit
+ * failure, never as a normal answer. Substantive text without a canvas
+ * (e.g. a clarifying question) still settles.
+ */
+export function assessCanvasCompletion({ requestedTools = [], canvases = [], markdown = "" } = {}) {
+  if (!Array.isArray(requestedTools) || !requestedTools.includes("canvas")) {
+    return { fail: false, reason: "not_requested" };
+  }
+  if (Array.isArray(canvases) && canvases.length > 0) {
+    return { fail: false, reason: "canvas_present" };
+  }
+  const text = String(markdown || "").trim();
+  if (text && OTHER_TOOL_REFUSAL_RE.test(text) && REFUSAL_TEXT_RE.test(text)) {
+    return { fail: true, reason: "other_tool_refusal" };
+  }
+  return { fail: false, reason: "text_without_canvas" };
 }
 
 // Confirmation-card button classification. One-time Allow is always preferred;
@@ -1830,6 +1856,34 @@ export async function runPageStreamingLoop({
         // no stop button, no active spinner, turn unchanged. This
         // overrides isGenerating false positives (unmapped-blob pending
         // placeholder, stuck aria-busy) that spun until the deadline.
+        if (
+          Array.isArray(requestedTools) &&
+          requestedTools.includes("canvas") &&
+          hasObservedOutput &&
+          Boolean(snap.hasActionBar) &&
+          !snap.hasStopButton &&
+          !(Number(snap.activeSpinnerCount) > 0)
+        ) {
+          const canvasAssessment = assessCanvasCompletion({
+            requestedTools,
+            canvases: normalized?.canvases || activeRecord.latestTurn?.canvases || [],
+            markdown: normalized?.markdown || snap.rawTurn.markdown || "",
+          });
+          if (canvasAssessment.fail) {
+            try {
+              console.info("[canvas] completion_failed", {
+                reason: canvasAssessment.reason,
+                canvasCount: 0,
+                tools: requestedTools,
+              });
+            } catch {}
+            throw createRelayError(
+              502,
+              "UPSTREAM_BUSY",
+              "Canvas was not created upstream (a different tool answered instead). Please retry."
+            );
+          }
+        }
         const upstreamFinished =
           hasObservedOutput &&
           Boolean(snap.hasActionBar) &&
@@ -2863,11 +2917,11 @@ export async function configurePageComposer(
         if (!hay) continue;
         if (excludeWords.some((w) => hay.includes(w))) continue;
         let score = 0;
+        const firstLine = hay.split(/[\n·|]/)[0].trim();
         for (const w of spec.words) {
           const word = w.toLowerCase();
-          if (hay === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word)) score = Math.max(score, 2);
-          else if (hay.includes(word)) score = Math.max(score, 1);
+          if (hay === word || firstLine === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
         }
         if (score > bestScore) { bestScore = score; best = el; }
       }
@@ -2993,11 +3047,11 @@ export async function configurePageComposer(
         if (!hay) continue;
         if (excludeWords.some((w) => hay.includes(w))) continue;
         let score = 0;
+        const firstLine = hay.split(/[\n·|]/)[0].trim();
         for (const w of spec.words) {
           const word = w.toLowerCase();
-          if (hay === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word)) score = Math.max(score, 2);
-          else if (hay.includes(word)) score = Math.max(score, 1);
+          if (hay === word || firstLine === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
         }
         if (score > bestScore) { bestScore = score; best = el; }
       }
@@ -3047,8 +3101,10 @@ export async function configurePageComposer(
               return { ok: true, via: "menu_chip" };
             }
           }
-          // Some tools show no chip; a checked menu entry is proof enough.
-          const recheck = findMenuItem(spec, excludeWords);
+          // Only chip-less tools may verify via a checked menu entry.
+          // Canvas/media require their specific chip, no exceptions.
+          const recheck = (spec.id === "deep_research" || spec.id === "guided_learning")
+            ? findMenuItem(spec, excludeWords) : null;
           if (recheck && isChecked(recheck)) {
             await closeOverlay(wait);
             return { ok: true, via: "menu_checked" };
@@ -3150,11 +3206,11 @@ export async function configurePageComposer(
         if (!hay) continue;
         if (excludeWords.some((w) => hay.includes(w))) continue;
         let score = 0;
+        const firstLine = hay.split(/[\n·|]/)[0].trim();
         for (const w of spec.words) {
           const word = w.toLowerCase();
-          if (hay === word) score = Math.max(score, 3);
-          else if (hay.startsWith(word)) score = Math.max(score, 2);
-          else if (hay.includes(word)) score = Math.max(score, 1);
+          if (hay === word || firstLine === word) score = Math.max(score, 3);
+          else if (hay.startsWith(word + " ") || hay.startsWith(word + "\n")) score = Math.max(score, 2);
         }
         if (score > bestScore) { bestScore = score; best = el; }
       }
@@ -3169,6 +3225,10 @@ export async function configurePageComposer(
           await wait(300);
           const stillMissing = [];
           for (const spec of specs.filter((s) => missingIds.includes(s.id))) {
+            if (spec.id !== "deep_research" && spec.id !== "guided_learning") {
+              stillMissing.push(spec.id);
+              continue;
+            }
             const item = findMenuItem(spec, excludeWords);
             if (!item || !isChecked(item)) stillMissing.push(spec.id);
           }
@@ -3201,6 +3261,25 @@ export async function configurePageComposer(
         "UPSTREAM_BUSY",
         `Could not enable the requested ${toolId} tool upstream (${res?.reason || "unknown"}); the message was not sent as plain chat. Please retry.`
       );
+    }
+  }
+
+  if (normTools.length > 0) {
+    const activeNow = await x11ReadActiveToolsOnPage(page).catch(() => []);
+    const staleNow = activeNow.filter((t) => !normTools.includes(t) && !preservedTools.includes(t));
+    if (staleNow.length > 0) {
+      logMediaToolOutcome("tool_activation", { tools: normTools, ok: false, reason: `stale_tool_still_active:${staleNow.join(",")}` });
+      if (normTools.includes("canvas")) {
+        try { console.info("[canvas] activation_blocked_stale_tool", { stale: staleNow }); } catch {}
+      }
+      throw createRelayError(
+        502,
+        "UPSTREAM_BUSY",
+        `A stale ${staleNow[0]} tool is still active upstream; the message was not sent. Please retry.`
+      );
+    }
+    if (normTools.includes("canvas")) {
+      try { console.info("[canvas] activation_verified", { via: "dom", active: activeNow }); } catch {}
     }
   }
 
