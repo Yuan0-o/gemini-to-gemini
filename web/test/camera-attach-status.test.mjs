@@ -55,3 +55,62 @@ test("uploading_attachments status is visible, then ready replaces it", () => {
   });
   assert.equal(ready.thinking.title, "In Gemini");
 });
+
+test("attachment status is monotonic: dedupe, no regress, terminal lock", () => {
+  const base = { role: "model", markdown: "", thinking: { title: "", isThinking: false } };
+  const tick = (t, elapsedMs) =>
+    applyTurnSseDelta(t, "status", {
+      stage: "uploading_attachments",
+      phase: "uploading_attachments",
+      elapsedMs,
+      statusText: "Sending to Gemini…",
+    });
+  const s1 = tick(base, 400); // rounds to 0s
+  assert.equal(s1.attachmentPhase, "sending");
+  assert.equal(s1.thinking.title, "Sending to Gemini…");
+  // Duplicate tick (same second) is a no-op: same reference, no re-render.
+  assert.equal(tick(s1, 499), s1);
+  const s2 = tick(s1, 1600);
+  assert.equal(s2.thinking.title, "Sending to Gemini… 2s");
+  // Out-of-order / lower elapsed never lowers the seconds.
+  assert.equal(tick(s2, 600), s2);
+  // Ready is terminal: late progress cannot overwrite it.
+  const ready = applyTurnSseDelta(s2, "status", {
+    stage: "attachments_ready",
+    phase: "attachments_ready",
+    statusText: "In Gemini",
+  });
+  assert.equal(ready.attachmentPhase, "ready");
+  assert.equal(ready.thinking.title, "In Gemini");
+  assert.equal(tick(ready, 9000), ready);
+  const readyAgain = applyTurnSseDelta(ready, "status", {
+    stage: "attachments_ready",
+    phase: "attachments_ready",
+    statusText: "In Gemini",
+  });
+  assert.equal(readyAgain, ready);
+});
+
+test("attachment failure is terminal and locks out progress", () => {
+  const base = { role: "model", markdown: "", thinking: { title: "", isThinking: false } };
+  const sending = applyTurnSseDelta(base, "status", {
+    stage: "uploading_attachments",
+    elapsedMs: 1000,
+  });
+  const failed = applyTurnSseDelta(sending, "status", {
+    stage: "uploading_attachments",
+    error: "Attachment failed · Retry",
+  });
+  assert.equal(failed.attachmentPhase, "failed");
+  assert.equal(failed.thinking.title, "Failed · Retry");
+  const late = applyTurnSseDelta(failed, "status", {
+    stage: "uploading_attachments",
+    elapsedMs: 5000,
+  });
+  assert.equal(late, failed);
+  const lateReady = applyTurnSseDelta(failed, "status", {
+    stage: "attachments_ready",
+    statusText: "In Gemini",
+  });
+  assert.equal(lateReady, failed);
+});

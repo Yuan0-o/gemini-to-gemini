@@ -326,6 +326,12 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     },
     stopped: Boolean(src.stopped),
     isStreaming: Boolean(src.isStreaming),
+    // Attachment status state machine: "" -> "sending" -> "ready"|"failed".
+    // Monotonic only; terminal phases lock against late progress events.
+    attachmentPhase: ["sending", "ready", "failed"].includes(src.attachmentPhase)
+      ? src.attachmentPhase
+      : "",
+    attachmentElapsedSec: Math.max(0, Math.floor(Number(src.attachmentElapsedSec) || 0)),
     ...(src.error
       ? {
           error: String(
@@ -560,13 +566,47 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       payload.stage === "attachments_ready" ||
       payload.phase === "attachments_ready"
     ) {
-      // Attachment-to-Gemini progress must be visible: previously these
-      // status events were dropped here and the appStore phase is never
-      // rendered, so the UI stayed on the staged copy even after the file
-      // had reached Google.
-      next.thinking.title = statusMsg || "Sending to Gemini…";
-      next.thinking.isThinking = true;
-      next.isStreaming = true;
+      // Attachment status is a one-way state machine:
+      // sending -> ready | failed. Progress ticks (0.5s) never regress
+      // the phase, never lower the elapsed seconds, never overwrite a
+      // terminal state, and duplicate ticks change nothing (returning
+      // the original turn lets the caller skip re-rendering).
+      const prevPhase = next.attachmentPhase;
+      const terminal = prevPhase === "ready" || prevPhase === "failed";
+      const isReady =
+        payload.stage === "attachments_ready" || payload.phase === "attachments_ready";
+      const statusErrorEarly = extractStreamErrorMessage(payload);
+      if (terminal) {
+        if (payload.goalStatus === undefined && !statusErrorEarly) return turn;
+      } else if (isReady) {
+        next.attachmentPhase = "ready";
+        next.thinking.title = "In Gemini";
+        next.thinking.isThinking = true;
+        next.isStreaming = true;
+      } else if (statusErrorEarly) {
+        next.attachmentPhase = "failed";
+        next.thinking.title = "Failed · Retry";
+        next.isStreaming = true;
+      } else {
+        const rawSecs = Number.isFinite(Number(payload.elapsedMs))
+          ? Math.round(Number(payload.elapsedMs) / 1000)
+          : Number((statusMsg.match(/(\d+)s\s*$/) || [])[1]) || 0;
+        const secs = Math.max(next.attachmentElapsedSec, rawSecs);
+        const label = secs > 0 ? `Sending to Gemini… ${secs}s` : "Sending to Gemini…";
+        if (
+          prevPhase === "sending" &&
+          secs === next.attachmentElapsedSec &&
+          next.thinking.title === label &&
+          payload.goalStatus === undefined
+        ) {
+          return turn;
+        }
+        next.attachmentPhase = "sending";
+        next.attachmentElapsedSec = secs;
+        next.thinking.title = label;
+        next.thinking.isThinking = true;
+        next.isStreaming = true;
+      }
     } else if (payload.stage === "retrying" || /retrying|resending/i.test(statusMsg)) {
       next.thinking.title = statusMsg || "The upstream model channel is not responding; resending automatically…";
       next.thinking.isThinking = true;
@@ -2814,6 +2854,7 @@ export function createTurnRenderer(options = {}) {
     const arrIdx = resolveTurnArrayIndex(turnIndex);
     if (arrIdx < 0) return false;
     const nextTurn = applyTurnSseDelta(turns[arrIdx], eventName, data);
+    if (nextTurn === turns[arrIdx]) return true; // deduped progress tick
     turns[arrIdx] = nextTurn;
     rerenderSingleTurn(nextTurn.turnIndex);
     if (String(eventName).toLowerCase() === "done") {
