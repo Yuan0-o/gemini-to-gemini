@@ -73,7 +73,7 @@ export function detectPreviewType({ name = "", mimeType = "" } = {}) {
   const ext = fileExtension(name);
   const mime = String(mimeType || "").trim().toLowerCase().split(";")[0].trim();
 
-  if (ext === "md" || ext === "markdown" || mime === "text/markdown") {
+  if (ext === "md" || ext === "markdown" || mime === "text/markdown" || mime === "text/x-markdown") {
     return { type: "markdown", language: "markdown" };
   }
   if (ext === "csv" || mime === "text/csv") return { type: "csv", delimiter: "," };
@@ -641,7 +641,7 @@ export function openAttachmentPreview({
 
       if (type === "markdown") {
         const wrap = doc.createElement("div");
-        wrap.className = "gem-att-preview-markdown gem-markdown";
+        wrap.className = "gem-att-preview-markdown gem-turn-markdown";
         wrap.innerHTML = renderMarkdownPipeline(text, { streaming: false }).html;
         bodyEl.appendChild(wrap);
       } else if (type === "csv") {

@@ -3363,12 +3363,20 @@ function __createBrowserTurnExtractor() {
         return "";
       }
 
-      // Strikethrough (<del>, <s>, <strike>)
-      if (tag === "del" || tag === "s" || tag === "strike") {
+      // Strikethrough (<del>, <s>, <strike>, inline line-through style).
+      // Leading/trailing whitespace moves outside the ~~ delimiters:
+      // "~~ text ~~" is literal tildes in GFM, " ~~text~~ " renders.
+      const isLineThroughSpan =
+        tag === "span" &&
+        /text-decoration(?:-line)?\s*:[^;]*line-through/i.test(
+          String(node.getAttribute("style") || "")
+        );
+      if (tag === "del" || tag === "s" || tag === "strike" || isLineThroughSpan) {
         const inner = Array.from(node.childNodes)
           .map((c) => toMd(c, listDepth, insideCanvas))
           .join("");
-        return inner.trim() ? `~~${inner}~~` : "";
+        const m = inner.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        return m[2] ? `${m[1]}~~${m[2]}~~${m[3]}` : "";
       }
 
       // Semantic superscript & subscript

@@ -12,17 +12,21 @@ process.env.GENERATED_FILE_CACHE_DIR = path.join(testRoot, "file-cache");
 const {
   synthesizeDocumentFiles,
   inferCanvasFileFormat,
+  inferFormatFromText,
+  normalizeFormat,
   detectFileRequest,
   buildLocalFile,
   buildZip,
   crc32,
+  htmlToMarkdown,
+  markdownToSafeHtml,
 } = await import("../src/document-files.mjs");
 const { GeneratedFileCache, GENERATED_FILE_CACHE_TTL_MS } = await import(
   "../src/generated-file-cache.mjs"
 );
 const { normalizeExtractedTurn, normalizeConversationTurns, GENERATED_FILE_CHIP_SELECTOR } =
   await import("../src/turn-extractor.mjs");
-const { downloadGeneratedFile, prefetchGeneratedFiles, sanitizeFileDomProbe } = await import(
+const { downloadGeneratedFile, prefetchGeneratedFiles, sanitizeFileDomProbe, nativeExportFormatAliases, normalizeTurnWithGenUi } = await import(
   "../src/slot-chat-actions.mjs"
 );
 
@@ -65,6 +69,79 @@ describe("format inference", () => {
     );
     assert.equal(inferCanvasFileFormat({ title: "script", kind: "code", language: "python" }), "py");
     assert.equal(inferCanvasFileFormat({ title: "page", kind: "html" }), "html");
+  });
+
+  it("recognizes standalone/dotted md and Chinese md requests (not PDF fallback)", () => {
+    const mdPrompts = [
+      "生成一个 md 文件", "保存为 md 文档", "生成一个 md 文档", "导出为 MD",
+      "给我一个md", "转成.md", "把这段文字转成 md", "写一个 md 格式的文档",
+      "保存成 md 文件", "make a md file", "make a MD document",
+      "create a .md file", "export as .md please", "output as .MD",
+      "generate README.md", "save as notes.md", "make a .md",
+    ];
+    for (const prompt of mdPrompts) {
+      assert.equal(inferFormatFromText(prompt), "md", prompt);
+      assert.deepEqual(detectFileRequest(prompt), { requested: true, format: "md" }, prompt);
+      assert.equal(
+        inferCanvasFileFormat({ title: "Report", kind: "document" }, { prompt }),
+        "md",
+        prompt
+      );
+    }
+    // Chinese branch also covers txt/html/json/tsv/zip.
+    for (const [prompt, ext] of [
+      ["转为 txt", "txt"], ["导出为 html", "html"], ["导出 json 文件", "json"],
+      ["转成 tsv", "tsv"], ["导出 zip 文件", "zip"],
+    ]) {
+      assert.deepEqual(detectFileRequest(prompt), { requested: true, format: ext }, prompt);
+    }
+  });
+
+  it("target/output format wins over source format and filename", () => {
+    for (const [prompt, ext] of [
+      ["convert this pdf to markdown", "md"],
+      ["把 pdf 转成 markdown", "md"],
+      ["make a markdown file with a pdf link", "md"],
+      ["write a 500 word markdown file", "md"],
+      ["convert report.pdf to markdown", "md"],
+      ["read notes.txt and output as md", "md"],
+      ["convert markdown to pdf", "pdf"],
+      ["export to word", "docx"],
+    ]) {
+      assert.equal(inferFormatFromText(prompt), ext, prompt);
+    }
+  });
+
+  it("cmd/amd/chmod do not infer md; bare document canvas still defaults to pdf", () => {
+    for (const prompt of ["cmd", "amd", "chmod", "run the cmd command"]) {
+      assert.equal(inferFormatFromText(prompt), "", prompt);
+      assert.equal(detectFileRequest(prompt).requested, false, prompt);
+    }
+    assert.equal(
+      inferCanvasFileFormat({ title: "Report", kind: "document", language: "markdown" }),
+      "pdf"
+    );
+    assert.equal(inferCanvasFileFormat({ title: "Report", kind: "document" }), "pdf");
+  });
+
+  it("canvas title/subtitle format hints normalize to md", () => {
+    assert.equal(inferCanvasFileFormat({ title: "notes.markdown", kind: "document" }), "md");
+    assert.equal(inferCanvasFileFormat({ title: "my_notes.md (draft)", kind: "document" }), "md");
+    assert.equal(inferCanvasFileFormat({ title: "Markdown Notes", kind: "document" }), "md");
+    assert.equal(
+      inferCanvasFileFormat({ title: "Report", kind: "document", subtitle: "md" }),
+      "md"
+    );
+    // Generic title must not override an explicit prompt format.
+    assert.equal(
+      inferCanvasFileFormat({ title: "Project Document", kind: "document" }, { prompt: "make a md file" }),
+      "md"
+    );
+    assert.equal(normalizeFormat("markdown"), "md");
+    assert.equal(normalizeFormat(".MD"), "md");
+    assert.equal(normalizeFormat("htm"), "html");
+    assert.equal(normalizeFormat("yml"), "yaml");
+    assert.equal(normalizeFormat("text"), "txt");
   });
 
   it("detects clear file requests only", () => {
@@ -540,6 +617,77 @@ describe("browser extraction: shadow DOM, click-only, artifact, panel scope", ()
       </immersive-entry-chip>`);
     assert.ok(turn.pendingMedia.file >= 1, JSON.stringify(turn.pendingMedia));
     assert.ok(turn.canvases.some((c) => c.pending));
+  });
+});
+
+describe("strikethrough conversion + native export aliases + re-sync format", () => {
+  it("htmlToMarkdown preserves del/s/strike/line-through as ~~...~~", () => {
+    const md = htmlToMarkdown(
+      "<!DOCTYPE html><html><body><p>a <del> old </del> b <s>gone</s> " +
+        '<strike>out</strike> <span style="text-decoration: line-through">styled</span></p>' +
+        "<ul><li><del> item </del> x</li></ul></body></html>"
+    );
+    assert.match(md, /~~old~~/);
+    assert.match(md, /~~gone~~/);
+    assert.match(md, /~~out~~/);
+    assert.match(md, /~~styled~~/);
+    assert.match(md, /- ~~item~~/);
+  });
+
+  it("markdownToSafeHtml renders ~~a~b~~ and keeps `~~keep~~` in code", () => {
+    const html = markdownToSafeHtml("~~a~b~~ and `~~keep~~` and ~~x~~");
+    assert.match(html, /<del>a~b<\/del>/);
+    assert.match(html, /<code>~~keep~~<\/code>/);
+    assert.match(html, /<del>x<\/del>/);
+    assert.match(html, /del,s\{text-decoration:line-through\}/);
+  });
+
+  it("buildDocx emits <w:strike/> runs; buildLocalFile normalizes markdown format", async () => {
+    const docx = await buildLocalFile({
+      title: "Report",
+      content: "Hello ~~old~~ new and `~~keep~~` code.\n",
+      format: "docx",
+    });
+    const xml = docx.buffer.toString();
+    assert.ok(xml.includes("<w:strike/>"), "docx strike run");
+    assert.ok(xml.includes("~~keep~~"), "code span stays literal");
+    const md = await buildLocalFile({ title: "notes", content: "# Hi\n", format: "markdown" });
+    assert.equal(md.filename, "notes.md");
+    assert.equal(md.format, "md");
+  });
+
+  it("native export aliases cover md<->Markdown and txt<->plain text", () => {
+    assert.deepEqual(nativeExportFormatAliases("md"), ["md", "markdown"]);
+    assert.deepEqual(nativeExportFormatAliases("markdown"), ["md", "markdown"]);
+    assert.ok(nativeExportFormatAliases("txt").includes("plain text"));
+    assert.ok(nativeExportFormatAliases("docx").includes("word"));
+  });
+
+  it("re-normalization without prompt recovers preceding user prompt (md survives)", async () => {
+    const nodes = [
+      { tagName: "USER-QUERY", textContent: "生成一个 md 文件", getAttribute: () => null },
+      { tagName: "MODEL-RESPONSE", textContent: "done", getAttribute: () => null },
+    ];
+    const prevDocument = globalThis.document;
+    globalThis.document = { querySelectorAll: () => nodes };
+    try {
+      const page = { isClosed: () => false, evaluate: async (fn, arg) => fn(arg) };
+      const turn = await normalizeTurnWithGenUi(
+        page,
+        {
+          role: "model",
+          markdown: "done",
+          canvases: [{ canvasId: "cv-md", title: "Report", kindHint: "document", language: "markdown", content: DOC }],
+          generatedFiles: [],
+        },
+        { runtime: { slotId: "slot-md" }, userId: "alice", cid: "convMd", turnIndex: 1, resolveFrames: false }
+      );
+      assert.equal(turn.generatedFiles[0].filename, "Report.md");
+      assert.equal(turn.generatedFiles[0].format, "md");
+    } finally {
+      if (prevDocument === undefined) delete globalThis.document;
+      else globalThis.document = prevDocument;
+    }
   });
 });
 

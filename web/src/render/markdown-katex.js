@@ -693,6 +693,18 @@ export function protectCodeRegions(markdown, nonceOrOptions = undefined) {
     pos = runEnd;
   }
 
+  // Same-line ~~~strike~~~ (line-start or mid-line) is strikethrough,
+  // not a tilde fence: rewrite triple-tilde runs to ~~ so marked
+  // renders <del> instead of a <pre><code> block with a bogus
+  // "language-strike~~~" info string. Runs after code protection, so
+  // ~~~ inside fenced/inline code stays literal; whitespace just
+  // inside the runs moves outside (GFM forbids it inside ~~).
+  result = result.replace(
+    /(?<!\\)~{3,}(\s*)((?:(?!~{3,})[^\n])+?)(\s*)~{3,}/g,
+    (whole, lead, inner, trail) =>
+      inner.trim() ? `${lead}~~${inner.trim()}~~${trail}` : whole
+  );
+
   return {
     text: result,
     nonce: safeNonce,

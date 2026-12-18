@@ -55,6 +55,7 @@ import {
   extensionOf,
   inferFormatFromText,
   mimeForFormat,
+  normalizeFormat,
 } from "./document-files.mjs";
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
 
@@ -1593,7 +1594,42 @@ function buildPartialTurnFromTracker(tracker, { turnIndex = 0, latestTurn = null
   };
 }
 
-async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, turnIndex, resolveFrames = true, prompt = "" } = {}) {
+/**
+ * Preceding user prompt for a model turn, read from the page DOM.
+ * Re-normalization paths that have no prompt in scope (draft switch,
+ * canvas sync, research cancel, elicitation dismiss) use this so a
+ * synthesized canvas file keeps its requested format (e.g. .md)
+ * instead of reverting to the PDF default on re-sync.
+ */
+export async function readPrecedingUserPromptFromPage(page, turnIndex) {
+  if (!page || isPageClosed(page) || typeof page.evaluate !== "function") return "";
+  try {
+    const text = await page.evaluate((idx) => {
+      const nodes = Array.from(
+        document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+      );
+      const isUser = (el) =>
+        el.tagName.toLowerCase() === "user-query" ||
+        String(el.getAttribute("data-role") || "").toLowerCase() === "user";
+      let start;
+      if (Number.isInteger(idx) && idx >= 0) {
+        if (idx >= nodes.length) return "";
+        start = idx - 1;
+      } else {
+        start = nodes.length - 1;
+      }
+      for (let i = start; i >= 0; i -= 1) {
+        if (isUser(nodes[i])) return String(nodes[i].textContent || "").trim().slice(0, 4000);
+      }
+      return "";
+    }, turnIndex);
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, turnIndex, resolveFrames = true, prompt = "" } = {}) {
   if (!rawTurn || typeof rawTurn !== "object") return null;
   let workingTurn = rawTurn;
   if (
@@ -1609,13 +1645,21 @@ async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, cid, tur
     });
     workingTurn = { ...rawTurn, canvases: resolvedCanvases };
   }
+  // No prompt in scope (draft switch / canvas sync / stop / dismiss
+  // re-normalization): recover the preceding user prompt from the DOM
+  // when canvases are present so synthesized file formats survive.
+  const effectivePrompt =
+    prompt ||
+    (Array.isArray(workingTurn.canvases) && workingTurn.canvases.length > 0
+      ? await readPrecedingUserPromptFromPage(page, turnIndex)
+      : "");
   return normalizeExtractedTurn(workingTurn, {
     turnIndex,
     cid,
     slotId: runtime?.slotId || "",
     userId: String(userId || ""),
     runtime,
-    prompt,
+    prompt: effectivePrompt,
   });
 }
 
@@ -9717,8 +9761,31 @@ export function schedulePrefetchGeneratedFiles(runtime, opts = {}) {
  * { buffer, filename } on a captured download, { docUrl } when Export
  * to Docs/Sheets/Slides opened a Google doc, or null.
  */
+const NATIVE_EXPORT_FORMAT_ALIASES = Object.freeze({
+  md: ["md", "markdown"],
+  txt: ["txt", "plain text", "text"],
+  docx: ["docx", "word"],
+  doc: ["doc", "word"],
+  xlsx: ["xlsx", "excel"],
+  xls: ["xls", "excel"],
+  pptx: ["pptx", "powerpoint"],
+  ppt: ["ppt", "powerpoint"],
+  html: ["html", "web page", "webpage"],
+  pdf: ["pdf"],
+  csv: ["csv"],
+  tsv: ["tsv"],
+  json: ["json"],
+  zip: ["zip"],
+});
+
+/** Menu-label aliases for a native canvas export format (md <-> Markdown). */
+export function nativeExportFormatAliases(format = "") {
+  const fmt = normalizeFormat(format);
+  return NATIVE_EXPORT_FORMAT_ALIASES[fmt] || (fmt ? [fmt] : []);
+}
+
 async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000, allowDocsExport = false } = {}) {
-  const fmt = String(format || "").toLowerCase();
+  const fmt = normalizeFormat(format);
   const opened = await page
     .evaluate(() => {
       const panel = document.querySelector(
@@ -9742,7 +9809,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
   const itemTag = `gem-canvas-export-${crypto.randomBytes(6).toString("hex")}`;
   const found = await page
     .evaluate(
-      ({ wantedFormat, tag, allowDocs }) => {
+      ({ wantedFormat, wantedAliases, tag, allowDocs }) => {
         const items = Array.from(
           document.querySelectorAll(
             "[role='menuitem'], [role='option'], mat-menu button, .cdk-overlay-container button, [data-test-id*='export'] button"
@@ -9751,8 +9818,12 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
         const scored = items
           .map((el) => {
             const text = String(el.textContent || el.getAttribute("aria-label") || "").toLowerCase();
+            const matchesAlias = (alias) => {
+              const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(text);
+            };
             let score = -1;
-            if (wantedFormat && text.includes(wantedFormat)) score = 100;
+            if (wantedFormat && (wantedAliases || [wantedFormat]).some(matchesAlias)) score = 100;
             else if (/download|下载/.test(text)) score = 60;
             else if (/pdf/.test(text)) score = 50;
             else if (/export|导出/.test(text)) score = 40;
@@ -9765,7 +9836,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
         scored[0].el.setAttribute("data-gem-export-target", tag);
         return { score: scored[0].score };
       },
-      { wantedFormat: fmt, tag: itemTag, allowDocs: allowDocsExport }
+      { wantedFormat: fmt, wantedAliases: nativeExportFormatAliases(fmt), tag: itemTag, allowDocs: allowDocsExport }
     )
     .catch(() => null);
   if (!found) return null;
@@ -9855,7 +9926,7 @@ export async function downloadGeneratedFile(
   const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
   const reqName = String(filename || "").trim();
   const reqSource = String(source || "").trim();
-  const reqFormat = String(format || extensionOf(reqName) || "").trim().toLowerCase();
+  const reqFormat = normalizeFormat(format || extensionOf(reqName) || "");
   const owner = String(ownerUserId || userId || "").trim();
 
   // 1-day server cache: auto-fetched/clicked files are served from cache
@@ -10125,7 +10196,7 @@ export async function downloadGeneratedFile(
       }
 
       if (native?.buffer?.length) {
-        const nativeExt = extensionOf(native.filename || "");
+        const nativeExt = normalizeFormat(extensionOf(native.filename || ""));
         if (nativeExt === fmt || !panelContent.trim()) {
           return emitBuffer(
             native.buffer,

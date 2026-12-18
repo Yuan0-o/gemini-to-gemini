@@ -1509,7 +1509,19 @@ test("11. 逐字符流式前缀递进渲染一致性（零跳过净化、零货�
   });
   assert.equal(tildeStrike.codeBlocks.length, 0);
   assert.doesNotMatch(tildeStrike.html, /gem-code-block/);
+  assert.doesNotMatch(tildeStrike.html, /<pre[\s>]/);
+  assert.match(tildeStrike.html, /<del>已划掉文本<\/del>/);
   assert.deepEqual(tildeStrike.formulas.map((f) => f.tex), ["x^2"]);
+
+  // 边界 2b：普通 ~~text~~ 与行中 ~~~text~~~ 均渲染 <del>，代码内 ~~~ 保持字面
+  const plainStrike = renderMarkdownPipeline("~~text~~ and ~~~mid~~~ end", {
+    streaming: false,
+  });
+  assert.match(plainStrike.html, /<del>text<\/del>/);
+  assert.match(plainStrike.html, /<del>mid<\/del>/);
+  const codeStrike = renderMarkdownPipeline("`~~~keep~~~` code", { streaming: false });
+  assert.match(codeStrike.html, /~~~keep~~~/);
+  assert.doesNotMatch(codeStrike.html, /<del>/);
 
   // 边界 3：未闭合 \( 不得跨空行 \n\n 吞并下一段落
   const crossParaParen = extractAndRenderLatex("第一段未闭合 \\(a+b\n\n第二段正文 \\) 结束", {

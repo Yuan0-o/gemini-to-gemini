@@ -710,6 +710,27 @@ EOF</code></pre>
     assert.ok(registeredMedia.length >= 5, "onMediaRegistered must report upstream URLs for M03 token refresh");
   });
 
+  it("strikethrough whitespace moves outside ~~ (del/s/strike/line-through span)", async () => {
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <div class="conversation-container">
+        <user-query><div class="query-text">strike test</div></user-query>
+        <model-response>
+          <div class="markdown"><p>before <del> text </del> mid <s> gone </s> and <strike> out </strike> plus <span style="text-decoration: line-through"> styled </span> after</p></div>
+        </model-response>
+      </div>
+    </body></html>`, { waitUntil: "domcontentloaded" });
+    const rawTurns = await page.evaluate((scriptSrc) => {
+      const extractor = eval(scriptSrc);
+      return extractor.extractConversationDocument(document);
+    }, getBrowserTurnExtractorScript());
+    const model = rawTurns.find((t) => t.role === "model");
+    assert.ok(model, JSON.stringify(rawTurns));
+    assert.match(model.markdown, / ~~text~~ /, model.markdown);
+    assert.match(model.markdown, / ~~gone~~ /, model.markdown);
+    assert.match(model.markdown, / ~~out~~ /, model.markdown);
+    assert.match(model.markdown, / ~~styled~~ /, model.markdown);
+  });
+
   it("supports SlotRuntimeContext 2-arg signMediaToken(userId, meta) contract seamlessly", () => {
     const calls = [];
     const mockRuntime = {

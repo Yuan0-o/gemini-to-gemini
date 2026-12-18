@@ -15,6 +15,8 @@ test("preview type detection by extension and mime", () => {
   assert.equal(detectPreviewType({ name: "song.mp3", mimeType: "audio/mpeg" }).type, "audio");
   assert.equal(detectPreviewType({ name: "paper.pdf", mimeType: "application/octet-stream" }).type, "pdf");
   assert.equal(detectPreviewType({ name: "README.md", mimeType: "text/plain" }).type, "markdown");
+  assert.equal(detectPreviewType({ name: "notes", mimeType: "text/x-markdown" }).type, "markdown");
+  assert.equal(detectPreviewType({ name: "notes", mimeType: "text/markdown; charset=utf-8" }).type, "markdown");
   assert.equal(detectPreviewType({ name: "data.csv", mimeType: "" }).type, "csv");
   assert.equal(detectPreviewType({ name: "data.tsv", mimeType: "" }).delimiter, "\t");
   assert.deepEqual(detectPreviewType({ name: "main.py", mimeType: "application/octet-stream" }),
@@ -115,4 +117,11 @@ test("PDF preview renders via PDF.js canvas, not sandboxed iframe (Android Chrom
   assert.doesNotMatch(src, /sandbox.*allow-same-origin allow-scripts/);
   const vendors = readFileSync(new URL("../src/render/render-vendors.js", import.meta.url), "utf8");
   assert.match(vendors, /pdf\.worker\.min\.mjs\?url/);
+});
+
+test("markdown preview wrapper carries gem-turn-markdown typography (del/s strike)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/features/attachment-preview.js", import.meta.url), "utf8");
+  assert.match(src, /gem-att-preview-markdown gem-turn-markdown/);
+  assert.match(src, /text\/x-markdown/);
 });
