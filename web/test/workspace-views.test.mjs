@@ -698,7 +698,7 @@ test("M12-2: 临时对话无痕横幅、严禁写入 draft-store、切换/关闭
   // 退出登录时若处于临时对话也会自动幂等销毁并清空草稿与会话
   await sidebar.enterTempChat("temp_case_04");
   h.drafts.saveInputText("c_regular_1", "待清草稿");
-  const logoutRes = await sidebar.logout();
+  const logoutRes = await sidebar.logout({ skipConfirm: true });
   assert.equal(logoutRes.ok, true);
   assert.equal(disposedCalls.length, 4);
   assert.equal(disposedCalls[3].tempId, "temp_case_04");
@@ -783,15 +783,27 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   assert.equal(allowed.allowed, true);
   assert.equal(h.store.getState().view, "admin");
 
-  // 三态主题切换
+  // 五态主题切换（mist=light family, ink=dark family）
   sidebar.setThemeMode("dark");
   assert.equal(h.store.getState().themeMode, "dark");
   assert.equal(h.doc.documentElement.classList.contains("dark"), true);
   sidebar.setThemeMode("light");
   assert.equal(h.store.getState().themeMode, "light");
   assert.equal(h.doc.documentElement.classList.contains("dark"), false);
+  sidebar.setThemeMode("mist");
+  assert.equal(h.store.getState().themeMode, "mist");
+  assert.equal(h.store.getState().resolvedTheme, "light");
+  assert.equal(h.store.getState().themeSkin, "mist");
+  assert.equal(h.doc.documentElement.classList.contains("dark"), false);
+  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "mist");
+  sidebar.setThemeMode("ink");
+  assert.equal(h.store.getState().resolvedTheme, "dark");
+  assert.equal(h.store.getState().themeSkin, "ink");
+  assert.equal(h.doc.documentElement.classList.contains("dark"), true);
+  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "ink");
   sidebar.setThemeMode("system");
   assert.equal(h.store.getState().themeMode, "system");
+  assert.equal(h.store.getState().themeSkin, "default");
 
   // 单项操作菜单、设置菜单与移动端抽屉均托管于 overlayManager 且支持 Esc LIFO 收起
   sidebar.setMobileDrawerOpen(true);
@@ -2216,7 +2228,23 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     await sidebar.mount();
 
     const footerLogouts = h.container.querySelectorAll('[data-sidebar-action="logout"]');
-    assert.equal(footerLogouts.length, role === "admin" ? 1 : 0, `${role} footer logout count`);
+    assert.equal(footerLogouts.length, 1, `${role} visible footer logout for all users`);
+    const footerLogout = footerLogouts[0];
+    assert.equal(footerLogout.getAttribute("data-footer-logout"), "true");
+    assert.equal(footerLogout.getAttribute("aria-label"), "Log out of this account");
+    assert.ok(footerLogout.classList.contains("gem-ws-footer-logout-btn"));
+    assert.equal(footerLogout.classList.contains("gem-ws-desktop-sr"), false, "footer logout must be visible, not sr-only");
+    assert.ok(footerLogout.textContent.includes("Log out"), `${role} footer logout pill label`);
+    assert.ok(footerLogout.querySelector(".gem-ws-icon")?.innerHTML.includes("<svg"), `${role} footer logout icon`);
+    // Right-aligned group sits after the inert profile block in the footer row.
+    const footerRow = h.container.querySelector(".gem-ws-footer-actions");
+    assert.ok(footerRow.querySelector(".gem-ws-profile-left"), `${role} profile left`);
+    assert.ok(footerRow.querySelector(".gem-ws-footer-right"), `${role} footer right group`);
+    assert.equal(
+      footerRow.children[footerRow.children.length - 1].className,
+      "gem-ws-footer-right",
+      `${role} logout group is the rightmost footer item`,
+    );
 
     // Bottom-left avatar/username/tier footer is display-only: not a
     // button/link, inert, and clicking it opens nothing.
@@ -2260,7 +2288,7 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     assert.ok(!/(^|\s)(user|admin)(\s|$)/i.test(header.textContent.replace(role === "admin" ? "admin_u" : "member_u", "")), `${role} header is username only`);
 
     // Theme picker present for everyone; Admin Console stays admin-only.
-    assert.equal(menu.querySelectorAll("[data-theme-mode]").length, 3, `${role} theme options`);
+    assert.equal(menu.querySelectorAll("[data-theme-mode]").length, 5, `${role} theme options`);
     const menuText = menu.textContent;
     assert.equal(
       menuText.includes("Admin console") || menuText.includes("Admin Console"),
@@ -2311,10 +2339,18 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
 });
 
 test("M12-18: theme settings menu renders distinct icons and trailing active check", async () => {
+  assert.deepEqual(
+    SIDEBAR_THEME_OPTIONS.map((o) => o.mode),
+    ["system", "light", "mist", "dark", "ink"],
+  );
+  assert.deepEqual(
+    SIDEBAR_THEME_OPTIONS.map((o) => o.label),
+    ["System", "Light", "Porcelain Mist", "Dark", "Midnight Ink"],
+  );
   const iconKeys = SIDEBAR_THEME_OPTIONS.map((o) => o.icon);
-  assert.deepEqual(iconKeys, ["sun", "moon", "monitor"]);
+  assert.deepEqual(iconKeys, ["monitor", "sun", "cloudSun", "moon", "moonStar"]);
   const uniqueSvgs = new Set(iconKeys.map((k) => Icons[k]));
-  assert.equal(uniqueSvgs.size, 3);
+  assert.equal(uniqueSvgs.size, 5, "five distinct theme icons");
 
   const h = createHarness({ role: "user" });
   const sidebar = createSidebar({
@@ -2334,7 +2370,7 @@ test("M12-18: theme settings menu renders distinct icons and trailing active che
   });
   await sidebar.mount();
 
-  for (const activeMode of ["light", "dark", "system"]) {
+  for (const activeMode of ["system", "light", "mist", "dark", "ink"]) {
     sidebar.setThemeMode(activeMode);
     sidebar.openSettingsMenu();
     const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
@@ -2359,6 +2395,150 @@ test("M12-18: theme settings menu renders distinct icons and trailing active che
     }
     sidebar.closeSettingsMenu();
   }
+
+  sidebar.destroy();
+  h.overlays.destroy();
+  h.store.destroy();
+});
+
+// ============================================================================
+// 19. Log out confirmation: both triggers gated, cancel/Esc/Back side-effect free
+// ============================================================================
+test("M12-19: logout confirm modal gates avatar popover + footer, cancel/Esc/Back are side-effect free", async () => {
+  const h = createHarness({ role: "user" });
+  // Fake history stack so closeOnBack marker push/pop is observable.
+  const historyStack = [{ authEpoch: "epoch-1", view: "chat", cid: "" }];
+  h.win.history = {
+    state: historyStack[0],
+    pushState(state) { historyStack.push(state); this.state = state; },
+    replaceState(state) { historyStack[historyStack.length - 1] = state; this.state = state; },
+    back() {
+      if (historyStack.length > 1) historyStack.pop();
+      this.state = historyStack[historyStack.length - 1];
+      h.win.dispatchEvent("popstate", { state: this.state });
+    },
+  };
+  let logoutCalls = 0;
+  let disposeCalls = 0;
+  const sidebar = createSidebar({
+    container: h.container,
+    bannerContainer: h.bannerContainer,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api: {
+      async listConversations() {
+        return { pinnedItems: [], items: [], nextCursor: null, hasMore: false };
+      },
+      async disposeTempChat() { disposeCalls += 1; return { ok: true, disposed: true }; },
+      async logout() { logoutCalls += 1; return { ok: true }; },
+    },
+    doc: h.doc,
+    win: h.win,
+    autoLoad: false,
+  });
+  await sidebar.mount();
+  h.drafts.saveInputText("c_keep", "keep me");
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+  const dialog = () => h.doc.body.querySelector(".gem-confirm-dialog");
+
+  // --- Avatar popover trigger: Cancel restores focus to the anchor ---
+  const anchor = h.doc.createElement("button");
+  anchor.type = "button";
+  h.doc.body.appendChild(anchor);
+  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  const menuLogout = h.doc.body.querySelector(".gem-ws-settings-menu")
+    .querySelector('[data-action="logout"]');
+  menuLogout.click();
+  assert.ok(dialog(), "popover logout opens confirm dialog");
+  assert.equal(logoutCalls, 0, "no logout before confirmation");
+  assert.equal(dialog().getAttribute("role"), "alertdialog");
+  assert.equal(dialog().getAttribute("aria-modal"), "true");
+  const titleId = dialog().getAttribute("aria-labelledby");
+  const descId = dialog().getAttribute("aria-describedby");
+  assert.ok(titleId && descId, "aria-labelledby/describedby wired");
+  assert.equal(dialog().querySelector(".gem-confirm-title").getAttribute("id"), titleId);
+  assert.equal(dialog().querySelector(".gem-confirm-title").textContent, "Log out?");
+  assert.equal(dialog().querySelector(".gem-confirm-message").getAttribute("id"), descId);
+  assert.ok(dialog().querySelector(".gem-confirm-message").textContent.includes("sign in again"));
+  const cancelBtn = dialog().querySelector('[data-overlay-action="cancel"]');
+  const confirmBtn = dialog().querySelector('[data-overlay-action="confirm"]');
+  assert.equal(cancelBtn.textContent, "Cancel");
+  assert.equal(confirmBtn.textContent, "Log out");
+  assert.equal(h.doc.activeElement, cancelBtn, "safe default focus on Cancel");
+  // Marker pushed preserving authEpoch.
+  assert.equal(h.win.history.state.authEpoch, "epoch-1");
+  assert.ok(h.win.history.state.gemConfirmOverlay, "closeOnBack marker pushed");
+  // Backdrop click must not dismiss.
+  const top = h.overlays.getTop();
+  assert.equal(top.type, OVERLAY_TYPES.CONFIRM);
+  assert.equal(await h.overlays.handleBackdropClick(top.id), false);
+  assert.ok(dialog(), "backdrop click does not dismiss logout confirm");
+  // Tab trap cycles close -> cancel -> confirm -> close, Shift+Tab wraps back.
+  const closeBtn = dialog().querySelector('[data-confirm-close="true"]');
+  await h.overlays.handleKeydown({ key: "Tab", preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.doc.activeElement, confirmBtn);
+  await h.overlays.handleKeydown({ key: "Tab", preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.doc.activeElement, closeBtn);
+  await h.overlays.handleKeydown({ key: "Tab", shiftKey: true, preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.doc.activeElement, confirmBtn);
+  cancelBtn.click();
+  await tick();
+  assert.equal(dialog(), null, "cancel closes dialog");
+  assert.equal(logoutCalls, 0, "cancel: zero api.logout");
+  assert.equal(disposeCalls, 0, "cancel: zero temp disposal");
+  assert.ok(h.store.getState().user, "cancel: session intact");
+  assert.equal(h.drafts.loadDraft("c_keep")?.text, "keep me", "cancel: drafts intact");
+  assert.equal(h.doc.activeElement, anchor, "cancel restores focus to avatar anchor");
+  assert.equal(h.win.history.state.gemConfirmOverlay, undefined, "cancel pops marker");
+  assert.equal(h.win.history.state.authEpoch, "epoch-1");
+  assert.equal(h.overlays.consumeBackPop(), true, "marker pop flagged for router");
+  assert.equal(h.overlays.consumeBackPop(), false);
+
+  // --- Footer trigger: double-click stacks one dialog, Esc cancels ---
+  const footerLogout = h.container.querySelector('[data-footer-logout="true"]');
+  assert.ok(footerLogout, "visible footer logout present");
+  footerLogout.click();
+  footerLogout.click();
+  assert.equal(h.doc.body.querySelectorAll(".gem-confirm-dialog").length, 1, "double-click opens one dialog");
+  assert.equal(logoutCalls, 0);
+  await h.overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  await tick();
+  assert.equal(dialog(), null, "Esc closes dialog");
+  assert.equal(logoutCalls, 0, "Esc: zero api.logout");
+  assert.ok(h.store.getState().user, "Esc: session intact");
+  assert.equal(h.doc.activeElement, footerLogout, "Esc restores focus to footer button");
+  assert.equal(h.overlays.consumeBackPop(), true);
+
+  // --- Browser Back dismisses, temp chat + drawer untouched ---
+  await sidebar.enterTempChat("temp_logout_keep");
+  sidebar.setMobileDrawerOpen(true);
+  h.container.querySelector('[data-footer-logout="true"]').click();
+  assert.ok(dialog(), "footer logout opens confirm in temp chat");
+  assert.ok(
+    dialog().querySelector(".gem-confirm-message").textContent.includes("temporary chat will be cleared"),
+    "temp-chat wording",
+  );
+  h.win.history.back(); // Android/browser Back
+  await tick();
+  assert.equal(dialog(), null, "Back dismisses dialog");
+  assert.equal(logoutCalls, 0, "Back: zero api.logout");
+  assert.equal(disposeCalls, 0, "Back: temp chat not disposed");
+  assert.equal(h.store.getState().isTemporary, true, "Back: temp chat intact");
+  assert.equal(h.store.getState().mobileDrawerOpen, true, "Back: drawer untouched");
+  assert.equal(h.overlays.consumeBackPop(), true, "Back pop flagged for router");
+
+  // --- Confirm proceeds: temp disposal + api.logout + session purge ---
+  h.container.querySelector('[data-footer-logout="true"]').click();
+  assert.ok(dialog());
+  dialog().querySelector('[data-overlay-action="confirm"]').click();
+  await tick();
+  assert.equal(dialog(), null);
+  assert.equal(logoutCalls, 1, "confirm calls api.logout once");
+  assert.equal(disposeCalls, 1, "confirm disposes temp chat");
+  assert.equal(h.store.getState().user, null, "confirm clears session");
+  assert.equal(h.win.history.state.gemConfirmOverlay, undefined, "confirm clears marker in place");
+  assert.equal(h.win.history.state.authEpoch, "epoch-1");
 
   sidebar.destroy();
   h.overlays.destroy();

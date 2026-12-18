@@ -11,7 +11,31 @@ import {
   normalizeModelId,
 } from "./model-tier.js";
 
-export const THEME_MODES = Object.freeze(["light", "dark", "system"]);
+export const THEME_MODES = Object.freeze(["system", "light", "mist", "dark", "ink"]);
+// Each mode resolves to a light/dark family base (drives html.dark and every
+// light/dark consumer) plus a skin (drives html[data-skin] token blocks).
+// "system" follows the OS and always uses the default skin.
+export const THEME_FAMILY = Object.freeze({
+  light: Object.freeze({ base: "light", skin: "default" }),
+  mist: Object.freeze({ base: "light", skin: "mist" }),
+  dark: Object.freeze({ base: "dark", skin: "default" }),
+  ink: Object.freeze({ base: "dark", skin: "ink" }),
+});
+// Single theme-color table, keyed by mode ("system" uses its resolved base).
+// The FOUC inline script in index.html duplicates these values; a test keeps
+// the two in sync.
+export const THEME_COLOR_MAP = Object.freeze({
+  light: "#f8f9fb",
+  mist: "#f3f6fb",
+  dark: "#0e0f13",
+  ink: "#0b0d14",
+});
+export function themeSkinForMode(mode) {
+  return THEME_FAMILY[mode]?.skin || "default";
+}
+export function themeColorFor(mode, resolved) {
+  return THEME_COLOR_MAP[mode] || THEME_COLOR_MAP[resolved] || THEME_COLOR_MAP.light;
+}
 export const THEME_STORAGE_KEY = "gem_ui_theme_mode";
 export const OWNED_CIDS_STORAGE_PREFIX = "gem_owned_cids_v1:";
 // Composer prefs are scoped per platform account; the legacy global key is
@@ -53,8 +77,6 @@ export const PANEL_MODES = Object.freeze({
   CANVAS: "canvas",
 });
 
-const THEME_COLOR_LIGHT = "#ffffff";
-const THEME_COLOR_DARK = "#131314";
 
 function createIdleStream(epoch = 0) {
   return {
@@ -320,8 +342,8 @@ export function createAppStore(options = {}) {
   }
 
   function resolveTheme(mode) {
-    if (mode === "dark") return "dark";
-    if (mode === "light") return "light";
+    const family = THEME_FAMILY[mode];
+    if (family) return family.base;
     return detectSystemDark() ? "dark" : "light";
   }
 
@@ -469,6 +491,7 @@ export function createAppStore(options = {}) {
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
     resolvedTheme: resolveTheme(initialThemeMode),
+    themeSkin: themeSkinForMode(initialThemeMode),
     view: WORKSPACE_VIEWS.includes(initial.view) ? initial.view : "chat",
     viewParams: initial.viewParams && typeof initial.viewParams === "object" ? { ...initial.viewParams } : {},
     sidebarCollapsed: Boolean(initial.sidebarCollapsed),
@@ -583,6 +606,7 @@ export function createAppStore(options = {}) {
   function applyThemeToDocument(mode, resolved) {
     if (!doc) return;
     const isDark = resolved === "dark";
+    const skin = themeSkinForMode(mode);
     const root = doc.documentElement;
     if (root) {
       if (root.classList && typeof root.classList.toggle === "function") {
@@ -591,24 +615,27 @@ export function createAppStore(options = {}) {
       if (typeof root.setAttribute === "function") {
         root.setAttribute("data-theme-mode", mode);
         root.setAttribute("data-theme", resolved);
+        root.setAttribute("data-skin", skin);
       }
       if (root.dataset && typeof root.dataset === "object") {
         root.dataset.themeMode = mode;
         root.dataset.theme = resolved;
+        root.dataset.skin = skin;
       }
     }
     if (typeof doc.querySelector === "function") {
       const meta = doc.querySelector('meta[name="theme-color"]');
       if (meta && typeof meta.setAttribute === "function") {
-        meta.setAttribute("content", isDark ? THEME_COLOR_DARK : THEME_COLOR_LIGHT);
+        meta.setAttribute("content", themeColorFor(mode, resolved));
       }
     }
   }
 
   function applyTheme() {
     const resolved = resolveTheme(state.themeMode);
-    if (resolved !== state.resolvedTheme) {
-      commit({ resolvedTheme: resolved });
+    const skin = themeSkinForMode(state.themeMode);
+    if (resolved !== state.resolvedTheme || skin !== state.themeSkin) {
+      commit({ resolvedTheme: resolved, themeSkin: skin });
     }
     applyThemeToDocument(state.themeMode, resolved);
     return resolved;
@@ -875,6 +902,7 @@ export function createAppStore(options = {}) {
     commit({
       themeMode: mode,
       resolvedTheme: resolved,
+      themeSkin: themeSkinForMode(mode),
     });
     applyThemeToDocument(mode, resolved);
     return resolved;

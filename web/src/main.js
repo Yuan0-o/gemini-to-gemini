@@ -10,7 +10,7 @@ import "./styles/beautify.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
-import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync } from "./core/app-store.js";
+import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync, themeColorFor } from "./core/app-store.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
@@ -223,11 +223,14 @@ function buildAppHash(view, cid = "", shareToken = "") {
   return `#/${encodeURIComponent(view)}`;
 }
 
-function setThemeMetaColor(resolvedTheme) {
+function setThemeMetaColor(stateOrResolved) {
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) {
-    meta.setAttribute("content", resolvedTheme === "dark" ? "#131314" : "#faf9f9");
-  }
+  if (!meta) return;
+  const mode = stateOrResolved && typeof stateOrResolved === "object" ? stateOrResolved.themeMode : "";
+  const resolved = stateOrResolved && typeof stateOrResolved === "object"
+    ? stateOrResolved.resolvedTheme
+    : stateOrResolved;
+  meta.setAttribute("content", themeColorFor(mode, resolved));
 }
 
 function syncViewportHeight() {
@@ -724,6 +727,8 @@ function createAppController() {
   }
 
   function destroyWorkspaceShell() {
+    // A dangling confirm (e.g. logout) must not survive shell teardown.
+    void overlayManager.closeByType?.(OVERLAY_TYPES.CONFIRM, "destroy");
     clearAllWorkspaceTimers();
     detachedPendingJobs.clear();
     abortActiveChatStreamOnly();
@@ -4142,7 +4147,7 @@ function createAppController() {
       await sidebarCtrl.mount(dom.sidebarHostEl, dom.tempBannerHostEl);
 
       unsubscribeWorkspaceStore = appStore.subscribe((nextState) => {
-        setThemeMetaColor(nextState.resolvedTheme);
+        setThemeMetaColor(nextState);
         syncViewVisibility(nextState);
       });
 
@@ -4333,8 +4338,8 @@ function createAppController() {
     window.visualViewport?.addEventListener?.("resize", syncViewportHeight);
 
     appStore.applyTheme();
-    setThemeMetaColor(appStore.getState().resolvedTheme);
-    appStore.subscribe((st) => setThemeMetaColor(st.resolvedTheme));
+    setThemeMetaColor(appStore.getState());
+    appStore.subscribe((st) => setThemeMetaColor(st));
 
     // ---- Auth-epoch boot gate (before rendering or fetching anything) ----
     // A stale ?s= means Back crossed a logout/login document boundary into
@@ -4390,7 +4395,17 @@ function createAppController() {
     }
 
     const handleBrowserHistoryNavigation = (ev) => {
+      if (ev?.type === "popstate" && overlayManager.consumeBackPop?.()) {
+        // Back that only dismissed a closeOnBack confirm dialog (or popped
+        // its marker after Cancel/Esc) must never re-route or wipe a temp chat.
+        return;
+      }
       if (authTransitionInFlight) return;
+      if (ev?.type === "popstate") {
+        if (overlayManager.getTop?.()?.type === OVERLAY_TYPES.CONFIRM) {
+          void overlayManager.closeByType?.(OVERLAY_TYPES.CONFIRM, "navigation");
+        }
+      }
       // A popstate means a pending skip-back actually moved; cancel its
       // stack-bottom fallback (a fresh one is armed below if still stale).
       if (ev?.type === "popstate") {

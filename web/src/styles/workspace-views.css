@@ -2408,3 +2408,70 @@ html.dark .gem-img-gen-skeleton {
     transition: none !important;
   }
 }
+
+/* ==================== Sidebar footer: profile left, Log out right ====================
+   Halo avatar + name stay inert on the left; the Log out pill (and the admin
+   gear) sit right-aligned, vertically centered on the same row. */
+.gem-ws-footer-actions {
+  justify-content: space-between;
+}
+.gem-ws-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.gem-ws-footer-logout-btn {
+  flex: 0 0 auto;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 13px 0 11px;
+  gap: 7px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  box-shadow: inset 0 1px 0 var(--inner-top-highlight, transparent);
+}
+.gem-ws-footer-logout-btn:hover {
+  background: var(--red-bg);
+  border-color: transparent;
+  color: var(--red);
+}
+.gem-ws-footer-logout-btn:active {
+  background: var(--red-bg);
+  color: var(--red);
+}
+.gem-ws-footer-gear-btn {
+  flex-shrink: 0;
+}
+/* Collapsed rail: gear, Log out and avatar stack as equal 36px circles. */
+.gem-ws-sidebar.is-collapsed .gem-ws-footer-right {
+  flex-direction: column;
+  align-items: center;
+  margin-left: 0;
+  gap: 10px;
+}
+.gem-ws-sidebar.is-collapsed .gem-ws-footer-logout-btn {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  justify-content: center;
+}
+@media (max-width: 959px) {
+  /* Mobile drawer is full-width even when the desktop rail is collapsed:
+     keep the footer a single row with the labelled pill on the right. */
+  .gem-ws-sidebar.is-collapsed .gem-ws-footer-right {
+    flex-direction: row;
+    margin-left: auto;
+    gap: 6px;
+  }
+  .gem-ws-sidebar.is-collapsed .gem-ws-footer-logout-btn {
+    flex: 0 0 auto;
+    width: auto;
+    height: 36px;
+    padding: 0 13px 0 11px;
+    justify-content: center;
+  }
+}

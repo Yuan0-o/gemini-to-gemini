@@ -62,6 +62,8 @@ export const UI_COPY = deepFreeze({
     themeLight: "Light",
     themeDark: "Dark",
     themeSystem: "System",
+    themeMist: "Porcelain Mist",
+    themeInk: "Midnight Ink",
     logout: "Log out",
   },
 
@@ -201,6 +203,9 @@ export const UI_COPY = deepFreeze({
   },
 
   confirmToast: {
+    logoutTitle: "Log out?",
+    confirmLogout: "Are you sure you want to log out? You'll need to sign in again to continue.",
+    confirmLogoutTempChat: "Are you sure you want to log out? Your current temporary chat will be cleared, and you'll need to sign in again.",
     confirmDeleteConversation: "Delete this chat? This cannot be undone.",
     confirmDeleteGem: "Delete this Gem?",
     confirmDeleteUser: "Delete this user? Their session will be disconnected immediately.",

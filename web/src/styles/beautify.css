@@ -23,13 +23,20 @@
   --gem-aurora: linear-gradient(90deg, #4285f4, #9b72cb, #d96570);
   --menu-bg-glass: rgba(255, 255, 255, 0.82);
   --menu-bg-solid92: rgba(255, 255, 255, 0.92);
+  --sidebar-bg: #ffffff;
+  --accent: #4285f4;
+  --accent-soft: rgba(66, 133, 244, 0.12);
+  --accent-ring: rgba(66, 133, 244, 0.28);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.14);
+  --inner-top-highlight: rgba(255, 255, 255, 0.5);
 }
 
 html.dark {
   /* B: blue-tinted night base (overrides A's #131314) */
   --surface: #0e0f13;
   --stage-surface: #0e0f13;
-  --sidebar-bg: #111113;
+  /* Matches the expanded dark sidebar surface the #app rules hardcoded. */
+  --sidebar-bg: #1e1f20;
   --user-bubble-bg: #2a2b2f;
   --surface-active-pill: #383c44;
   --composer-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08);
@@ -39,14 +46,21 @@ html.dark {
   --glow-chat-2: rgba(155, 114, 203, 0.1);
   --menu-bg-glass: rgba(36, 37, 39, 0.78);
   --menu-bg-solid92: rgba(36, 37, 39, 0.92);
+  --accent: #8ab4f8;
+  --accent-soft: rgba(138, 180, 248, 0.16);
+  --accent-ring: rgba(138, 180, 248, 0.38);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --inner-top-highlight: rgba(255, 255, 255, 0.04);
 }
 
-/* Composer dock scroll-fade must match the new stage color */
+/* Composer dock scroll-fade must match the stage color in every skin */
 .chat-pane.has-messages .composer-dock::before {
   background: linear-gradient(to bottom, rgba(248, 249, 251, 0) 0%, var(--stage-surface) 92%);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--stage-surface) 0%, transparent) 0%, var(--stage-surface) 92%);
 }
 html.dark .chat-pane.has-messages .composer-dock::before {
   background: linear-gradient(to bottom, rgba(14, 15, 19, 0) 0%, var(--stage-surface) 92%);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--stage-surface) 0%, transparent) 0%, var(--stage-surface) 92%);
 }
 
 /* ---------- A: user bubble + Recent active pill ---------- */
@@ -100,12 +114,29 @@ html.dark .gem-ws-conv-item.is-active {
   animation-duration: 150ms;
 }
 
-/* Composer shadow: #app rule in styles.css hardcodes it, match spec here */
+/* Composer shadow: #app rule in styles.css hardcodes it, match spec here.
+   1px inner top highlight gives the pill/menus a lit edge in every skin. */
 #app .gem-composer-pill {
-  box-shadow: var(--composer-shadow);
+  box-shadow: var(--composer-shadow), inset 0 1px 0 var(--inner-top-highlight);
 }
 html.dark #app .gem-composer-pill {
-  box-shadow: var(--composer-shadow);
+  box-shadow: var(--composer-shadow), inset 0 1px 0 var(--inner-top-highlight);
+}
+.popover-menu,
+.popover-submenu,
+.gem-popover-menu,
+.gem-ws-popover,
+.gem-studio-opt-popover {
+  box-shadow: var(--menu-shadow), inset 0 1px 0 var(--inner-top-highlight);
+}
+
+/* Active popover item (theme picker): accent tint + accent check */
+.gem-ws-popover-item.is-active {
+  background: var(--accent-soft);
+  color: var(--on-surface);
+}
+.gem-ws-popover-item.is-active .gem-ws-popover-check {
+  color: var(--accent);
 }
 
 /* ---------- B: gradient greeting ---------- */
@@ -174,7 +205,7 @@ html.dark #app .gem-composer-pill {
 .composer-action-btn.send-ready,
 .gem-composer-action-btn.send-ready:hover:not(:disabled),
 .composer-action-btn.send-ready:hover {
-  background: linear-gradient(135deg, #4285f4, #9b72cb);
+  background: var(--gem-aurora);
   color: #ffffff;
 }
 html.dark .gem-composer-action-btn.send-ready,
@@ -196,11 +227,13 @@ html.dark .composer-action-btn.send-ready {
     }
     .desktop-top-right {
       background: rgba(248, 249, 251, 0.72);
+      background: color-mix(in srgb, var(--stage-surface) 72%, transparent);
       -webkit-backdrop-filter: blur(16px) saturate(1.4);
       backdrop-filter: blur(16px) saturate(1.4);
     }
     html.dark .desktop-top-right {
       background: rgba(14, 15, 19, 0.72);
+      background: color-mix(in srgb, var(--stage-surface) 72%, transparent);
     }
   }
 }
@@ -221,9 +254,11 @@ html.dark .composer-action-btn.send-ready {
   }
   .mobile-header {
     background: rgba(248, 249, 251, 0.92);
+    background: color-mix(in srgb, var(--stage-surface) 92%, transparent);
   }
   html.dark .mobile-header {
     background: rgba(14, 15, 19, 0.92);
+    background: color-mix(in srgb, var(--stage-surface) 92%, transparent);
   }
 }
 
@@ -234,4 +269,102 @@ html.dark .composer-action-btn.send-ready {
   .gem-composer-pill::after {
     transition: none;
   }
+}
+
+/* ---------- Skins: Porcelain Mist (light) / Midnight Ink (dark) ----------
+   Token blocks only; specificity beats :root / html.dark without
+   !important, and this file stays eager + last. Glow alphas stay within
+   the caps above (light <= 0.35, dark <= 0.14). */
+html[data-skin="mist"] {
+  --surface: #f3f6fb;
+  --stage-surface: #f3f6fb;
+  --sidebar-bg: #eaeff8;
+  --surface-bright: #ffffff;
+  --composer-bg: #ffffff;
+  --menu-bg: #ffffff;
+  --user-bubble-bg: #dde7f7;
+  --surface-active-pill: #d6e2f6;
+  --surface-low: #eef2f9;
+  --surface-container: #e8edf6;
+  --surface-dim: #e1e7f2;
+  --surface-hover: rgba(59, 111, 224, 0.07);
+  --surface-pressed: rgba(59, 111, 224, 0.11);
+  --on-surface: #1b2233;
+  --on-surface-strong: #10182b;
+  --on-surface-variant: #3c455a;
+  --on-surface-muted: #5b6478;
+  --on-surface-low: #79829a;
+  --outline-low: rgba(27, 34, 51, 0.08);
+  --outline-variant: rgba(27, 34, 51, 0.15);
+  --accent: #3b6fe0;
+  --accent-soft: rgba(59, 111, 224, 0.12);
+  --accent-ring: rgba(59, 111, 224, 0.28);
+  --primary: #1b2233;
+  --primary-container: #d6e2f6;
+  --on-primary-container: #1b2233;
+  --mobile-action-bg: #e8edf6;
+  --seg-active-bg: #ffffff;
+  --gem-aurora: linear-gradient(90deg, #3b6fe0, #7c8cf0, #b58be8);
+  --glow-chat-1: rgba(120, 170, 255, 0.34);
+  --glow-chat-2: rgba(181, 139, 232, 0.2);
+  --glow-task-1: rgba(124, 140, 240, 0.35);
+  --glow-task-2: rgba(170, 176, 255, 0.24);
+  --composer-shadow: 0 2px 14px rgba(40, 70, 140, 0.1), 0 0 0 1px rgba(40, 70, 140, 0.08);
+  --composer-mobile-shadow: 0 2px 14px rgba(40, 70, 140, 0.1), 0 0 0 1px rgba(40, 70, 140, 0.08);
+  --menu-shadow: 0 6px 24px rgba(40, 70, 140, 0.14), 0 0 0 1px rgba(40, 70, 140, 0.07);
+  --menu-bg-glass: rgba(255, 255, 255, 0.8);
+  --menu-bg-solid92: rgba(255, 255, 255, 0.92);
+  --scrim: rgba(20, 28, 48, 0.34);
+  --scrollbar-thumb: rgba(27, 34, 51, 0.16);
+  --red: #d93025;
+  --green: #188038;
+  --amber: #e37400;
+}
+
+html.dark[data-skin="ink"] {
+  --surface: #0b0d14;
+  --stage-surface: #0b0d14;
+  --sidebar-bg: #0f1220;
+  --surface-bright: #171b2b;
+  --composer-bg: #171b2b;
+  --menu-bg: #1c2133;
+  --user-bubble-bg: #242a42;
+  --surface-active-pill: #2f3656;
+  --surface-low: #12162a;
+  --surface-container: #171b2b;
+  --surface-dim: #22273d;
+  --surface-hover: rgba(142, 162, 255, 0.09);
+  --surface-pressed: rgba(142, 162, 255, 0.14);
+  --on-surface: #e6e9f5;
+  --on-surface-variant: #c3c8dc;
+  --on-surface-muted: #9097b3;
+  --on-surface-low: #767d99;
+  --outline-low: rgba(190, 200, 255, 0.09);
+  --outline-variant: rgba(190, 200, 255, 0.17);
+  --accent: #8ea2ff;
+  --accent-soft: rgba(142, 162, 255, 0.16);
+  --accent-ring: rgba(142, 162, 255, 0.38);
+  --primary: #e6e9f5;
+  --primary-container: #2f3656;
+  --on-primary-container: #e6e9f5;
+  --mobile-action-bg: rgba(142, 162, 255, 0.12);
+  --seg-track-bg: #22273d;
+  --seg-active-bg: #2f3656;
+  --gem-aurora: linear-gradient(90deg, #6ea8ff, #8ea2ff, #c08bff);
+  --glow-chat-1: rgba(110, 140, 255, 0.14);
+  --glow-chat-2: rgba(170, 120, 255, 0.11);
+  --glow-task-1: rgba(120, 130, 255, 0.14);
+  --glow-task-2: rgba(150, 130, 255, 0.1);
+  --composer-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(190, 200, 255, 0.1);
+  --composer-mobile-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(190, 200, 255, 0.1);
+  --menu-shadow: 0 10px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(190, 200, 255, 0.08);
+  --menu-bg-glass: rgba(28, 33, 51, 0.78);
+  --menu-bg-solid92: rgba(28, 33, 51, 0.92);
+  --scrim: rgba(0, 0, 0, 0.62);
+  --code-bg: #0f1220;
+  --code-hdr-bg: #13172a;
+  --scrollbar-thumb: rgba(190, 200, 255, 0.2);
+  --red: #f28b82;
+  --green: #81c995;
+  --amber: #fdd663;
 }

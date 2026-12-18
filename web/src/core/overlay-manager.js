@@ -46,6 +46,12 @@ export function createOverlayManager({
   let attached = false;
   let keydownTarget = null;
   let clickTarget = null;
+  let popstateTarget = null;
+  // Back-button integration for closeOnBack confirm dialogs: a popstate that
+  // only dismissed the dialog (or popped its marker after Cancel/Esc) is
+  // flagged here so the router can consume it instead of re-routing.
+  let pendingBackPopConsume = false;
+  let intentionalHistoryBackCount = 0;
 
   function nextId(prefix) {
     idCounter += 1;
@@ -180,6 +186,25 @@ export function createOverlayManager({
 
   async function handleKeydown(event) {
     if (!event || event.defaultPrevented || event.isComposing) return false;
+    if (event.key === "Tab") {
+      // Focus trap: while a confirm dialog is topmost, Tab cycles inside it.
+      const top = sortedEntries()[0];
+      const record = top && top.type === OVERLAY_TYPES.CONFIRM
+        ? activeConfirms.get(top.id)
+        : null;
+      const focusables = (record?.focusables || []).filter(
+        (el) => el && !el.disabled && el.isConnected !== false && typeof el.focus === "function",
+      );
+      if (!record || focusables.length === 0) return false;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const current = focusables.indexOf(doc?.activeElement);
+      const next = current === -1
+        ? (record.cancelBtn && focusables.includes(record.cancelBtn) ? record.cancelBtn : focusables[0])
+        : focusables[(current + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length];
+      try { next.focus(); } catch { /* ignore non-focusable nodes */ }
+      return true;
+    }
     if (event.key !== "Escape") return false;
     if (entries.size === 0) return false;
     const closed = await closeTop("escape");
@@ -188,6 +213,33 @@ export function createOverlayManager({
       event.stopPropagation?.();
     }
     return closed;
+  }
+
+  function consumeBackPop() {
+    if (!pendingBackPopConsume) return false;
+    pendingBackPopConsume = false;
+    return true;
+  }
+
+  function handlePopState() {
+    if (intentionalHistoryBackCount > 0) {
+      intentionalHistoryBackCount -= 1;
+      pendingBackPopConsume = true;
+      return true;
+    }
+    // Back popped a closeOnBack confirm marker: dismiss as Cancel and flag
+    // the popstate as consumed so routing (temp-chat wipe) never fires.
+    for (const record of Array.from(activeConfirms.values())) {
+      if (!record.historyPushed) continue;
+      let marker = "";
+      try { marker = String(win?.history?.state?.gemConfirmOverlay || ""); } catch { marker = ""; }
+      if (marker !== record.id) {
+        pendingBackPopConsume = true;
+        record.settle(false, { viaBack: true });
+        return true;
+      }
+    }
+    return false;
   }
 
   async function handleBackdropClick(targetOrId) {
@@ -221,6 +273,10 @@ export function createOverlayManager({
     void handleKeydown(event);
   };
 
+  const onGlobalPopState = () => {
+    handlePopState();
+  };
+
   const onGlobalClick = (event) => {
     if (!event || event.defaultPrevented) return;
     if (entries.size === 0) return;
@@ -235,9 +291,13 @@ export function createOverlayManager({
         ? doc
         : null;
     clickTarget = doc && typeof doc.addEventListener === "function" ? doc : null;
+    popstateTarget = win && typeof win.addEventListener === "function" ? win : null;
 
     if (keydownTarget) {
       keydownTarget.addEventListener("keydown", onGlobalKeydown);
+    }
+    if (popstateTarget) {
+      popstateTarget.addEventListener("popstate", onGlobalPopState);
     }
     if (clickTarget) {
       clickTarget.addEventListener("click", onGlobalClick);
@@ -253,8 +313,12 @@ export function createOverlayManager({
     if (clickTarget && typeof clickTarget.removeEventListener === "function") {
       clickTarget.removeEventListener("click", onGlobalClick);
     }
+    if (popstateTarget && typeof popstateTarget.removeEventListener === "function") {
+      popstateTarget.removeEventListener("popstate", onGlobalPopState);
+    }
     keydownTarget = null;
     clickTarget = null;
+    popstateTarget = null;
     attached = false;
   }
 
@@ -298,6 +362,11 @@ export function createOverlayManager({
       "border:1px solid var(--outline-low, #e5e7eb)",
     ].join(";");
 
+    const titleId = title ? `${id}-title` : "";
+    const messageId = `${id}-message`;
+    if (titleId) dialog.setAttribute("aria-labelledby", titleId);
+    dialog.setAttribute("aria-describedby", messageId);
+
     const closeBtn = doc.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "gem-confirm-close";
@@ -312,8 +381,6 @@ export function createOverlayManager({
       "height:32px",
       "border-radius:9999px",
       "border:none",
-      "background:transparent",
-      "color:var(--on-surface-muted, #5f6368)",
       "font-size:20px",
       "line-height:1",
       "display:inline-flex",
@@ -327,9 +394,12 @@ export function createOverlayManager({
     });
     dialog.appendChild(closeBtn);
 
+    let titleEl = null;
     if (title) {
-      const titleEl = doc.createElement("h3");
+      titleEl = doc.createElement("h3");
       titleEl.className = "gem-confirm-title";
+      titleEl.id = titleId;
+      titleEl.setAttribute("id", titleId);
       titleEl.textContent = title;
       titleEl.style.cssText = "margin:0 0 10px;padding-right:32px;font-size:17px;font-weight:600;line-height:1.4;";
       dialog.appendChild(titleEl);
@@ -337,6 +407,8 @@ export function createOverlayManager({
 
     const msgEl = doc.createElement("p");
     msgEl.className = "gem-confirm-message";
+    msgEl.id = messageId;
+    msgEl.setAttribute("id", messageId);
     msgEl.textContent = message;
     msgEl.style.cssText = title
       ? "margin:0 0 22px;font-size:14.5px;line-height:1.6;color:var(--on-surface-variant, #444746);"
@@ -357,8 +429,6 @@ export function createOverlayManager({
       "padding:0 18px",
       "border-radius:9999px",
       "border:1px solid var(--outline-low, #e5e7eb)",
-      "background:transparent",
-      "color:var(--on-surface, #1f1f1f)",
       "font-size:14px",
       "font-weight:500",
       "cursor:pointer",
@@ -378,8 +448,6 @@ export function createOverlayManager({
       "padding:0 18px",
       "border-radius:9999px",
       "border:none",
-      `background:${danger ? "var(--red, #d93025)" : "var(--primary, #0b57d0)"}`,
-      "color:#ffffff",
       "font-size:14px",
       "font-weight:500",
       "cursor:pointer",
@@ -398,7 +466,7 @@ export function createOverlayManager({
     // Focus the safe Cancel button by default, so Enter cannot trigger an irreversible delete
     cancelBtn.focus?.();
 
-    return { backdrop };
+    return { backdrop, dialog, closeBtn, cancelBtn, confirmBtn, titleEl, msgEl };
   }
 
   function confirmAction({
@@ -410,6 +478,8 @@ export function createOverlayManager({
     danger = true,
     closeOnEsc = true,
     closeOnBackdrop = false,
+    closeOnBack = false,
+    returnFocusTo = null,
   } = {}) {
     let resolvedMessage = String(message ?? "").trim();
     let resolvedConfirmText = String(confirmText || UI_COPY.confirmToast.confirm);
@@ -429,13 +499,22 @@ export function createOverlayManager({
     }
 
     const id = nextId("ov_confirm");
-    const previousFocus = doc?.activeElement ?? null;
+    // Prefer the explicit trigger (e.g. avatar/gear anchor, whose popover
+    // item is already removed) over whatever happens to be focused now.
+    const previousFocus = returnFocusTo && typeof returnFocusTo.focus === "function"
+      ? returnFocusTo
+      : (doc?.activeElement ?? null);
 
     return new Promise((resolve) => {
       let settled = false;
       let domRef = null;
+      let historyPushed = false;
 
-      function settle(result) {
+      function currentHistoryMarker() {
+        try { return String(win?.history?.state?.gemConfirmOverlay || ""); } catch { return ""; }
+      }
+
+      function settle(result, { viaBack = false, reason = "" } = {}) {
         if (settled) return;
         settled = true;
         activeConfirms.delete(id);
@@ -444,7 +523,24 @@ export function createOverlayManager({
           domRef.backdrop.remove();
         }
         domRef = null;
-        if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === "function") {
+        if (historyPushed && !viaBack && currentHistoryMarker() === id) {
+          if (result || reason === "destroy" || reason === "navigation") {
+            // Confirm/teardown: clear the marker in place. Calling
+            // history.back() here would race the post-logout replace.
+            try {
+              const nextState = { ...(win.history.state || {}) };
+              delete nextState.gemConfirmOverlay;
+              win.history.replaceState(nextState, "");
+            } catch { /* history unavailable */ }
+          } else if (typeof win?.history?.back === "function") {
+            // Cancel/Esc/close: pop our dummy entry; the resulting popstate
+            // is flagged consumed so the router ignores it.
+            intentionalHistoryBackCount += 1;
+            try { win.history.back(); } catch { intentionalHistoryBackCount -= 1; }
+          }
+        }
+        historyPushed = false;
+        if (previousFocus && previousFocus.isConnected !== false && typeof previousFocus.focus === "function") {
           try {
             previousFocus.focus();
           } catch {
@@ -465,11 +561,30 @@ export function createOverlayManager({
         onCancel: () => settle(false),
       });
 
+      if (closeOnBack && typeof win?.history?.pushState === "function") {
+        try {
+          // Same URL, preserving existing state (authEpoch) so the entry is
+          // never mistaken for a stale previous-account entry.
+          win.history.pushState(
+            { ...(win.history.state || {}), gemConfirmOverlay: id },
+            "",
+          );
+          historyPushed = true;
+        } catch {
+          historyPushed = false;
+        }
+      }
+
       activeConfirms.set(id, {
         id,
         actionKey: String(actionKey || ""),
         message: resolvedMessage,
         settle,
+        get historyPushed() { return historyPushed; },
+        focusables: domRef
+          ? [domRef.closeBtn, domRef.cancelBtn, domRef.confirmBtn].filter(Boolean)
+          : [],
+        cancelBtn: domRef?.cancelBtn ?? null,
       });
 
       register({
@@ -479,8 +594,8 @@ export function createOverlayManager({
         closeOnBackdrop,
         backdropEl: domRef?.backdrop ?? null,
         meta: { actionKey: String(actionKey || ""), message: resolvedMessage },
-        onClose: () => {
-          settle(false);
+        onClose: ({ reason } = {}) => {
+          settle(false, { reason: String(reason || "") });
         },
       });
     });
@@ -601,7 +716,7 @@ export function createOverlayManager({
   function destroy() {
     detachGlobalListeners();
     for (const record of Array.from(activeConfirms.values())) {
-      record.settle(false);
+      record.settle(false, { reason: "destroy" });
     }
     activeConfirms.clear();
     entries.clear();
@@ -628,6 +743,8 @@ export function createOverlayManager({
     size,
     handleKeydown,
     handleBackdropClick,
+    handlePopState,
+    consumeBackPop,
     confirmAction,
     confirmHighRiskAction,
     resolveActiveConfirm,

@@ -44,9 +44,11 @@ export const SIDEBAR_NAV_ITEMS = Object.freeze([
 ]);
 
 export const SIDEBAR_THEME_OPTIONS = Object.freeze([
-  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight, icon: "sun" }),
-  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark, icon: "moon" }),
   Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem, icon: "monitor" }),
+  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight, icon: "sun" }),
+  Object.freeze({ mode: "mist", label: UI_COPY.nav.themeMist, icon: "cloudSun" }),
+  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark, icon: "moon" }),
+  Object.freeze({ mode: "ink", label: UI_COPY.nav.themeInk, icon: "moonStar" }),
 ]);
 
 function normalizeText(value) {
@@ -279,6 +281,8 @@ export function createSidebar(options = {}) {
   let openMenuCid = "";
   let renameTargetCid = "";
   let settingsMenuOpen = false;
+  let lastSettingsAnchorEl = null;
+  let logoutInFlight = false;
 
   let rootEl = null;
   let scrimEl = null;
@@ -1552,6 +1556,7 @@ export function createSidebar(options = {}) {
   }
 
   function openSettingsMenu(anchorEl = null, { includeTheme = true } = {}) {
+    if (anchorEl) lastSettingsAnchorEl = anchorEl;
     if (settingsMenuOpen && overlays?.has?.(SIDEBAR_SETTINGS_MENU_OVERLAY_ID)) {
       closeSettingsMenu();
       return;
@@ -1696,8 +1701,9 @@ export function createSidebar(options = {}) {
         logoutBtn.appendChild(logoutLabel);
         logoutBtn.addEventListener("click", (ev) => {
           ev.stopPropagation?.();
+          const anchor = lastSettingsAnchorEl;
           closeSettingsMenu();
-          void logout();
+          void logout({ returnFocusTo: anchor });
         });
         sections.push([logoutBtn]);
       }
@@ -1734,43 +1740,80 @@ export function createSidebar(options = {}) {
     });
   }
 
-  async function logout() {
-    closeConversationMenu();
-    closeSettingsMenu();
-    closeRenameModal();
-    closeMobileDrawerInternal();
+  async function logout({ skipConfirm = false, returnFocusTo = null } = {}) {
+    if (logoutInFlight) return { ok: false, confirmed: false, busy: true };
+    logoutInFlight = true;
+    try {
+      closeConversationMenu();
+      closeSettingsMenu();
 
-    if (store.getState().isTemporary || activeTempId) {
-      await disposeActiveTempChat({ reason: "logout" });
-    }
-    try {
-      await api.logout();
-    } catch (err) {
-      if (Number(err?.status || 0) !== 401) {
-        const translated = translateError(err, { role: store.getState().role });
-        overlays?.toast?.("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
-          type: "error",
-          durationMs: 4200,
-        });
-        return {
-          ok: false,
-          error: translated.message || "Log out did not reach the server. Please try again.",
-        };
+      if (!skipConfirm) {
+        // Single confirmation choke point for BOTH logout triggers (avatar
+        // popover + sidebar footer). Cancel has zero side effects: the
+        // mobile drawer, temp chat, drafts and session are untouched.
+        if (typeof overlays?.confirmAction !== "function") {
+          return { ok: false, confirmed: false };
+        }
+        const isTemp = Boolean(store.getState().isTemporary || activeTempId);
+        let confirmed = false;
+        try {
+          confirmed = await overlays.confirmAction({
+            title: UI_COPY.confirmToast.logoutTitle,
+            message: isTemp
+              ? UI_COPY.confirmToast.confirmLogoutTempChat
+              : UI_COPY.confirmToast.confirmLogout,
+            confirmText: UI_COPY.nav.logout,
+            cancelText: UI_COPY.confirmToast.cancel,
+            danger: true,
+            closeOnEsc: true,
+            closeOnBackdrop: false,
+            closeOnBack: true,
+            returnFocusTo: returnFocusTo || lastSettingsAnchorEl,
+          });
+        } catch {
+          confirmed = false;
+        }
+        if (!confirmed) return { ok: false, confirmed: false };
       }
+
+      closeRenameModal();
+      closeMobileDrawerInternal();
+
+      if (store.getState().isTemporary || activeTempId) {
+        await disposeActiveTempChat({ reason: "logout" });
+      }
+      try {
+        await api.logout();
+      } catch (err) {
+        if (Number(err?.status || 0) !== 401) {
+          const translated = translateError(err, { role: store.getState().role });
+          overlays?.toast?.("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
+            type: "error",
+            durationMs: 4200,
+          });
+          return {
+            ok: false,
+            confirmed: true,
+            error: translated.message || "Log out did not reach the server. Please try again.",
+          };
+        }
+      }
+      const prevUserId = normalizeText(store.getState().user?.id);
+      if (typeof drafts?.purgeAllDrafts === "function") drafts.purgeAllDrafts();
+      else drafts?.clearAllDrafts?.();
+      store.purgeUserLocalStorage?.(prevUserId);
+      store.clearSession();
+      try {
+        onLogout?.({ userId: prevUserId });
+      } catch {
+        // Ignore callback errors
+      }
+      render();
+      emitStateChange();
+      return { ok: true, confirmed: true };
+    } finally {
+      logoutInFlight = false;
     }
-    const prevUserId = normalizeText(store.getState().user?.id);
-    if (typeof drafts?.purgeAllDrafts === "function") drafts.purgeAllDrafts();
-    else drafts?.clearAllDrafts?.();
-    store.purgeUserLocalStorage?.(prevUserId);
-    store.clearSession();
-    try {
-      onLogout?.({ userId: prevUserId });
-    } catch {
-      // Ignore callback errors
-    }
-    render();
-    emitStateChange();
-    return { ok: true };
   }
 
   function handleWindowResize() {
@@ -2304,8 +2347,8 @@ export function createSidebar(options = {}) {
       scrollArea.appendChild(moreBtn);
     }
 
-    // Bottom: user avatar + account/tier (+ admin settings gear). Theme
-    // adjustment lives only in the chat-page avatar popover.
+    // Bottom: halo avatar + account/tier (inert, left) and gear/Log out
+    // (right). Theme adjustment lives only in the chat-page avatar popover.
     const footer = doc.createElement("div");
     footer.className = "gem-ws-sidebar-footer";
 
@@ -2370,6 +2413,12 @@ export function createSidebar(options = {}) {
     profileLeft.appendChild(metaCol);
 
     footerRow.appendChild(profileLeft);
+
+    // Right side, vertically centered with the halo avatar + name: admin
+    // gear (unchanged) and a visible Log out pill for every signed-in user.
+    // The profile block stays inert; only these buttons are interactive.
+    const footerRight = doc.createElement("div");
+    footerRight.className = "gem-ws-footer-right";
     if (isAdminRole(state.user)) {
       const settingsBtn = doc.createElement("button");
       settingsBtn.type = "button";
@@ -2386,28 +2435,31 @@ export function createSidebar(options = {}) {
         openSettingsMenu(settingsBtn, { includeTheme: false });
       };
       settingsBtn.addEventListener("click", openSidebarSettings);
-      footerRow.appendChild(settingsBtn);
+      footerRight.appendChild(settingsBtn);
     }
-    if (isAdminRole(state.user)) {
+    if (state.user) {
       const logoutBtn = doc.createElement("button");
       logoutBtn.type = "button";
-      logoutBtn.className = "gem-ws-footer-btn gem-ws-footer-btn--logout gem-ws-desktop-sr";
+      logoutBtn.className = "gem-ws-footer-btn gem-ws-footer-btn--logout gem-ws-footer-logout-btn";
       logoutBtn.setAttribute("data-sidebar-action", "logout");
+      logoutBtn.setAttribute("data-footer-logout", "true");
       logoutBtn.setAttribute("title", UI_COPY.nav.logout);
+      logoutBtn.setAttribute("aria-label", "Log out of this account");
       const logoutIcon = doc.createElement("span");
       logoutIcon.className = "gem-ws-icon";
       setIconHtml(logoutIcon, Icons.logout);
       const logoutText = doc.createElement("span");
-      logoutText.className = "gem-ws-nav-label";
+      logoutText.className = "gem-ws-nav-label gem-ws-footer-logout-label";
       logoutText.textContent = UI_COPY.nav.logout;
       logoutBtn.appendChild(logoutIcon);
       logoutBtn.appendChild(logoutText);
       logoutBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
-        void logout();
+        void logout({ returnFocusTo: logoutBtn });
       });
-      footerRow.appendChild(logoutBtn);
+      footerRight.appendChild(logoutBtn);
     }
+    if (footerRight.children.length > 0) footerRow.appendChild(footerRight);
 
     footer.appendChild(footerRow);
 
@@ -2545,6 +2597,9 @@ export function createSidebar(options = {}) {
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    logoutInFlight = false;
+    // Never leave a dangling confirm dialog behind on shell teardown.
+    void overlays?.closeByType?.(OVERLAY_TYPES.CONFIRM, "destroy");
     listRequestSeq += 1;
     paginationSeq += 1;
     inFlightPagination = false;

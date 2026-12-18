@@ -911,7 +911,7 @@ test("Audit #13: 退出登录请求未送达服务端时不假退出且保留本
   });
   await sidebar.mount(host);
 
-  const failedRes = await sidebar.logout();
+  const failedRes = await sidebar.logout({ skipConfirm: true });
   assert.equal(failedRes.ok, false);
   assert.equal(onLogoutCalled, 0, "服务端未确认退出时绝不可触发本地退出回调");
   assert.equal(store.getState().user?.id, "u13", "用户状态应保留以便重试");
@@ -919,7 +919,7 @@ test("Audit #13: 退出登录请求未送达服务端时不假退出且保留本
   assert.ok(toasts.some((t) => t.type === "error" && t.message.includes("did not reach the server")));
 
   failNetwork = false;
-  const okRes = await sidebar.logout();
+  const okRes = await sidebar.logout({ skipConfirm: true });
   assert.equal(okRes.ok, true);
   assert.equal(onLogoutCalled, 1);
   assert.equal(drafts.loadDraft("")?.text, "");

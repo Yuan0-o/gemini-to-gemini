@@ -20,6 +20,7 @@ import {
 } from "../src/core/ui-copy.js";
 import {
   THEME_MODES,
+  THEME_COLOR_MAP,
   THEME_STORAGE_KEY,
   PANEL_MODES,
   normalizeThinkingLevel,
@@ -194,7 +195,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Extensions", "Personalization", "Saved info", "Admin console",
     "Pinned", "Recent", "Load more chats", "Rename",
     "Pin", "Unpin", "Delete chat", "Light",
-    "Dark", "System", "Log out",
+    "Dark", "System", "Porcelain Mist", "Midnight Ink", "Log out",
     // Composer and streaming upload (24)
     "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking depth: Fast / Balanced / Deep",
     "Thinking depth", "Fast", "Balanced", "Deep thinking",
@@ -233,7 +234,10 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Failed to load. Click to retry.", "This file type is not supported or exceeds the current limit. Please try a different file.", "That did not finish, so the previous state was restored. Please try again.", "Click to retry",
     // High-risk confirmations and toasts (11)
     "Delete this chat? This cannot be undone.", "Delete this Gem?", "Delete this user? Their session will be disconnected immediately.", "Reset the sign-in state for this slot?",
-    "Regenerate the relay secret? The old secret will stop working immediately.", "Confirm", "Cancel", "Chat deleted",
+    "Regenerate the relay secret? The old secret will stop working immediately.", "Log out?",
+    "Are you sure you want to log out? You'll need to sign in again to continue.",
+    "Are you sure you want to log out? Your current temporary chat will be cleared, and you'll need to sign in again.",
+    "Confirm", "Cancel", "Chat deleted",
     "Action cancelled", "Saved", "Synced",
     // Admin console and channel operations (19)
     "Overview", "Account slots", "Users", "Proxy and relay",
@@ -388,23 +392,47 @@ test("app-store: 画布面板开关、切离路由自动收起及三态主题同
   assert.equal(canvasClosedEvents.length, 2);
   assert.equal(canvasClosedEvents[1].reason, "route_change");
 
-  // 3) 三态主题（light / dark / system）+ matchMedia 动态联动
-  assert.deepEqual(THEME_MODES, ["light", "dark", "system"]);
+  // 3) 五态主题（system / light / mist / dark / ink）+ matchMedia 动态联动
+  assert.deepEqual(THEME_MODES, ["system", "light", "mist", "dark", "ink"]);
   store.setThemeMode("dark");
   assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "dark");
   assert.equal(mockEnv.classes.has("dark"), true);
-  assert.equal(mockEnv.metaAttrs.get("content"), "#131314");
+  assert.equal(store.getState().themeSkin, "default");
+  assert.equal(mockEnv.attrs.get("data-skin"), "default");
+  assert.equal(mockEnv.metaAttrs.get("content"), THEME_COLOR_MAP.dark);
 
   store.setThemeMode("light");
   assert.equal(mockEnv.classes.has("dark"), false);
-  assert.equal(mockEnv.metaAttrs.get("content"), "#ffffff");
+  assert.equal(store.getState().themeSkin, "default");
+  assert.equal(mockEnv.metaAttrs.get("content"), THEME_COLOR_MAP.light);
+
+  // Porcelain Mist: light family + mist skin; Midnight Ink: dark + ink.
+  store.setThemeMode("mist");
+  assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "mist");
+  assert.equal(store.getState().resolvedTheme, "light");
+  assert.equal(store.getState().themeSkin, "mist");
+  assert.equal(mockEnv.classes.has("dark"), false);
+  assert.equal(mockEnv.attrs.get("data-theme-mode"), "mist");
+  assert.equal(mockEnv.attrs.get("data-theme"), "light");
+  assert.equal(mockEnv.attrs.get("data-skin"), "mist");
+  assert.equal(mockEnv.metaAttrs.get("content"), "#f3f6fb");
+
+  store.setThemeMode("ink");
+  assert.equal(store.getState().resolvedTheme, "dark");
+  assert.equal(store.getState().themeSkin, "ink");
+  assert.equal(mockEnv.classes.has("dark"), true);
+  assert.equal(mockEnv.attrs.get("data-theme"), "dark");
+  assert.equal(mockEnv.attrs.get("data-skin"), "ink");
+  assert.equal(mockEnv.metaAttrs.get("content"), "#0b0d14");
 
   store.setThemeMode("system");
   assert.equal(store.getState().resolvedTheme, "light");
+  assert.equal(store.getState().themeSkin, "default");
   mockEnv.mediaQueryList.setMatches(true);
   assert.equal(store.getState().resolvedTheme, "dark");
   assert.equal(mockEnv.classes.has("dark"), true);
-  assert.equal(mockEnv.metaAttrs.get("content"), "#131314");
+  assert.equal(mockEnv.attrs.get("data-skin"), "default");
+  assert.equal(mockEnv.metaAttrs.get("content"), THEME_COLOR_MAP.dark);
 
   assert.equal(normalizeThinkingLevel("low"), "fast");
   assert.equal(normalizeThinkingLevel("high"), "deep");
@@ -1307,4 +1335,17 @@ test("Group1-#4 draft-store: QuotaExceededError falls back per-key without hidin
   assert.equal(reloadedDrafts.loadDraft("conv_a").text, "");
   assert.equal(reloadedDrafts.loadDraft("conv_c").text, "");
   assert.equal(reloadedDrafts.loadDraft("conv_b").text, "Draft B persisted after recovery");
+});
+
+test("theme FOUC inline script in index.html stays in sync with THEME_COLOR_MAP", async () => {
+  const html = await fs.readFile(path.resolve(__dirname, "../index.html"), "utf8");
+  assert.match(html, /gem_ui_theme_mode/);
+  assert.match(html, /data-skin/);
+  assert.match(html, /--boot-bg/);
+  for (const [mode, color] of Object.entries(THEME_COLOR_MAP)) {
+    assert.ok(html.includes(`${mode}: "${color}"`), `FOUC table missing ${mode} ${color}`);
+  }
+  // Inline script must run in <head>, before the module entry.
+  assert.ok(html.indexOf("gemThemeMode") < html.indexOf("/src/main.js"));
+  assert.ok(html.indexOf("gemThemeMode") < html.indexOf("</head>"));
 });

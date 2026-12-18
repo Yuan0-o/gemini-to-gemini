@@ -50,3 +50,25 @@ test("aurora gradient, glass desktop-only, mobile 92% solid, reduced motion", ()
   // No new webfonts.
   assert.doesNotMatch(body, /@font-face|fonts\.googleapis/);
 });
+
+test("mist/ink skin token blocks are eager in beautify.css with capped glow", () => {
+  assert.match(body, /html\[data-skin="mist"\] \{/);
+  assert.match(body, /html\.dark\[data-skin="ink"\] \{/);
+  assert.match(body, /--sidebar-bg: #eaeff8/);
+  assert.match(body, /--sidebar-bg: #0f1220/);
+  assert.match(body, /--accent: #3b6fe0/);
+  assert.match(body, /--accent: #8ea2ff/);
+  // Every glow alpha in the ink block stays <= 0.14, mist <= 0.35.
+  const ink = body.slice(body.indexOf('html.dark[data-skin="ink"]'));
+  for (const m of ink.matchAll(/--glow-[a-z-]+:\s*rgba\([^)]*,\s*([0-9.]+)\)/g)) {
+    assert.ok(Number(m[1]) <= 0.14, `ink glow alpha ${m[1]} exceeds 0.14`);
+  }
+  const mist = body.slice(body.indexOf('html[data-skin="mist"]'), body.indexOf('html.dark[data-skin="ink"]'));
+  for (const m of mist.matchAll(/--glow-[a-z-]+:\s*rgba\([^)]*,\s*([0-9.]+)\)/g)) {
+    assert.ok(Number(m[1]) <= 0.35, `mist glow alpha ${m[1]} exceeds 0.35`);
+  }
+  // Accent tokens + active-item tint live in the beautify layer.
+  assert.match(body, /--accent-soft:/);
+  assert.match(body, /--accent-ring:/);
+  assert.match(body, /\.gem-ws-popover-item\.is-active \{[^}]*background: var\(--accent-soft\)/s);
+});

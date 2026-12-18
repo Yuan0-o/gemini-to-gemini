@@ -47,6 +47,11 @@
   --code-hdr-text: #ffffff;
   --code-bg: #141414;
   --code-text: #ffffff;
+  --accent: #4285f4;
+  --accent-soft: rgba(66, 133, 244, 0.12);
+  --accent-ring: rgba(66, 133, 244, 0.28);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.14);
+  --inner-top-highlight: rgba(255, 255, 255, 0.5);
   --red: #d93025;
   --red-bg: rgba(217, 48, 37, 0.08);
   --green: #188038;
@@ -94,6 +99,11 @@ html.dark {
   --code-hdr-text: #e3e3e3;
   --code-bg: #17181a;
   --code-text: #f3f4f6;
+  --accent: #8ab4f8;
+  --accent-soft: rgba(138, 180, 248, 0.16);
+  --accent-ring: rgba(138, 180, 248, 0.38);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --inner-top-highlight: rgba(255, 255, 255, 0.04);
   --red: #f28b82;
   --red-bg: rgba(242, 139, 130, 0.14);
   --green: #81c995;
@@ -115,11 +125,11 @@ html.dark {
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.14);
+  background: var(--scrollbar-thumb, rgba(0, 0, 0, 0.14));
   border-radius: 9999px;
 }
 html.dark *::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--scrollbar-thumb, rgba(255, 255, 255, 0.18));
 }
 
 html, body {
@@ -193,11 +203,11 @@ input, textarea, select {
 }
 input:focus, textarea:focus, select:focus {
   border-color: var(--on-surface);
-  box-shadow: 0 0 0 3px rgba(31, 31, 31, 0.08);
+  box-shadow: 0 0 0 3px var(--accent-ring, rgba(31, 31, 31, 0.08));
 }
 html.dark input:focus, html.dark textarea:focus, html.dark select:focus {
   border-color: var(--on-surface);
-  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.12);
+  box-shadow: 0 0 0 3px var(--accent-ring, rgba(255, 255, 255, 0.12));
 }
 
 /* Reusable Buttons */
@@ -440,9 +450,9 @@ html.dark .lm-glow::after {
   padding: 8px 8px 12px;
   z-index: 30;
   transition: width 0.2s cubic-bezier(0.2, 0, 0, 1), min-width 0.2s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease, transform 0.24s cubic-bezier(0.2, 0, 0, 1);
-  border-right: 1px solid rgba(0, 0, 0, 0.03);
+  border-right: 1px solid var(--outline-low);
 }
-html.dark .sidebar { border-right-color: rgba(255, 255, 255, 0.05); }
+html.dark .sidebar { border-right-color: var(--outline-low); }
 
 .sidebar.collapsed {
   width: 52px;
@@ -1109,7 +1119,7 @@ html.dark .chat-pane.has-messages .composer-dock::before {
 }
 .composer-action-btn:hover { background: var(--surface-hover); color: var(--on-surface); }
 .composer-action-btn.send-ready {
-  background: var(--primary);
+  background: var(--gem-aurora, var(--primary));
   color: #ffffff;
   transition: background 240ms cubic-bezier(0.2, 0, 0, 1), transform 0.12s;
 }
@@ -3681,7 +3691,7 @@ table.m3-table th {
   min-width: 280px;
   gap: 4px;
   padding: 10px 12px 12px;
-  background: #ffffff;
+  background: var(--sidebar-bg);
   border-right: none;
   transition:
     width 240ms cubic-bezier(0.2, 0, 0, 1),
@@ -3691,7 +3701,7 @@ table.m3-table th {
 }
 
 html.dark #app .gem-ws-sidebar {
-  background: #1e1f20;
+  background: var(--sidebar-bg);
   border-right: none;
 }
 
@@ -3699,12 +3709,12 @@ html.dark #app .gem-ws-sidebar {
   width: 64px;
   min-width: 64px;
   padding: 10px 8px 12px;
-  background: #ffffff;
+  background: var(--sidebar-bg);
   border-right: none;
 }
 
 html.dark #app .gem-ws-sidebar.is-collapsed {
-  background: #131314;
+  background: var(--sidebar-bg);
 }
 
 @media (min-width: 960px) {
@@ -3791,7 +3801,7 @@ html.dark .gem-ws-new-chat-btn.is-active {
   color: #e3e3e3;
 }
 
-/* Hide legacy inline temp-chat button, 3-tab theme bar, and inline logout at ALL widths (kept in DOM for M12 tests) */
+/* Hide legacy inline temp-chat button at ALL widths (kept in DOM for M12 tests) */
 .gem-ws-primary-actions .gem-ws-temp-chat-btn,
 .gem-ws-desktop-sr {
   display: none !important;
@@ -4436,11 +4446,11 @@ html.dark .workspace-split.has-canvas {
   #app .gem-ws-sidebar {
     width: min(308px, 85vw);
     min-width: min(308px, 85vw);
-    background: #ffffff;
+    background: var(--sidebar-bg);
   }
 
   html.dark #app .gem-ws-sidebar {
-    background: #0f0f0f;
+    background: var(--sidebar-bg);
   }
 
   .gem-ws-collapse-ico-desktop {
@@ -4699,11 +4709,11 @@ html.dark .workspace-split.has-canvas {
   #app .gem-turn-action-btn { width: 40px; height: 40px; min-width: 40px; }
 }
 :focus-visible {
-  outline: 2px solid var(--primary, #0b57d0);
+  outline: 2px solid var(--accent, #0b57d0);
   outline-offset: 2px;
 }
 input:focus-visible, textarea:focus-visible, select:focus-visible {
-  outline: 2px solid var(--primary, #0b57d0);
+  outline: 2px solid var(--accent, #0b57d0);
   outline-offset: 1px;
 }
 #app .gem-ws-sidebar {
@@ -4718,4 +4728,52 @@ input:focus-visible, textarea:focus-visible, select:focus-visible {
 }
 .gem-confirm-backdrop, .gem-sheet-backdrop {
   padding-bottom: max(18px, env(safe-area-inset-bottom));
+}
+
+/* Confirm dialog (overlay-manager): token colors + dark-mode contrast.
+   Inline styles carry layout only; colors live here so html.dark and the
+   mist/ink skins keep AA contrast on danger/primary buttons. */
+.gem-confirm-backdrop,
+.gem-confirm-dialog {
+  box-sizing: border-box;
+}
+.gem-confirm-title {
+  font-family: var(--font-display);
+}
+.gem-confirm-message,
+.gem-confirm-btn-cancel,
+.gem-confirm-btn-danger,
+.gem-confirm-btn-primary {
+  font-family: var(--font-body);
+}
+.gem-confirm-close {
+  background: transparent;
+  color: var(--on-surface-muted);
+}
+.gem-confirm-close:hover,
+.gem-confirm-btn-cancel:hover {
+  background: var(--surface-hover);
+  color: var(--on-surface);
+}
+.gem-confirm-btn-cancel {
+  background: transparent;
+  color: var(--on-surface);
+}
+.gem-confirm-btn-danger {
+  background: var(--red, #d93025);
+  color: #ffffff;
+}
+.gem-confirm-btn-primary {
+  background: var(--primary, #0b57d0);
+  color: #ffffff;
+}
+.gem-confirm-btn-danger:hover,
+.gem-confirm-btn-primary:hover {
+  filter: brightness(0.94);
+}
+html.dark .gem-confirm-btn-danger {
+  color: #3c0806;
+}
+html.dark .gem-confirm-btn-primary {
+  color: #1f1f1f;
 }

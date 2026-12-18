@@ -69,7 +69,7 @@ export function attachmentStageLabel(item) {
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
   Object.freeze({ id: "deep_research", label: UI_COPY.composer.deepResearch, icon: "deepResearch" }),
-  Object.freeze({ id: "image_gen", label: UI_COPY.composer.generateImage, icon: "images" }),
+  Object.freeze({ id: "image_gen", label: UI_COPY.composer.generateImage, icon: "nanoBanana" }),
   Object.freeze({ id: "video_gen", label: UI_COPY.composer.generateVideo, icon: "video" }),
   Object.freeze({ id: "music_gen", label: UI_COPY.composer.generateMusic, icon: "music" }),
   Object.freeze({ id: "guided_learning", label: UI_COPY.composer.guidedLearning, icon: "learning" }),
@@ -2602,7 +2602,7 @@ export function createComposer(options = {}) {
       imgToolPill.type = "button";
       imgToolPill.className = "gem-images-tool-pill";
       imgToolPill.setAttribute("data-composer-action", "exit-image-mode");
-      imgToolPill.appendChild(createIconSpan(doc, "gem-tool-chip-ico", Icons.images));
+      imgToolPill.appendChild(createIconSpan(doc, "gem-tool-chip-ico", getToolIcon("image_gen")));
       imgToolPill.appendChild(createTextSpan(doc, "gem-images-tool-label", UI_COPY.composer.generateImage));
       imgToolPill.appendChild(createIconSpan(doc, "gem-images-tool-x", Icons.close));
       imgToolPill.addEventListener("click", () => {

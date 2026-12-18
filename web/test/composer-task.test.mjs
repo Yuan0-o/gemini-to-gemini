@@ -20,6 +20,7 @@ import { PANEL_MODES, createAppStore } from "../src/core/app-store.js";
 import { createDraftStore } from "../src/core/draft-store.js";
 import { OVERLAY_TYPES, createOverlayManager } from "../src/core/overlay-manager.js";
 import { ApiError, MAX_UPLOAD_BYTES, createApiClient } from "../src/core/api-client.js";
+import { Icons } from "../src/icons.js";
 
 import {
   ATTACHMENT_STATUS,
@@ -854,6 +855,13 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 4);
   assert.equal(COMPOSER_TOOL_ITEMS.length, 5);
+  // Create image uses the Nano Banana icon; Upload an image keeps "images".
+  assert.equal(COMPOSER_UPLOAD_ACTIONS.find((i) => i.id === "upload_image")?.icon, "images");
+  assert.equal(COMPOSER_TOOL_ITEMS.find((i) => i.id === "image_gen")?.icon, "nanoBanana");
+  assert.notEqual(Icons.nanoBanana, Icons.images);
+  assert.match(Icons.nanoBanana, /width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"/);
+  const plusIconSvgs = [...COMPOSER_UPLOAD_ACTIONS, ...COMPOSER_TOOL_ITEMS].map((i) => Icons[i.icon]);
+  assert.equal(new Set(plusIconSvgs).size, plusIconSvgs.length, "every + menu icon is unique");
   assert.equal(COMPOSER_TOOL_ITEMS.some((i) => i.id === "canvas"), false, "Canvas entry removed from + menu");
   assert.throws(() => store.toggleTool("canvas"), /Unsupported tool/);
   store.setTools(["canvas"]);
@@ -870,6 +878,11 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   // 2) 开启 image_gen 切入三行图像创作模式并可切换画幅与格式
   composer.toggleTool("image_gen");
   assert.equal(composer.getState().isImageMode, true);
+  assert.equal(
+    container.querySelector(".gem-images-tool-pill")?.querySelector(".gem-tool-chip-ico")?.innerHTML,
+    Icons.nanoBanana,
+    "active Create image pill shows Nano Banana",
+  );
   assert.ok(container.querySelector(".gem-images-mid-row"));
   assert.ok(container.querySelector(".gem-images-opt-row"));
   composer.setImageOptions({ aspectRatio: "16:9", format: "gif" });
@@ -878,6 +891,14 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   // 3) + 号菜单与模型/思考深度三档菜单经 overlayManager 注册并按 Esc 收起
   composer.openPlusMenu();
   assert.equal(overlays.has(COMPOSER_PLUS_OVERLAY_ID), true);
+  assert.equal(
+    doc.body.querySelector('[data-upload-action="upload_image"]')?.querySelector(".gem-popover-ico")?.innerHTML,
+    Icons.images,
+  );
+  assert.equal(
+    doc.body.querySelector('[data-tool-id="image_gen"]')?.querySelector(".gem-popover-ico")?.innerHTML,
+    Icons.nanoBanana,
+  );
   await overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
   assert.equal(overlays.has(COMPOSER_PLUS_OVERLAY_ID), false);
   assert.equal(composer.getState().openMenu, null);
