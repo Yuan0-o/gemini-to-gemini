@@ -303,7 +303,11 @@ function createAppController() {
   let lastFailedSubmitPayload = null;
   let convLoading = false;
 
-  let gatewayLoginUrl=""; try{gatewayLoginUrl=localStorage.getItem("og_gateway_login_url")||"";}catch{}
+  function normalizeGatewayLoginUrl(raw){const clean=String(raw||"").trim().replace(/\/+$/,"");if(!clean)return"";try{const parsed=new URL(clean);if(parsed.protocol!=="http:"&&parsed.protocol!=="https:")return"";if(typeof window!=="undefined"&&window.location?.origin&&parsed.origin===window.location.origin)return"";return clean;}catch{return"";}}
+  function unregisterEscapeSw(){try{navigator.serviceWorker?.getRegistrations?.().then(rs=>Promise.all((rs||[]).filter(r=>String(r.active?.scriptURL||r.installing?.scriptURL||r.waiting?.scriptURL||"").includes("/sw-escape.js")).map(r=>r.unregister?.().catch(()=>{})))).catch(()=>{});}catch{}}
+  let gatewayLoginUrl="";
+  function applyGatewayLoginUrl(raw,{persist=true}={}){const next=normalizeGatewayLoginUrl(raw);gatewayLoginUrl=next;api.setGatewayMode?.(Boolean(next));if(persist){try{if(next)localStorage.setItem("og_gateway_login_url",next);else{localStorage.removeItem("og_gateway_login_url");localStorage.removeItem("og_force_logout_pending");}}catch{}}if(next){try{navigator.serviceWorker?.register("/sw-escape.js",{scope:"/"});}catch{}}else unregisterEscapeSw();return next;}
+  try{const cachedGw=localStorage.getItem("og_gateway_login_url")||"";if(cachedGw){gatewayLoginUrl=normalizeGatewayLoginUrl(cachedGw);if(!gatewayLoginUrl){localStorage.removeItem("og_gateway_login_url");localStorage.removeItem("og_force_logout_pending");}}}catch{}
   let coolingModalShown=false;
   function forceCoolingLogoutAndRedirect(){ if(!gatewayLoginUrl) return; try{localStorage.setItem("og_force_logout_pending","1");}catch{} void performLogout({callServer:false,force:true,redirectUrl:`${gatewayLoginUrl}/?reauth=1&reason=cooling`}); }
   function onNodeCooling(){ if(!gatewayLoginUrl||coolingModalShown||currentMode==="login")return; coolingModalShown=true; const go=()=>forceCoolingLogoutAndRedirect(); try{const r=overlayManager.confirm?.({title:"当前服务器已进入冷却，无法继续使用",message:"退出并回登录页切换其他账号",confirmText:"退出并回登录页切换其他账号",cancelText:"取消"}); if(r?.then){r.then(ok=>{coolingModalShown=false;if(ok)go();}); return;}}catch{} go(); }
@@ -1086,7 +1090,7 @@ function createAppController() {
       ]);
       try {
         const registrations = await navigator.serviceWorker?.getRegistrations?.();
-        await Promise.all((registrations || []).filter(r=>!String(r.active?.scriptURL||r.installing?.scriptURL||r.waiting?.scriptURL||"").includes("/sw-escape.js")).map((reg) => reg.unregister?.().catch(() => {})));
+        await Promise.all((registrations || []).filter(r=>!gatewayLoginUrl||!String(r.active?.scriptURL||r.installing?.scriptURL||r.waiting?.scriptURL||"").includes("/sw-escape.js")).map((reg) => reg.unregister?.().catch(() => {})));
       } catch {}
 
       const nextEpoch = String(epochOverride || "").trim() || generateAuthEpoch();
@@ -1107,7 +1111,7 @@ function createAppController() {
       try {
         window.GeminiAndroidBridge?.onLogout?.();
       } catch {}
-      window.location.replace(redirectUrl || (gatewayLoginUrl && targetHash==="#/login" && !window.location.search.includes("local=1") ? `${gatewayLoginUrl}/?reauth=1` : buildAuthEpochUrl(nextEpoch, targetHash)));
+      const gwTarget=normalizeGatewayLoginUrl(gatewayLoginUrl);window.location.replace(redirectUrl || (gwTarget && targetHash==="#/login" && !window.location.search.includes("local=1") ? `${gwTarget}/?reauth=1` : buildAuthEpochUrl(nextEpoch, targetHash)));
       return { ok: true, epoch: nextEpoch };
     } catch {
       // Teardown must never strand the previous account's DOM: fall back
@@ -4345,8 +4349,9 @@ function createAppController() {
     setThemeMetaColor(appStore.getState());
     appStore.subscribe((st) => setThemeMetaColor(st));
 
-    try{navigator.serviceWorker?.register("/sw-escape.js",{scope:"/"});}catch{}
-    try{const isHandoff=window.location.hash.includes("gw_handoff=1")||window.location.search.includes("gw_handoff=1"); if(isHandoff){localStorage.removeItem("og_force_logout_pending"); history.replaceState(null,"",window.location.pathname+window.location.hash.replace(/[?&]gw_handoff=1/,""));} else if(localStorage.getItem("og_force_logout_pending")==="1"&&gatewayLoginUrl){await api.logout().catch(()=>{});localStorage.removeItem("og_force_logout_pending");window.location.replace(`${gatewayLoginUrl}/?reauth=1`);return;}}catch{}
+    const healthPromise=api.getHealth().then(h=>{if(h&&typeof h==="object"&&"gatewayLoginUrl" in h)applyGatewayLoginUrl(h.gatewayLoginUrl||"");return h;}).catch(()=>null);
+    const waitHealthIfGatewayCached=async(ms=2500)=>{if(!gatewayLoginUrl)return;await Promise.race([healthPromise,new Promise(r=>setTimeout(r,ms))]);};
+    try{const isHandoff=window.location.hash.includes("gw_handoff=1")||window.location.search.includes("gw_handoff=1"); if(isHandoff){localStorage.removeItem("og_force_logout_pending"); history.replaceState(null,"",window.location.pathname+window.location.hash.replace(/[?&]gw_handoff=1/,""));} else if(localStorage.getItem("og_force_logout_pending")==="1"){await waitHealthIfGatewayCached();await api.logout().catch(()=>{});localStorage.removeItem("og_force_logout_pending");if(gatewayLoginUrl&&!window.location.search.includes("local=1")){window.location.replace(`${gatewayLoginUrl}/?reauth=1`);return;}}}catch{}
     // ---- Auth-epoch boot gate (before rendering or fetching anything) ----
     // A stale ?s= means Back crossed a logout/login document boundary into
     // a previous account's entry: replace clean without ever routing,
@@ -4616,10 +4621,9 @@ function createAppController() {
     document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")coolingProbe();});
     window.addEventListener("pageshow",e=>{if(e.persisted)coolingProbe();});
     // Non-blocking probe of service health, node role (master / slave), and proxy state
-    void api
-      .getHealth()
+    void healthPromise
       .then((h) => {
-        if (h) { if(h.gatewayLoginUrl){gatewayLoginUrl=String(h.gatewayLoginUrl).replace(/\/+$/,"");try{localStorage.setItem("og_gateway_login_url",gatewayLoginUrl);}catch{} api.setGatewayMode?.(true);} 
+        if (h) {
           if (h.nodeType) {
             serverNodeType = String(h.nodeType).toLowerCase() === "slave" ? "slave" : "master";
             if (currentMode === "login" && serverNodeType === "slave") {
@@ -4670,6 +4674,7 @@ function createAppController() {
       loginNotice = String(safeSessionStorage()?.getItem?.(LOGIN_NOTICE_KEY) || "");
       safeSessionStorage()?.removeItem?.(LOGIN_NOTICE_KEY);
     } catch {}
+    await waitHealthIfGatewayCached();
     if(gatewayLoginUrl && !window.location.search.includes("local=1")){window.location.replace(`${gatewayLoginUrl}/?reauth=1`);return;}
     renderLoginScreen({ notice: loginNotice });
   }
