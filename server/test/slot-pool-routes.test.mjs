@@ -1232,8 +1232,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["POST", "/api/gemini/conversations/cid_stream_1/turns/0/draft", { draftIndex: 1 }],
       ["POST", "/api/gemini/conversations/cid_stream_1/turns/1/feedback", { rating: "up" }],
       ["POST", "/api/gemini/conversations/cid_stream_1/share", { mode: "internal_link" }],
-      ["POST", "/api/gemini/conversations/cid_stream_1/canvas/open", { canvasId: "cv_1" }],
-      ["POST", "/api/gemini/conversations/cid_stream_1/canvas/export", { format: "markdown", content: "# Hi" }],
       ["GET", "/api/gemini/nav/images"],
       ["GET", "/api/gemini/daily-brief"],
       ["POST", "/api/gemini/daily-brief/refresh", {}],
@@ -1266,7 +1264,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["/api/gemini/conversations/cid_stream_1/turns/1/regenerate", { requestId: "req_regen" }],
       ["/api/gemini/conversations/cid_stream_1/turns/1/modify", { requestId: "req_mod", style: "shorter" }],
       ["/api/gemini/conversations/cid_stream_1/research/approve", { requestId: "req_res", action: "start" }],
-      ["/api/gemini/conversations/cid_stream_1/canvas/sync", { requestId: "req_cv", canvasId: "cv_1", content: "new" }],
       ["/api/gemini/images/generate", { requestId: "req_img", prompt: "sunset mountain" }],
     ];
     for (const [urlPath, body] of sseChecks) {
@@ -1279,6 +1276,25 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       assert.match(res.headers.get("content-type") || "", /text\/event-stream/);
       const txt = await res.text();
       assert.ok(txt.includes("event: done\n"), `POST ${urlPath} must emit done event`);
+    }
+
+    // 6b. Canvas removed: old endpoints 410, tools:["canvas"] 400 (never bare-send)
+    for (const action of ["open", "sync", "export"]) {
+      const res = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_stream_1/canvas/${action}`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ canvasId: "cv_1", content: "new" }),
+      });
+      assert.equal(res.status, 410, `canvas/${action} expected 410, got ${res.status}`);
+    }
+    for (const tools of [["canvas"], ["Canvas"], ["画布"], ["画布协作"], ["image_gen", "canvas"]]) {
+      const res = await fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: "hi", tools }),
+      });
+      assert.equal(res.status, 400, `tools=${JSON.stringify(tools)} expected 400, got ${res.status}`);
+      assert.match(JSON.stringify(await res.json()), /Canvas tool has been removed/);
     }
 
     // 7. Invalid modify style fails cleanly before SSE headers (400)
@@ -1407,7 +1423,7 @@ test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/creat
     assert.equal(stopRes.status, 200);
     assert.equal((await stopRes.json()).stopped, true);
 
-    // Real M04 exportCanvas (markdown format with direct content)
+    // Canvas removed: export endpoint is 410 Gone
     const expRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_real_1/canvas/export`, {
       method: "POST",
       headers: aliceHeaders,
@@ -1418,10 +1434,8 @@ test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/creat
         content: "# Architecture\n\nPure 10808 streaming.",
       }),
     });
-    assert.equal(expRes.status, 200);
-    const expJson = await expRes.json();
-    assert.equal(expJson.ok, true);
-    assert.match(expJson.content || "", /Pure 10808 streaming/);
+    assert.equal(expRes.status, 410);
+    assert.match(JSON.stringify(await expRes.json()), /Canvas feature has been removed/);
 
     // Real M04 createShareLink (internal_link)
     const shareRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_real_1/share`, {
@@ -1573,7 +1587,7 @@ test("60s cookie snapshot deduplicates concurrent refreshes (single-flight), cov
 // TEST 12 (G1): canvas/export Forwards userId (Including Real M04 Empty-Content Fallback)
 // ============================================================================
 
-test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-content fallback", async () => {
+test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportCanvas", async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 
@@ -1655,8 +1669,8 @@ test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-c
       headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
       body: JSON.stringify({ canvasId: "cv_spy", format: "markdown", content: "# Spy" }),
     });
-    assert.equal(spyRes.status, 200);
-    assert.equal(capturedExportOpts?.userId, "user-a", "exportCanvas must receive userId: ctx.userId");
+    assert.equal(spyRes.status, 410);
+    assert.equal(capturedExportOpts, null, "exportCanvas must never be invoked after removal");
 
     // Owner (user-a) exporting with empty content triggers real M04 openCanvas fallback and SUCCEEDS
     const holderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_export_fallback/canvas/export`, {
@@ -1664,10 +1678,7 @@ test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-c
       headers: { Authorization: "Bearer tok-alice", "Content-Type": "application/json" },
       body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
-    assert.equal(holderRes.status, 200, "Owner must be allowed to exportCanvas via openCanvas fallback");
-    const holderJson = await holderRes.json();
-    assert.equal(holderJson.ok, true);
-    assert.match(holderJson.content || "", /Verified userId forwarding/);
+    assert.equal(holderRes.status, 410);
 
     // Another account on same slot (user-a2) exporting their OWN conversation also succeeds
     const nonHolderRes = await fetch(`${realSrv.baseUrl}/api/gemini/conversations/cid_alice2_own/canvas/export`, {
@@ -1675,8 +1686,7 @@ test("POST /conversations/:cid/canvas/export forwards userId in real M04 empty-c
       headers: { Authorization: "Bearer tok-alice2", "Content-Type": "application/json" },
       body: JSON.stringify({ canvasId: "cv_export_1", title: "Fallback Export Doc", format: "markdown" }),
     });
-    assert.equal(nonHolderRes.status, 200, "Same-slot account exporting its own conversation must succeed");
-    assert.equal((await nonHolderRes.json()).ok, true);
+    assert.equal(nonHolderRes.status, 410);
   } finally {
     await spySrv.close();
     await realSrv.close();

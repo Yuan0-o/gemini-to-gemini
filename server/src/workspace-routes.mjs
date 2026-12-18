@@ -103,7 +103,6 @@ const ROUTE_TOOL_ALIASES = Object.freeze({
   deepresearch: "deep_research",
   "deep-research": "deep_research",
   "deep research": "deep_research",
-  canvas: "canvas",
   image_gen: "image_gen",
   imagegen: "image_gen",
   "image-gen": "image_gen",
@@ -119,6 +118,14 @@ const ROUTE_TOOL_ALIASES = Object.freeze({
   guided_learning: "guided_learning",
   "guided learning": "guided_learning",
 });
+
+// Canvas was removed: old clients sending it get an explicit rejection,
+// never a silent strip-and-bare-send.
+const REMOVED_ROUTE_TOOLS = new Set(["canvas", "画布", "画布协作"]);
+export function hasRemovedRouteTool(tools) {
+  const list = Array.isArray(tools) ? tools : typeof tools === "string" && tools.trim() ? [tools] : [];
+  return list.some((item) => REMOVED_ROUTE_TOOLS.has(String(item ?? "").trim().toLowerCase()));
+}
 
 export function normalizeRouteTools(tools) {
   const list = Array.isArray(tools) ? tools : typeof tools === "string" && tools.trim() ? [tools] : [];
@@ -2189,6 +2196,16 @@ export function createWorkspaceRouter({
     // client input. Model is tier-coerced once the slot is resolved.
     let requestedModel = sanitizeRequestedModel(body.model);
 
+    // Canvas removed: reject before any job/SSE state exists.
+    if (hasRemovedRouteTool(body.tools)) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "FORBIDDEN", "The Canvas tool has been removed. Please send without it.")
+      );
+      return;
+    }
+
     // Explicit pre-flight rejection of abolished inlineFiles base64 transport (HTTP 400 UNSUPPORTED_FILE)
     if (hasInlineFilesPayload(body.inlineFiles)) {
       sendWorkspaceError(
@@ -3557,126 +3574,19 @@ export function createWorkspaceRouter({
     }
   });
 
-  // ================= CANVAS ROUTES =================
-
-  geminiSubRouter.post("/conversations/:cid/canvas/open", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await chatApi.openCanvas(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        canvasId: body.canvasId,
-        turnIndex: body.turnIndex,
-        blockIndex: body.blockIndex,
-        title: body.title,
-        kind: body.kind,
-        language: body.language,
-        signal: tracker.signal,
-      });
-      res.json({
-        ok: true,
-        ...result,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
-
-  geminiSubRouter.post("/conversations/:cid/canvas/sync", async (req, res) => {
-    const body = req.body && typeof req.body === "object" ? req.body : {};
-    let ctx;
-    try {
-      ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-      return;
-    }
-
-    const requestId = String(body.requestId || "").trim() || generateRequestId("canvas");
-    if (typeof slotPool.registerRequestOwner === "function") {
-      slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
-    }
-
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
-      pinCid: hasMigratedAlias(ctx),
-      requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
-            slotId: ctx.slotId,
-            userId: ctx.userId,
-            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
-          });
-        }
-      },
-    });
-
-    const upstreamCid = resolveUpstreamCid(ctx);
-    try {
-      await chatApi.syncCanvasEdit(
-        ctx.runtime,
-        {
-          userId: ctx.userId,
-          cid: upstreamCid,
-          requestId,
-          canvasId: body.canvasId,
-          title: body.title,
-          kind: body.kind,
-          language: body.language,
-          content: body.content,
-          previousContent: body.previousContent,
-          instruction: body.instruction,
-          turnIndex: body.turnIndex,
-          signal: sse.signal,
-          heartbeatIntervalMs: sseHeartbeatIntervalMs,
-        },
-        sse.emit
+  // ================= CANVAS ROUTES (REMOVED) =================
+  // Canvas feature removed: old clients get an explicit 410, never a
+  // silent no-op. Handler bodies (openCanvas/syncCanvasEdit/exportCanvas)
+  // stay in slot-chat-actions as unreachable code for a later cleanup.
+  for (const action of ["open", "sync", "export"]) {
+    geminiSubRouter.post(`/conversations/:cid/canvas/${action}`, async (req, res) => {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(410, "FORBIDDEN", "The Canvas feature has been removed.")
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
-    } catch (err) {
-      sse.emitErrorOnce(err);
-    } finally {
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
-      slotPool.clearRequestOwner?.(requestId);
-      sse.close();
-    }
-  });
-
-  geminiSubRouter.post("/conversations/:cid/canvas/export", async (req, res) => {
-    const tracker = createRequestAbortTracker(req, res);
-    try {
-      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
-      const upstreamCid = resolveUpstreamCid(ctx);
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const result = await chatApi.exportCanvas(ctx.runtime, {
-        userId: ctx.userId,
-        cid: upstreamCid,
-        canvasId: body.canvasId,
-        title: body.title,
-        language: body.language,
-        kind: body.kind,
-        format: body.format,
-        content: body.content,
-        signal: tracker.signal,
-      });
-      res.json({
-        ok: true,
-        ...result,
-      });
-    } catch (err) {
-      sendWorkspaceError(req, res, err);
-    } finally {
-      tracker.cleanup();
-    }
-  });
+    });
+  }
 
   // ================= M05 SECONDARY WORKSPACE FEATURES =================
 

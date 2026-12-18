@@ -853,7 +853,11 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
 
   // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 4);
-  assert.equal(COMPOSER_TOOL_ITEMS.length, 6);
+  assert.equal(COMPOSER_TOOL_ITEMS.length, 5);
+  assert.equal(COMPOSER_TOOL_ITEMS.some((i) => i.id === "canvas"), false, "Canvas entry removed from + menu");
+  assert.throws(() => store.toggleTool("canvas"), /Unsupported tool/);
+  store.setTools(["canvas"]);
+  assert.deepEqual(store.getState().tools, [], "canvas can never be selected");
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);
   composer.setMode("task");
   assert.equal(glowEl.classList.contains("mode-task"), false);
@@ -899,6 +903,11 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   assert.equal(submittedPayloads[0].thinkingLevel, "deep");
   assert.deepEqual(submittedPayloads[0].imageOptions, { aspectRatio: "16:9", format: "gif" });
   assert.equal("inlineFiles" in submittedPayloads[0], false);
+  // One-shot tools (desktop width too): payload carried image_gen, composer
+  // selection cleared after send, same conversation continues.
+  assert.deepEqual(submittedPayloads[0].tools, ["image_gen"]);
+  assert.deepEqual(store.getState().tools, []);
+  assert.equal(store.getState().cid, "conv-draft");
   assert.equal(drafts.hasUnsyncedCanvasEdit("conv-draft", "cv-1"), true);
   assert.equal(drafts.loadDraft("conv-draft").text, "");
 

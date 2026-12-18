@@ -988,12 +988,12 @@ test("7. 用户/模型轮次渲染、M08 画廊缩略图、Canvas onOpenCanvas �
   // 校验思考秒表已启动，且结束后清零
   assert.equal(renderer.getState().activeThinkingTimersCount, 1);
 
-  // Canvas 芯片仅经 onOpenCanvas 回调解耦触发
-  const openCanvasBtn = container.querySelector('[data-turn-action="open-canvas"]');
-  openCanvasBtn.click();
-  assert.equal(openedCanvases.length, 1);
-  assert.equal(openedCanvases[0].canvas.canvasId, "cv1");
-  assert.equal(openedCanvases[0].ctx.cid, "c1");
+  // Canvas removed: historical canvases render no chip/inline card, no callback
+  assert.equal(container.querySelector('[data-turn-action="open-canvas"]'), null);
+  assert.equal(container.querySelector(".gem-canvas-chip"), null);
+  assert.equal(container.querySelector(".gem-canvas-chip-list"), null);
+  assert.equal(container.querySelector(".gem-inline-canvas"), null);
+  assert.equal(openedCanvases.length, 0);
 
   // Web Speech TTS 朗读 -> 停止切换
   const startTts = renderer.toggleReadAloud(1);

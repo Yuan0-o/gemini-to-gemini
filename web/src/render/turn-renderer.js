@@ -1886,10 +1886,10 @@ export function createTurnRenderer(options = {}) {
       record.citationsDrawer = drawer;
     }
 
-    const inlinePreviewCanvases = (turn.canvases || []).filter(
-      (c) => Boolean(c.inlinePreview && c.content && (c.kind === "document" || c.kind === "code" || c.language === "markdown")),
-    );
-    const chipCanvases = (turn.canvases || []).filter((c) => !inlinePreviewCanvases.includes(c));
+    // Canvas removed: historical turns may still carry turn.canvases, but no
+    // inline preview card or chip is ever rendered for them.
+    const inlinePreviewCanvases = [];
+    const chipCanvases = [];
 
     // 3.5 Inline document preview card (1:1 replica of the official inline-preview)
     for (const inlineCanvas of inlinePreviewCanvases) {

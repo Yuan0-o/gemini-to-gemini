@@ -3,7 +3,6 @@ import "highlight.js/styles/github-dark.min.css";
 import "./styles.css";
 import "./styles/media.css";
 import "./styles/render.css";
-import "./styles/canvas.css";
 import "./styles/composer-task.css";
 import "./styles/workspace-views.css";
 import "./styles/admin.css";
@@ -93,7 +92,6 @@ const AUTH_COPY = Object.freeze({
   quickPrompts: Object.freeze([
     { label: "Derive formulas and code", prompt: "Explain the core principles of the Fast Fourier Transform (FFT) using math formulas and Python code, comparing the two." },
     { label: "In-depth research plan", prompt: "Create a structured technical proposal comparing the pros and cons of common streaming architectures, with a table." },
-    { label: "Interactive canvas prototype", prompt: "Use Canvas to create an interactive Pomodoro timer and task list web prototype." },
     { label: "Creative image concept", prompt: "Come up with a high-quality image prompt for a cyberpunk cafe on a rainy night." },
   ]),
 });
@@ -3086,18 +3084,14 @@ function createAppController() {
       appStore.setModel(studioPayload.model);
     }
 
-    const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
-    if (isMobileViewport) {
-      autoImageToolActive = false;
-      appStore.setTools?.([]);
-    } else {
-      autoImageToolActive = true;
-      appStore.setTools?.(["image_gen"]);
-      composerCtrl?.setImageOptions?.({
-        aspectRatio: studioPayload.aspectRatio || "1:1",
-        format: studioPayload.outputFormat === "gif" ? "gif" : "image",
-      });
-    }
+    // One-shot: the studio payload carries tools:["image_gen"] itself, so
+    // the composer selection stays clear on every viewport (no sticky chip).
+    autoImageToolActive = false;
+    appStore.setTools?.([]);
+    composerCtrl?.setImageOptions?.({
+      aspectRatio: studioPayload.aspectRatio || "1:1",
+      format: studioPayload.outputFormat === "gif" ? "gif" : "image",
+    });
 
     activateView("chat");
     const ok = await handleChatSubmit({
@@ -3485,9 +3479,8 @@ function createAppController() {
         overlays: overlayManager,
         api,
         lightbox: sharedLightbox,
-        onOpenCanvas: (canvasPayload) => {
-          openCanvasInDrawer(canvasPayload);
-        },
+        // Canvas removed: never wire the drawer (canvas-drawer.js stays unloaded).
+        onOpenCanvas: null,
         onRemixImage: (mediaItem) => {
           remixMediaInImagesStudio(mediaItem);
         },
@@ -3551,6 +3544,16 @@ function createAppController() {
             Array.isArray(lastFailedSubmitPayload.uploads)
               ? lastFailedSubmitPayload.uploads
               : [];
+          // One-shot chip clear emptied the composer selection on send, so
+          // retry must re-send the failed payload's original tools.
+          const preservedTools =
+            canReplaceInPlace &&
+            lastFailedSubmitPayload &&
+            lastFailedSubmitPayload.replaceFromTurnIndex === matchedUserTurnIndex &&
+            Array.isArray(lastFailedSubmitPayload.tools) &&
+            lastFailedSubmitPayload.tools.length > 0
+              ? [...lastFailedSubmitPayload.tools]
+              : [...(appStore.getState().tools || [])];
           if (retryPrompt) {
             void handleChatSubmit({
               cid: appStore.getState().cid || "",
@@ -3559,7 +3562,7 @@ function createAppController() {
               mode: appStore.getState().mode || "chat",
               model: appStore.getState().model || "",
               thinkingLevel: appStore.getState().thinkingLevel || "balanced",
-              tools: [...(appStore.getState().tools || [])],
+              tools: preservedTools,
               uploads: preservedUploads,
               gemId: appStore.getState().activeGemId || null,
               temporary: Boolean(appStore.getState().isTemporary),

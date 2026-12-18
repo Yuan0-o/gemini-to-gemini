@@ -19,7 +19,6 @@ export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const CHAT_MODES = Object.freeze(["chat"]);
 export const SUPPORTED_TOOLS = Object.freeze([
   "deep_research",
-  "canvas",
   "image_gen",
   "video_gen",
   "music_gen",

@@ -69,7 +69,6 @@ export function attachmentStageLabel(item) {
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
   Object.freeze({ id: "deep_research", label: UI_COPY.composer.deepResearch, icon: "deepResearch" }),
-  Object.freeze({ id: "canvas", label: UI_COPY.composer.canvasCollab, icon: "canvas" }),
   Object.freeze({ id: "image_gen", label: UI_COPY.composer.generateImage, icon: "images" }),
   Object.freeze({ id: "video_gen", label: UI_COPY.composer.generateVideo, icon: "video" }),
   Object.freeze({ id: "music_gen", label: UI_COPY.composer.generateMusic, icon: "music" }),
@@ -1849,14 +1848,12 @@ export function createComposer(options = {}) {
       if (!isCurrentTemporary()) {
         drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
       }
-      // After sending an image message on mobile, auto-collapse to the official single-line compact pill (desktop keeps the compact three-row image card; 1:1 with both official clients)
-      if (
-        st.tools.includes("image_gen") &&
-        typeof win !== "undefined" &&
-        Number(win?.innerWidth) > 0 &&
-        Number(win?.innerWidth) <= 768
-      ) {
-        store.setTools(st.tools.filter((t) => t !== "image_gen"));
+      // One-shot tools: payload.tools was already snapshotted and handed to
+      // onSubmit above, so clearing the composer selection here can never
+      // strip the server-bound request. The chip disappears after send and
+      // only returns if the user picks the tool again (same conversation).
+      if (st.tools.length > 0) {
+        store.setTools([]);
       }
       closeAllMenus({ unregisterOverlays: true });
       render();

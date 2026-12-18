@@ -463,3 +463,57 @@ test("runPageStreamingLoop settles substantive canvas turn despite stuck generat
   assert.equal(res.stopped, false);
   assert.ok(Date.now() - startedAt < 3000);
 });
+
+// ---------------------------------------------------------------------------
+// Canvas removal (Neon surgical plan): reject explicitly, keep stale cleanup,
+// and never break menu_checked media-tool verification (f46ea16 regression).
+// ---------------------------------------------------------------------------
+
+test("canvas is not a valid chat tool and streamChatMessage rejects it explicitly", async () => {
+  const { VALID_CHAT_TOOLS, streamChatMessage } = await import("../src/slot-chat-actions.mjs");
+  assert.equal(VALID_CHAT_TOOLS.includes("canvas"), false);
+  for (const tools of [["canvas"], ["Canvas"], ["画布"], ["image_gen", "canvas"]]) {
+    await assert.rejects(
+      () => streamChatMessage(null, { prompt: "hi", tools }, () => {}),
+      (err) => err.status === 400 && /Canvas tool has been removed/.test(err.message),
+      `tools=${JSON.stringify(tools)} must reject, never bare-send`
+    );
+  }
+});
+
+test("image_gen verifies via menu_checked with no companion chip (no UPSTREAM_BUSY regression)", async (t) => {
+  const browser = await launchChromium(t);
+  if (!browser) return;
+  try {
+    const page = await browser.newPage();
+    // Upstream variant: clicking Create image only checks the menu item
+    // (aria-checked=true); no deselect/companion chip ever appears.
+    await page.setContent(`<!DOCTYPE html><html><body><main>
+      <div class="input-area-container">
+        <div id="chips"></div>
+        <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea>
+        <button aria-label="Upload & tools" id="plus">+</button>
+        <button data-test-id="bard-mode-menu-button">Auto</button>
+      </div>
+      <div id="menu" style="display:none">
+        <button role="menuitemcheckbox" aria-checked="false" id="item-image">Create image</button>
+        <button role="menuitemcheckbox" aria-checked="false" id="item-canvas">Canvas</button>
+      </div></main>
+      <script>
+        const menu = document.getElementById('menu');
+        document.getElementById('plus').addEventListener('click', () => {
+          menu.style.display = menu.style.display === 'none' ? 'block' : 'none';
+        });
+        document.getElementById('item-image').addEventListener('click', (e) => {
+          e.currentTarget.setAttribute('aria-checked', 'true');
+          menu.style.display = 'none';
+        });
+        document.getElementById('item-canvas').addEventListener('click', () => { window.__canvasClicked = true; });
+      </script></body></html>`);
+    const res = await configurePageComposer(page, { tools: ["image_gen"], model: "auto" });
+    assert.equal(res.tools.image_gen.ok, true);
+    assert.equal(await page.evaluate(() => Boolean(window.__canvasClicked)), false);
+  } finally {
+    await browser.close().catch(() => {});
+  }
+});

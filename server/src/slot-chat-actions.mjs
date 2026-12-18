@@ -65,7 +65,6 @@ export const VALID_CHAT_MODES = Object.freeze(["chat"]);
 export const VALID_THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const VALID_CHAT_TOOLS = Object.freeze([
   "deep_research",
-  "canvas",
   "image_gen",
   "video_gen",
   "music_gen",
@@ -182,7 +181,14 @@ const TOOL_MENU_EXCLUDE_WORDS = Object.freeze([
 ]);
 
 export const MEDIA_GEN_TOOLS = Object.freeze(["image_gen", "video_gen", "music_gen"]);
-const LONG_RUNNING_CHAT_TOOLS = Object.freeze(["video_gen", "music_gen", "deep_research", "canvas"]);
+const LONG_RUNNING_CHAT_TOOLS = Object.freeze(["video_gen", "music_gen", "deep_research"]);
+
+// Canvas was removed as a selectable tool, but an upstream tab can still
+// carry a leftover Canvas chip. Keep its label/chip specs available ONLY to
+// the stale-chip cleanup in configurePageComposer (step 4a) so it is
+// deselected before any send; it can never be requested or activated.
+const STALE_ONLY_TOOL_IDS = Object.freeze(["canvas"]);
+const REMOVED_TOOL_ALIASES = Object.freeze(["canvas", "画布", "画布协作"]);
 
 /** Media kinds a tool request is expected to produce (music may arrive as MP4). */
 export function expectedMediaKindsForTools(tools = []) {
@@ -2764,7 +2770,7 @@ export async function configurePageComposer(
   const preservedTools = (Array.isArray(preserveTools) ? preserveTools : []).filter((t) =>
     VALID_CHAT_TOOLS.includes(t)
   );
-  const toolSpecs = VALID_CHAT_TOOLS.map((id) => ({
+  const toolSpecs = [...VALID_CHAT_TOOLS, ...STALE_ONLY_TOOL_IDS].map((id) => ({
     id,
     words: [...(TOOL_LABEL_MATCHERS[id] || [id])],
     chipWords: [...(TOOL_CHIP_SPECS[id]?.chipWords || [])],
@@ -3803,6 +3809,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     );
   }
 
+  // Canvas removed: reject explicitly, never strip it and bare-send.
+  const rawToolList = Array.isArray(rawTools) ? rawTools : typeof rawTools === "string" && rawTools.trim() ? [rawTools] : [];
+  if (rawToolList.some((t) => REMOVED_TOOL_ALIASES.includes(String(t ?? "").trim().toLowerCase()))) {
+    throw createRelayError(400, "FORBIDDEN", "The Canvas tool has been removed. Please send without it.");
+  }
   const normalizedTools = normalizeRpcTools(rawTools).filter((t) => VALID_CHAT_TOOLS.includes(t));
   const normalizedUploads = normalizeUploadList(rawUploads);
   const validStagedFiles = Array.isArray(rawStagedFiles)
