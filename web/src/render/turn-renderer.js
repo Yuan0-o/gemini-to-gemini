@@ -1567,6 +1567,11 @@ export function createTurnRenderer(options = {}) {
       const row = doc.createElement("div");
       row.className = "gem-user-bubble-row";
 
+      const bubble = doc.createElement("div");
+      bubble.className = "gem-user-bubble";
+      bubble.textContent = turn.markdown;
+      row.appendChild(bubble);
+
       if (turn.turnActions?.canEdit !== false) {
         const editBtn = doc.createElement("button");
         editBtn.type = "button";
@@ -1581,11 +1586,6 @@ export function createTurnRenderer(options = {}) {
         });
         row.appendChild(editBtn);
       }
-
-      const bubble = doc.createElement("div");
-      bubble.className = "gem-user-bubble";
-      bubble.textContent = turn.markdown;
-      row.appendChild(bubble);
 
       inner.appendChild(row);
     }

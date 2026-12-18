@@ -4237,11 +4237,18 @@ html.dark #app .gem-composer-pill {
 
 #app .gem-user-edit-trigger {
   opacity: 0;
+  pointer-events: none;
 }
 
 #app .gem-turn-user:hover .gem-user-edit-trigger,
 #app .gem-turn-user:focus-within .gem-user-edit-trigger {
   opacity: 1;
+  pointer-events: auto;
+}
+
+#app .gem-turn-user:hover .gem-user-edit-trigger:disabled,
+#app .gem-turn-user:focus-within .gem-user-edit-trigger:disabled {
+  opacity: 0.45;
 }
 
 #app .gem-turn-actions {
@@ -4706,7 +4713,9 @@ html.dark .workspace-split.has-canvas {
 
 /* Official-gap P1: touch visibility, focus ring, safe areas. */
 @media (hover: none), (max-width: 959px) {
-  #app .gem-user-edit-trigger { opacity: 0.72; }
+  #app .gem-user-edit-trigger { opacity: 0.72; pointer-events: auto; }
+  #app .gem-user-edit-trigger:disabled { opacity: 0.45; }
+  #app .gem-user-edit-trigger::after { inset: -8px; }
   #app .gem-ws-conv-menu-btn { opacity: 0.72; width: 40px; height: 40px; }
   #app .gem-turn-action-btn { width: 40px; height: 40px; min-width: 40px; }
 }

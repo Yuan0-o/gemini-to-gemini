@@ -121,3 +121,17 @@ test("sidebar trusts server full-text matches", async () => {
   const sidebar = await read("../src/features/sidebar.js");
   assert.match(sidebar, /matchedQuery/);
 });
+
+test("user edit pencil is small and anchored below bubble bottom-right", async () => {
+  const renderer = await read("../src/render/turn-renderer.js");
+  const bubbleAppend = renderer.indexOf("row.appendChild(bubble)");
+  const editAppend = renderer.indexOf("row.appendChild(editBtn)");
+  assert.ok(bubbleAppend > -1 && editAppend > bubbleAppend, "bubble precedes edit trigger sibling");
+  const renderCss = await read("../src/styles/render.css");
+  assert.match(renderCss, /\.gem-user-bubble-row \{[^}]*position: relative;[^}]*width: fit-content;/s);
+  assert.match(renderCss, /\.gem-user-edit-trigger \{[^}]*position: absolute;[^}]*right: 2px;[^}]*top: calc\(100% \+ 2px\);[^}]*width: 24px;[^}]*height: 24px;/s);
+  assert.match(renderCss, /\.gem-user-edit-trigger svg \{[^}]*width: 13px;[^}]*height: 13px;/s);
+  const css = await read("../src/styles.css");
+  assert.match(css, /#app \.gem-user-edit-trigger \{\s*opacity: 0;\s*pointer-events: none;/);
+  assert.match(css, /@media \(hover: none\), \(max-width: 959px\) \{[^}]*#app \.gem-user-edit-trigger \{ opacity: 0\.72; pointer-events: auto; \}/s);
+});
