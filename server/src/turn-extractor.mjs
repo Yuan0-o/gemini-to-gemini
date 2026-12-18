@@ -5710,7 +5710,9 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   );
   // Synthesized entries index after the highest surviving DOM fileIndex:
   // dropping a bogus chip must not shift real chips or collide with them.
-  markdown = stripFileExecutionSource(markdown, rawGeneratedFiles);
+  markdown = stripFileExecutionSource(markdown, rawGeneratedFiles, {
+    force: Boolean(options.prompt && /docx?|xlsx?|pptx?|pdf|文件|文档|表格|幻灯片/i.test(String(options.prompt))),
+  });
   const nextSynthesizedIndex =
     rawGeneratedFiles.reduce((max, f) => {
       const idx = Number(f?.fileIndex);

@@ -359,6 +359,14 @@ export function appendDownloadParam(url) {
  * fetchMediaWithRecovery -> media/refresh), Playwright downloadUrl as
  * fallback. Never resends a prompt.
  */
+async function assertOfficeBlobMagic(blob, file) {
+  const ext = String(file?.filename || file?.name || "").split(".").pop().toLowerCase();
+  const fmt = String(file?.format || ext || "").toLowerCase();
+  if (!["docx","xlsx","pptx"].includes(fmt)) return;
+  const head = new Uint8Array(await blob.slice(0,4).arrayBuffer());
+  if (!(head[0]===0x50 && head[1]===0x4b)) throw new Error("Invalid office file");
+}
+
 export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetchImpl = null } = {}) {
   const streamUrl = String(file?.streamUrl ?? "").trim();
   if (streamUrl && api && typeof api.fetchMediaWithRecovery === "function") {
@@ -368,7 +376,9 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
         cid,
         mediaId: file.mediaId || file.fileId || "",
       });
-      return await response.blob();
+      const blob = await response.blob();
+      await assertOfficeBlobMagic(blob, file);
+      return blob;
     } catch (err) {
       if (!file?.downloadUrl) throw err;
       // Refresh missing/failed: fall through to generated-file route.
@@ -392,7 +402,9 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
     err.status = res.status;
     throw err;
   }
-  return await res.blob();
+  const blob = await res.blob();
+  await assertOfficeBlobMagic(blob, file);
+  return blob;
 }
 
 /**
@@ -1981,34 +1993,6 @@ export function createTurnRenderer(options = {}) {
 
       wrap.appendChild(card);
 
-      if (file.previewTable && file.previewTable.headers.length > 0 && file.previewTable.rows.length > 0) {
-        const previewWrap = doc.createElement("div");
-        previewWrap.className = "gem-generated-file-table-preview";
-        const tbl = doc.createElement("table");
-        tbl.className = "gem-generated-file-table";
-        const thead = doc.createElement("thead");
-        const htr = doc.createElement("tr");
-        for (const h of file.previewTable.headers) {
-          const th = doc.createElement("th");
-          th.textContent = h;
-          htr.appendChild(th);
-        }
-        thead.appendChild(htr);
-        tbl.appendChild(thead);
-        const tbody = doc.createElement("tbody");
-        for (const row of file.previewTable.rows) {
-          const tr = doc.createElement("tr");
-          for (const cell of row) {
-            const td = doc.createElement("td");
-            td.textContent = cell;
-            tr.appendChild(td);
-          }
-          tbody.appendChild(tr);
-        }
-        tbl.appendChild(tbody);
-        previewWrap.appendChild(tbl);
-        wrap.appendChild(previewWrap);
-      }
     }
     return wrap;
   }

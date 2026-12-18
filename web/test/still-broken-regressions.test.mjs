@@ -80,3 +80,8 @@ test("sidebar partition respects upstream rank, unassigned position, newer local
   ].sort(compareConversationOrder);
   assert.deepEqual(plain.map((i) => i.cid), ["b", "a"]);
 });
+
+test("no inline xlsx previewTable expansion; click preview only", async () => {
+  const src = await import("node:fs").then(fs=>fs.readFileSync(new URL("../src/render/turn-renderer.js", import.meta.url),"utf8"));
+  assert.ok(!src.includes("gem-generated-file-table-preview"));
+});

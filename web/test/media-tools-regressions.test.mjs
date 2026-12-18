@@ -172,7 +172,7 @@ test("fetchGeneratedFileBlob prefers streamUrl?download=1 via fetchMediaWithReco
   const api = {
     fetchMediaWithRecovery: async (opts) => {
       calls.push(opts);
-      return { response: new Response("docx"), url: opts.url, refreshed: false };
+      return { response: new Response(new Uint8Array([0x50,0x4b,0x03,0x04])), url: opts.url, refreshed: false };
     },
   };
   const file = {
@@ -183,7 +183,7 @@ test("fetchGeneratedFileBlob prefers streamUrl?download=1 via fetchMediaWithReco
     downloadUrl: "/api/gemini/conversations/c1/generated-file?turnIndex=1&fileIndex=0",
   };
   const blob = await fetchGeneratedFileBlob(file, { api, cid: "c1" });
-  assert.equal(await blob.text(), "docx");
+  assert.equal((await blob.arrayBuffer()).byteLength, 4);
   assert.equal(calls[0].url, "/api/gemini/media/tok1?download=1");
   assert.equal(calls[0].cid, "c1");
   assert.equal(calls[0].mediaId, "gfile_1");
@@ -198,10 +198,10 @@ test("fetchGeneratedFileBlob prefers streamUrl?download=1 via fetchMediaWithReco
     cid: "c1",
     fetchImpl: async (url) => {
       assert.match(String(url), /generated-file/);
-      return new Response("fallback-bytes", { status: 200 });
+      return new Response(new Uint8Array([0x50,0x4b,0x03,0x04,1]), { status: 200 });
     },
   });
-  assert.equal(await blob2.text(), "fallback-bytes");
+  assert.equal((await blob2.arrayBuffer()).byteLength, 5);
 });
 
 test("deriveErrorRetryMode: fetch for extraction/expired with cid, generate otherwise", () => {

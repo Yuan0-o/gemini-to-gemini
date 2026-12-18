@@ -3820,6 +3820,7 @@ export function createWorkspaceRouter({
       // local rendering works even after the 1-day file cache expires
       // and the upstream panel is gone.
       let canvasContent = "";
+      let fallbackContent = "";
       let docTitle = "";
       let blockIndex = 0;
       let chipLocator = null;
@@ -3854,6 +3855,12 @@ export function createWorkspaceRouter({
         } else if (source === "local-reply") {
           canvasContent = String(turn?.markdown || "");
         }
+        if (file?.previewTable?.headers?.length) {
+          const esc=(c)=>String(c??"").replace(/\|/g,"\\|");
+          fallbackContent = `| ${file.previewTable.headers.map(esc).join(" | ")} |\n| ${file.previewTable.headers.map(()=>"---").join(" | ")} |\n` +
+            (file.previewTable.rows||[]).map(r=>`| ${r.map(esc).join(" | ")} |`).join("\n");
+        }
+        fallbackContent = fallbackContent || String(turn?.markdown || "");
       } catch {}
 
       if (typeof chatApi.downloadGeneratedFile !== "function") {
@@ -3875,6 +3882,7 @@ export function createWorkspaceRouter({
         blockIndex,
         chipLocator,
         canvasContent,
+        fallbackContent,
         signal: tracker.signal,
         onStreamReady: async ({ stream, filename: resolvedName, mimeType, contentLength = "", pipeline }) => {
           if (res.headersSent || res.writableEnded) {

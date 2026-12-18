@@ -10072,6 +10072,7 @@ export async function downloadGeneratedFile(
     blockIndex = 0,
     chipLocator = null,
     canvasContent = "",
+    fallbackContent = "",
     signal = null,
     timeoutMs = 60_000,
     onStreamReady = null,
@@ -10138,6 +10139,7 @@ export async function downloadGeneratedFile(
         blockIndex,
         chipLocator,
         canvasContent,
+        fallbackContent,
         signal,
         timeoutMs,
         _streamRequest,
@@ -11185,6 +11187,19 @@ export async function downloadGeneratedFile(
 
     return { ok: true, filename: resolved?.filename || reqName, mimeType: resolved?.mimeType || "application/octet-stream" };
   } catch (err) {
+    // Office fallback: upstream chip download is fragile; locally render
+    // a valid doc/docx/xls/xlsx/ppt/pptx from cached turn content so
+    // preview+download always work (PDF already worked this way).
+    const fb = String(fallbackContent || canvasContent || "").trim();
+    if (fb && ["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat) && !controller.signal.aborted) {
+      try {
+        const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
+        if (typeof onStreamReady === "function") {
+          await onStreamReady({ stream: Readable.from([local.buffer]), filename: reqName || local.filename, mimeType: local.mimeType, contentLength: String(local.buffer.length), pipeline });
+        }
+        return { ok: true, filename: reqName || local.filename, mimeType: local.mimeType, localFallback: true };
+      } catch {}
+    }
     throw normalizeActionError(err);
   } finally {
     cleanupLink();

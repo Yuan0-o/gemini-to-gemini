@@ -613,6 +613,15 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
   let effectiveSubtype = subtype;
   let prefetchedFiles = null;
 
+  if (kind === "html") {
+    const text = dec.decode(bytes.slice(0, 1024 * 1024));
+    const bodyMatch = text.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    const wrap = doc.createElement("div");
+    wrap.className = "gem-att-preview-docx gem-markdown";
+    wrap.innerHTML = sanitizeOfficeHtml(bodyMatch ? bodyMatch[1] : text);
+    bodyEl.replaceChildren(wrap);
+    return;
+  }
   if (subtype === "doc" || subtype === "xls" || subtype === "ppt") {
     if (kind === "ole2") {
       throw new OfficePreviewUnsupported("Preview is not available for legacy binary Office documents.");

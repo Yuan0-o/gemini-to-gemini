@@ -160,11 +160,14 @@ export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fi
     normalizeFileFormatBadge(out.mimeType);
   // A known filename extension is authoritative (legacy .doc/.xls
   // stays legacy even under a WORD/EXCEL badge, and vice versa).
-  const format = knownExt || badgeFormat;
+  const format = (knownExt === "html" && ["doc","docx","xls","xlsx","ppt","pptx"].includes(badgeFormat))
+    ? badgeFormat : knownExt || badgeFormat;
   let filename = rawFilename;
   if (filename && format && ["word", "excel", "powerpoint"].includes(ext)) {
     // A previous buggy pass appended the product badge as extension.
     filename = `${filename.slice(0, filename.length - ext.length - 1)}.${format}`;
+  } else if (filename && format && knownExt === "html" && format !== "html") {
+    filename = `${filename.replace(/\.html?$/i, "")}.${format}`;
   } else if (filename && format && !knownExt) {
     filename = `${filename.replace(/\.+$/, "")}.${format}`;
   }
@@ -570,6 +573,7 @@ export function isFileExecutionSource(code = "") {
   if (docLib && extRef && saveCall) return true;
   // Extensionless variable path with an unambiguous exporter call.
   if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
+  if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
   return false;
 }
 
@@ -600,11 +604,16 @@ function hasGeneratedDocumentFile(generatedFiles = []) {
  * Handles 3+ backtick fences (the extractor emits longer fences when
  * the code itself contains ```), CRLF, and trailing-space fences.
  */
-export function stripFileExecutionSource(markdown = "", generatedFiles = []) {
+export function stripFileExecutionSource(markdown = "", generatedFiles = [], { force = false } = {}) {
   const md = String(markdown || "");
-  if (!md.includes("```") || !hasGeneratedDocumentFile(generatedFiles)) return md;
-  const stripped = md.replace(
+  if (!md.includes("```") || (!force && !hasGeneratedDocumentFile(generatedFiles))) return md;
+  let stripped = md.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
+    (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)
+  );
+  // Streaming: trailing unclosed fence must never leak execution source.
+  stripped = stripped.replace(
+    /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
     (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)
   );
   if (stripped === md) return md;
