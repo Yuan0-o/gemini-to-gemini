@@ -974,7 +974,7 @@ test("SlotPool operational contract (listSlotStatuses, getAdminOverview, resetSl
 // TEST 9: inlineFiles 400, Retired /api/relay/* 404, SSE Heartbeat & Full M03/M04/M05 Route Matrix
 // ============================================================================
 
-test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404), send SSE keep-alive heartbeat, and wire 100% of M03/M04/M05 routes", async () => {
+test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404), send SSE keep-alive heartbeat, and wire 100% of M03/M04/M05 routes", { timeout: 120_000 }, async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 
@@ -1337,7 +1337,7 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
 // TEST 10: Real (Unmocked) M03 / M04 / M05 & M06A DI Interoperability Smoke
 // ============================================================================
 
-test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/createAdminRouter DI interoperate cleanly", async () => {
+test("real unmocked M03/M04/M05 workspace routes and M06A SlotLoginManager/createAdminRouter DI interoperate cleanly", { timeout: 120_000 }, async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 
@@ -1587,7 +1587,7 @@ test("60s cookie snapshot deduplicates concurrent refreshes (single-flight), cov
 // TEST 12 (G1): canvas/export Forwards userId (Including Real M04 Empty-Content Fallback)
 // ============================================================================
 
-test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportCanvas", async () => {
+test("POST /conversations/:cid/canvas/export is 410 Gone and never calls exportCanvas", { timeout: 120_000 }, async () => {
   seedIsolatedFixture();
   const fakeBrowser = createFakeBrowserContext();
 

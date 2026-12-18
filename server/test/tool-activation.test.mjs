@@ -469,7 +469,7 @@ test("runPageStreamingLoop settles substantive canvas turn despite stuck generat
 // and never break menu_checked media-tool verification (f46ea16 regression).
 // ---------------------------------------------------------------------------
 
-test("canvas is not a valid chat tool and streamChatMessage rejects it explicitly", async () => {
+test("canvas is not a valid chat tool and streamChatMessage rejects it explicitly", { timeout: 30_000 }, async () => {
   const { VALID_CHAT_TOOLS, streamChatMessage } = await import("../src/slot-chat-actions.mjs");
   assert.equal(VALID_CHAT_TOOLS.includes("canvas"), false);
   for (const tools of [["canvas"], ["Canvas"], ["画布"], ["image_gen", "canvas"]]) {
@@ -481,7 +481,7 @@ test("canvas is not a valid chat tool and streamChatMessage rejects it explicitl
   }
 });
 
-test("image_gen verifies via menu_checked with no companion chip (no UPSTREAM_BUSY regression)", async (t) => {
+test("image_gen verifies via menu_checked with no companion chip (no UPSTREAM_BUSY regression)", { timeout: 60_000 }, async (t) => {
   const browser = await launchChromium(t);
   if (!browser) return;
   try {
