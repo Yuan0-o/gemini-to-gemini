@@ -582,10 +582,13 @@ export function createApiClient({
   onUnauthorized = null,
   onUpstreamSlotExpired = null,
   onMediaRefreshing = null,
+  onNodeCooling = null,
   sleepImpl = null,
 } = {}) {
   const normalizedBase = String(baseUrl ?? "").replace(/\/+$/, "");
   const pendingMediaRefreshes = new Map();
+  let coolingNotified=false;let gatewayMode=false;
+  function checkNodeCooling(response,path){try{if(gatewayMode&&String(path||"").includes("/api/")&&response?.headers?.get?.("x-opengemini-app")!=="1"){const err=new ApiError("旧机冷却中请稍后再登录",{status:503,code:"NODE_COOLING",userMessage:"旧机冷却中请稍后再登录",retriable:true});if(!coolingNotified){coolingNotified=true;try{onNodeCooling?.(err);}catch{}}return err;}}catch{}return null;}
   // Every in-flight request/stream/upload registers its AbortController so
   // logout / account switch can sever them all at once; nothing from the
   // previous account may complete into the next account's UI.
@@ -773,6 +776,7 @@ export function createApiClient({
         ...(keepalive ? { keepalive: true } : {}),
       });
 
+      const coolingErr=checkNodeCooling(response,path); if(coolingErr) throw coolingErr;
       const { json, text } = await parseResponseBody(response);
 
       if (!response.ok) {
@@ -964,6 +968,7 @@ export function createApiClient({
               signal: currentAttemptController.signal,
             });
 
+            const coolingErr=checkNodeCooling(response,activePath); if(coolingErr){clearIdleTimer();onError?.(coolingErr,translateError(coolingErr,{role}));return;}
             if (!response.ok) {
               clearIdleTimer();
               const { json, text } = await parseResponseBody(response);
@@ -2388,6 +2393,7 @@ export function createApiClient({
   return {
     requestJson,
     resetSessionState,
+    setGatewayMode:(v)=>{gatewayMode=Boolean(v);if(!v)coolingNotified=false;},
     openSseStream,
     uploadFileStream,
     cancelFileUpload,

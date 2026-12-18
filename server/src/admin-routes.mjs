@@ -329,6 +329,7 @@ export function createAdminRouter({
   slotsDir = null,
   cacheBaseDir = "/dev/shm",
   removeDirFn = null,
+  onUsersChanged = null,
 } = {}) {
   const dbHandle = resolveDbHandle(db);
   if (!dbHandle) {
@@ -1187,6 +1188,7 @@ export function createAdminRouter({
         )
         .get(id);
 
+      try{onUsersChanged?.();}catch{}
       res.status(201).json({
         ok: true,
         id,
@@ -1269,6 +1271,7 @@ export function createAdminRouter({
         )
         .get(id);
 
+      try{onUsersChanged?.();}catch{}
       res.json({
         ok: true,
         user: formatUserRow(updated, { remoteNodeMap }),
@@ -1293,12 +1296,14 @@ export function createAdminRouter({
       }
       dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       dbHandle.prepare("DELETE FROM users WHERE id = ?").run(id);
+      try{onUsersChanged?.();}catch{}
       res.json({ ok: true, id, deleted: true });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "Failed to delete user");
     }
   });
 
+  adminSubRouter.post("/gateway/sync",(req,res)=>{try{onUsersChanged?.();}catch{}res.json({ok:true});});
   // ================= SLOTS CRUD & RESET =================
 
   adminSubRouter.get("/slots", async (req, res) => {
@@ -1407,6 +1412,7 @@ export function createAdminRouter({
 
       const slots = await buildMergedSlots();
       const createdSlot = slots.find((s) => s.id === id) || null;
+      try{onUsersChanged?.();}catch{}
       res.status(201).json({
         ok: true,
         id,
@@ -1743,6 +1749,7 @@ export function createAdminRouter({
       }
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const created = clusterManager.createKey({ name: body.name || "" });
+      try{onUsersChanged?.();}catch{}
       res.status(201).json({
         ok: true,
         key: created,
@@ -1875,6 +1882,7 @@ export function createAdminRouter({
         node: created,
         error: err?.message || "Sync failed",
       }));
+      try{onUsersChanged?.();}catch{}
       res.status(201).json({
         ok: true,
         id: created.id,

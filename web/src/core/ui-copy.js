@@ -28,6 +28,7 @@ export const ERROR_CODES = Object.freeze([
   "ATTACHMENT_EXPIRED",
   "CAPTCHA_REQUIRED",
   "QUOTA_EXHAUSTED",
+  "NODE_COOLING",
 ]);
 
 export const HIGH_RISK_ACTION_KEYS = Object.freeze([

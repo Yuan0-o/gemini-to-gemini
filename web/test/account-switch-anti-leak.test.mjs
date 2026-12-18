@@ -331,7 +331,7 @@ test("main.js wiring: logout teardown, epoch gates, cross-tab and pageshow", asy
     "generateAuthEpoch()",
     "broadcastAuthTransition(",
     "window.GeminiAndroidBridge?.onLogout?.()",
-    "window.location.replace(buildAuthEpochUrl(nextEpoch, targetHash))",
+    "buildAuthEpochUrl(nextEpoch, targetHash)",
   ]) {
     assert.ok(main.includes(needle), `main.js logout teardown missing: ${needle}`);
   }

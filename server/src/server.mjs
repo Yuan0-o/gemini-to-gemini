@@ -18,6 +18,7 @@ import { slotPool } from "./slot-pool.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
+import { createGateway, secretOk } from "./gateway.mjs";
 import { createConversationMigrationManager } from "./conversation-migration.mjs";
 import {
   runLegacyOwnershipMigration,
@@ -119,6 +120,8 @@ function getClientIp(req) {
 }
 
 function isHttpsRequest(req) {
+  if (process.env.GATEWAY_FORCE_SECURE_COOKIE === "1") return true;
+  if (String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https" && process.env.GATEWAY_LOGIN_URL) return true;
   if (req.secure) return true;
   if (isLoopbackRemote(req) && String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https") {
     return true;
@@ -449,7 +452,10 @@ export function createServerRuntime({
     ...(workspaceRouterOverrides || {}),
   });
 
+  const gateway = createGateway({ dbInstance, nodeType: resolvedNodeType });
+  gateway.scheduleRegistrySync(0);
   const adminRouter = createAdminRouter({
+    onUsersChanged: () => gateway.scheduleRegistrySync(),
     db: dbInstance,
     slotPool: slotPoolInstance,
     loginManager: slotLoginManager,
@@ -468,6 +474,7 @@ export function createServerRuntime({
   // Strict no-store cache headers on API/HTML only (keep hashed /assets/* cacheable for CDN & browser!),
   // ZERO access logging of prompts/files/tokens, plus zero-dependency brotli/gzip compression for JSON & static assets.
   app.use((req, res, next) => {
+    res.setHeader("X-OpenGemini-App", "1");
     res.setHeader("X-Content-Type-Options", "nosniff");
     const isImmutableAsset = req.path.startsWith("/assets/");
     if (!isImmutableAsset) {
@@ -548,8 +555,11 @@ export function createServerRuntime({
       proxy: maskProxyUrl(resolveDefaultProxy()),
       relayMode: RELAY_MODE_LOCAL_10808,
       proxyReachable: Boolean(proxyReachable),
+      gatewayLoginUrl: gateway.cfg.loginUrl || "",
     });
   });
+
+  app.get("/sw-escape.js", (_req, res) => { res.setHeader("Content-Type","application/javascript; charset=utf-8"); res.setHeader("Cache-Control","no-cache, no-store, must-revalidate"); res.setHeader("Service-Worker-Allowed","/"); res.send(gateway.swEscapeSource()); });
 
   app.get("/api/ready", async (_req, res) => {
     const x11 = await x11ReadinessProbeFn().catch((err) => ({
@@ -744,6 +754,29 @@ export function createServerRuntime({
         remoteSlotId,
       },
     });
+  });
+
+  app.post("/api/auth/handoff/issue", async (req, res) => {
+    if (!secretOk(req.headers["x-gateway-secret"], gateway.cfg.secret)) return res.status(403).json({ok:false,code:"FORBIDDEN",error:"Gateway secret invalid."});
+    const x11 = await x11ReadinessProbeFn().catch(()=>({ready:false}));
+    if (!x11?.ready) return res.status(503).json({ok:false,code:"NODE_COOLING",error:"旧机冷却中请稍后再登录"});
+    const {username,password}=req.body||{}; const uname=String(username||"").trim();
+    const clientIp=normalizeIp(req.headers["x-client-ip"]||getClientIp(req)); const rlKey=`${clientIp}|${uname.toLowerCase()}`; const now=Date.now(); const rec=loginFailures.get(rlKey);
+    if(rec&&rec.resetAt>now&&rec.count>=LOGIN_MAX_FAILURES) return res.status(429).json({ok:false,code:"UPSTREAM_BUSY",error:"Too many sign-in attempts."});
+    const user=dbInstance.prepare("SELECT * FROM users WHERE username = ?").get(uname);
+    if(!user||!verifyPassword(password,user.password_hash)){loginFailures.set(rlKey,{count:rec&&rec.resetAt>now?rec.count+1:1,resetAt:now+LOGIN_RATE_WINDOW_MS});gateway.scheduleRegistrySync();return res.status(401).json({ok:false,code:"FORBIDDEN",error:"Incorrect username or password."});}
+    if(!user.enabled) return res.status(403).json({ok:false,code:"FORBIDDEN",error:"This account has been disabled."});
+    if(resolvedNodeType==="slave"&&user.role!=="admin") return res.status(403).json({ok:false,code:"FORBIDDEN",error:"Only administrators may sign in."});
+    loginFailures.delete(rlKey); const token=crypto.randomBytes(32).toString("hex");
+    dbInstance.prepare("INSERT INTO web_sessions(token,user_id,expires_at) VALUES (?,?,?)").run(token,user.id,now+7*24*3600*1000);
+    try{return res.json({ok:true,ticket:gateway.issueTicket(token,user.role),expiresInMs:30000,role:user.role});}catch{return res.status(503).json({ok:false,code:"UPSTREAM_BUSY",error:"Busy"});}
+  });
+  app.get("/api/auth/handoff", (req,res)=>{
+    const v=gateway.consumeTicket(req.query?.t);
+    if(!v){const base=gateway.cfg.loginUrl; return base?res.redirect(303,`${base}/?reauth=1&err=expired`):res.status(401).json({ok:false,error:"Expired"});}
+    const secure=isHttpsRequest(req)||gateway.cfg.forceSecure||Boolean(gateway.cfg.loginUrl);
+    res.setHeader("Set-Cookie",`g_session=${v.sessionToken}; Path=/; HttpOnly; SameSite=Lax;${secure?" Secure;":""} Max-Age=${7*24*3600}`);
+    return res.redirect(303, v.role==="admin"?"#/admin?gw_handoff=1":"#/chat?gw_handoff=1");
   });
 
   app.post("/api/auth/logout", requireAuth, (req, res) => {
@@ -951,6 +984,7 @@ export function createServerRuntime({
     refreshProxyHealth,
     setBootProxyResult,
     stopBackgroundTimers,
+    gateway,
   };
 }
 

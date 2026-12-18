@@ -1785,6 +1785,12 @@ export function createSidebar(options = {}) {
       try {
         await api.logout();
       } catch (err) {
+        if ((err?.code === "NODE_COOLING" || Number(err?.status || 0) >= 500 || Number(err?.status || 0) === 0) && (()=>{try{return Boolean(localStorage.getItem("og_gateway_login_url"));}catch{return false;}})()) {
+          const prevUserId2 = normalizeText(store.getState().user?.id);
+          try { localStorage.setItem("og_force_logout_pending","1"); } catch {}
+          try { onLogout?.({ userId: prevUserId2, offlineForce: true }); } catch {}
+          return { ok: true, confirmed: true, offlineForce: true };
+        }
         if (Number(err?.status || 0) !== 401) {
           const translated = translateError(err, { role: store.getState().role });
           overlays?.toast?.("Log out did not reach the server, so this session may still be active. Check your connection and try again.", {
