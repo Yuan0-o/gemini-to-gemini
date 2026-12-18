@@ -123,6 +123,34 @@ export function getVisibleNavItems(userOrRole) {
   );
 }
 
+/**
+ * Sidebar chronological order (mirrors the server comparator): a local
+ * send newer than the last upstream rank sync first, then
+ * upstreamRank asc (0 = newest in Gemini's sidebar; unassigned chats
+ * with updatedAt 0 keep their true position), then unranked rows by
+ * updatedAt desc.
+ */
+export function compareConversationOrder(a, b) {
+  const rankOf = (it) =>
+    it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
+      ? null
+      : Number.isFinite(Number(it.upstreamRank)) ? Number(it.upstreamRank) : null;
+  const groupOf = (it) => {
+    const updatedAt = Number(it?.updatedAt) || 0;
+    const syncedAt = Number(it?.upstreamRankSyncedAt) || 0;
+    if (updatedAt > 0 && updatedAt > syncedAt) return 0;
+    return rankOf(it) !== null ? 1 : 2;
+  };
+  const ga = groupOf(a);
+  const gb = groupOf(b);
+  if (ga !== gb) return ga - gb;
+  if (ga === 1) {
+    const rankDiff = rankOf(a) - rankOf(b);
+    if (rankDiff !== 0) return rankDiff;
+  }
+  return (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+}
+
 export function partitionConversations(pinnedItems = [], recentItems = [], { query = "" } = {}) {
   const needle = normalizeText(query).toLowerCase();
   const pinned = [];
@@ -155,9 +183,8 @@ export function partitionConversations(pinnedItems = [], recentItems = [], { que
     }
   }
 
-  const byUpdatedDesc = (a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
-  pinned.sort(byUpdatedDesc);
-  recent.sort(byUpdatedDesc);
+  pinned.sort(compareConversationOrder);
+  recent.sort(compareConversationOrder);
   return {
     pinned,
     recent,

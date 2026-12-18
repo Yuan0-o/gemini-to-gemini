@@ -45,7 +45,7 @@ export function generatedFileCacheKey({
   filename = "",
 } = {}) {
   const identity = [
-    "render-v3", // invalidate poisoned/broken pptx/ppt + pre-fix raw-HTML PDFs
+    "render-v4", // invalidate pre-healing extensionless docx/xlsx + stale preview/download entries
     norm(ownerUserId),
     norm(slotId),
     norm(cid).replace(/^c_/, ""),

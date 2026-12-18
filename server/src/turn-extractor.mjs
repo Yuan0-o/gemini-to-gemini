@@ -5,7 +5,7 @@ import {
   sanitizeMimeType,
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
-import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, mimeForFormat } from "./document-files.mjs";
+import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, mimeForFormat, healGeneratedFileMetadata, normalizeFileFormatBadge } from "./document-files.mjs";
 
 export { synthesizeDocumentFiles } from "./document-files.mjs";
 
@@ -2226,8 +2226,25 @@ function __createBrowserTurnExtractor() {
       if (filename && !filename.includes(".") && filenameFromUrl(upstreamUrl)) {
         filename = filenameFromUrl(upstreamUrl);
       }
-      if (filename && fileType && !filename.includes(".") && /^[A-Z0-9]{2,6}$/.test(fileType)) {
-        filename = `${filename}.${fileType.toLowerCase()}`;
+      const badgeExt = (() => {
+        const aliases = {
+          WORD: "docx", MICROSOFTWORD: "docx", WORDDOCUMENT: "docx", DOCXDOCUMENT: "docx",
+          DOCX: "docx", DOC: "doc", EXCEL: "xlsx", MICROSOFTEXCEL: "xlsx",
+          SPREADSHEET: "xlsx", XLSX: "xlsx", XLS: "xls", POWERPOINT: "pptx",
+          PRESENTATION: "pptx", PPTX: "pptx", PPT: "ppt", PDF: "pdf",
+          CSV: "csv", TSV: "tsv", MARKDOWN: "md", MD: "md", TXT: "txt",
+          HTML: "html", JSON: "json", ZIP: "zip", RTF: "rtf",
+        };
+        const compact = fileType.replace(/[^A-Z0-9]/g, "");
+        if (aliases[compact]) return aliases[compact];
+        for (const token of fileType.split(/[^A-Z0-9]+/).filter(Boolean)) {
+          if (aliases[token]) return aliases[token];
+        }
+        return /^[A-Z0-9]{2,6}$/.test(compact) && compact !== "FILE" ? compact.toLowerCase() : "";
+      })();
+      const knownFilenameExt = /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip|rtf|epub|odt|ods|odp|png|jpe?g|gif|webp|mp3|mp4)$/i.test(filename || "");
+      if (filename && badgeExt && !knownFilenameExt) {
+        filename = `${filename.replace(/\.+$/, "")}.${badgeExt}`;
       }
       // Click-only cards must carry a real filename extension; an
       // extensionless label ("code" from "Download code") is not a file.
@@ -3121,10 +3138,17 @@ function __createBrowserTurnExtractor() {
     function isFileExecutionSource(code) {
       const c = String(code || "");
       if (!c) return false;
-      const savesFile = /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx|xlsx|pptx|pdf|csv|zip|png|jpe?g)\b/i.test(c) ||
-        /\.save\s*\(\s*['"][^'"]+\.(?:docx|xlsx|pptx|pdf)['"]/i.test(c);
-      const docLib = /(?:from\s+docx\b|import\s+docx\b|from\s+pptx\b|import\s+pptx\b|openpyxl|reportlab|python-docx|python-pptx)/i.test(c);
-      return savesFile && (docLib || /\.save\s*\(/i.test(c));
+      const docLib =
+        /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
+      const extRef = /\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
+      const saveCall =
+        /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream|\.writestr|ZipFile\s*\(|open\s*\([^)]*['"][wa]b?['"])/i.test(c);
+      const literalSave =
+        /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
+      if (literalSave && (docLib || /\.save\s*\(/i.test(c))) return true;
+      if (docLib && extRef && saveCall) return true;
+      if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
+      return false;
     }
 
     function toMd(node, listDepth = 0, insideCanvas = false) {
@@ -3181,11 +3205,32 @@ function __createBrowserTurnExtractor() {
       if (!insideCanvas && tag !== "math" && tag !== "annotation" && !clsLower.includes("katex") && !clsLower.includes("math")) {
         let hiddenNode = Boolean(node.hidden) || node.getAttribute("aria-hidden") === "true" ||
           node.getAttribute("aria-expanded") === "false" && /expansion|code-execution|execution/.test(tag + " " + clsLower) ||
-          /code-execution|code_execution|execution-code/.test(tag + " " + clsLower);
+          /code-execution|code_execution|execution-code|executable-code|code-execution-result|tool-code/.test(tag + " " + clsLower);
+        if (!hiddenNode && (tag === "mat-expansion-panel" || clsLower.includes("mat-expansion-panel"))) {
+          // Angular Material puts aria-expanded on the panel HEADER, not
+          // on the sibling content wrapper holding the code block.
+          try {
+            const panel = tag === "mat-expansion-panel" || clsLower.split(/\s+/).includes("mat-expansion-panel")
+              ? node
+              : node.closest && node.closest("mat-expansion-panel, .mat-expansion-panel");
+            const header = panel && panel.querySelector
+              ? panel.querySelector("mat-expansion-panel-header, .mat-expansion-panel-header, [aria-expanded]")
+              : null;
+            if (header && header.getAttribute("aria-expanded") === "false") hiddenNode = true;
+            if (!hiddenNode && panel && panel.getAttribute && panel.getAttribute("aria-expanded") === "false") hiddenNode = true;
+          } catch {}
+        }
         if (!hiddenNode) {
           try {
             const st = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(node) : null;
             if (st && (st.display === "none" || st.visibility === "hidden")) hiddenNode = true;
+            // Collapsed expansion content collapses via height:0 +
+            // overflow:hidden instead of display:none.
+            if (!hiddenNode && st && (st.height === "0px" || st.maxHeight === "0px") && st.overflow === "hidden" &&
+                (clsLower.includes("mat-expansion-panel-content") || clsLower.includes("expansion") ||
+                 (node.querySelector && node.querySelector("code-block")))) {
+              hiddenNode = true;
+            }
           } catch {}
         }
         if (hiddenNode) return "";
@@ -3219,7 +3264,8 @@ function __createBrowserTurnExtractor() {
           if (!turnHasFile) {
             try {
               const turnRoot = node.closest && node.closest("model-response, .response-container, message-content, .model-response-text");
-              turnHasFile = Boolean(turnRoot && turnRoot.querySelector("generated-file, generated-file-chip, file-preview-chip, [data-test-id*='generated-file']"));
+              turnHasFile = Boolean(turnRoot && findDeepAll(turnRoot,
+                "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, remy-output-artifact-card, drive-card, workspace-card, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']").length > 0);
             } catch {}
           }
           if (turnHasFile) return "";
@@ -5150,17 +5196,17 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const raw = rawList[i];
     if (!raw || typeof raw !== "object") continue;
     const rawName = String(raw.name || raw.filename || "").trim();
-    let filename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
+    const sanitizedFilename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
     // Chip display names often omit the extension ("sample_document-v2" +
-    // DOCX badge): heal it so preview type + download matching work.
-    const healExt = String(raw.format || raw.fileType || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (!filename.includes(".") && /^[a-z0-9]{2,6}$/.test(healExt) && healExt !== "file") {
-      filename = `${filename}.${healExt}`;
-    }
+    // DOCX badge, "report_v1.2" + WORD): shared healing appends the
+    // badge extension, normalizes format/fileType, and upgrades MIME.
+    const healed = healGeneratedFileMetadata(
+      { ...raw, filename: sanitizedFilename, name: rawName || sanitizedFilename },
+      {}
+    );
+    const filename = sanitizeMediaFilename(healed.filename || sanitizedFilename, sanitizedFilename);
     const displayName = rawName || filename.replace(/\.[^.]+$/, "") || filename;
-    const fileType =
-      String(raw.fileType || "").trim().toUpperCase() ||
-      (filename.includes(".") ? filename.split(".").pop().toUpperCase() : "FILE");
+    const fileType = String(healed.fileType || "FILE").trim().toUpperCase() || "FILE";
     const fileIndex = Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : i;
     const dedupeKey = `${filename}|${fileIndex}`.toLowerCase();
     if (seen.has(dedupeKey)) continue;
@@ -5179,7 +5225,8 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       source === "canvas"
         ? String(raw.canvasKind || raw.kind || "").trim().toLowerCase().replace(/[^a-z-]/g, "").slice(0, 32)
         : "";
-    const format = String(raw.format || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
+    const format = normalizeFileFormatBadge(healed.format || raw.format || raw.fileType || "") ||
+      String(raw.format || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const downloadUrl = cleanCid
       ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}` +
         (source ? `&source=${encodeURIComponent(source)}` : "") +
@@ -5198,8 +5245,12 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const blobResolution = resolveBlobUpstream(rawUpstream, options);
     const upstreamUrl = blobResolution.url;
     const blobMime = blobResolution.resolved ? blobResolution.mimeType : "";
+    const specificMime = [blobMime, healed.mimeType, raw.mimeType]
+      .map((m) => String(m || "").trim())
+      .find((m) => m && m.toLowerCase().split(";")[0].trim() !== "application/octet-stream");
     const mimeType = sanitizeMimeType(
-      raw.mimeType || blobMime || inferMimeFromFilename(filename, "application/octet-stream")
+      specificMime || mimeForFormat(format) ||
+        inferMimeFromFilename(filename, "application/octet-stream")
     );
     const size = parseHumanByteSize(raw.size);
     const existingStreamUrl =

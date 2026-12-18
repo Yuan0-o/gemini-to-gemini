@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  detectPreviewType,
+  extensionFromFileTypeBadge,
+} from "../src/features/attachment-preview.js";
+import {
+  compareConversationOrder,
+  partitionConversations,
+} from "../src/features/sidebar.js";
+
+test("preview falls back to fileType badge for extensionless docx/xlsx/doc/xls", () => {
+  const generic = "application/octet-stream";
+  assert.deepEqual(
+    detectPreviewType({ name: "sample_document-v2", mimeType: generic, fileType: "DOCX" }),
+    { type: "office", subtype: "docx" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "report_v1.2", mimeType: generic, fileType: "WORD" }),
+    { type: "office", subtype: "docx" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "sales", mimeType: generic, fileType: "EXCEL" }),
+    { type: "office", subtype: "xlsx" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "sales", mimeType: generic, fileType: "XLSX" }),
+    { type: "office", subtype: "xlsx" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "legacy", mimeType: generic, fileType: "DOC" }),
+    { type: "office", subtype: "doc" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "old-sheet", mimeType: generic, fileType: "XLS" }),
+    { type: "office", subtype: "xls" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "deck", mimeType: generic, format: "POWERPOINT" }),
+    { type: "office", subtype: "pptx" }
+  );
+  // Known filename extension wins over a conflicting badge.
+  assert.deepEqual(
+    detectPreviewType({ name: "a.doc", mimeType: generic, fileType: "WORD" }),
+    { type: "office", subtype: "doc" }
+  );
+  assert.deepEqual(
+    detectPreviewType({ name: "b.xlsx", mimeType: generic, fileType: "XLS" }),
+    { type: "office", subtype: "xlsx" }
+  );
+  assert.equal(extensionFromFileTypeBadge("DOCX DOCUMENT"), "docx");
+  assert.equal(extensionFromFileTypeBadge("MICROSOFT WORD"), "docx");
+  assert.equal(extensionFromFileTypeBadge("FILE"), "");
+});
+
+test("sidebar partition respects upstream rank, unassigned position, newer local send", () => {
+  const syncedAt = 10_000;
+  const { recent, pinned } = partitionConversations(
+    [
+      { cid: "pin-old", title: "Pin old", updatedAt: 9_999, upstreamRank: 1, upstreamRankSyncedAt: syncedAt },
+      { cid: "pin-new", title: "Pin new", updatedAt: 100, upstreamRank: 0, upstreamRankSyncedAt: syncedAt },
+    ],
+    [
+      { cid: "old-poisoned", title: "Old", updatedAt: 9_999, upstreamRank: 2, upstreamRankSyncedAt: syncedAt },
+      { cid: "unassigned", title: "Unassigned", updatedAt: 0, upstreamRank: 1, upstreamRankSyncedAt: syncedAt },
+      { cid: "newest", title: "Newest", updatedAt: 100, upstreamRank: 0, upstreamRankSyncedAt: syncedAt },
+      { cid: "local-send", title: "Local", updatedAt: 20_000, upstreamRank: 5, upstreamRankSyncedAt: syncedAt },
+      { cid: "unranked-old", title: "Unranked", updatedAt: 500, upstreamRank: null, upstreamRankSyncedAt: syncedAt },
+    ]
+  );
+  assert.deepEqual(pinned.map((i) => i.cid), ["pin-new", "pin-old"]);
+  assert.deepEqual(
+    recent.map((i) => i.cid),
+    ["local-send", "newest", "unassigned", "old-poisoned", "unranked-old"]
+  );
+  // No rank info at all: plain chronological fallback still works.
+  const plain = [
+    { cid: "a", updatedAt: 100 },
+    { cid: "b", updatedAt: 300 },
+  ].sort(compareConversationOrder);
+  assert.deepEqual(plain.map((i) => i.cid), ["b", "a"]);
+});

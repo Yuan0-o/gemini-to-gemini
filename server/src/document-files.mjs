@@ -81,6 +81,162 @@ export function mimeForFormat(format = "") {
   return DOCUMENT_FORMAT_MIME[normalizeFormat(format)] || "application/octet-stream";
 }
 
+// Chip badges are product names as often as extensions: "WORD" /
+// "DOCX DOCUMENT" / "MICROSOFT WORD" mean docx, but a bare "DOC" badge
+// is the legacy .doc format (same split for EXCEL->xlsx vs XLS->xls
+// and POWERPOINT->pptx vs PPT->ppt).
+const FILE_BADGE_ALIASES = Object.freeze({
+  word: "docx", microsoftword: "docx", msword: "docx", worddocument: "docx",
+  docxdocument: "docx", docx: "docx", doc: "doc",
+  excel: "xlsx", microsoftexcel: "xlsx", msexcel: "xlsx",
+  excelspreadsheet: "xlsx", spreadsheet: "xlsx", xlsx: "xlsx", xls: "xls",
+  powerpoint: "pptx", microsoftpowerpoint: "pptx", mspowerpoint: "pptx",
+  presentation: "pptx", pptx: "pptx", ppt: "ppt",
+  pdf: "pdf", csv: "csv", tsv: "tsv", markdown: "md", md: "md",
+  text: "txt", plaintext: "txt", txt: "txt", html: "html", htm: "html",
+  json: "json", xml: "xml", yaml: "yaml", yml: "yaml", rtf: "rtf",
+  zip: "zip", epub: "epub", odt: "odt", ods: "ods", odp: "odp",
+});
+const MIME_TO_FORMAT = Object.freeze({
+  "application/pdf": "pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/msword": "doc",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-excel": "xls",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.ms-powerpoint": "ppt",
+  "text/csv": "csv", "text/tab-separated-values": "tsv",
+  "text/markdown": "md", "text/plain": "txt", "text/html": "html",
+  "application/json": "json", "application/xml": "xml",
+  "application/rtf": "rtf", "application/zip": "zip",
+});
+
+/** Canonical format for a chip badge / format / mime value, or "". */
+export function normalizeFileFormatBadge(value = "") {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return "";
+  const mime = raw.split(";")[0].trim();
+  if (MIME_TO_FORMAT[mime]) return MIME_TO_FORMAT[mime];
+  const compact = raw.replace(/[^a-z0-9]/g, "");
+  if (FILE_BADGE_ALIASES[compact]) return FILE_BADGE_ALIASES[compact];
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  // An explicit extension token ("DOCX DOCUMENT", "XLS FILE") wins over
+  // a product-name token in the same badge.
+  for (const token of tokens) {
+    if (KNOWN_EXTS.has(token) && token !== "file") return normalizeFormat(token);
+  }
+  for (const token of tokens) {
+    if (FILE_BADGE_ALIASES[token]) return FILE_BADGE_ALIASES[token];
+  }
+  if (/^[a-z0-9]{2,10}$/.test(compact) && KNOWN_EXTS.has(compact)) {
+    return normalizeFormat(compact);
+  }
+  return "";
+}
+
+const GENERIC_MIMES = new Set([
+  "", "application/octet-stream", "binary/octet-stream",
+  "application/x-download", "application/force-download",
+]);
+
+/**
+ * Heal one generated-file entry's metadata: extensionless chip names
+ * gain the badge extension ("sample_document-v2" + DOCX, and
+ * "report_v1.2" + DOCX -> "report_v1.2.docx" because ".2" is not a
+ * known extension), generic MIME upgrades to the format MIME, and the
+ * downloadUrl filename/format query params are patched to match.
+ * Shared by live extraction, cache sanitize/rehydrate, and migrated
+ * timeline turns so every path serves the same canonical file.
+ */
+export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fileIndex = null } = {}) {
+  if (!file || typeof file !== "object") return file;
+  const out = { ...file };
+  const rawFilename = String(out.filename || out.name || out.label || "").trim();
+  const ext = extensionOf(rawFilename);
+  const knownExt = ext && KNOWN_EXTS.has(ext) ? normalizeFormat(ext) : "";
+  const badgeFormat =
+    normalizeFileFormatBadge(out.format) ||
+    normalizeFileFormatBadge(out.fileType) ||
+    normalizeFileFormatBadge(out.mimeType);
+  // A known filename extension is authoritative (legacy .doc/.xls
+  // stays legacy even under a WORD/EXCEL badge, and vice versa).
+  const format = knownExt || badgeFormat;
+  let filename = rawFilename;
+  if (filename && format && ["word", "excel", "powerpoint"].includes(ext)) {
+    // A previous buggy pass appended the product badge as extension.
+    filename = `${filename.slice(0, filename.length - ext.length - 1)}.${format}`;
+  } else if (filename && format && !knownExt) {
+    filename = `${filename.replace(/\.+$/, "")}.${format}`;
+  }
+  if (filename) out.filename = filename;
+  if (out.name && String(out.name).trim() === rawFilename && filename) {
+    out.name = filename;
+  }
+  if (format) {
+    out.format = format;
+    out.fileType = format.toUpperCase();
+  } else if (!out.fileType) {
+    out.fileType = "FILE";
+  }
+  const mime = String(out.mimeType || "").trim().toLowerCase().split(";")[0].trim();
+  if (format && GENERIC_MIMES.has(mime)) {
+    out.mimeType = mimeForFormat(format);
+  } else if (format && MIME_TO_FORMAT[mime] && MIME_TO_FORMAT[mime] !== format) {
+    // Same-family mismatch (msword mime on a .docx name): filename wins.
+    const family = (f) => (["doc", "docx"].includes(f) ? "word"
+      : ["xls", "xlsx"].includes(f) ? "excel"
+      : ["ppt", "pptx"].includes(f) ? "powerpoint" : f);
+    if (family(MIME_TO_FORMAT[mime]) === family(format)) {
+      out.mimeType = mimeForFormat(format);
+    }
+  }
+  const cleanCid = String(cid || "").trim().replace(/^c_/, "");
+  const tIdx = Number.isInteger(Number(turnIndex)) && turnIndex !== null && Number(turnIndex) >= 0
+    ? Number(turnIndex)
+    : Number.isInteger(Number(out.turnIndex)) && out.turnIndex !== undefined && Number(out.turnIndex) >= 0
+      ? Number(out.turnIndex) : null;
+  const fIdx = Number.isInteger(Number(fileIndex)) && fileIndex !== null && Number(fileIndex) >= 0
+    ? Number(fileIndex)
+    : Number.isInteger(Number(out.fileIndex)) && out.fileIndex !== undefined && Number(out.fileIndex) >= 0
+      ? Number(out.fileIndex) : null;
+  const rawUrl = String(out.downloadUrl || out.downloadHref || "").trim();
+  if (rawUrl.startsWith("/api/gemini/") && rawUrl.includes("generated-file")) {
+    try {
+      const url = new URL(rawUrl, "http://local.invalid");
+      if (filename) url.searchParams.set("filename", filename);
+      if (format) url.searchParams.set("format", format);
+      if (tIdx !== null && !url.searchParams.has("turnIndex")) {
+        url.searchParams.set("turnIndex", String(tIdx));
+      }
+      if (fIdx !== null && !url.searchParams.has("fileIndex")) {
+        url.searchParams.set("fileIndex", String(fIdx));
+      }
+      out.downloadUrl = `${url.pathname}?${url.searchParams.toString()}`;
+    } catch {}
+  } else if (!rawUrl && cleanCid && tIdx !== null && fIdx !== null && filename) {
+    out.downloadUrl =
+      `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file` +
+      `?turnIndex=${tIdx}&fileIndex=${fIdx}&filename=${encodeURIComponent(filename)}` +
+      (out.source ? `&source=${encodeURIComponent(String(out.source))}` : "") +
+      (out.canvasId ? `&canvasId=${encodeURIComponent(String(out.canvasId))}` : "") +
+      (format ? `&format=${encodeURIComponent(format)}` : "");
+  }
+  return out;
+}
+
+/** Heal a generatedFiles list, preserving each entry's fileIndex. */
+export function healGeneratedFiles(files = [], { cid = "", turnIndex = null } = {}) {
+  if (!Array.isArray(files)) return [];
+  return files.map((file, idx) =>
+    healGeneratedFileMetadata(file, {
+      cid,
+      turnIndex,
+      fileIndex: Number.isInteger(Number(file?.fileIndex)) && file?.fileIndex !== undefined
+        ? Number(file.fileIndex) : idx,
+    })
+  );
+}
+
 // Explicit format mentions. The earliest mention in the text wins (see
 // inferFormatFromText), so array order only breaks ties at one position.
 // Standalone "md" must match ("md文件", "给我一个md") without matching
@@ -398,22 +554,61 @@ export function dropSynthesizedCodeFiles(generatedFiles = []) {
 export function isFileExecutionSource(code = "") {
   const c = String(code || "");
   if (!c) return false;
-  const savesFile = /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx|xlsx|pptx|pdf|csv|zip|png|jpe?g)\b/i.test(c);
-  const docLib = /(?:from\s+docx\b|import\s+docx\b|from\s+pptx\b|import\s+pptx\b|openpyxl|reportlab)/i.test(c);
-  return savesFile && (docLib || /\.save\s*\(/i.test(c));
+  const docLib =
+    /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
+  const extRef = /\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
+  const saveCall =
+    /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream|\.writestr|ZipFile\s*\(|open\s*\([^)]*['"][wa]b?['"])/i.test(c);
+  // Literal-path save: doc.save("a.docx") / df.to_excel("a.xlsx").
+  const literalSave =
+    /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream)\s*\([^)]*\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
+  if (literalSave && (docLib || /\.save\s*\(/i.test(c))) return true;
+  // Variable-path save: output_path = "a.doc"; doc.save(output_path),
+  // with open(path, "wb"), ZipFile(path) — the extension lives outside
+  // the save call, so require a doc/file library + an extension
+  // reference + a save/write call together.
+  if (docLib && extRef && saveCall) return true;
+  // Extensionless variable path with an unambiguous exporter call.
+  if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
+  return false;
+}
+
+const DOCUMENT_FILE_FORMATS = new Set([
+  "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "csv", "tsv",
+  "md", "txt", "html", "rtf", "zip", "epub", "odt", "ods", "odp",
+]);
+
+function hasGeneratedDocumentFile(generatedFiles = []) {
+  if (!Array.isArray(generatedFiles)) return false;
+  return generatedFiles.some((file) => {
+    if (!file || isBogusClickOnlyCodeFile(file)) return false;
+    if (isRealGeneratedFile(file)) return true;
+    // Canvas/local-reply document files are real downloads too; a code
+    // canvas (.py) is not, so user-requested code stays visible.
+    const format =
+      normalizeFileFormatBadge(file.format) ||
+      normalizeFileFormatBadge(file.fileType) ||
+      normalizeFormat(extensionOf(file.filename || file.name || ""));
+    return DOCUMENT_FILE_FORMATS.has(format);
+  });
 }
 
 /**
  * Strip leaked code-execution source fenced blocks from reply markdown when
  * the turn already carries a real generated file (heals cached turns).
  * Visible user-requested code without a generated file is untouched.
+ * Handles 3+ backtick fences (the extractor emits longer fences when
+ * the code itself contains ```), CRLF, and trailing-space fences.
  */
 export function stripFileExecutionSource(markdown = "", generatedFiles = []) {
   const md = String(markdown || "");
-  if (!md.includes("```") || !(Array.isArray(generatedFiles) && generatedFiles.some(isRealGeneratedFile))) return md;
-  return md.replace(/```[^\n]*\n([\s\S]*?)\n```/g, (whole, code) =>
-    isFileExecutionSource(code) ? "" : whole
-  ).replace(/\n{3,}/g, "\n\n").trim();
+  if (!md.includes("```") || !hasGeneratedDocumentFile(generatedFiles)) return md;
+  const stripped = md.replace(
+    /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
+    (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)
+  );
+  if (stripped === md) return md;
+  return stripped.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
 }
 
 export function synthesizeDocumentFiles(
@@ -1218,7 +1413,7 @@ export async function buildLocalFile({
   language = "",
   chromiumLauncher = null,
 } = {}) {
-  const fmt = normalizeFormat(format || "pdf");
+  const fmt = normalizeFileFormatBadge(format) || normalizeFormat(format || "pdf");
   const stem = cleanStem(title, "document");
   const filename = `${stem}.${fmt}`;
   const mimeType = mimeForFormat(fmt);

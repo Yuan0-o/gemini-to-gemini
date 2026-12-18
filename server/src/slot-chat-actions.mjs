@@ -53,8 +53,10 @@ import {
 import {
   buildLocalFile,
   extensionOf,
+  healGeneratedFileMetadata,
   inferFormatFromText,
   mimeForFormat,
+  normalizeFileFormatBadge,
   normalizeFormat,
 } from "./document-files.mjs";
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
@@ -9580,7 +9582,7 @@ const ZIP_MAGIC_FORMATS = new Set(["pptx", "docx", "xlsx", "zip", "epub", "odt",
 export function assertGeneratedFileMagic(buffer, { filename = "", format = "" } = {}) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
   const formats = new Set(
-    [normalizeFormat(format), normalizeFormat(extensionOf(filename))].filter(Boolean)
+    [normalizeFileFormatBadge(format) || normalizeFormat(format), normalizeFormat(extensionOf(filename))].filter(Boolean)
   );
   const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b &&
     ((buf[2] === 0x03 && buf[3] === 0x04) ||
@@ -9825,8 +9827,13 @@ export async function prefetchGeneratedFiles(
   let skipped = 0;
   for (const turn of turns) {
     const files = Array.isArray(turn?.generatedFiles) ? turn.generatedFiles : [];
-    for (const file of files) {
-      if (!file || file.extractionState === "pending" || file.extractionState === "unresolved") continue;
+    for (const rawFile of files) {
+      if (!rawFile || rawFile.extractionState === "pending" || rawFile.extractionState === "unresolved") continue;
+      const file = healGeneratedFileMetadata(rawFile, {
+        cid: cleanCid,
+        turnIndex: Number.isInteger(turn.turnIndex) ? turn.turnIndex : -1,
+        fileIndex: Number.isInteger(rawFile.fileIndex) ? rawFile.fileIndex : 0,
+      });
       const identity = {
         ownerUserId: owner,
         slotId: String(runtime.slotId || ""),
@@ -9913,12 +9920,12 @@ const NATIVE_EXPORT_FORMAT_ALIASES = Object.freeze({
 
 /** Menu-label aliases for a native canvas export format (md <-> Markdown). */
 export function nativeExportFormatAliases(format = "") {
-  const fmt = normalizeFormat(format);
+  const fmt = normalizeFileFormatBadge(format) || normalizeFormat(format);
   return NATIVE_EXPORT_FORMAT_ALIASES[fmt] || (fmt ? [fmt] : []);
 }
 
 async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000, allowDocsExport = false } = {}) {
-  const fmt = normalizeFormat(format);
+  const fmt = normalizeFileFormatBadge(format) || normalizeFormat(format);
   const opened = await page
     .evaluate(() => {
       const panel = document.querySelector(
@@ -9998,6 +10005,28 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
       newPagePromise,
       new Promise((r) => { const t = setTimeout(() => r(null), 1500); t.unref?.(); }),
     ]);
+    if (newPage && newPage !== page) {
+      const popupDownload = await newPage
+        .waitForEvent("download", { timeout: 5000 })
+        .catch(() => null);
+      if (popupDownload) {
+        const suggested = String(popupDownload.suggestedFilename?.() || "");
+        const stream = await popupDownload.createReadStream().catch(() => null);
+        if (stream) {
+          const chunks = [];
+          for await (const chunk of stream) chunks.push(chunk);
+          await popupDownload.delete?.().catch(() => {});
+          await newPage.close?.().catch(() => {});
+          const buffer = Buffer.concat(chunks);
+          if (buffer.length) return { buffer, filename: suggested };
+        }
+      }
+      const popupUrl = String(newPage.url?.() || "");
+      if (isAllowedGoogleUrl(popupUrl) && /(?:export|download|googleusercontent|usercontent\.google)/i.test(popupUrl)) {
+        await newPage.close?.().catch(() => {});
+        return { directUrl: popupUrl };
+      }
+    }
     const docUrl = String(newPage?.url?.() || page.url?.() || "");
     if (/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[a-zA-Z0-9_-]+/.test(docUrl)) {
       if (newPage && newPage !== page) await newPage.close?.().catch(() => {});
@@ -10057,9 +10086,15 @@ export async function downloadGeneratedFile(
   }
   const reqTurnIdx = Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1;
   const reqFileIdx = Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0;
-  const reqName = String(filename || "").trim();
+  const healedReq = healGeneratedFileMetadata(
+    { filename: String(filename || "").trim(), format: String(format || "").trim() },
+    {}
+  );
+  const reqName = String(healedReq.filename || filename || "").trim();
   const reqSource = String(source || "").trim();
-  const reqFormat = normalizeFormat(format || extensionOf(reqName) || "");
+  const reqFormat =
+    normalizeFileFormatBadge(format) || healedReq.format ||
+    normalizeFormat(extensionOf(reqName) || "");
   const owner = String(ownerUserId || userId || "").trim();
 
   // 1-day server cache: auto-fetched/clicked files are served from cache
@@ -10274,6 +10309,7 @@ export async function downloadGeneratedFile(
       let panelTitle = docTitle;
       let native = null;
       let docUrl = "";
+      let nativeDirectUrl = "";
       try {
         const queueRes = await runInRuntimeQueue(
           runtime,
@@ -10327,6 +10363,7 @@ export async function downloadGeneratedFile(
               title: String(extracted?.title || ""),
               native: nativeRes?.buffer ? nativeRes : null,
               docUrl: String(nativeRes?.docUrl || ""),
+              directUrl: String(nativeRes?.directUrl || ""),
             };
           },
           { signal: controller.signal, userId: String(userId || ""), cid: cleanCid, timeoutMs }
@@ -10336,6 +10373,7 @@ export async function downloadGeneratedFile(
           if (queueRes.title) panelTitle = queueRes.title;
           native = queueRes.native;
           docUrl = queueRes.docUrl;
+          nativeDirectUrl = queueRes.directUrl || "";
         }
       } catch (err) {
         if (controller.signal.aborted) throw err;
@@ -10352,6 +10390,14 @@ export async function downloadGeneratedFile(
           );
         }
       }
+      if (nativeDirectUrl && isAllowedGoogleUrl(nativeDirectUrl)) {
+        const directRes = await streamDirectHttpsUrl(
+          nativeDirectUrl,
+          reqName || `${panelTitle}.${fmt}`,
+          mimeForFormat(fmt)
+        ).catch(() => null);
+        if (directRes?.ok) return directRes;
+      }
       if (panelContent.trim()) {
         const local = await buildLocalFile({ title: panelTitle, content: panelContent, format: fmt });
         return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
@@ -10362,7 +10408,7 @@ export async function downloadGeneratedFile(
         if (idMatch && kindMatch) {
           const exportFormat = ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt", "html"].includes(fmt)
             ? fmt
-            : "pdf";
+            : fmt === "doc" ? "docx" : fmt === "xls" ? "xlsx" : fmt === "ppt" ? "pptx" : "pdf";
           const exportUrl = `https://docs.google.com/${kindMatch[1]}/d/${idMatch[1]}/export?format=${exportFormat}`;
           const directRes = await streamDirectHttpsUrl(
             exportUrl,
@@ -10614,6 +10660,16 @@ export async function downloadGeneratedFile(
             if (!targetChip) {
               return { ok: false, message: "Could not find the corresponding generated-file download card" };
             }
+            targetChip.setAttribute("data-gem-dl-chip", tag);
+            // Hover-revealed download icons mount on mouseenter in some
+            // chip variants; dispatch before collecting candidates (the
+            // Node side also does a real Playwright hover + re-query).
+            try {
+              targetChip.scrollIntoView?.({ block: "center", behavior: "instant" });
+              for (const type of ["mouseenter", "mouseover", "mousemove"]) {
+                targetChip.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+              }
+            } catch {}
             const isAnchor = targetChip.tagName && targetChip.tagName.toLowerCase() === "a";
             const anchorEl = isAnchor
               ? targetChip
@@ -10672,7 +10728,7 @@ export async function downloadGeneratedFile(
             }
             clickCandidates.forEach((el, idx) => el.setAttribute("data-gem-dl-target", `${tag}-${idx}`));
             clickCandidates[0]?.scrollIntoView?.({ block: "center", behavior: "instant" });
-            return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length };
+            return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length, hasExplicit: Boolean(explicitBtn || iconBtn) };
           },
           {
             tIdx: reqTurnIdx,
@@ -10709,49 +10765,290 @@ export async function downloadGeneratedFile(
             mode: "https",
             upstreamDlUrl: located.directUrl,
             suggestedFilename: directName,
-            mimeType: sanitizeMimeType(inferMimeFromFilename(directName), "application/octet-stream"),
+            mimeType: sanitizeMimeType(inferMimeFromFilename(directName, mimeForFormat(reqFormat)), mimeForFormat(reqFormat)),
             download: null,
           };
         }
 
         let download = null;
+        let popupDownloadUrl = "";
+        let popupSuggestedName = "";
+        const popupPages = [];
+        const popupWaiters = new Set();
+        const browserContext = typeof page.context === "function" ? page.context() : null;
+        const onPopupPage = (popup) => {
+          if (!popup || popup === page) return;
+          popupPages.push(popup);
+          for (const waiter of [...popupWaiters]) waiter();
+        };
+        try { browserContext?.on?.("page", onPopupPage); } catch {}
+        const delayMs = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+        const waitForPopup = async (ms) => {
+          if (popupPages.length) return popupPages.shift();
+          await Promise.race([
+            new Promise((resolve) => {
+              const waiter = () => { popupWaiters.delete(waiter); resolve(); };
+              popupWaiters.add(waiter);
+            }),
+            delayMs(ms),
+          ]);
+          return popupPages.length ? popupPages.shift() : null;
+        };
+        const captureFromPopup = async (popup, ms = 8000) => {
+          if (!popup || popup === page) return null;
+          try {
+            const popupDownload = await popup
+              .waitForEvent("download", { timeout: Math.min(Math.max(ms, 1000), 3000) })
+              .catch(() => null);
+            if (popupDownload) return popupDownload;
+            await popup.waitForLoadState?.("domcontentloaded", { timeout: 3000 }).catch(() => {});
+            const popupUrl = String(popup.url?.() || "");
+            const docsMatch = popupUrl.match(
+              /docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/
+            );
+            if (docsMatch && isAllowedGoogleUrl(popupUrl)) {
+              const exportFormat = ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt", "html"].includes(reqFormat)
+                ? reqFormat
+                : reqFormat === "doc" ? "docx"
+                : reqFormat === "xls" ? "xlsx"
+                : reqFormat === "ppt" ? "pptx"
+                : docsMatch[1] === "spreadsheets" ? "xlsx"
+                : docsMatch[1] === "presentation" ? "pptx" : "docx";
+              popupDownloadUrl =
+                `https://docs.google.com/${docsMatch[1]}/d/${docsMatch[2]}/export?format=${exportFormat}`;
+              popupSuggestedName = reqName
+                ? reqName.replace(/\.[^.]+$/, `.${exportFormat}`)
+                : `${located.fallbackName || "download"}.${exportFormat}`;
+              return { __popupUrl: true };
+            }
+            if (
+              isAllowedGoogleUrl(popupUrl) &&
+              /(?:export|download|googleusercontent|usercontent\.google)/i.test(popupUrl)
+            ) {
+              popupDownloadUrl = popupUrl;
+              popupSuggestedName = reqName || located.fallbackName || "";
+              return { __popupUrl: true };
+            }
+          } catch {} finally {
+            await popup.close?.().catch(() => {});
+          }
+          return null;
+        };
+        // Tag a Download/Export control inside Gemini's preview side
+        // panel / CDK overlay (not just mat-dialog): clicking the chip
+        // body often opens immersive-panel / file-preview-panel /
+        // mat-drawer instead of downloading directly.
+        const tagOverlayDownloadButton = async () => {
+          try {
+            return await page.evaluate((tag) => {
+              const findDeepAll = (root, selector, maxNodes = 3000) => {
+                const out = [];
+                const seen = new Set();
+                let visited = 0;
+                const stack = [root];
+                while (stack.length && visited < maxNodes) {
+                  const cur = stack.pop();
+                  if (!cur) continue;
+                  visited += 1;
+                  if (cur !== root && cur.nodeType === 1) {
+                    let m = false;
+                    try { m = cur.matches(selector); } catch {}
+                    if (m && !seen.has(cur)) { seen.add(cur); out.push(cur); }
+                  }
+                  if (cur.shadowRoot) stack.push(cur.shadowRoot);
+                  if (cur.children) {
+                    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+                  }
+                }
+                return out;
+              };
+              const containers = findDeepAll(
+                document,
+                "mat-dialog-container, [role='dialog'], [role='alertdialog'], immersive-panel, file-preview-panel, generated-file-preview, mat-drawer, .cdk-overlay-container, [data-test-id*='file-preview'], [data-test-id*='preview-panel']"
+              );
+              const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
+              for (const container of containers) {
+                if (chip && container.contains && container.contains(chip)) continue;
+                for (const btn of findDeepAll(container, "button, [role='button'], a[href], a[download]")) {
+                  const label = `${btn.getAttribute?.("aria-label") || ""} ${btn.getAttribute?.("title") || ""} ${String(btn.textContent || "").trim().slice(0, 80)}`;
+                  const icon = btn.querySelector?.("mat-icon, gem-icon");
+                  const iconName = String(
+                    icon?.getAttribute?.("fonticon") ||
+                    icon?.getAttribute?.("data-mat-icon-name") ||
+                    icon?.textContent || ""
+                  ).trim().toLowerCase();
+                  if (
+                    /download|export|下载|导出/i.test(label) ||
+                    ["download", "file_download", "save_alt"].includes(iconName)
+                  ) {
+                    btn.setAttribute("data-gem-dl-overlay", tag);
+                    return true;
+                  }
+                }
+              }
+              return false;
+            }, tagId);
+          } catch {
+            return false;
+          }
+        };
+        const clickAndCapture = async (locator, dlTimeout) => {
+          const dlPromise = page
+            .waitForEvent("download", { timeout: dlTimeout })
+            .catch(() => null);
+          const popupPromise = waitForPopup(dlTimeout).then(async (popup) =>
+            popup ? captureFromPopup(popup, dlTimeout) : null
+          );
+          await locator.click({ timeout: 10_000 });
+          // A preview panel / export menu may open instead of a
+          // download: poll briefly for its Download button and click
+          // it while the download/popup listeners stay armed.
+          let overlayStopped = false;
+          const overlayPoll = (async () => {
+            const deadline = Date.now() + Math.min(3000, dlTimeout);
+            while (!overlayStopped && Date.now() < deadline) {
+              await delayMs(250);
+              if (await tagOverlayDownloadButton()) {
+                try {
+                  await page
+                    .locator(`[data-gem-dl-overlay="${tagId}"]`)
+                    .first()
+                    .click({ timeout: 5000 });
+                } catch {}
+                return true;
+              }
+            }
+            return false;
+          })();
+          const captured = await Promise.race([
+            dlPromise,
+            popupPromise,
+            delayMs(dlTimeout).then(() => null),
+          ]);
+          overlayStopped = true;
+          if (captured) return captured;
+          void overlayPoll.catch(() => {});
+          if (popupPages.length) {
+            return captureFromPopup(popupPages.shift(), 8000);
+          }
+          return null;
+        };
         try {
           const candidateCount = Math.max(1, Number(located.candidateCount) || 1);
-          for (let ci = 0; ci < candidateCount && !download; ci += 1) {
-            const locator = page.locator(`[data-gem-dl-target="${tagId}-${ci}"]`).first();
+          const candidateTags = [];
+          // Real hover first: hover-only download icons mount/become
+          // visible on :hover, then re-query explicit buttons that
+          // were absent during the initial locate.
+          try {
+            const chipLocator = page.locator(`[data-gem-dl-chip="${tagId}"]`).first();
+            await chipLocator.hover({ timeout: 3000 }).catch(async () => {
+              await page.evaluate((tag) => {
+                const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
+                if (!chip) return;
+                for (const type of ["mouseenter", "mouseover", "mousemove"]) {
+                  chip.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                }
+              }, tagId).catch(() => {});
+            });
+            await delayMs(200);
+            const hoverCount = await page.evaluate((tag) => {
+              const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
+              if (!chip) return 0;
+              const findDeepAll = (root, selector, maxNodes = 2000) => {
+                const out = [];
+                const seen = new Set();
+                let visited = 0;
+                const stack = [root];
+                while (stack.length && visited < maxNodes) {
+                  const cur = stack.pop();
+                  if (!cur) continue;
+                  visited += 1;
+                  if (cur !== root && cur.nodeType === 1) {
+                    let m = false;
+                    try { m = cur.matches(selector); } catch {}
+                    if (m && !seen.has(cur)) { seen.add(cur); out.push(cur); }
+                  }
+                  if (cur.shadowRoot) stack.push(cur.shadowRoot);
+                  if (cur.children) {
+                    for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+                  }
+                }
+                return out;
+              };
+              let n = 0;
+              const fresh = findDeepAll(
+                chip,
+                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button, [class*='download'] button, button[class*='download']"
+              ).filter((el) => !el.hasAttribute("data-gem-dl-target"));
+              for (const el of fresh) {
+                el.setAttribute("data-gem-dl-target", `${tag}-h${n}`);
+                n += 1;
+              }
+              return n;
+            }, tagId).catch(() => 0);
+            for (let h = 0; h < Number(hoverCount || 0); h += 1) {
+              candidateTags.push(`${tagId}-h${h}`);
+            }
+          } catch {}
+          for (let ci = 0; ci < candidateCount; ci += 1) {
+            candidateTags.push(`${tagId}-${ci}`);
+          }
+          for (let ci = 0; ci < candidateTags.length && !download; ci += 1) {
+            const locator = page.locator(`[data-gem-dl-target="${candidateTags[ci]}"]`).first();
+            const dlTimeout = ci === candidateTags.length - 1
+              ? Math.min(timeoutMs, 35_000) : 8_000;
             try {
-              const [dl] = await Promise.all([
-                page.waitForEvent("download", { timeout: ci === candidateCount - 1 ? Math.min(timeoutMs, 35_000) : 8_000 }),
-                locator.click({ timeout: 10_000 }),
-              ]);
-              download = dl;
-            } catch {
-              // Click may have opened Gemini's preview modal instead of
-              // downloading: find its Download button and click that.
+              download = await clickAndCapture(locator, dlTimeout);
+            } catch {}
+            if (!download) {
+              // Overlay may have mounted after the capture window.
               try {
-                const modalBtn = page.locator(
-                  "mat-dialog-container button[aria-label*='Download' i], [role='dialog'] button[aria-label*='Download' i], mat-dialog-container button[aria-label*='下载'], [role='dialog'] button[aria-label*='下载']"
-                ).first();
-                if (await modalBtn.count()) {
-                  const [dl] = await Promise.all([
-                    page.waitForEvent("download", { timeout: 15_000 }),
-                    modalBtn.click({ timeout: 5_000 }),
-                  ]);
-                  download = dl;
+                if (await tagOverlayDownloadButton()) {
+                  download = await clickAndCapture(
+                    page.locator(`[data-gem-dl-overlay="${tagId}"]`).first(),
+                    15_000
+                  );
                 }
               } catch {}
+            }
+            if (!download) {
               try { await page.keyboard.press("Escape"); } catch {}
             }
           }
           if (!download) throw createRelayError(502, "UPSTREAM_BUSY", "Upstream file download did not start");
         } finally {
+          try { browserContext?.off?.("page", onPopupPage); } catch {}
+          for (const popup of popupPages.splice(0)) {
+            await popup.close?.().catch(() => {});
+          }
           await page
             .evaluate((tag) => {
-              document.querySelectorAll(`[data-gem-dl-target^="${tag}"]`).forEach((el) => {
+              document.querySelectorAll(
+                `[data-gem-dl-target^="${tag}"], [data-gem-dl-chip="${tag}"], [data-gem-dl-overlay="${tag}"]`
+              ).forEach((el) => {
                 el.removeAttribute("data-gem-dl-target");
+                el.removeAttribute("data-gem-dl-chip");
+                el.removeAttribute("data-gem-dl-overlay");
               });
             }, tagId)
             .catch(() => {});
+        }
+
+        if (download?.__popupUrl && popupDownloadUrl && isAllowedGoogleUrl(popupDownloadUrl)) {
+          const popupName = sanitizeMediaFilename(
+            preserveRequestedFilename(popupSuggestedName, reqName, located.fallbackName || "file.bin"),
+            "file.bin"
+          );
+          return {
+            mode: "https",
+            upstreamDlUrl: popupDownloadUrl,
+            suggestedFilename: popupName,
+            mimeType: sanitizeMimeType(
+              inferMimeFromFilename(popupName, mimeForFormat(reqFormat)),
+              mimeForFormat(reqFormat)
+            ),
+            download: null,
+          };
         }
 
         const suggestedFilename = sanitizeMediaFilename(
@@ -10763,8 +11060,8 @@ export async function downloadGeneratedFile(
           "file.bin"
         );
         const mimeType = sanitizeMimeType(
-          inferMimeFromFilename(suggestedFilename),
-          "application/octet-stream"
+          inferMimeFromFilename(suggestedFilename, mimeForFormat(reqFormat)),
+          mimeForFormat(reqFormat)
         );
 
         const upstreamDlUrl = String(download.url?.() || "").trim();

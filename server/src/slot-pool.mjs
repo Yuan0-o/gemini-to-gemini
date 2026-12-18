@@ -112,6 +112,37 @@ export const MAX_OWNERSHIP_ENTRIES = 2000;
 export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
 
 /**
+ * Sidebar chronological order. Gemini's sidebar DOM exposes order but
+ * no timestamps, so upstream_rank (0 = newest) is the truth for synced
+ * chats; a local send newer than the last rank sync sorts above the
+ * ranked list; unranked/older rows fall back to updatedAt desc and
+ * never sink a ranked chat. Unassigned upstream chats carry a rank
+ * with updatedAt 0 and keep their true position.
+ */
+export function compareConversationOrder(a, b) {
+  const rankOf = (it) =>
+    it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
+      ? null
+      : Number.isFinite(Number(it.upstreamRank)) ? Number(it.upstreamRank) : null;
+  const groupOf = (it) => {
+    const updatedAt = Number(it?.updatedAt) || 0;
+    const syncedAt = Number(it?.upstreamRankSyncedAt) || 0;
+    if (updatedAt > 0 && updatedAt > syncedAt) return 0; // newer local send
+    return rankOf(it) !== null ? 1 : 2;
+  };
+  const ga = groupOf(a);
+  const gb = groupOf(b);
+  if (ga !== gb) return ga - gb;
+  const aUpdated = Number(a?.updatedAt) || 0;
+  const bUpdated = Number(b?.updatedAt) || 0;
+  if (ga === 1) {
+    const rankDiff = rankOf(a) - rankOf(b);
+    if (rankDiff !== 0) return rankDiff;
+  }
+  return bUpdated - aUpdated;
+}
+
+/**
  * Outer slot-operation deadline that the running task can extend.
  * Inner streaming loops lift their own deadline when plain chat turns
  * into observed video/music/research (600s) or after pre-stream setup
@@ -3881,26 +3912,33 @@ export class SlotPoolManager extends EventEmitter {
     if (!resolvedTemp && resolvedUserId && this.db && typeof this.db.prepare === "function") {
       try {
         const cleanTitle = String(title || "").trim().slice(0, 200);
-        const ts = Number(lastMessageAt) > 0 ? Number(lastMessageAt) : now;
+        // Ownership registration is not a message: only an explicit
+        // lastMessageAt may advance ordering timestamps. A brand-new
+        // row still needs a creation timestamp (created_at/updated_at
+        // = now, last_message_at stays 0 until a real send/sync).
+        const explicitTs = Number(lastMessageAt) > 0 ? Number(lastMessageAt) : 0;
+        const ts = explicitTs || now;
         this.db
           .prepare(
             `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, title, is_pinned, pinned_at, last_message_at, snippet, local_conv_id, source)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(slot_id, cid) DO UPDATE SET
-               updated_at = excluded.updated_at,
+               updated_at = CASE WHEN ? > 0 THEN MAX(user_conversations.updated_at, excluded.updated_at) ELSE user_conversations.updated_at END,
                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE user_conversations.title END,
                is_pinned = CASE WHEN ? IS NULL THEN user_conversations.is_pinned ELSE excluded.is_pinned END,
                pinned_at = CASE WHEN ? IS NULL THEN user_conversations.pinned_at ELSE excluded.pinned_at END,
-               last_message_at = MAX(user_conversations.last_message_at, excluded.last_message_at),
+               last_message_at = CASE WHEN ? > 0 THEN MAX(user_conversations.last_message_at, excluded.last_message_at) ELSE user_conversations.last_message_at END,
                snippet = CASE WHEN excluded.snippet <> '' THEN excluded.snippet ELSE user_conversations.snippet END,
                local_conv_id = CASE WHEN excluded.local_conv_id <> '' THEN excluded.local_conv_id ELSE user_conversations.local_conv_id END
              WHERE user_conversations.user_id = excluded.user_id`
           )
-          .run(sid, normCid, resolvedUserId, now, now, cleanTitle, isPinned ? 1 : 0,
-               isPinned ? ts : null, ts, String(snippet || "").slice(0, 500),
+          .run(sid, normCid, resolvedUserId, now, explicitTs, cleanTitle, isPinned ? 1 : 0,
+               isPinned ? ts : null, explicitTs, String(snippet || "").slice(0, 500),
                String(localConvId || ""), String(source || "platform"),
+               explicitTs,
                isPinned === null ? null : (isPinned ? 1 : 0),
-               isPinned === null ? null : (isPinned ? 1 : 0));
+               isPinned === null ? null : (isPinned ? 1 : 0),
+               explicitTs);
       } catch {
         // Ignore if userId is synthetic in unit tests without a matching users FK row
       }
@@ -4253,7 +4291,7 @@ export class SlotPoolManager extends EventEmitter {
     const sid = String(slotId || "").trim();
     const uid = String(userId || "").trim();
     if (!sid || !this.db?.prepare) return null;
-    const lim = Math.min(200, Math.max(1, Number(limit) || 40));
+    const lim = Math.min(500, Math.max(1, Number(limit) || 40));
     const off = Math.max(0, Number(offset) || 0);
     const where = ["uc.slot_id = ?", "uc.deleted_at IS NULL",
       "NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE (d.slot_id = uc.slot_id AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.cid,1,2)='c_' THEN substr(uc.cid,3) ELSE uc.cid END)) OR (uc.local_conv_id <> '' AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.local_conv_id,1,2)='c_' THEN substr(uc.local_conv_id,3) ELSE uc.local_conv_id END)))"];
@@ -4290,10 +4328,23 @@ export class SlotPoolManager extends EventEmitter {
     try {
       const rows = this.db.prepare(
         `SELECT uc.cid, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
-                uc.snippet, uc.local_conv_id, uc.source, u.username AS owner_username
+                uc.snippet, uc.local_conv_id, uc.source, uc.upstream_rank, uc.upstream_rank_synced_at,
+                u.username AS owner_username
            FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id
           WHERE ${where.join(" AND ")}
-          ORDER BY uc.is_pinned DESC, COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC, uc.updated_at DESC
+          ORDER BY uc.is_pinned DESC,
+            CASE
+              WHEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > COALESCE(uc.upstream_rank_synced_at, 0)
+                AND COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > 0 THEN 0
+              WHEN uc.upstream_rank IS NOT NULL THEN 1
+              ELSE 2
+            END ASC,
+            CASE WHEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > COALESCE(uc.upstream_rank_synced_at, 0)
+              THEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) ELSE 0 END DESC,
+            CASE WHEN uc.upstream_rank IS NULL THEN 1 ELSE 0 END ASC,
+            uc.upstream_rank ASC,
+            COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC,
+            uc.updated_at DESC
           LIMIT ? OFFSET ?`
       ).all(...params, lim + 1, off);
       const hasMore = rows.length > lim;
@@ -4302,6 +4353,8 @@ export class SlotPoolManager extends EventEmitter {
         title: String(r.title || "") || "New chat",
         pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
         updatedAt: Number(r.last_message_at) > 0 ? Number(r.last_message_at) : Number(r.updated_at) || 0,
+        upstreamRank: r.upstream_rank === null || r.upstream_rank === undefined ? null : Number(r.upstream_rank),
+        upstreamRankSyncedAt: Number(r.upstream_rank_synced_at) || 0,
         snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
         ...(q ? { matchedQuery: true } : {}),
         url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
@@ -4338,6 +4391,45 @@ export class SlotPoolManager extends EventEmitter {
             Number(lastMessageAt) || 0, preserveOrder ? 1 : 0, now, sid, normCid);
       return Number(info?.changes || 0) > 0;
     } catch { return false; }
+  }
+
+  /**
+   * Persist Gemini sidebar order: rank = index within its section
+   * (pinned / recent), stamped with the sync time. Rows absent from
+   * the synced list get stamped too (unless they look like a very
+   * recent local send upstream has not listed yet) so poisoned
+   * timestamps cannot keep them above the ranked list.
+   */
+  syncUpstreamRanks(slotId, { items = [], pinnedItems = [] } = {}, { syncedAt = 0 } = {}) {
+    const sid = String(slotId || "").trim();
+    if (!sid || !this.db?.prepare) return false;
+    const stamp = Number(syncedAt) > 0 ? Number(syncedAt) : this.nowFn();
+    try {
+      const upd = this.db.prepare(
+        `UPDATE user_conversations SET upstream_rank = ?, upstream_rank_synced_at = ?
+          WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL`
+      );
+      const listed = new Set();
+      for (const arr of [pinnedItems, items]) {
+        (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+          const cid = normalizeCid(it?.cid || it?.id);
+          if (!cid || listed.has(cid)) return;
+          listed.add(cid);
+          upd.run(idx, stamp, sid, cid, `c_${cid}`);
+        });
+      }
+      // Stamp unlisted rows older than the sync (grace window keeps a
+      // just-sent chat that upstream has not listed yet on top).
+      const graceMs = 120_000;
+      this.db.prepare(
+        `UPDATE user_conversations SET upstream_rank_synced_at = ?
+          WHERE slot_id = ? AND deleted_at IS NULL AND upstream_rank_synced_at < ?
+            AND COALESCE(NULLIF(last_message_at, 0), updated_at) <= ?`
+      ).run(stamp, sid, stamp, stamp - graceMs);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   recordMediaAssets(slotId, userId, cid, media = [], { prompt = "" } = {}) {
@@ -4881,6 +4973,7 @@ export class SlotPoolManager extends EventEmitter {
           for (const it of [...listRes.items, ...(listRes.pinnedItems || [])]) {
             this.updateConversationMeta(sid, it?.cid, { title: it?.title || null, isPinned: Boolean(it?.pinned), preserveOrder: true });
           }
+          this.syncUpstreamRanks(sid, listRes);
           if (typeof this.onLocalListSynced === "function") {
             try {
               this.onLocalListSynced(sid);

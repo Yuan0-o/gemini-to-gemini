@@ -284,6 +284,8 @@ export function createConversationMigrationManager({
     mode = "chat",
     model = "",
     pinned = false,
+    touch = false,
+    updatedAt = 0,
   } = {}) {
     const uid = String(ownerUserId ?? "").trim();
     const cleanUpstream = normalizeConvId(upstreamConvId);
@@ -310,7 +312,7 @@ export function createConversationMigrationManager({
            SET title = ?, active_slot_id = ?, active_slot_name = ?, upstream_conv_id = ?,
                mode = CASE WHEN ? <> '' THEN ? ELSE mode END,
                model = CASE WHEN ? <> '' THEN ? ELSE model END,
-               updated_at = ?
+               updated_at = CASE WHEN ? = 1 THEN ? ELSE updated_at END
            WHERE local_conv_id = ?`
         )
         .run(
@@ -322,6 +324,7 @@ export function createConversationMigrationManager({
           String(mode || ""),
           String(model || ""),
           String(model || ""),
+          touch ? 1 : 0,
           ts,
           cleanLocal
         );
@@ -349,7 +352,7 @@ export function createConversationMigrationManager({
         String(mode || "chat"),
         String(model || ""),
         ts,
-        ts
+        Number(updatedAt) > 0 ? Number(updatedAt) : touch ? ts : 0
       );
     return getLogicalConversation(cleanLocal);
   }
@@ -955,8 +958,8 @@ export function createConversationMigrationManager({
     const nextTitle = title !== undefined ? String(title).trim().slice(0, 200) || existing.title : existing.title;
     const nextPinned = pinned !== undefined ? (pinned ? 1 : 0) : existing.pinned;
     dbHandle
-      .prepare("UPDATE logical_conversations SET title = ?, pinned = ?, updated_at = ? WHERE local_conv_id = ?")
-      .run(nextTitle, nextPinned, now(), cleanLocal);
+      .prepare("UPDATE logical_conversations SET title = ?, pinned = ? WHERE local_conv_id = ?")
+      .run(nextTitle, nextPinned, cleanLocal);
     return true;
   }
 

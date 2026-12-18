@@ -10,9 +10,15 @@ import {
 } from "./local-text-cache.mjs";
 import {
   classifySlotError,
+  compareConversationOrder,
   createSlotError,
   formatSafeErrorResponse,
 } from "./slot-pool.mjs";
+import {
+  healGeneratedFileMetadata,
+  healGeneratedFiles,
+  stripFileExecutionSource,
+} from "./document-files.mjs";
 import {
   normalizeCid,
   listConversations,
@@ -98,13 +104,25 @@ export function sanitizeRequestedModel(raw, tier = "") {
  * cross-wire another file's chipLocator/fileId.
  */
 export function findCachedGeneratedFile(files = [], { filename = "", fileIndex = 0 } = {}) {
-  const list = Array.isArray(files) ? files : [];
-  const wanted = String(filename || "").trim().toLowerCase();
+  const list = (Array.isArray(files) ? files : []).map((f) => healGeneratedFileMetadata(f, {}));
+  const wantedRaw = String(filename || "").trim();
+  const wanted = String(
+    healGeneratedFileMetadata({ filename: wantedRaw }, {}).filename || wantedRaw
+  ).trim().toLowerCase();
   if (wanted) {
     const byName = list.find(
       (f) => String(f?.filename || "").trim().toLowerCase() === wanted
     );
     if (byName) return byName;
+    // Extensionless cached chip vs healed request name (or vice versa):
+    // same stem + compatible format still identifies the file.
+    const stemOf = (n) => String(n || "").trim().toLowerCase().replace(/\.[^.]+$/, "");
+    const wantedStem = stemOf(wanted);
+    const byStem = list.find((f) => {
+      const name = String(f?.filename || "").trim().toLowerCase();
+      return wantedStem && stemOf(name) === wantedStem;
+    });
+    if (byStem) return byStem;
   }
   return list.find((f) => Number(f?.fileIndex) === Number(fileIndex)) || null;
 }
@@ -1346,8 +1364,28 @@ export function createWorkspaceRouter({
 
   const formatCleanTimelineTurns = (cid) => {
     if (!migrationManager) return [];
+    // Migrated/logical turns heal exactly like cached turns: extensionless
+    // generated files gain their badge extension/MIME/downloadUrl and
+    // leaked execution source is stripped before serving.
+    const healTurns = (turns) =>
+      (Array.isArray(turns) ? turns : []).map((t, idx) => {
+        const generatedFiles = Array.isArray(t?.generatedFiles)
+          ? healGeneratedFiles(t.generatedFiles, {
+              cid,
+              turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+            })
+          : t?.generatedFiles;
+        return {
+          ...t,
+          ...(generatedFiles ? { generatedFiles } : {}),
+          markdown: stripFileExecutionSource(
+            String(t?.markdown || ""),
+            Array.isArray(generatedFiles) ? generatedFiles : []
+          ),
+        };
+      });
     if (typeof migrationManager.getDisplayTimelineWithMapping === "function") {
-      return migrationManager.getDisplayTimelineWithMapping(cid);
+      return healTurns(migrationManager.getDisplayTimelineWithMapping(cid));
     }
     const rawTurns = migrationManager.getCleanTimeline(cid);
     const out = [];
@@ -1364,7 +1402,7 @@ export function createWorkspaceRouter({
           : {}),
       });
     }
-    return out;
+    return healTurns(out);
   };
 
   // Heal turns whose attachments were lost (upstream extraction missed the
@@ -1713,10 +1751,22 @@ export function createWorkspaceRouter({
       // When a fresh upstream list was fetched, admin "unassigned" items may
       // ONLY come from that fresh list — never from the stale cached list.
       let freshCidSet = null;
-      const collectEnrichment = (list, { overwrite = false } = {}) => {
-        for (const it of [...(list?.pinnedItems || []), ...(list?.items || [])]) {
-          const c = normalizeCid(it?.cid || it?.id);
-          if (c && (overwrite || !enrichByCid.has(c))) enrichByCid.set(c, it);
+      let listSyncedAt = 0;
+      let dbHasMoreBeyond = false;
+      const collectEnrichment = (list, { overwrite = false, syncedAt = 0 } = {}) => {
+        const stamp = Number(syncedAt) || Number(list?.syncedAt) || 0;
+        if (stamp > listSyncedAt) listSyncedAt = stamp;
+        for (const arr of [list?.pinnedItems || [], list?.items || []]) {
+          (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+            const c = normalizeCid(it?.cid || it?.id);
+            if (c && (overwrite || !enrichByCid.has(c))) {
+              enrichByCid.set(c, {
+                ...it,
+                upstreamRank: idx,
+                upstreamRankSyncedAt: stamp || Number(it?.upstreamRankSyncedAt) || 0,
+              });
+            }
+          });
         }
       };
       if (localCache) collectEnrichment(localCache.getConversationList(slotId));
@@ -1727,35 +1777,48 @@ export function createWorkspaceRouter({
         if (force || !useProdListSwr) {
           try {
             const fresh = await convApi.listConversations(runtime, {
-              cursor: "", limit: limit || 40, q: "", query: "", force, signal: tracker.signal,
+              cursor: "", limit: Math.max(limit || 40, 40), q: "", query: "", force, signal: tracker.signal,
             });
             if (fresh && Array.isArray(fresh.items)) {
               freshCidSet = new Set(
                 [...fresh.items, ...(fresh.pinnedItems || [])]
                   .map((it) => normalizeCid(it?.cid || it?.id)).filter(Boolean)
               );
-              collectEnrichment(fresh, { overwrite: true });
+              const syncedAt = Date.now();
+              collectEnrichment(fresh, { overwrite: true, syncedAt });
               if (!q) localCache?.saveConversationList(slotId, fresh);
               for (const it of [...fresh.items, ...(fresh.pinnedItems || [])]) {
                 slotPool.updateConversationMeta?.(slotId, it?.cid, {
                   title: it?.title || null, isPinned: Boolean(it?.pinned), preserveOrder: true,
                 });
               }
+              slotPool.syncUpstreamRanks?.(slotId, fresh, { syncedAt });
             }
           } catch (err) {
             if (!useProdListSwr) throw err;
             freshCidSet = null; // upstream failed: cached list is the fallback
           }
         }
+        // Fetch enough rows that merged unassigned/logical/active rows
+        // cannot starve the page: slicing happens after the final
+        // rank sort below, never on corrupted timestamps beforehand.
+        const pageLimit = Math.min(200, Math.max(1, limit || 40));
         result = slotPool.listConversationsFromDb({
           slotId, userId, isAdmin, ownerFilterUserId, query: q,
           pinnedOnly: req.query?.pinnedOnly === "1" || req.query?.pinnedOnly === "true",
-          limit: limit || 40, offset,
+          limit: Math.min(500, offset + pageLimit + 250), offset: 0,
         }) || { items: [], pinnedItems: [], hasMore: false, nextCursor: null };
+        dbHasMoreBeyond = Boolean(result.hasMore);
         const enrich = (it) => {
           const src = enrichByCid.get(normalizeCid(it.cid));
           const betterTitle = src && !isGenericConversationTitle(src.title) ? src.title : it.title;
-          return { ...it, title: betterTitle };
+          return {
+            ...it,
+            title: betterTitle,
+            upstreamRank: it.upstreamRank ?? src?.upstreamRank ?? null,
+            upstreamRankSyncedAt:
+              Math.max(Number(it.upstreamRankSyncedAt) || 0, Number(src?.upstreamRankSyncedAt) || 0),
+          };
         };
         result = { ...result, items: result.items.map(enrich), pinnedItems: result.pinnedItems.map(enrich) };
         if (isAdmin && (!ownerFilterUserId || ownerFilterUserId === "__unowned__")) {
@@ -1775,6 +1838,8 @@ export function createWorkspaceRouter({
               cid: c, id: c, title,
               pinned: Boolean(src?.pinned || src?.isPinned), isPinned: Boolean(src?.pinned || src?.isPinned),
               updatedAt: Number(src?.updatedAt || src?.last_message_at || src?.updated_at) || 0,
+              upstreamRank: Number.isInteger(src?.upstreamRank) ? src.upstreamRank : null,
+              upstreamRankSyncedAt: Number(src?.upstreamRankSyncedAt) || listSyncedAt,
               snippet: "", localConvId: "",
               url: `https://gemini.google.com/app/${c}`,
               isTemp: false, isGenerating: false,
@@ -1794,7 +1859,12 @@ export function createWorkspaceRouter({
         result = await convApi.listConversations(runtime, {
           cursor, limit, q, query: q, force, signal: tracker.signal,
         });
-        if (!cursor && !q && result && Array.isArray(result.items)) localCache?.saveConversationList(slotId, result);
+        if (!cursor && !q && result && Array.isArray(result.items)) {
+          localCache?.saveConversationList(slotId, result);
+          const syncedAt = Date.now();
+          collectEnrichment(result, { overwrite: true, syncedAt });
+          slotPool.syncUpstreamRanks?.(slotId, result, { syncedAt });
+        }
       }
 
       const enforceCidFilter =
@@ -1858,7 +1928,7 @@ export function createWorkspaceRouter({
 
       // Merge any currently running background jobs for this user/slot so refreshing or switching
       // immediately displays active Chat / Task / Image conversations (including pre-cid pending jobs!)
-      if (!cursor && !q) {
+      if (!q && (dbBacked || !cursor)) {
         const activeJobs = userSlotJobs.filter((j) => !j.done && !j.stopping);
         for (const job of activeJobs) {
           const jobCid = normalizeCid(job.cid);
@@ -1921,7 +1991,7 @@ export function createWorkspaceRouter({
       }
 
       // Merge logical conversations across slots (Session ID Plan A + lazy migration visibility)
-      if (migrationManager && !cursor) {
+      if (migrationManager && (dbBacked || !cursor)) {
         const logicalList = migrationManager.listLogicalConversationsForUser(userId);
         const byLocalId = new Map();
         const byUpstreamOnActiveSlot = new Map();
@@ -1986,12 +2056,17 @@ export function createWorkspaceRouter({
             if (!hasOwnership && !(Number(lc.migrationGen || 0) > 0 && hasTurns)) continue;
           }
           seenLogicalIds.add(lc.localConvId);
+          const rankSrc =
+            enrichByCid.get(normalizeCid(lc.upstreamConvId)) ||
+            enrichByCid.get(normalizeCid(lc.localConvId));
           const item = {
             cid: lc.localConvId,
             id: lc.localConvId,
             title: lc.title || "New chat",
             pinned: Boolean(lc.pinned),
-            updatedAt: lc.updatedAt || Date.now(),
+            updatedAt: Number(lc.updatedAt) || 0,
+            upstreamRank: Number.isInteger(rankSrc?.upstreamRank) ? rankSrc.upstreamRank : null,
+            upstreamRankSyncedAt: Number(rankSrc?.upstreamRankSyncedAt) || listSyncedAt,
             isTemp: false,
             isGenerating: false,
             mode: "chat",
@@ -2025,16 +2100,39 @@ export function createWorkspaceRouter({
       const finalPinned = filteredPinned.filter(notTombstonedItem);
       filteredPinned.length = 0;
       filteredPinned.push(...finalPinned);
-      // Chronological order (newest first) after all merges/appends
-      // (logical/unassigned/active-job rows must not sink to the bottom).
-      const byUpdatedDesc = (a, b) => (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
-      filteredItems.sort(byUpdatedDesc);
-      filteredPinned.sort(byUpdatedDesc);
+      // Chronological order after all merges/appends: newer local
+      // sends first, then upstream_rank asc (unassigned chats keep
+      // their true Gemini position), then unranked by updatedAt.
+      if (!dbBacked) {
+        // Upstream list order is the rank for non-DB pages.
+        filteredItems.forEach((it, idx) => {
+          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = idx;
+          if (!it.upstreamRankSyncedAt) it.upstreamRankSyncedAt = listSyncedAt || Date.now();
+        });
+        filteredPinned.forEach((it, idx) => {
+          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = idx;
+          if (!it.upstreamRankSyncedAt) it.upstreamRankSyncedAt = listSyncedAt || Date.now();
+        });
+      }
+      filteredItems.sort(compareConversationOrder);
+      filteredPinned.sort(compareConversationOrder);
+
+      let pageItems = filteredItems;
+      let pageHasMore = result?.hasMore;
+      let pageNextCursor = result?.nextCursor;
+      if (dbBacked) {
+        const pageLimit = Math.min(200, Math.max(1, limit || 40));
+        pageItems = filteredItems.slice(offset, offset + pageLimit);
+        pageHasMore = filteredItems.length > offset + pageLimit || dbHasMoreBeyond;
+        pageNextCursor = pageHasMore ? String(offset + pageLimit) : null;
+      }
 
       res.json({
         ok: true,
         ...result,
-        items: filteredItems,
+        items: pageItems,
+        hasMore: pageHasMore,
+        nextCursor: pageNextCursor,
         ...(result?.pinnedItems !== undefined ? { pinnedItems: filteredPinned } : {}),
         ...(enforceCidFilter ? { ownedCids: ownedCids.filter((c) => !isDeletedAnySlot(c)) } : {}),
         resolvedJobs: resolvedJobs.filter((j) => !isDeletedAnySlot(j.cid)),
@@ -2384,7 +2482,7 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(slotId);
-      slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result?.title || title });
+      slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result?.title || title, preserveOrder: true });
       slotPool?.localTextCache?.updateTitle?.(slotId, upstreamCid, result?.title || title);
       migrationManager?.updateLogicalConversationMeta(cid, { title: result?.title || title });
       emitUserWorkspaceEvent(userId, { reason: "conversation_renamed", cid });
@@ -2415,7 +2513,7 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(slotId);
-      slotPool.updateConversationMeta?.(slotId, upstreamCid, { isPinned: pinned });
+      slotPool.updateConversationMeta?.(slotId, upstreamCid, { isPinned: pinned, preserveOrder: true });
       slotPool?.localTextCache?.updatePinned?.(slotId, upstreamCid, pinned);
       migrationManager?.updateLogicalConversationMeta(cid, { pinned });
       emitUserWorkspaceEvent(userId, { reason: "conversation_pinned", cid });

@@ -293,12 +293,13 @@ export function ensureIsolationSchema(targetDb) {
       if(!have.size) return;
       for(const [n,d] of cols) if(!have.has(n)) targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${n} ${d};`);
     };
-    addCols("user_conversations",[["title","TEXT NOT NULL DEFAULT ''"],["is_pinned","INTEGER NOT NULL DEFAULT 0"],["pinned_at","INTEGER"],["last_message_at","INTEGER NOT NULL DEFAULT 0"],["snippet","TEXT NOT NULL DEFAULT ''"],["deleted_at","INTEGER"],["source","TEXT NOT NULL DEFAULT 'platform'"],["local_conv_id","TEXT NOT NULL DEFAULT ''"]]);
+    addCols("user_conversations",[["title","TEXT NOT NULL DEFAULT ''"],["is_pinned","INTEGER NOT NULL DEFAULT 0"],["pinned_at","INTEGER"],["last_message_at","INTEGER NOT NULL DEFAULT 0"],["snippet","TEXT NOT NULL DEFAULT ''"],["deleted_at","INTEGER"],["source","TEXT NOT NULL DEFAULT 'platform'"],["local_conv_id","TEXT NOT NULL DEFAULT ''"],["upstream_rank","INTEGER"],["upstream_rank_synced_at","INTEGER NOT NULL DEFAULT 0"]]);
     addCols("shared_internal_conversations",[["share_token","TEXT NOT NULL DEFAULT ''"],["revoked_at","INTEGER"]]);
     targetDb.exec(`
       CREATE INDEX IF NOT EXISTS idx_user_conversations_user_list ON user_conversations(slot_id, user_id, deleted_at, is_pinned DESC, last_message_at DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_user_conversations_slot_list ON user_conversations(slot_id, deleted_at, is_pinned DESC, last_message_at DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_user_conversations_local_conv ON user_conversations(local_conv_id);
+      CREATE INDEX IF NOT EXISTS idx_user_conversations_rank ON user_conversations(slot_id, user_id, deleted_at, is_pinned DESC, upstream_rank ASC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_internal_token ON shared_internal_conversations(share_token) WHERE share_token <> '';
     `);
     // Backfill share tokens for legacy rows (raw cid alone must never grant access).
@@ -340,6 +341,39 @@ export function ensureIsolationSchema(targetDb) {
       title=CASE WHEN title='' THEN COALESCE((SELECT title FROM cached_conversation_texts c WHERE c.slot_id=user_conversations.slot_id AND c.cid=user_conversations.cid),'') ELSE title END,
       last_message_at=CASE WHEN last_message_at=0 THEN updated_at ELSE last_message_at END
       WHERE title='' OR last_message_at=0;`); } catch {}
+    // Startup rank backfill: cached sidebar lists are in true upstream
+    // newest-first order, so their array index heals pre-rank rows whose
+    // last_message_at was poisoned by list-sync loop stamping. Only
+    // rows older than the cached sync are stamped, so a local send made
+    // after that sync keeps sorting above the ranked list.
+    try {
+      const lists = targetDb.prepare(
+        "SELECT slot_id, items_json, pinned_json, synced_at FROM cached_conversation_lists"
+      ).all();
+      const updRank = targetDb.prepare(
+        `UPDATE user_conversations SET upstream_rank = ?, upstream_rank_synced_at = ?
+          WHERE slot_id = ? AND cid IN (?, ?)
+            AND (upstream_rank IS NULL OR upstream_rank_synced_at < ?)`
+      );
+      const stampUnlisted = targetDb.prepare(
+        `UPDATE user_conversations SET upstream_rank_synced_at = ?
+          WHERE slot_id = ? AND upstream_rank_synced_at < ?
+            AND COALESCE(NULLIF(last_message_at, 0), updated_at) <= ?`
+      );
+      for (const row of lists) {
+        const syncedAt = Number(row.synced_at || 0);
+        if (!syncedAt) continue;
+        for (const key of ["pinned_json", "items_json"]) {
+          let arr = [];
+          try { arr = JSON.parse(row[key] || "[]"); } catch {}
+          (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+            const cid = normTombstoneCid(it?.cid || it?.id);
+            if (cid) updRank.run(idx, syncedAt, row.slot_id, cid, `c_${cid}`, syncedAt);
+          });
+        }
+        stampUnlisted.run(syncedAt, row.slot_id, syncedAt, syncedAt);
+      }
+    } catch {}
     try { targetDb.exec(`UPDATE user_conversations SET
       title=CASE WHEN title='' THEN COALESCE((SELECT title FROM logical_conversations l WHERE l.active_slot_id=user_conversations.slot_id AND l.upstream_conv_id=user_conversations.cid),'') ELSE title END,
       is_pinned=CASE WHEN is_pinned=0 THEN COALESCE((SELECT pinned FROM logical_conversations l WHERE l.active_slot_id=user_conversations.slot_id AND l.upstream_conv_id=user_conversations.cid),0) ELSE is_pinned END

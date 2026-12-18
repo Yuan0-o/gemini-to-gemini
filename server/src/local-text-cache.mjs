@@ -1,6 +1,6 @@
 import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
 import { isConversationTombstoned } from "./db.mjs";
-import { dropSynthesizedCodeFiles } from "./document-files.mjs";
+import { dropSynthesizedCodeFiles, healGeneratedFileMetadata, stripFileExecutionSource } from "./document-files.mjs";
 
 /**
  * Local Text-Only Conversation Cache & Sync Store (Ubuntu LAN Engine).
@@ -89,7 +89,7 @@ export function mergePreserveUserAttachments(incomingTurns = [], existingTurns =
   });
 }
 
-export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
+export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, { cid = "" } = {}) {
   if (!Array.isArray(turns)) return { turns: [], hasMedia: false };
   let hasMedia = false;
 
@@ -153,7 +153,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       const candidateUpstream = String(reg?.url || f?._upstreamUrl || "").trim();
       const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
       if (safeUpstream) hasMedia = true;
-      return {
+      return healGeneratedFileMetadata({
         fileId,
         mediaId: fileId,
         fileIndex: safeFileIndex,
@@ -182,7 +182,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
         ...(f?.localExport ? { localExport: true } : {}),
         ...(f?.chipLocator && typeof f.chipLocator === "object" ? { chipLocator: f.chipLocator } : {}),
         ...(Number.isInteger(f?.blockIndex) ? { blockIndex: f.blockIndex } : {}),
-      };
+      }, { cid, turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx, fileIndex: safeFileIndex });
     });
 
     const rawCanvases = Array.isArray(t?.canvases) ? t.canvases : [];
@@ -222,7 +222,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
     return {
       turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
       role,
-      markdown: String(t?.markdown ?? ""),
+      markdown: stripFileExecutionSource(String(t?.markdown ?? ""), generatedFiles),
       thinking,
       citations: Array.isArray(t?.citations) ? t.citations : [],
       richCards,
@@ -250,7 +250,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
   return { turns: cleaned, hasMedia };
 }
 
-export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId = "", slotId = "" } = {}) {
+export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId = "", slotId = "", cid = "" } = {}) {
   if (!Array.isArray(storedTurns)) return { turns: [], missingMediaSign: false };
   let missingMediaSign = false;
 
@@ -305,8 +305,19 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     return rc;
   };
 
-  const turns = storedTurns.map((t) => ({
+  const turns = storedTurns.map((t, tIdx) => {
+    const healedFiles = Array.isArray(t?.generatedFiles)
+      ? dropSynthesizedCodeFiles(t.generatedFiles).map((gf, gfIdx) =>
+          healGeneratedFileMetadata(gf, {
+            cid,
+            turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : tIdx,
+            fileIndex: Number.isInteger(gf?.fileIndex) ? gf.fileIndex : gfIdx,
+          })
+        )
+      : [];
+    return {
     ...t,
+    markdown: stripFileExecutionSource(String(t?.markdown ?? ""), healedFiles),
     media: Array.isArray(t?.media) ? t.media.map(signOne) : [],
     richCards: Array.isArray(t?.richCards) ? t.richCards.map(signRichCard) : [],
     userAttachments: Array.isArray(t?.userAttachments)
@@ -321,8 +332,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
       : [],
     // Strip stale synthesized code chips ("code FILE", code.ppt) from
     // previously cached conversations without an upstream re-sync.
-    generatedFiles: Array.isArray(t?.generatedFiles)
-      ? dropSynthesizedCodeFiles(t.generatedFiles).map((gf) => {
+    generatedFiles: healedFiles.map((gf) => {
           if (gf?._upstreamUrl) {
             const signed = signOne({ ...gf, kind: "file" });
             const { kind: _kind, ...rest } = signed;
@@ -330,9 +340,9 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           }
           const { _upstreamUrl, ...rest } = gf || {};
           return { ...rest, mediaId: rest.mediaId || rest.fileId || "", streamUrl: "" };
-        })
-      : [],
-  }));
+        }),
+    };
+  });
 
   return { turns, missingMediaSign };
 }
@@ -341,7 +351,7 @@ export function buildSearchText(turns = []) {
   if (!Array.isArray(turns)) return "";
   const parts = [];
   for (const t of turns) {
-    if (t?.markdown) parts.push(String(t.markdown));
+    if (t?.markdown) parts.push(stripFileExecutionSource(String(t.markdown), Array.isArray(t.generatedFiles) ? t.generatedFiles : []));
     if (t?.thinking?.text) parts.push(String(t.thinking.text));
     if (Array.isArray(t?.userAttachments)) {
       for (const a of t.userAttachments) if (a?.name) parts.push(String(a.name));
@@ -527,10 +537,11 @@ export class LocalTextCacheStore {
       const tombstoned = this._getTombstonedSet(sid);
       const safeItems = (Array.isArray(items) ? items : []).filter(
         (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
-      ).slice(0, 200).map((it) => ({
+      ).slice(0, 200).map((it, idx) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
+        upstreamRank: idx,
         pinned: Boolean(it?.pinned),
         isGenerating: false,
         hasTask: Boolean(it?.hasTask),
@@ -540,10 +551,11 @@ export class LocalTextCacheStore {
       })).filter((it) => it.cid);
       const safePinned = (Array.isArray(pinnedItems) ? pinnedItems : []).filter(
         (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
-      ).slice(0, 100).map((it) => ({
+      ).slice(0, 100).map((it, idx) => ({
         cid: normalizeCid(it?.cid || it?.id),
         id: normalizeCid(it?.cid || it?.id),
         title: resolveItemTitle(it),
+        upstreamRank: idx,
         pinned: true,
         isGenerating: false,
         hasTask: Boolean(it?.hasTask),
@@ -693,13 +705,17 @@ export class LocalTextCacheStore {
         .some((it) => isGenericConversationTitle(it?.title));
       const fallbacks = hasGeneric ? this._buildTitleFallbackMap(sid) : null;
       const heal = (arr) =>
-        (Array.isArray(arr) ? arr : []).map((it) => {
+        (Array.isArray(arr) ? arr : []).map((it, idx) => {
           const cid = normalizeCid(it?.cid || it?.id);
           const nextTitle =
             fallbacks && isGenericConversationTitle(it?.title) && fallbacks.has(cid)
               ? fallbacks.get(cid)
               : it?.title;
-          return { ...it, title: nextTitle, isGenerating: false };
+          return {
+            ...it, title: nextTitle, isGenerating: false,
+            upstreamRank: idx,
+            upstreamRankSyncedAt: Number(it?.upstreamRankSyncedAt) || Number(row.synced_at || 0),
+          };
         });
       const tombstoned = this._getTombstonedSet(sid);
       const notDeleted = (arr) => heal(arr).filter((it) => !tombstoned.has(normalizeCid(it?.cid || it?.id)));
@@ -731,7 +747,7 @@ export class LocalTextCacheStore {
       const mergedTurns = existingRec?.turns?.length
         ? mergePreserveUserAttachments(turns, existingRec.turns)
         : turns;
-      const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(mergedTurns, mediaUrlMap);
+      const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(mergedTurns, mediaUrlMap, { cid: normCid });
       const turnsJson = JSON.stringify(safeTurns);
       if (Buffer.byteLength(turnsJson, "utf8") > MAX_CACHED_TEXT_BYTES) {
         return false;
@@ -1020,6 +1036,7 @@ export class LocalTextCacheStore {
       runtime,
       userId: uid,
       slotId: rec.slotId,
+      cid: rec.cid,
     });
     if (missingMediaSign) {
       // Fall back to live upstream extraction when a media URL was not yet captured for token re-signing
@@ -1115,10 +1132,12 @@ export class LocalTextCacheStore {
       if (!target) return false;
       const restPinned = list.pinnedItems.filter((i) => normalizeCid(i?.cid) !== normCid);
       const restItems = list.items.filter((i) => normalizeCid(i?.cid) !== normCid);
+      // Pin/unpin is not a message: never bump to the top of a section.
+      // The next upstream sync restores the true chronological rank.
       if (pinned) {
-        restPinned.unshift({ ...target, pinned: true });
+        restPinned.push({ ...target, pinned: true });
       } else {
-        restItems.unshift({ ...target, pinned: false });
+        restItems.push({ ...target, pinned: false });
       }
       this.saveConversationList(sid, { items: restItems, pinnedItems: restPinned });
       return true;

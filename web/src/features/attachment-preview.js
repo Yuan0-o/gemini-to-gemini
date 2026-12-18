@@ -70,9 +70,43 @@ export function fileExtension(name = "") {
  * Classify an attachment for preview. Extension wins over a generic mime
  * (upstream often reports application/octet-stream for code files).
  */
-export function detectPreviewType({ name = "", mimeType = "" } = {}) {
-  const ext = fileExtension(name);
+const FILE_TYPE_BADGE_EXT = Object.freeze({
+  word: "docx", microsoftword: "docx", msword: "docx", worddocument: "docx",
+  docxdocument: "docx", docx: "docx", doc: "doc",
+  excel: "xlsx", microsoftexcel: "xlsx", msexcel: "xlsx",
+  excelspreadsheet: "xlsx", spreadsheet: "xlsx", xlsx: "xlsx", xls: "xls",
+  powerpoint: "pptx", microsoftpowerpoint: "pptx", presentation: "pptx",
+  pptx: "pptx", ppt: "ppt", pdf: "pdf", csv: "csv", tsv: "tsv",
+  markdown: "md", md: "md", text: "txt", txt: "txt", html: "html",
+  json: "json", zip: "zip", rtf: "rtf",
+});
+
+/** Canonical extension for a chip badge ("WORD"->docx, "DOC"->doc, "EXCEL"->xlsx, "XLS"->xls). */
+export function extensionFromFileTypeBadge(fileType = "") {
+  const raw = String(fileType || "").trim().toLowerCase();
+  if (!raw) return "";
+  const compact = raw.replace(/[^a-z0-9]/g, "");
+  if (FILE_TYPE_BADGE_EXT[compact]) return FILE_TYPE_BADGE_EXT[compact];
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  for (const token of tokens) {
+    if (OFFICE_EXTENSIONS.has(token) || ["pdf", "csv", "tsv", "md", "txt", "html", "json", "zip"].includes(token)) return token;
+  }
+  for (const token of tokens) {
+    if (FILE_TYPE_BADGE_EXT[token]) return FILE_TYPE_BADGE_EXT[token];
+  }
+  return "";
+}
+
+export function detectPreviewType({ name = "", mimeType = "", fileType = "", format = "" } = {}) {
+  const nameExt = fileExtension(name);
   const mime = String(mimeType || "").trim().toLowerCase().split(";")[0].trim();
+  // Defense in depth for stale in-memory chips: extensionless name +
+  // generic MIME still previews via the DOCX/WORD/XLSX/EXCEL/DOC/XLS badge.
+  const badgeExt = extensionFromFileTypeBadge(fileType) || extensionFromFileTypeBadge(format);
+  const knownNameExt = OFFICE_EXTENSIONS.has(nameExt) || ARCHIVE_EXTENSIONS.has(nameExt) ||
+    CODE_LANGUAGES[nameExt] || TEXT_EXTENSIONS.has(nameExt) ||
+    ["md", "markdown", "csv", "tsv", "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "mp4", "webm", "mov", "mp3", "wav", "ogg"].includes(nameExt);
+  const ext = knownNameExt ? nameExt : badgeExt || nameExt;
 
   if (ext === "md" || ext === "markdown" || mime === "text/markdown" || mime === "text/x-markdown") {
     return { type: "markdown", language: "markdown" };
@@ -364,7 +398,9 @@ export function openAttachmentPreview({
     typeof attachment.fetchBlob === "function" ? attachment.fetchBlob : null;
   const localUrl = typeof attachment.previewUrl === "string" && /^(blob:|data:image\/)/.test(attachment.previewUrl)
     ? attachment.previewUrl : "";
-  const { type, language = "", delimiter = ",", subtype = "other" } = detectPreviewType({ name, mimeType });
+  const { type, language = "", delimiter = ",", subtype = "other" } = detectPreviewType({
+    name, mimeType, fileType: attachment.fileType || "", format: attachment.format || "",
+  });
 
   const abort = typeof AbortController === "function" ? new AbortController() : null;
   const objectUrls = [];

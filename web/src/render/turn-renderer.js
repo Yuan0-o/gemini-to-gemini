@@ -35,7 +35,7 @@ import {
   isSafeMediaStreamUrl,
 } from "../features/media-gallery.js";
 import { Icons, geminiSparkleSvg } from "../icons.js";
-import { openAttachmentPreview } from "../features/attachment-preview.js";
+import { openAttachmentPreview, extensionFromFileTypeBadge } from "../features/attachment-preview.js";
 import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
 import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import {
@@ -266,13 +266,44 @@ function normalizeCanvasItem(raw, idx = 0) {
   };
 }
 
+const GENERATED_FILE_MIME_BY_EXT = Object.freeze({
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  doc: "application/msword",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xls: "application/vnd.ms-excel",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ppt: "application/vnd.ms-powerpoint",
+  pdf: "application/pdf", csv: "text/csv", tsv: "text/tab-separated-values",
+  md: "text/markdown", txt: "text/plain", html: "text/html",
+  json: "application/json", zip: "application/zip", rtf: "application/rtf",
+});
+
 function normalizeGeneratedFileItem(raw, idx = 0) {
   if (!raw || typeof raw !== "object") return null;
   const name = String(raw.name ?? raw.filename ?? "").trim();
-  const filename = String(raw.filename ?? name ?? "").trim();
+  let filename = String(raw.filename ?? name ?? "").trim();
   if (!name && !filename) return null;
+  // Heal stale extensionless chips ("sample_document-v2" + DOCX/WORD,
+  // "report_v1.2" + EXCEL) so preview/download use the real extension.
+  const badgeExt = extensionFromFileTypeBadge(raw.fileType) || extensionFromFileTypeBadge(raw.format);
+  const currentExt = (filename.match(/\.([a-z0-9]{2,10})$/i)?.[1] || "").toLowerCase();
+  const knownExt = GENERATED_FILE_MIME_BY_EXT[currentExt] ? currentExt : "";
+  const healedExt = knownExt || badgeExt;
+  if (filename && badgeExt && ["word", "excel", "powerpoint"].includes(currentExt)) {
+    filename = `${filename.slice(0, filename.length - currentExt.length - 1)}.${badgeExt}`;
+  } else if (filename && badgeExt && !knownExt) {
+    filename = `${filename.replace(/\.+$/, "")}.${badgeExt}`;
+  }
   const rawUrl = String(raw.downloadUrl ?? "").trim();
-  const safeDownloadUrl = rawUrl.startsWith("/api/gemini/") ? rawUrl : "";
+  let safeDownloadUrl = rawUrl.startsWith("/api/gemini/") ? rawUrl : "";
+  if (safeDownloadUrl && filename && healedExt) {
+    try {
+      const url = new URL(safeDownloadUrl, "http://local.invalid");
+      url.searchParams.set("filename", filename);
+      url.searchParams.set("format", healedExt);
+      safeDownloadUrl = `${url.pathname}?${url.searchParams.toString()}`;
+    } catch {}
+  }
   const rawStreamUrl = String(raw.streamUrl ?? "").trim();
   const safeStreamUrl = rawStreamUrl.startsWith("/api/gemini/media/") ? rawStreamUrl : "";
   const fileId = String(raw.fileId ?? raw.mediaId ?? `gfile_${idx}`).trim() || `gfile_${idx}`;
@@ -290,8 +321,13 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
     fileIndex: Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : idx,
     name: name || filename,
     filename: filename || name,
-    fileType: String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
-    mimeType: String(raw.mimeType ?? "").trim(),
+    fileType: healedExt ? healedExt.toUpperCase() : String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
+    mimeType: (() => {
+      const mime = String(raw.mimeType ?? "").trim();
+      const generic = !mime || mime.toLowerCase().split(";")[0].trim() === "application/octet-stream";
+      return generic && healedExt && GENERATED_FILE_MIME_BY_EXT[healedExt]
+        ? GENERATED_FILE_MIME_BY_EXT[healedExt] : mime;
+    })(),
     size: Number.isFinite(Number(raw.size)) && Number(raw.size) >= 0 ? Number(raw.size) : null,
     streamUrl: safeStreamUrl,
     downloadUrl: safeDownloadUrl,
@@ -303,7 +339,7 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
     ...(previewTable ? { previewTable } : {}),
     ...(raw.source ? { source: String(raw.source) } : {}),
     ...(raw.canvasId ? { canvasId: String(raw.canvasId) } : {}),
-    ...(raw.format ? { format: String(raw.format) } : {}),
+    ...(healedExt ? { format: healedExt } : raw.format ? { format: String(raw.format) } : {}),
     ...(raw.localExport ? { localExport: true } : {}),
     ...(raw.chipLocator && typeof raw.chipLocator === "object"
       ? { chipLocator: { kind: String(raw.chipLocator.kind || ""), ordinal: Number(raw.chipLocator.ordinal) || 0 } }
@@ -1927,6 +1963,8 @@ export function createTurnRenderer(options = {}) {
             attachment: {
               name: file.filename || file.name,
               mimeType: file.mimeType,
+              fileType: file.fileType || "",
+              format: file.format || "",
               size: file.size,
               mediaId: file.mediaId || file.fileId,
               streamUrl: file.streamUrl || "",
