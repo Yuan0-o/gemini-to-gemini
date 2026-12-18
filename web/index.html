@@ -10,8 +10,10 @@
     // web/src/core/app-store.js; a test keeps the two in sync.
     try {
       var gemThemeMode = localStorage.getItem("gem_ui_theme_mode");
-      var gemThemeColors = { light: "#f8f9fb", mist: "#f3f6fb", dark: "#0e0f13", ink: "#0b0d14" };
-      var gemThemeFamily = { light: ["light", "default"], mist: ["light", "mist"], dark: ["dark", "default"], ink: ["dark", "ink"] };
+      var gemThemeColors = { light: "#f8f9fb", rose: "#fdf0f3", dark: "#0e0f13", jade: "#071410" };
+      var gemThemeFamily = { light: ["light", "default"], rose: ["light", "rose"], dark: ["dark", "default"], jade: ["dark", "jade"] };
+      if (gemThemeMode === "mist") gemThemeMode = "rose";
+      if (gemThemeMode === "ink") gemThemeMode = "jade";
       if (!gemThemeFamily[gemThemeMode] && gemThemeMode !== "system") gemThemeMode = "system";
       var gemResolved = gemThemeFamily[gemThemeMode]
         ? gemThemeFamily[gemThemeMode][0]

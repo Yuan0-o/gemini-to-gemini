@@ -46,9 +46,9 @@ export const SIDEBAR_NAV_ITEMS = Object.freeze([
 export const SIDEBAR_THEME_OPTIONS = Object.freeze([
   Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem, icon: "monitor" }),
   Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight, icon: "sun" }),
-  Object.freeze({ mode: "mist", label: UI_COPY.nav.themeMist, icon: "cloudSun" }),
+  Object.freeze({ mode: "rose", label: UI_COPY.nav.themeRose, icon: "flower" }),
   Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark, icon: "moon" }),
-  Object.freeze({ mode: "ink", label: UI_COPY.nav.themeInk, icon: "moonStar" }),
+  Object.freeze({ mode: "jade", label: UI_COPY.nav.themeJade, icon: "leaf" }),
 ]);
 
 function normalizeText(value) {

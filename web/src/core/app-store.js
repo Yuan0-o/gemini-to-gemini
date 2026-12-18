@@ -11,24 +11,24 @@ import {
   normalizeModelId,
 } from "./model-tier.js";
 
-export const THEME_MODES = Object.freeze(["system", "light", "mist", "dark", "ink"]);
+export const THEME_MODES = Object.freeze(["system", "light", "rose", "dark", "jade"]);
 // Each mode resolves to a light/dark family base (drives html.dark and every
 // light/dark consumer) plus a skin (drives html[data-skin] token blocks).
 // "system" follows the OS and always uses the default skin.
 export const THEME_FAMILY = Object.freeze({
   light: Object.freeze({ base: "light", skin: "default" }),
-  mist: Object.freeze({ base: "light", skin: "mist" }),
+  rose: Object.freeze({ base: "light", skin: "rose" }),
   dark: Object.freeze({ base: "dark", skin: "default" }),
-  ink: Object.freeze({ base: "dark", skin: "ink" }),
+  jade: Object.freeze({ base: "dark", skin: "jade" }),
 });
 // Single theme-color table, keyed by mode ("system" uses its resolved base).
 // The FOUC inline script in index.html duplicates these values; a test keeps
 // the two in sync.
 export const THEME_COLOR_MAP = Object.freeze({
   light: "#f8f9fb",
-  mist: "#f3f6fb",
+  rose: "#fdf0f3",
   dark: "#0e0f13",
-  ink: "#0b0d14",
+  jade: "#071410",
 });
 export function themeSkinForMode(mode) {
   return THEME_FAMILY[mode]?.skin || "default";
@@ -116,9 +116,11 @@ export function normalizeThinkingLevel(raw) {
   return "balanced";
 }
 
+const LEGACY_THEME_MODES = Object.freeze({ mist: "rose", ink: "jade" });
 function normalizeThemeMode(raw) {
   const val = String(raw ?? "").trim().toLowerCase();
-  return THEME_MODES.includes(val) ? val : "system";
+  const migrated = LEGACY_THEME_MODES[val] || val;
+  return THEME_MODES.includes(migrated) ? migrated : "system";
 }
 
 function normalizeRole(user) {

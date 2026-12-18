@@ -62,8 +62,8 @@ export const UI_COPY = deepFreeze({
     themeLight: "Light",
     themeDark: "Dark",
     themeSystem: "System",
-    themeMist: "Porcelain Mist",
-    themeInk: "Midnight Ink",
+    themeRose: "Rose Blush",
+    themeJade: "Jade Ink",
     logout: "Log out",
   },
 

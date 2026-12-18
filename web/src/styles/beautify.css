@@ -271,100 +271,84 @@ html.dark .composer-action-btn.send-ready {
   }
 }
 
-/* ---------- Skins: Porcelain Mist (light) / Midnight Ink (dark) ----------
-   Token blocks only; specificity beats :root / html.dark without
-   !important, and this file stays eager + last. Glow alphas stay within
-   the caps above (light <= 0.35, dark <= 0.14). */
-html[data-skin="mist"] {
-  --surface: #f3f6fb;
-  --stage-surface: #f3f6fb;
-  --sidebar-bg: #eaeff8;
-  --surface-bright: #ffffff;
-  --composer-bg: #ffffff;
-  --menu-bg: #ffffff;
-  --user-bubble-bg: #dde7f7;
-  --surface-active-pill: #d6e2f6;
-  --surface-low: #eef2f9;
-  --surface-container: #e8edf6;
-  --surface-dim: #e1e7f2;
-  --surface-hover: rgba(59, 111, 224, 0.07);
-  --surface-pressed: rgba(59, 111, 224, 0.11);
-  --on-surface: #1b2233;
-  --on-surface-strong: #10182b;
-  --on-surface-variant: #3c455a;
-  --on-surface-muted: #5b6478;
-  --on-surface-low: #79829a;
-  --outline-low: rgba(27, 34, 51, 0.08);
-  --outline-variant: rgba(27, 34, 51, 0.15);
-  --accent: #3b6fe0;
-  --accent-soft: rgba(59, 111, 224, 0.12);
-  --accent-ring: rgba(59, 111, 224, 0.28);
-  --primary: #1b2233;
-  --primary-container: #d6e2f6;
-  --on-primary-container: #1b2233;
-  --mobile-action-bg: #e8edf6;
-  --seg-active-bg: #ffffff;
-  --gem-aurora: linear-gradient(90deg, #3b6fe0, #7c8cf0, #b58be8);
-  --glow-chat-1: rgba(120, 170, 255, 0.34);
-  --glow-chat-2: rgba(181, 139, 232, 0.2);
-  --glow-task-1: rgba(124, 140, 240, 0.35);
-  --glow-task-2: rgba(170, 176, 255, 0.24);
-  --composer-shadow: 0 2px 14px rgba(40, 70, 140, 0.1), 0 0 0 1px rgba(40, 70, 140, 0.08);
-  --composer-mobile-shadow: 0 2px 14px rgba(40, 70, 140, 0.1), 0 0 0 1px rgba(40, 70, 140, 0.08);
-  --menu-shadow: 0 6px 24px rgba(40, 70, 140, 0.14), 0 0 0 1px rgba(40, 70, 140, 0.07);
-  --menu-bg-glass: rgba(255, 255, 255, 0.8);
-  --menu-bg-solid92: rgba(255, 255, 255, 0.92);
-  --scrim: rgba(20, 28, 48, 0.34);
-  --scrollbar-thumb: rgba(27, 34, 51, 0.16);
-  --red: #d93025;
-  --green: #188038;
-  --amber: #e37400;
+/* ---------- Skins: Rose Blush (pink light) / Jade Ink (ink-green dark) ----------
+   Distinct diffuse-gradient themes. Animated background reuses the
+   existing .chat-pane glow pseudos (fixed px, pointer-events none);
+   animation is transform/opacity only, slow, and off under
+   prefers-reduced-motion. Eager + last, no layout properties. */
+html[data-skin="rose"] {
+  --surface: #fdf0f3; --stage-surface: #fdf0f3; --sidebar-bg: #fbe4ea;
+  --surface-bright: #fff7f9; --composer-bg: #fff7f9; --menu-bg: #fff7f9;
+  --user-bubble-bg: #f9d3dd; --surface-active-pill: #f6c3d2;
+  --surface-low: #fbe9ee; --surface-container: #f8dbe3; --surface-dim: #f3ccd7;
+  --surface-hover: rgba(214, 51, 106, 0.08); --surface-pressed: rgba(214, 51, 106, 0.13);
+  --on-surface: #3d1622; --on-surface-strong: #2a0d17; --on-surface-variant: #6b3346;
+  --on-surface-muted: #8a5568; --on-surface-low: #a97c8d;
+  --outline-low: rgba(122, 31, 62, 0.1); --outline-variant: rgba(122, 31, 62, 0.18);
+  --accent: #d6336c; --accent-soft: rgba(214, 51, 106, 0.13); --accent-ring: rgba(214, 51, 106, 0.32);
+  --primary: #3d1622; --primary-container: #f6c3d2; --on-primary-container: #3d1622;
+  --mobile-action-bg: #f8dbe3; --seg-active-bg: #fff7f9;
+  --gem-aurora: linear-gradient(90deg, #e64980, #d6336c, #9775fa);
+  --glow-chat-1: rgba(255, 135, 175, 0.5); --glow-chat-2: rgba(255, 190, 150, 0.42);
+  --glow-task-1: rgba(255, 150, 190, 0.45); --glow-task-2: rgba(200, 160, 255, 0.35);
+  --composer-shadow: 0 2px 16px rgba(190, 60, 105, 0.14), 0 0 0 1px rgba(190, 60, 105, 0.1);
+  --composer-mobile-shadow: var(--composer-shadow);
+  --menu-shadow: 0 6px 26px rgba(170, 50, 95, 0.18), 0 0 0 1px rgba(170, 50, 95, 0.09);
+  --menu-bg-glass: rgba(255, 247, 249, 0.82); --menu-bg-solid92: rgba(255, 247, 249, 0.92);
+  --scrim: rgba(80, 20, 40, 0.36); --scrollbar-thumb: rgba(122, 31, 62, 0.2);
+  --red: #c2255c; --green: #2b8a3e; --amber: #e67700;
 }
-
-html.dark[data-skin="ink"] {
-  --surface: #0b0d14;
-  --stage-surface: #0b0d14;
-  --sidebar-bg: #0f1220;
-  --surface-bright: #171b2b;
-  --composer-bg: #171b2b;
-  --menu-bg: #1c2133;
-  --user-bubble-bg: #242a42;
-  --surface-active-pill: #2f3656;
-  --surface-low: #12162a;
-  --surface-container: #171b2b;
-  --surface-dim: #22273d;
-  --surface-hover: rgba(142, 162, 255, 0.09);
-  --surface-pressed: rgba(142, 162, 255, 0.14);
-  --on-surface: #e6e9f5;
-  --on-surface-variant: #c3c8dc;
-  --on-surface-muted: #9097b3;
-  --on-surface-low: #767d99;
-  --outline-low: rgba(190, 200, 255, 0.09);
-  --outline-variant: rgba(190, 200, 255, 0.17);
-  --accent: #8ea2ff;
-  --accent-soft: rgba(142, 162, 255, 0.16);
-  --accent-ring: rgba(142, 162, 255, 0.38);
-  --primary: #e6e9f5;
-  --primary-container: #2f3656;
-  --on-primary-container: #e6e9f5;
-  --mobile-action-bg: rgba(142, 162, 255, 0.12);
-  --seg-track-bg: #22273d;
-  --seg-active-bg: #2f3656;
-  --gem-aurora: linear-gradient(90deg, #6ea8ff, #8ea2ff, #c08bff);
-  --glow-chat-1: rgba(110, 140, 255, 0.14);
-  --glow-chat-2: rgba(170, 120, 255, 0.11);
-  --glow-task-1: rgba(120, 130, 255, 0.14);
-  --glow-task-2: rgba(150, 130, 255, 0.1);
-  --composer-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(190, 200, 255, 0.1);
-  --composer-mobile-shadow: 0 6px 24px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(190, 200, 255, 0.1);
-  --menu-shadow: 0 10px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(190, 200, 255, 0.08);
-  --menu-bg-glass: rgba(28, 33, 51, 0.78);
-  --menu-bg-solid92: rgba(28, 33, 51, 0.92);
-  --scrim: rgba(0, 0, 0, 0.62);
-  --code-bg: #0f1220;
-  --code-hdr-bg: #13172a;
-  --scrollbar-thumb: rgba(190, 200, 255, 0.2);
-  --red: #f28b82;
-  --green: #81c995;
-  --amber: #fdd663;
+html.dark[data-skin="jade"] {
+  --surface: #071410; --stage-surface: #071410; --sidebar-bg: #0a1f18;
+  --surface-bright: #10291f; --composer-bg: #10291f; --menu-bg: #143026;
+  --user-bubble-bg: #17402f; --surface-active-pill: #1d5240;
+  --surface-low: #0c2119; --surface-container: #10291f; --surface-dim: #1a3a2c;
+  --surface-hover: rgba(99, 230, 190, 0.09); --surface-pressed: rgba(99, 230, 190, 0.15);
+  --on-surface: #e2f3ea; --on-surface-variant: #b9d9c8; --on-surface-muted: #86ab97; --on-surface-low: #678573;
+  --outline-low: rgba(150, 240, 200, 0.1); --outline-variant: rgba(150, 240, 200, 0.19);
+  --accent: #63e6be; --accent-soft: rgba(99, 230, 190, 0.15); --accent-ring: rgba(99, 230, 190, 0.4);
+  --primary: #e2f3ea; --primary-container: #1d5240; --on-primary-container: #e2f3ea;
+  --mobile-action-bg: rgba(99, 230, 190, 0.12); --seg-track-bg: #1a3a2c; --seg-active-bg: #1d5240;
+  --gem-aurora: linear-gradient(90deg, #38d9a9, #63e6be, #a9e34b);
+  --glow-chat-1: rgba(32, 201, 151, 0.26); --glow-chat-2: rgba(140, 220, 120, 0.18);
+  --glow-task-1: rgba(32, 201, 151, 0.24); --glow-task-2: rgba(99, 230, 190, 0.16);
+  --composer-shadow: 0 6px 26px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(150, 240, 200, 0.12);
+  --composer-mobile-shadow: var(--composer-shadow);
+  --menu-shadow: 0 10px 34px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(150, 240, 200, 0.1);
+  --menu-bg-glass: rgba(16, 41, 31, 0.8); --menu-bg-solid92: rgba(16, 41, 31, 0.92);
+  --scrim: rgba(0, 0, 0, 0.64); --code-bg: #0a1f18; --code-hdr-bg: #0e2a20;
+  --scrollbar-thumb: rgba(150, 240, 200, 0.22);
+  --red: #ffa8a8; --green: #8ce99a; --amber: #ffe066;
+}
+/* Diffuse animated background: enlarged glow blobs drift slowly.
+   Visible on home and (dimmer) in conversation for these two skins. */
+html[data-skin="rose"] .chat-pane::before,
+html[data-skin="jade"] .chat-pane::before {
+  width: 720px; height: 720px; opacity: 0.55;
+  animation: gem-diffuse-drift-a 26s ease-in-out infinite alternate;
+  will-change: transform;
+}
+html[data-skin="rose"] .chat-pane::after,
+html[data-skin="jade"] .chat-pane::after {
+  width: 640px; height: 640px; opacity: 0.5;
+  animation: gem-diffuse-drift-b 32s ease-in-out infinite alternate;
+  will-change: transform;
+}
+html[data-skin="rose"] .chat-pane.is-empty::before,
+html[data-skin="jade"] .chat-pane.is-empty::before { opacity: 1; }
+html[data-skin="rose"] .chat-pane.is-empty::after,
+html[data-skin="jade"] .chat-pane.is-empty::after { opacity: 0.95; }
+@keyframes gem-diffuse-drift-a {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(90px, 60px, 0) scale(1.18); }
+}
+@keyframes gem-diffuse-drift-b {
+  from { transform: translate3d(0, 0, 0) scale(1.12); }
+  to { transform: translate3d(-80px, 70px, 0) scale(0.94); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="rose"] .chat-pane::before,
+  html[data-skin="rose"] .chat-pane::after,
+  html[data-skin="jade"] .chat-pane::before,
+  html[data-skin="jade"] .chat-pane::after { animation: none; }
 }

@@ -51,23 +51,24 @@ test("aurora gradient, glass desktop-only, mobile 92% solid, reduced motion", ()
   assert.doesNotMatch(body, /@font-face|fonts\.googleapis/);
 });
 
-test("mist/ink skin token blocks are eager in beautify.css with capped glow", () => {
-  assert.match(body, /html\[data-skin="mist"\] \{/);
-  assert.match(body, /html\.dark\[data-skin="ink"\] \{/);
-  assert.match(body, /--sidebar-bg: #eaeff8/);
-  assert.match(body, /--sidebar-bg: #0f1220/);
-  assert.match(body, /--accent: #3b6fe0/);
-  assert.match(body, /--accent: #8ea2ff/);
-  // Every glow alpha in the ink block stays <= 0.14, mist <= 0.35.
-  const ink = body.slice(body.indexOf('html.dark[data-skin="ink"]'));
-  for (const m of ink.matchAll(/--glow-[a-z-]+:\s*rgba\([^)]*,\s*([0-9.]+)\)/g)) {
-    assert.ok(Number(m[1]) <= 0.14, `ink glow alpha ${m[1]} exceeds 0.14`);
+test("rose/jade skins: distinct pink + ink-green, diffuse animated bg", () => {
+  assert.match(body, /html\[data-skin="rose"\] \{/);
+  assert.match(body, /html\.dark\[data-skin="jade"\] \{/);
+  assert.match(body, /--sidebar-bg: #fbe4ea/);
+  assert.match(body, /--sidebar-bg: #0a1f18/);
+  assert.match(body, /--accent: #d6336c/);
+  assert.match(body, /--accent: #63e6be/);
+  assert.doesNotMatch(body, /data-skin="mist"|data-skin="ink"/);
+  // Animated diffuse background: transform-only keyframes, slow, both skins.
+  assert.match(body, /@keyframes gem-diffuse-drift-a/);
+  assert.match(body, /@keyframes gem-diffuse-drift-b/);
+  assert.match(body, /animation: gem-diffuse-drift-a 26s/);
+  assert.match(body, /animation: gem-diffuse-drift-b 32s/);
+  for (const kf of body.matchAll(/@keyframes gem-diffuse[^{]*\{([\s\S]*?)\n\}/g)) {
+    assert.doesNotMatch(kf[1], /(width|height|top|left|margin|padding|background-position)\s*:/);
   }
-  const mist = body.slice(body.indexOf('html[data-skin="mist"]'), body.indexOf('html.dark[data-skin="ink"]'));
-  for (const m of mist.matchAll(/--glow-[a-z-]+:\s*rgba\([^)]*,\s*([0-9.]+)\)/g)) {
-    assert.ok(Number(m[1]) <= 0.35, `mist glow alpha ${m[1]} exceeds 0.35`);
-  }
-  // Accent tokens + active-item tint live in the beautify layer.
+  const reduced = body.slice(body.lastIndexOf("prefers-reduced-motion"));
+  assert.match(reduced, /animation: none/);
   assert.match(body, /--accent-soft:/);
   assert.match(body, /--accent-ring:/);
   assert.match(body, /\.gem-ws-popover-item\.is-active \{[^}]*background: var\(--accent-soft\)/s);

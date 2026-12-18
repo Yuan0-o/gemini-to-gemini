@@ -195,7 +195,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Extensions", "Personalization", "Saved info", "Admin console",
     "Pinned", "Recent", "Load more chats", "Rename",
     "Pin", "Unpin", "Delete chat", "Light",
-    "Dark", "System", "Porcelain Mist", "Midnight Ink", "Log out",
+    "Dark", "System", "Rose Blush", "Jade Ink", "Log out",
     // Composer and streaming upload (24)
     "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking depth: Fast / Balanced / Deep",
     "Thinking depth", "Fast", "Balanced", "Deep thinking",
@@ -393,7 +393,7 @@ test("app-store: 画布面板开关、切离路由自动收起及三态主题同
   assert.equal(canvasClosedEvents[1].reason, "route_change");
 
   // 3) 五态主题（system / light / mist / dark / ink）+ matchMedia 动态联动
-  assert.deepEqual(THEME_MODES, ["system", "light", "mist", "dark", "ink"]);
+  assert.deepEqual(THEME_MODES, ["system", "light", "rose", "dark", "jade"]);
   store.setThemeMode("dark");
   assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "dark");
   assert.equal(mockEnv.classes.has("dark"), true);
@@ -406,24 +406,24 @@ test("app-store: 画布面板开关、切离路由自动收起及三态主题同
   assert.equal(store.getState().themeSkin, "default");
   assert.equal(mockEnv.metaAttrs.get("content"), THEME_COLOR_MAP.light);
 
-  // Porcelain Mist: light family + mist skin; Midnight Ink: dark + ink.
-  store.setThemeMode("mist");
-  assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "mist");
+  // Rose Blush: light family + mist skin; Jade Ink: dark + ink.
+  store.setThemeMode("rose");
+  assert.equal(themeStorage.getItem(THEME_STORAGE_KEY), "rose");
   assert.equal(store.getState().resolvedTheme, "light");
-  assert.equal(store.getState().themeSkin, "mist");
+  assert.equal(store.getState().themeSkin, "rose");
   assert.equal(mockEnv.classes.has("dark"), false);
-  assert.equal(mockEnv.attrs.get("data-theme-mode"), "mist");
+  assert.equal(mockEnv.attrs.get("data-theme-mode"), "rose");
   assert.equal(mockEnv.attrs.get("data-theme"), "light");
-  assert.equal(mockEnv.attrs.get("data-skin"), "mist");
-  assert.equal(mockEnv.metaAttrs.get("content"), "#f3f6fb");
+  assert.equal(mockEnv.attrs.get("data-skin"), "rose");
+  assert.equal(mockEnv.metaAttrs.get("content"), "#fdf0f3");
 
-  store.setThemeMode("ink");
+  store.setThemeMode("jade");
   assert.equal(store.getState().resolvedTheme, "dark");
-  assert.equal(store.getState().themeSkin, "ink");
+  assert.equal(store.getState().themeSkin, "jade");
   assert.equal(mockEnv.classes.has("dark"), true);
   assert.equal(mockEnv.attrs.get("data-theme"), "dark");
-  assert.equal(mockEnv.attrs.get("data-skin"), "ink");
-  assert.equal(mockEnv.metaAttrs.get("content"), "#0b0d14");
+  assert.equal(mockEnv.attrs.get("data-skin"), "jade");
+  assert.equal(mockEnv.metaAttrs.get("content"), "#071410");
 
   store.setThemeMode("system");
   assert.equal(store.getState().resolvedTheme, "light");

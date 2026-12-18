@@ -790,17 +790,17 @@ test("M12-3: 个性化定制正确跳转 saved-info、管理员入口按 role �
   sidebar.setThemeMode("light");
   assert.equal(h.store.getState().themeMode, "light");
   assert.equal(h.doc.documentElement.classList.contains("dark"), false);
-  sidebar.setThemeMode("mist");
-  assert.equal(h.store.getState().themeMode, "mist");
+  sidebar.setThemeMode("rose");
+  assert.equal(h.store.getState().themeMode, "rose");
   assert.equal(h.store.getState().resolvedTheme, "light");
-  assert.equal(h.store.getState().themeSkin, "mist");
+  assert.equal(h.store.getState().themeSkin, "rose");
   assert.equal(h.doc.documentElement.classList.contains("dark"), false);
-  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "mist");
-  sidebar.setThemeMode("ink");
+  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "rose");
+  sidebar.setThemeMode("jade");
   assert.equal(h.store.getState().resolvedTheme, "dark");
-  assert.equal(h.store.getState().themeSkin, "ink");
+  assert.equal(h.store.getState().themeSkin, "jade");
   assert.equal(h.doc.documentElement.classList.contains("dark"), true);
-  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "ink");
+  assert.equal(h.doc.documentElement.getAttribute("data-skin"), "jade");
   sidebar.setThemeMode("system");
   assert.equal(h.store.getState().themeMode, "system");
   assert.equal(h.store.getState().themeSkin, "default");
@@ -2341,14 +2341,14 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
 test("M12-18: theme settings menu renders distinct icons and trailing active check", async () => {
   assert.deepEqual(
     SIDEBAR_THEME_OPTIONS.map((o) => o.mode),
-    ["system", "light", "mist", "dark", "ink"],
+    ["system", "light", "rose", "dark", "jade"],
   );
   assert.deepEqual(
     SIDEBAR_THEME_OPTIONS.map((o) => o.label),
-    ["System", "Light", "Porcelain Mist", "Dark", "Midnight Ink"],
+    ["System", "Light", "Rose Blush", "Dark", "Jade Ink"],
   );
   const iconKeys = SIDEBAR_THEME_OPTIONS.map((o) => o.icon);
-  assert.deepEqual(iconKeys, ["monitor", "sun", "cloudSun", "moon", "moonStar"]);
+  assert.deepEqual(iconKeys, ["monitor", "sun", "flower", "moon", "leaf"]);
   const uniqueSvgs = new Set(iconKeys.map((k) => Icons[k]));
   assert.equal(uniqueSvgs.size, 5, "five distinct theme icons");
 
@@ -2370,7 +2370,7 @@ test("M12-18: theme settings menu renders distinct icons and trailing active che
   });
   await sidebar.mount();
 
-  for (const activeMode of ["system", "light", "mist", "dark", "ink"]) {
+  for (const activeMode of ["system", "light", "rose", "dark", "jade"]) {
     sidebar.setThemeMode(activeMode);
     sidebar.openSettingsMenu();
     const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
