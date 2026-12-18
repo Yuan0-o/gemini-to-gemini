@@ -126,8 +126,21 @@ html.dark #app .gem-composer-pill {
 .popover-submenu,
 .gem-popover-menu,
 .gem-ws-popover,
-.gem-studio-opt-popover {
+.gem-studio-opt-popover,
+.gem-login-theme-bar {
   box-shadow: var(--menu-shadow), inset 0 1px 0 var(--inner-top-highlight);
+}
+
+/* Rose/Jade login glow harmonizes with the card (color vars only) */
+html[data-skin="rose"] .lm-glow {
+  --lm-glow-base: rgba(255, 135, 175, 0.56);
+  --lm-glow-mid: rgba(255, 190, 150, 0.34);
+  --lm-glow-edge: rgba(253, 240, 243, 0.08);
+}
+html.dark[data-skin="jade"] .lm-glow {
+  --lm-glow-base: rgba(32, 201, 151, 0.24);
+  --lm-glow-mid: rgba(99, 230, 190, 0.12);
+  --lm-glow-edge: rgba(7, 20, 16, 0.02);
 }
 
 /* Active popover item (theme picker): accent tint + accent check */
@@ -220,7 +233,8 @@ html.dark .composer-action-btn.send-ready {
     .popover-submenu,
     .gem-popover-menu,
     .gem-ws-popover,
-    .gem-studio-opt-popover {
+    .gem-studio-opt-popover,
+    .gem-login-theme-bar {
       background: var(--menu-bg-glass);
       -webkit-backdrop-filter: blur(16px) saturate(1.4);
       backdrop-filter: blur(16px) saturate(1.4);
@@ -244,7 +258,8 @@ html.dark .composer-action-btn.send-ready {
   .popover-submenu,
   .gem-popover-menu,
   .gem-ws-popover,
-  .gem-studio-opt-popover {
+  .gem-studio-opt-popover,
+  .gem-login-theme-bar {
     background: var(--menu-bg-solid92);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

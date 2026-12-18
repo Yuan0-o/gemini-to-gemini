@@ -26,10 +26,12 @@
       gemRoot.setAttribute("data-theme", gemResolved);
       gemRoot.setAttribute("data-skin", gemSkin);
       gemRoot.style.setProperty("--boot-bg", gemColor);
+      gemRoot.style.colorScheme = gemResolved;
       var gemMeta = document.querySelector('meta[name="theme-color"]');
       if (gemMeta) gemMeta.setAttribute("content", gemColor);
     } catch (e) { /* default light loader */ }
   </script>
+  <style>html,body{margin:0;background:var(--boot-bg,#f8f9fb)}</style>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Cpath d='M14 1.2C14.7 8.4 19.6 13.3 26.8 14C19.6 14.7 14.7 19.6 14 26.8C13.3 19.6 8.4 14.7 1.2 14C8.4 13.3 13.3 8.4 14 1.2Z' fill='%233186FF'/%3E%3C/svg%3E" />
   <title>Gemini</title>
 </head>

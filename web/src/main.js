@@ -10,7 +10,8 @@ import "./styles/beautify.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
 import { UI_COPY } from "./core/ui-copy.js";
-import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync, themeColorFor } from "./core/app-store.js";
+import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync, themeColorFor, THEME_STORAGE_KEY } from "./core/app-store.js";
+import { createLoginThemePicker } from "./features/login-theme-picker.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
@@ -252,6 +253,12 @@ function createAppController() {
 
   let sharedLightbox = null;
   let currentMode = "boot"; // boot | login | remote-login | workspace | slave-admin
+  let cleanupLoginScreen = null;
+  function destroyLoginScreen() {
+    const cleanup = cleanupLoginScreen;
+    cleanupLoginScreen = null;
+    try { cleanup?.(); } catch {}
+  }
   let serverNodeType = "master"; // master | slave
   let pendingPostLoginHash = "";
   let activeAuthEpoch = "";
@@ -1030,6 +1037,7 @@ function createAppController() {
   } = {}) {
     if (authTransitionInFlight) return { ok: false, inFlight: true };
     authTransitionInFlight = true;
+    destroyLoginScreen();
     const prevUid =
       String(prevUserId || "").trim() ||
       lastKnownUserId ||
@@ -1128,6 +1136,7 @@ function createAppController() {
 
   // ==================== LOGIN SCREEN ====================
   function renderLoginScreen({ notice = "" } = {}) {
+    destroyLoginScreen();
     currentMode = "login";
     rootEl.innerHTML = "";
 
@@ -1137,6 +1146,12 @@ function createAppController() {
     const glow = document.createElement("div");
     glow.className = "lm-glow";
     shell.appendChild(glow);
+
+    // Top-right theme pill, outside the card (card stays symmetric,
+    // control stays above the mobile keyboard).
+    const themePicker = createLoginThemePicker({ doc: document, store: appStore });
+    shell.appendChild(themePicker.element);
+    cleanupLoginScreen = () => themePicker.destroy();
 
     const card = document.createElement("div");
     card.className = "login-card";
@@ -1392,6 +1407,7 @@ function createAppController() {
 
   // ==================== REMOTE LOGIN STANDALONE VIEW ====================
   async function mountRemoteLoginRoute(slotId, slotName = "", nodeId = "") {
+    destroyLoginScreen();
     destroyWorkspaceShell();
     destroyRemoteLoginMode({ stopRemote: false });
 
@@ -1439,6 +1455,7 @@ function createAppController() {
 
   // ==================== SLAVE BACKEND-ONLY ADMIN SHELL ====================
   async function mountSlaveAdminOnlyShell() {
+    destroyLoginScreen();
     destroyRemoteLoginMode({ stopRemote: false });
     const user = appStore.getState().user;
     if (!user || user.role !== "admin") {
@@ -3927,6 +3944,7 @@ function createAppController() {
   }
 
   async function mountWorkspaceShell({ initialView = "chat", initialCid = "", initialShareToken = "", fromHistory = false } = {}) {
+    destroyLoginScreen();
     destroyRemoteLoginMode({ stopRemote: false });
     if (currentMode !== "workspace" || !dom) {
       destroyWorkspaceShell();
@@ -4577,6 +4595,10 @@ function createAppController() {
       }
     }
     window.addEventListener("storage", (ev) => {
+      if (ev?.key === THEME_STORAGE_KEY) {
+        appStore.syncThemeFromStorage?.();
+        return;
+      }
       if (ev?.key !== AUTH_EPOCH_SYNC_KEY) return;
       handleRemoteAuthMessage(parseAuthSyncMessage(ev.newValue));
     });

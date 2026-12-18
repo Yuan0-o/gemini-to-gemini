@@ -425,6 +425,50 @@ html.dark .lm-glow::after {
 }
 .field input, .field select, .field textarea { width: 100%; font-size: 16px; }
 
+/* Login theme picker: top-right segmented pill, outside the card */
+.gem-login-theme-bar {
+  position: fixed;
+  top: max(16px, env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--menu-bg);
+  box-shadow: var(--menu-shadow);
+}
+.gem-login-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--on-surface-variant);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.gem-login-theme-btn:hover { background: var(--surface-hover); color: var(--on-surface); }
+.gem-login-theme-btn.is-active { background: var(--accent-soft, var(--primary-container)); color: var(--on-surface); }
+.gem-login-theme-btn.is-active .gem-login-theme-icon { color: var(--accent); }
+.gem-login-theme-icon { display: inline-flex; align-items: center; }
+.gem-login-theme-icon svg { width: 16px; height: 16px; }
+@media (max-width: 519px) {
+  .gem-login-theme-label { display: none; }
+  .gem-login-theme-btn { width: 36px; height: 36px; padding: 0; }
+}
+@media (max-width: 519px) and (hover: none) {
+  .gem-login-theme-btn { width: 40px; height: 40px; }
+}
+@media (max-height: 680px) {
+  .login-shell { padding: max(68px, calc(env(safe-area-inset-top) + 56px)) 20px 24px; align-items: safe center; }
+}
+
 /* ========= App Shell (Desktop + Mobile) ========= */
 .app-shell {
   display: flex;

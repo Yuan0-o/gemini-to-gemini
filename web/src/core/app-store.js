@@ -624,6 +624,14 @@ export function createAppStore(options = {}) {
         root.dataset.theme = resolved;
         root.dataset.skin = skin;
       }
+      // Keep the pre-CSS canvas color + native control scheme matched
+      // across runtime switches and visibility-hidden auth reloads.
+      if (root.style && typeof root.style === "object") {
+        if (typeof root.style.setProperty === "function") {
+          root.style.setProperty("--boot-bg", themeColorFor(mode, resolved));
+        }
+        try { root.style.colorScheme = resolved; } catch {}
+      }
     }
     if (typeof doc.querySelector === "function") {
       const meta = doc.querySelector('meta[name="theme-color"]');
@@ -908,6 +916,20 @@ export function createAppStore(options = {}) {
     });
     applyThemeToDocument(mode, resolved);
     return resolved;
+  }
+
+  // Cross-tab sync: another tab wrote gem_ui_theme_mode; adopt it
+  // without re-writing storage (that would echo the storage event).
+  function syncThemeFromStorage() {
+    const mode = normalizeThemeMode(safeReadThemeStorage(themeStorage));
+    if (mode === state.themeMode) {
+      applyThemeToDocument(mode, resolveTheme(mode));
+      return mode;
+    }
+    const resolved = resolveTheme(mode);
+    commit({ themeMode: mode, resolvedTheme: resolved, themeSkin: themeSkinForMode(mode) });
+    applyThemeToDocument(mode, resolved);
+    return mode;
   }
 
   function setView(view, params = {}) {
@@ -1363,6 +1385,7 @@ export function createAppStore(options = {}) {
     purgeAllUserLocalStorage,
     clearSession,
     setThemeMode,
+    syncThemeFromStorage,
     applyTheme,
     setView,
     setSidebarCollapsed,

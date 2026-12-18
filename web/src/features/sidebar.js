@@ -8,6 +8,7 @@
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { UI_COPY } from "../core/ui-copy.js";
+import { THEME_OPTIONS } from "../core/theme-options.js";
 import {
   THEME_MODES,
   WORKSPACE_VIEWS,
@@ -43,13 +44,7 @@ export const SIDEBAR_NAV_ITEMS = Object.freeze([
   }),
 ]);
 
-export const SIDEBAR_THEME_OPTIONS = Object.freeze([
-  Object.freeze({ mode: "system", label: UI_COPY.nav.themeSystem, icon: "monitor" }),
-  Object.freeze({ mode: "light", label: UI_COPY.nav.themeLight, icon: "sun" }),
-  Object.freeze({ mode: "rose", label: UI_COPY.nav.themeRose, icon: "flower" }),
-  Object.freeze({ mode: "dark", label: UI_COPY.nav.themeDark, icon: "moon" }),
-  Object.freeze({ mode: "jade", label: UI_COPY.nav.themeJade, icon: "leaf" }),
-]);
+export const SIDEBAR_THEME_OPTIONS = THEME_OPTIONS;
 
 function normalizeText(value) {
   return String(value ?? "").trim();
