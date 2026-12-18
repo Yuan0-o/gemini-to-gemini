@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   assessExpectedMediaWait,
   assessObservedMediaWait,
+  assessUpstreamFinished,
   classifyGeneratedFileStreamFailure,
   downloadGeneratedFile,
   fingerprintRawTurn,
@@ -543,6 +544,47 @@ test("runPageStreamingLoop waits for upstream finish after media arrives, then s
   assert.ok(Date.now() - startedAt >= 250, "must not settle on media arrival while upstream generating");
   assert.ok(Date.now() - startedAt < 2000, "must settle promptly once upstream finished");
   assert.ok((res.turn.media || []).some((m) => m.kind === "image"));
+});
+
+test("assessUpstreamFinished: suggestion chips override stuck spinner, stop button blocks", () => {
+  const base = { hasObservedOutput: true, hasActionBar: true, hasStopButton: false, activeSpinnerCount: 1, hasSuggestionChips: true, tickHasChanges: true };
+  assert.equal(assessUpstreamFinished({ ...base, sustainedMs: 100 }).finished, false);
+  assert.equal(assessUpstreamFinished({ ...base, sustainedMs: 1300 }).finished, true);
+  assert.equal(assessUpstreamFinished({ ...base, hasStopButton: true, sustainedMs: 9999 }).evidence, false);
+  assert.equal(assessUpstreamFinished({ ...base, deepResearchRunning: true, sustainedMs: 9999 }).finished, false);
+  assert.equal(assessUpstreamFinished({ ...base, expectMediaKinds: ["image"], sustainedMs: 9999 }).finished, false);
+  assert.equal(assessUpstreamFinished({ hasObservedOutput: true, hasActionBar: true, sustainedMs: 0 }).finished, true);
+});
+
+test("runPageStreamingLoop settles finished Docs-link reply with suggestion chips despite pending file", async () => {
+  let cid = "cid-docs-stuck";
+  const emitter = { getCid: () => cid, setCid: (v) => { cid = v; }, getTriplet: () => ({ userId: "u-d", cid, requestId: "req-d" }), emitEvent: () => {} };
+  const startedAt = Date.now();
+  const res = await runPageStreamingLoop({
+    runtime: { slotId: "slot-d", bindCidPage: () => {} },
+    page: { isClosed: () => false },
+    tripletEmitter: emitter,
+    controller: new AbortController(),
+    tracker: new TurnDeltaTracker(),
+    activeRecord: { turnIndex: 1, latestTurn: null },
+    wakeup: { wait: (ms) => new Promise((r) => setTimeout(r, ms)), getMutationCount: () => 0 },
+    pollIntervalMs: 15, timeoutMs: 8000, stableTicksRequired: 2, expectMediaKinds: [], requestedTools: [],
+    readSnapshot: async () => ({
+      found: true, turnIndex: 1, cid, isGenerating: true,
+      hasPendingGenFile: true, hasPendingGenMedia: true,
+      hasActiveGenerationSignal: true, hasStopButton: false, activeSpinnerCount: 1,
+      hasActionBar: true, hasSubstantiveBody: true,
+      rawTurn: {
+        role: "model",
+        markdown: "Created a Google Docs document: [doc](https://docs.google.com/document/d/x) Need a template?",
+        media: [], pendingMedia: { total: 1, file: 1 },
+        interactiveCards: [{ kind: "follow_up", status: "pending", nonBlocking: true, title: "Follow up", actions: [{ index: 0, label: "Yes" }] }],
+      },
+    }),
+  });
+  assert.equal(res.stopped, false);
+  assert.ok(Date.now() - startedAt >= 1000, "sustain window before override");
+  assert.ok(Date.now() - startedAt < 4000, "must not spin to deadline");
 });
 
 test("runPageStreamingLoop settles substantive canvas turn despite stuck generating signal", async () => {

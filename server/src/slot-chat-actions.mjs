@@ -410,6 +410,56 @@ export function assessObservedMediaWait({
   return { hold: false, fail: false, reason: "observed_media_grace_expired" };
 }
 
+/**
+ * Completion evidence that overrides stuck generating signals.
+ * Gemini only renders the completion action bar AND follow-up suggestion
+ * chips (<elicitations>/<follow-up>, extracted as non-blocking follow_up
+ * cards) after the turn ends. A Docs-link reply can keep a pending-file
+ * placeholder + stuck aria-busy/spinner alive indefinitely, and the
+ * observed-media grace clock kept resetting while an "active" signal was
+ * present, so the frontend stop button never cleared. Sustained evidence
+ * (action bar, no stop button, substantive body, plus suggestion chips or
+ * no spinner) settles the turn; explicit media tools / deep research /
+ * blocking confirmations are never overridden.
+ */
+export function assessUpstreamFinished({
+  hasObservedOutput = false,
+  hasActionBar = false,
+  hasStopButton = false,
+  activeSpinnerCount = 0,
+  hasSubstantiveBody = true,
+  hasSuggestionChips = false,
+  sustainedMs = 0,
+  tickHasChanges = false,
+  expectMediaKinds = [],
+  deepResearchRunning = false,
+  awaitingConfirmation = false,
+} = {}) {
+  const evidence = Boolean(
+    hasObservedOutput && hasActionBar && !hasStopButton && hasSubstantiveBody &&
+      (hasSuggestionChips || !(Number(activeSpinnerCount) > 0))
+  );
+  if (!evidence) return { evidence: false, finished: false, reason: "no_evidence" };
+  if (awaitingConfirmation || deepResearchRunning) {
+    return { evidence: true, finished: false, reason: "blocking_state" };
+  }
+  const explicitMedia = Array.isArray(expectMediaKinds) && expectMediaKinds.length > 0;
+  // Suggestion chips are post-completion UI: settle after a short sustain
+  // even if extraction keeps reporting tick changes / pending file.
+  // Without chips require no spinner (above) and a longer sustain when
+  // ticks keep changing.
+  const neededMs = hasSuggestionChips ? 1200 : tickHasChanges ? 3000 : 0;
+  if (Number(sustainedMs) < neededMs) {
+    return { evidence: true, finished: false, reason: "sustaining", neededMs };
+  }
+  // Explicit media tool: only the no-spinner path may override, and only
+  // once ticks are quiet (media arrival alone is not completion).
+  if (explicitMedia && (hasSuggestionChips && Number(activeSpinnerCount) > 0 || tickHasChanges)) {
+    return { evidence: true, finished: false, reason: "explicit_media_wait" };
+  }
+  return { evidence: true, finished: true, reason: hasSuggestionChips ? "suggestion_chips" : "action_bar_quiet" };
+}
+
 // Confirmation-card button classification. One-time Allow is always preferred;
 // "Always allow" is only chosen when it is the sole allow option, so a single
 // user approval never silently grants a standing permission upstream.
@@ -1775,6 +1825,7 @@ export async function runPageStreamingLoop({
   let lastNormalizedWasGenerating = null;
   let mediaWaitSince = null;
   let observedMediaWaitSince = null;
+  let finishedEvidenceSince = null;
   let lastNormalizedHadUnresolvedBlob = false;
   const emittedPendingStages = new Set();
 
@@ -2120,13 +2171,42 @@ export async function runPageStreamingLoop({
         // no stop button, no active spinner, turn unchanged. This
         // overrides isGenerating false positives (unmapped-blob pending
         // placeholder, stuck aria-busy) that spun until the deadline.
-        const upstreamFinished =
-          hasObservedOutput &&
-          Boolean(snap.hasActionBar) &&
-          !snap.hasStopButton &&
-          !(Number(snap.activeSpinnerCount) > 0) &&
-          (snap.hasStopButton !== undefined || !snap.hasActiveGenerationSignal) &&
-          !tickHasChanges;
+        const hasSuggestionChips = Boolean(
+          (Array.isArray(snap.rawTurn.interactiveCards) &&
+            snap.rawTurn.interactiveCards.some(
+              (c) => c?.kind === "follow_up" && c?.nonBlocking && (c.actions || []).length > 0
+            )) ||
+            (Array.isArray(normalized?.interactiveCards) &&
+              normalized.interactiveCards.some(
+                (c) => c?.kind === "follow_up" && c?.nonBlocking && (c.actions || []).length > 0
+              ))
+        );
+        const finishedProbe = assessUpstreamFinished({
+          hasObservedOutput,
+          hasActionBar: Boolean(snap.hasActionBar),
+          hasStopButton: Boolean(snap.hasStopButton),
+          activeSpinnerCount: Number(snap.activeSpinnerCount) || 0,
+          hasSubstantiveBody: snap.hasSubstantiveBody !== false,
+          hasSuggestionChips,
+          sustainedMs: finishedEvidenceSince ? Date.now() - finishedEvidenceSince : 0,
+          tickHasChanges,
+          expectMediaKinds,
+          deepResearchRunning: snap.rawTurn.deepResearchPlan?.status === "running",
+          awaitingConfirmation: Boolean(snap.awaitingConfirmation),
+        });
+        if (finishedProbe.evidence) {
+          if (!finishedEvidenceSince) finishedEvidenceSince = Date.now();
+        } else {
+          finishedEvidenceSince = null;
+        }
+        const upstreamFinished = finishedProbe.finished &&
+          (snap.hasStopButton !== undefined || !snap.hasActiveGenerationSignal || hasSuggestionChips);
+        if (upstreamFinished && mediaHold && hasSuggestionChips && !(Array.isArray(expectMediaKinds) && expectMediaKinds.length > 0)) {
+          // Plain-chat pending-file/media placeholder must not outlive
+          // sustained post-completion UI (Docs link + suggestion chips).
+          console.log("[slot-chat] settle_override_media_hold", JSON.stringify({ reason: finishedProbe.reason }));
+          mediaHold = false;
+        }
         const isSettledTick =
           !mediaHold &&
           (!snap.isGenerating ||
