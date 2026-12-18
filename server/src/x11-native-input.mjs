@@ -5,10 +5,14 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import {
   READ_ATTACHMENT_STATE_FN,
-  isAttachmentSettleReady,
-  attachmentSeenUpstream,
+  evaluateAttachmentSettle,
   attachmentSettleTimeoutMs,
+  attachmentSeenTimeoutMs,
 } from "./attachment-settle.mjs";
+
+function logAttach(event, fields = {}) {
+  try { console.info(`[attach] ${event}`, fields); } catch {}
+}
 
 function runExecFile(bin, args, { env = process.env, timeout = 5000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -357,40 +361,55 @@ export async function x11AttachFilesOnPage(
     throw new Error("Attachment data is missing; the message was not sent without its attachments");
   }
 
-  const readUploadState = () =>
-    page.evaluate(READ_ATTACHMENT_STATE_FN).catch(() => ({
-      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0, errorChips: 0,
+  const readUploadState = (names = []) =>
+    page.evaluate(READ_ATTACHMENT_STATE_FN, names).catch(() => ({
+      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0,
+      errorChips: 0, sendEnabled: false, nameMatches: 0,
     }));
 
-  // Upstream-confirmed readiness: every expected chip present, no upload
-  // progress/cancel affordance, image previews loaded, stable across
-  // consecutive polls. Deadline scales with payload size.
-  const waitForAttachmentSettle = async (before, expected, totalBytes = 0) => {
-    await sleep(900, signal);
-    const deadline = Date.now() + attachmentSettleTimeoutMs(totalBytes);
+  // Upstream-confirmed readiness (multi-signal, see attachment-settle):
+  // chips/names present, no genuine in-chip progress, stable across
+  // polls. Bails early when nothing appears upstream at all so a missed
+  // injection fails/falls back in ~10s instead of hanging to deadline.
+  const waitForAttachmentSettle = async (before, expected, totalBytes = 0, names = []) => {
+    const startedAt = Date.now();
+    await sleep(350, signal);
+    const deadline = startedAt + attachmentSettleTimeoutMs(totalBytes);
+    const seenDeadline = startedAt + attachmentSeenTimeoutMs(totalBytes);
     let seenPreview = false;
     let stableTicks = 0;
+    let lastReason = "not_seen";
+    let lastState = null;
     while (Date.now() < deadline) {
       if (signal?.aborted) {
         const err = new Error(String(signal.reason || "ABORTED"));
         err.name = "AbortError";
         throw err;
       }
-      const st = await readUploadState();
-      if (attachmentSeenUpstream(st, before)) seenPreview = true;
-      if (st.errorChips > 0) return { settled: false, seenPreview: true, upstreamError: true };
-      if (isAttachmentSettleReady(st, before, expected)) {
+      const st = await readUploadState(names);
+      lastState = st;
+      const ev = evaluateAttachmentSettle(st, before, expected);
+      lastReason = ev.reason;
+      if (ev.seen) seenPreview = true;
+      if (ev.reason === "upstream_error") {
+        logAttach("settle_failed", { path: "x11", reason: ev.reason, elapsedMs: Date.now() - startedAt, state: st });
+        return { settled: false, seenPreview: true, upstreamError: true, reason: ev.reason };
+      }
+      if (ev.ready) {
         stableTicks += 1;
-        if (stableTicks >= 4) {
-          await sleep(400, signal);
-          return { settled: true, seenPreview: true };
+        if (stableTicks >= 3) {
+          await sleep(200, signal);
+          logAttach("settled", { path: "x11", reason: ev.reason, elapsedMs: Date.now() - startedAt, files: expected.files, bytes: totalBytes });
+          return { settled: true, seenPreview: true, reason: ev.reason };
         }
       } else {
         stableTicks = 0;
+        if (!seenPreview && Date.now() >= seenDeadline) break;
       }
       await sleep(250, signal);
     }
-    return { settled: false, seenPreview };
+    logAttach("settle_failed", { path: "x11", reason: lastReason, seenPreview, elapsedMs: Date.now() - startedAt, state: lastState });
+    return { settled: false, seenPreview, reason: lastReason };
   };
 
   const imageFiles = filePayloads.filter((f) => PASTEABLE_IMAGE_MIMES.has(f.mimeType));
@@ -425,7 +444,7 @@ export async function x11AttachFilesOnPage(
       await sleep(150, signal);
     });
 
-    const settle = await waitForAttachmentSettle(before, { files: 1, images: 1 }, img.buffer.length);
+    const settle = await waitForAttachmentSettle(before, { files: 1, images: 1 }, img.buffer.length, [img.name]);
     if (!settle.settled) {
       if (settle.seenPreview) {
         throw new Error(
@@ -501,7 +520,8 @@ export async function x11AttachFilesOnPage(
     const settle = await waitForAttachmentSettle(
       before,
       { files: otherFiles.length, images: otherFiles.filter((f) => /^image\//i.test(f.mimeType)).length },
-      otherFiles.reduce((n, f) => n + f.buffer.length, 0)
+      otherFiles.reduce((n, f) => n + f.buffer.length, 0),
+      otherFiles.map((f) => f.name)
     );
     if (!settle.settled) {
       throw new Error(

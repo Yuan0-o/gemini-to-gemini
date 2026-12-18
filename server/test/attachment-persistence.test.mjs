@@ -7,8 +7,10 @@ import {
 } from "../src/local-text-cache.mjs";
 import {
   isAttachmentSettleReady,
+  evaluateAttachmentSettle,
   attachmentSeenUpstream,
   attachmentSettleTimeoutMs,
+  attachmentSeenTimeoutMs,
 } from "../src/attachment-settle.mjs";
 
 const att = { mediaId: "att_1", kind: "file", name: "report.pdf", mimeType: "application/pdf", size: 1234, streamUrl: "" };
@@ -87,9 +89,36 @@ test("attachment settle: only upstream-confirmed readiness counts", () => {
 });
 
 test("settle timeout scales with size, bounded", () => {
-  assert.equal(attachmentSettleTimeoutMs(0), 45_000);
-  assert.ok(attachmentSettleTimeoutMs(50 * 1024 * 1024) > 45_000);
-  assert.equal(attachmentSettleTimeoutMs(500 * 1024 * 1024), 180_000);
+  assert.equal(attachmentSettleTimeoutMs(0), 25_000);
+  assert.ok(attachmentSettleTimeoutMs(50 * 1024 * 1024) > 25_000);
+  assert.equal(attachmentSettleTimeoutMs(500 * 1024 * 1024), 150_000);
+  assert.equal(attachmentSeenTimeoutMs(0), 10_000);
+  assert.equal(attachmentSeenTimeoutMs(500 * 1024 * 1024), 30_000);
+});
+
+test("attachment settle: multi-signal tolerance (live failure modes)", () => {
+  const before = { chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0, errorChips: 0, sendEnabled: false, nameMatches: 0 };
+  // Image preview rendered without a loaded <img> (background/canvas):
+  // chip present + upstream Send enabled => ready (previously hung 45s).
+  assert.equal(isAttachmentSettleReady(
+    { ...before, chipCount: 1, sendEnabled: true }, before, { files: 1, images: 1 }), true);
+  // Chip selectors drifted but expected file name visible + send enabled.
+  assert.equal(evaluateAttachmentSettle(
+    { ...before, nameMatches: 1, sendEnabled: true }, before, { files: 1, images: 0 }).reason,
+    "names_settled");
+  // Genuine in-chip progress still blocks even with send enabled.
+  assert.equal(isAttachmentSettleReady(
+    { ...before, chipCount: 1, progressCount: 1, sendEnabled: true }, before, { files: 1, images: 0 }), false);
+  // Pre-existing error chip (not new) does not block forever.
+  assert.equal(isAttachmentSettleReady(
+    { ...before, chipCount: 2, errorChips: 1 },
+    { ...before, chipCount: 1, errorChips: 1 }, { files: 1, images: 0 }), true);
+  // New error chip blocks with explicit reason.
+  assert.equal(evaluateAttachmentSettle(
+    { ...before, chipCount: 1, errorChips: 1 }, before, { files: 1, images: 0 }).reason,
+    "upstream_error");
+  // Nothing seen yet: fast-fail reason for the seen-deadline bail-out.
+  assert.equal(evaluateAttachmentSettle({ ...before }, before, { files: 1, images: 0 }).reason, "not_seen");
 });
 
 import { DatabaseSync } from "node:sqlite";

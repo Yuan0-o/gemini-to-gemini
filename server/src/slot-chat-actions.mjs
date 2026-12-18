@@ -32,9 +32,9 @@ import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
 import {
   READ_ATTACHMENT_STATE_FN,
-  isAttachmentSettleReady,
-  attachmentSeenUpstream,
+  evaluateAttachmentSettle,
   attachmentSettleTimeoutMs,
+  attachmentSeenTimeoutMs,
 } from "./attachment-settle.mjs";
 
 /**
@@ -3518,9 +3518,11 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
     );
   }
 
+  const names = filePayloads.map((f) => f.name);
   const readComposerPreviewState = () =>
-    page.evaluate(READ_ATTACHMENT_STATE_FN).catch(() => ({
-      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0, errorChips: 0,
+    page.evaluate(READ_ATTACHMENT_STATE_FN, names).catch(() => ({
+      chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0,
+      errorChips: 0, sendEnabled: false, nameMatches: 0,
     }));
 
   const beforeState = await readComposerPreviewState();
@@ -3619,42 +3621,58 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
     throw createRelayError(502, "UPSTREAM_BUSY", "Could not trigger the upstream file upload picker. Please try again later.");
   }
 
-  // 3. Wait until upstream confirms every attachment chip is present and
-  // finished uploading (no progress, image previews loaded, stable).
-  // On timeout/error, fail loudly — never submit without the attachment.
+  // 3. Wait until upstream confirms the attachments are in the composer
+  // and finished uploading (multi-signal, see attachment-settle). Bail
+  // early when nothing appears at all. On timeout/error, fail loudly —
+  // never submit without the attachment.
   const expected = {
     files: filePayloads.length,
     images: filePayloads.filter((f) => /^image\//i.test(f.mimeType)).length,
   };
   const totalBytes = filePayloads.reduce((n, f) => n + f.buffer.length, 0);
-  const uploadDeadline = Date.now() + (
+  const startedAt = Date.now();
+  const uploadDeadline = startedAt + (
     Number(settleTimeoutMs) > 0
       ? Math.max(50, Number(settleTimeoutMs))
       : attachmentSettleTimeoutMs(totalBytes)
   );
+  const seenDeadline = startedAt + attachmentSeenTimeoutMs(totalBytes);
   let seenPreview = false;
   let stableReadyTicks = 0;
   let settled = false;
   let upstreamError = false;
+  let lastReason = "not_seen";
+  let lastState = null;
   while (Date.now() < uploadDeadline) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
     }
     const status = await readComposerPreviewState();
-    if (attachmentSeenUpstream(status, beforeState)) seenPreview = true;
-    if (status.errorChips > 0) { upstreamError = true; break; }
-    if (isAttachmentSettleReady(status, beforeState, expected)) {
+    lastState = status;
+    const ev = evaluateAttachmentSettle(status, beforeState, expected);
+    lastReason = ev.reason;
+    if (ev.seen) seenPreview = true;
+    if (ev.reason === "upstream_error") { upstreamError = true; break; }
+    if (ev.ready) {
       stableReadyTicks += 1;
-      if (stableReadyTicks >= 4) {
-        await page.waitForTimeout?.(400).catch(() => {});
+      if (stableReadyTicks >= 3) {
+        await page.waitForTimeout?.(200).catch(() => {});
         settled = true;
         break;
       }
     } else {
       stableReadyTicks = 0;
+      if (!seenPreview && Date.now() >= seenDeadline) break;
     }
     await page.waitForTimeout?.(250).catch(() => {});
   }
+  try {
+    console.info(`[attach] ${settled ? "settled" : "settle_failed"}`, {
+      path: "dom", reason: lastReason, seenPreview,
+      elapsedMs: Date.now() - startedAt, files: expected.files, bytes: totalBytes,
+      ...(settled ? {} : { state: lastState }),
+    });
+  } catch {}
   if (!settled) {
     throw createRelayError(
       502,
@@ -4071,6 +4089,47 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   imageFormat,
                   skipModelSwitch: true,
                 });
+              }
+            }
+          }
+
+          // Pre-send re-verification: model/tool reconciliation after
+          // attach can drop the attachment chip, and submitting then
+          // sends a bare message Gemini cannot read the file from.
+          // Confirm chips/names are still in the upstream composer;
+          // re-attach once if they vanished, else fail loudly.
+          if (canUsePageNativeAttach && validStagedFiles.length > 0) {
+            const names = validStagedFiles.map((f) => String(f.name || ""));
+            const readState = () =>
+              page.evaluate(READ_ATTACHMENT_STATE_FN, names).catch(() => null);
+            const present = (st) =>
+              Boolean(st) &&
+              (Number(st.chipCount) >= validStagedFiles.length ||
+                Number(st.nameMatches) >= validStagedFiles.length);
+            let st = await readState();
+            if (!present(st)) {
+              try {
+                console.info("[attach] chip_missing_before_send_reattaching", {
+                  files: validStagedFiles.length, state: st,
+                });
+              } catch {}
+              if (nativeX11Display) {
+                const reRes = await x11AttachFilesOnPage(page, validStagedFiles, {
+                  display: nativeX11Display,
+                  withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
+                  signal: controller.signal,
+                });
+                if (!reRes?.ok) {
+                  throw createRelayError(502, "UPSTREAM_BUSY",
+                    "The attachment could not be added upstream; the message was not sent without it. Please retry.");
+                }
+              } else {
+                await attachFilesOnPage(page, validStagedFiles, controller.signal);
+              }
+              st = await readState();
+              if (!present(st)) {
+                throw createRelayError(502, "UPSTREAM_BUSY",
+                  "The attachment is not present in the upstream composer; the message was not sent without it. Please retry.");
               }
             }
           }
