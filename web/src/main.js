@@ -23,6 +23,8 @@ import {
   buildAuthEpochUrl,
   decideBootAuthEpoch,
   decideRemoteAuthTransition,
+  decideStaleEntryNavigation,
+  isBackForwardTraversal,
   generateAuthEpoch,
   getUrlAuthEpoch,
   isStaleHistoryEntry,
@@ -322,6 +324,33 @@ function createAppController() {
 
   function epochUrl(hash = "#/chat") {
     return buildAuthEpochUrl(activeAuthEpoch, hash);
+  }
+
+  // Back-from-home exit: landing on a previous account's entry during
+  // Back/Forward traversal skips it by continuing Back (never rendering or
+  // fetching it), so Back exits the page instead of converting each stale
+  // entry into another home entry. If Back cannot move (stack bottom),
+  // the fallback sanitizes the entry in place after a short grace period.
+  let staleSkipFallbackTimer = null;
+  function clearStaleSkipFallback() {
+    if (staleSkipFallbackTimer) {
+      clearTimeout(staleSkipFallbackTimer);
+      staleSkipFallbackTimer = null;
+    }
+  }
+  function skipStaleEntryOrFallback(fallback) {
+    clearStaleSkipFallback();
+    staleSkipFallbackTimer = setTimeout(() => {
+      staleSkipFallbackTimer = null;
+      fallback();
+    }, 350);
+    staleSkipFallbackTimer?.unref?.();
+    try {
+      window.history.back();
+    } catch {
+      clearStaleSkipFallback();
+      fallback();
+    }
   }
 
   function broadcastAuthTransition(type, epoch, userId = "") {
@@ -767,6 +796,10 @@ function createAppController() {
       const st = appStore.getState();
       const targetCid = String(ev?.cid || "").trim();
       const eventReqId = String(ev?.requestId || "").trim();
+      if (ev?.reason === "conversation_deleted" && targetCid) {
+        appStore.removeOwnedCid?.(targetCid);
+        secondaryViewsCtrl?.invalidateCaches?.({ images: true });
+      }
       if (ev?.reason === "conversation_deleted" && targetCid && st.cid === targetCid) {
         resetToNewChat({ fromHistory: true });
         return;
@@ -2350,6 +2383,14 @@ function createAppController() {
         resetToNewChat({ fromHistory: true });
         return;
       }
+      if (Number(err?.status) === 404 || String(err?.code || "").toUpperCase() === "NOT_FOUND") {
+        // Deleted (or gone) chat opened directly: drop it everywhere.
+        appStore.removeOwnedCid?.(cleanCid);
+        secondaryViewsCtrl?.invalidateCaches?.({ images: true });
+        void sidebarCtrl?.loadConversations?.({ force: true, silent: true });
+        resetToNewChat({ fromHistory: true });
+        return;
+      }
       const translated = translateError(err, { role: appStore.getState().role });
       chatErrorState = {
         message: translated.message,
@@ -3754,6 +3795,9 @@ function createAppController() {
             });
           }
         },
+        onConversationDeleted: () => {
+          secondaryViewsCtrl?.invalidateCaches?.({ images: true });
+        },
         onLogout: (opts) => {
           handleLogoutComplete(opts);
         },
@@ -4130,19 +4174,29 @@ function createAppController() {
     if (bootDecision.action === "stale") {
       rootEl.innerHTML = "";
       pendingPostLoginHash = "";
-      let landingHash = "#/login";
-      try {
-        const me = await api.getMe();
-        if (me?.nodeType) {
-          serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+      const replaceCleanLanding = async () => {
+        let landingHash = "#/login";
+        try {
+          const me = await api.getMe();
+          if (me?.nodeType) {
+            serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
+          }
+          if (me?.user) {
+            landingHash = resolvePostLoginHash("", { nodeType: serverNodeType });
+          }
+        } catch {
+          landingHash = "#/login";
         }
-        if (me?.user) {
-          landingHash = resolvePostLoginHash("", { nodeType: serverNodeType });
-        }
-      } catch {
-        landingHash = "#/login";
+        window.location.replace(buildAuthEpochUrl(activeAuthEpoch, landingHash));
+      };
+      // Back crossed into a previous account's entry: keep going Back so
+      // the user exits, instead of replacing this entry with home and
+      // trapping them behind every remaining stale entry.
+      if (decideStaleEntryNavigation({ traversal: isBackForwardTraversal(window.performance) }) === "skip-back") {
+        skipStaleEntryOrFallback(() => void replaceCleanLanding());
+        return;
       }
-      window.location.replace(buildAuthEpochUrl(activeAuthEpoch, landingHash));
+      await replaceCleanLanding();
       return;
     }
     if (getUrlAuthEpoch(window.location.search) !== activeAuthEpoch) {
@@ -4157,6 +4211,9 @@ function createAppController() {
 
     const handleBrowserHistoryNavigation = (ev) => {
       if (authTransitionInFlight) return;
+      // A popstate means a pending skip-back actually moved; cancel its
+      // stack-bottom fallback (a fresh one is armed below if still stale).
+      if (ev?.type === "popstate") clearStaleSkipFallback();
       const liveHash = window.location.hash || "";
       if (ev?.type !== "popstate") {
         if (expectedSilentHash && liveHash === expectedSilentHash) {
@@ -4184,23 +4241,34 @@ function createAppController() {
         const safeHash = st.user
           ? resolvePostLoginHash("", { nodeType: serverNodeType })
           : "#/login";
-        expectedSilentHash = safeHash;
-        try {
-          window.history.replaceState(
-            { authEpoch: activeAuthEpoch, view: "chat", cid: "" },
-            "",
-            epochUrl(safeHash),
-          );
-        } catch {}
-        if (!st.user) {
-          if (currentMode !== "login") {
-            destroyWorkspaceShell();
-            renderLoginScreen();
+        const sanitizeInPlace = () => {
+          expectedSilentHash = safeHash;
+          try {
+            window.history.replaceState(
+              { authEpoch: activeAuthEpoch, view: "chat", cid: "" },
+              "",
+              epochUrl(safeHash),
+            );
+          } catch {}
+          if (!st.user) {
+            if (currentMode !== "login") {
+              destroyWorkspaceShell();
+              renderLoginScreen();
+            }
+          } else if (currentMode === "workspace" && serverNodeType !== "slave") {
+            resetToNewChat({ fromHistory: true });
+          } else if (st.user) {
+            void routeCurrentHash(safeHash, { fromHistory: true });
           }
-        } else if (currentMode === "workspace" && serverNodeType !== "slave") {
-          resetToNewChat({ fromHistory: true });
-        } else if (st.user) {
-          void routeCurrentHash(safeHash, { fromHistory: true });
+        };
+        // Back/Forward into a previous account's entry (or a signed-out
+        // chat entry): skip it by continuing Back so Back from home exits
+        // the page. Never render/fetch the stale cid. Manual hash edits
+        // sanitize in place instead.
+        if (decideStaleEntryNavigation({ traversal: ev?.type === "popstate" }) === "skip-back") {
+          skipStaleEntryOrFallback(sanitizeInPlace);
+        } else {
+          sanitizeInPlace();
         }
         return;
       }
@@ -4224,19 +4292,39 @@ function createAppController() {
     // resurrect a previous account's DOM snapshot.
     window.addEventListener("pageshow", (ev) => {
       if (authTransitionInFlight) return;
-      if (!ev?.persisted && getUrlAuthEpoch(window.location.search) === activeAuthEpoch) return;
+      const urlEpoch = getUrlAuthEpoch(window.location.search);
+      const sessionEpoch = readSessionAuthEpoch(safeSessionStorage());
+      const staleSnapshot = Boolean(sessionEpoch && sessionEpoch !== urlEpoch);
+      if (!ev?.persisted && urlEpoch === activeAuthEpoch) return;
+      // bfcache restore of the CURRENT account's own page is safe and must
+      // not be replaced with home (that converted Back targets into home
+      // entries and trapped the user). Only a snapshot from a previous
+      // account era (session epoch moved on) is wiped.
+      if (ev?.persisted && !staleSnapshot && urlEpoch === activeAuthEpoch) return;
       rootEl.innerHTML = "";
       abortActiveChatStreamOnly();
       abortConvLoad();
       closeSharedLightbox();
       const hasUser = Boolean(appStore.getState().user);
-      window.location.replace(
-        epochUrl(
-          hasUser
-            ? resolvePostLoginHash("", { nodeType: serverNodeType })
-            : "#/login",
-        ),
-      );
+      const replaceClean = () => {
+        window.location.replace(
+          buildAuthEpochUrl(
+            sessionEpoch || activeAuthEpoch,
+            hasUser && !staleSnapshot
+              ? resolvePostLoginHash("", { nodeType: serverNodeType })
+              : staleSnapshot
+                ? "#/chat"
+                : "#/login",
+          ),
+        );
+      };
+      if (ev?.persisted) {
+        // Back restored a previous account's snapshot: keep going Back to
+        // exit; sanitize in place only if Back cannot move.
+        skipStaleEntryOrFallback(replaceClean);
+      } else {
+        replaceClean();
+      }
     });
     window.addEventListener("pagehide", () => {
       if (!authTransitionInFlight) return;

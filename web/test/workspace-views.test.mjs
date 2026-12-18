@@ -2218,13 +2218,30 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     const footerLogouts = h.container.querySelectorAll('[data-sidebar-action="logout"]');
     assert.equal(footerLogouts.length, role === "admin" ? 1 : 0, `${role} footer logout count`);
 
+    // Bottom-left avatar/username/tier footer is display-only: not a
+    // button/link, inert, and clicking it opens nothing.
+    const profile = h.container.querySelector(".gem-ws-profile-left");
+    assert.ok(profile, `${role} profile footer present`);
+    assert.ok(!["BUTTON", "A"].includes(profile.tagName), `${role} profile footer is not interactive element`);
+    assert.equal(profile.getAttribute("aria-hidden"), "true");
+    assert.equal(profile.inert, true, `${role} profile footer inert`);
+    profile.click();
+    profile.querySelector(".gem-ws-profile-avatar")?.click();
+    assert.equal(h.doc.body.querySelector(".gem-ws-settings-menu"), null,
+      `${role} clicking avatar/footer must not open any menu`);
+    const stylesCss = await fs.readFile(new URL("../src/styles.css", import.meta.url), "utf8");
+    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*pointer-events: none;/s);
+    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*cursor: default;/s);
+    assert.ok(!stylesCss.includes(".gem-ws-profile-left:hover"), "no hover effect on profile footer");
+    assert.ok(!stylesCss.includes(".gem-ws-profile-left:active"), "no active effect on profile footer");
+
     // Top-right avatar popover (includeTheme: true).
     sidebar.openSettingsMenu(null, { includeTheme: true });
     const menu = h.doc.body.querySelector(".gem-ws-settings-menu");
     assert.ok(menu, `${role} avatar popover should open`);
     assert.equal(menu.getAttribute("data-settings-source"), "header");
 
-    // Platform username header + role badge at the top.
+    // Platform username header at the top (no role/"User" badge).
     const header = menu.querySelector("[data-account-header]");
     assert.ok(header, `${role} account header present`);
     assert.equal(menu.children[0], header, `${role} account header is first`);
@@ -2233,7 +2250,8 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
       role === "admin" ? "admin_u" : "member_u",
       `${role} platform username header`,
     );
-    assert.equal(menu.querySelector("[data-account-role]").textContent, role);
+    assert.equal(menu.querySelector("[data-account-role]"), null, `${role} no role badge next to username`);
+    assert.ok(!/(^|\s)(user|admin)(\s|$)/i.test(header.textContent.replace(role === "admin" ? "admin_u" : "member_u", "")), `${role} header is username only`);
 
     // Theme picker present for everyone; Admin Console stays admin-only.
     assert.equal(menu.querySelectorAll("[data-theme-mode]").length, 3, `${role} theme options`);

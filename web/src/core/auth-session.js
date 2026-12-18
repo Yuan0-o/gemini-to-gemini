@@ -180,6 +180,29 @@ export function isStaleHistoryEntry({ urlEpoch = "", stateEpoch = "", activeEpoc
  * before login may belong to a previous account (`#/chat/<cidA>`, `#/admin`)
  * and is never honored.
  */
+/**
+ * What to do when navigation lands on a stale (previous-account) entry.
+ * Traversal (Back/Forward) must SKIP the entry by continuing Back, so Back
+ * from the new account's home exits the page instead of converting every
+ * stale entry into another home entry the user has to back through one by
+ * one (the stuck-at-home trap). The stale entry is never rendered/fetched
+ * either way. Non-traversal landings (fresh tab, bookmark, manual hash)
+ * replace clean in place. Callers arm a short fallback timer: if Back
+ * cannot move (stack bottom), they sanitize in place instead.
+ */
+export function decideStaleEntryNavigation({ traversal = false } = {}) {
+  return traversal ? "skip-back" : "replace-clean";
+}
+
+export function isBackForwardTraversal(perf = globalThis.performance ?? null) {
+  try {
+    const entries = perf?.getEntriesByType?.("navigation");
+    return entries?.[0]?.type === "back_forward";
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePostLoginHash(_pendingHash = "", { nodeType = "master" } = {}) {
   return String(nodeType).toLowerCase() === "slave" ? "#/admin" : "#/chat";
 }

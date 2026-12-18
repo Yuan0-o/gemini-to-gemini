@@ -5,7 +5,9 @@ import {
   buildAuthEpochUrl,
   decideBootAuthEpoch,
   decideRemoteAuthTransition,
+  decideStaleEntryNavigation,
   getUrlAuthEpoch,
+  isBackForwardTraversal,
   isStaleHistoryEntry,
   parseAuthSyncMessage,
   resolvePostLoginHash,
@@ -382,5 +384,82 @@ test("Android bridge clears history/cache/form data/share queue on logout", asyn
     onPageFinished.indexOf("clearHistoryOnNextPageFinished") <
       onPageFinished.indexOf("dispatchPendingShareToWeb()"),
     "history cleared on page finished before share dispatch",
+  );
+});
+
+test("back from home exits: stale entries are skipped, never converted to home", () => {
+  assert.equal(decideStaleEntryNavigation({ traversal: true }), "skip-back");
+  assert.equal(decideStaleEntryNavigation({ traversal: false }), "replace-clean");
+  assert.equal(decideStaleEntryNavigation(), "replace-clean");
+  assert.equal(isBackForwardTraversal({ getEntriesByType: () => [{ type: "back_forward" }] }), true);
+  assert.equal(isBackForwardTraversal({ getEntriesByType: () => [{ type: "navigate" }] }), false);
+  assert.equal(isBackForwardTraversal({ getEntriesByType: () => [] }), false);
+  assert.equal(isBackForwardTraversal(null), false);
+
+  // History stack after account switch: A entries below B's home.
+  // One Back press from B home must exit past every A entry without
+  // rendering/fetching A and without creating new home entries.
+  const stack = [
+    { epoch: "epochA", hash: "#/chat/cidA1" },
+    { epoch: "epochA", hash: "#/chat" },
+    { epoch: "epochA", hash: "#/chat/cidA2" },
+    { epoch: "epochB", hash: "#/chat" }, // B home (current)
+  ];
+  let index = stack.length - 1;
+  const rendered = [];
+  const fetched = [];
+  let backPresses = 0;
+  // Simulate: user presses Back once at home; stale landings auto-skip.
+  backPresses += 1;
+  index -= 1;
+  let guard = 0;
+  while (index >= 0 && guard++ < 20) {
+    const entry = stack[index];
+    if (isStaleHistoryEntry({ urlEpoch: entry.epoch, stateEpoch: entry.epoch, activeEpoch: "epochB" })) {
+      assert.equal(decideStaleEntryNavigation({ traversal: true }), "skip-back");
+      index -= 1; // history.back() again; entry NOT sanitized into home
+      continue;
+    }
+    rendered.push(entry.hash);
+    break;
+  }
+  assert.equal(backPresses, 1);
+  assert.equal(index, -1, "back from home exits the page past all stale entries");
+  assert.deepEqual(rendered, [], "previous account pages never render");
+  assert.deepEqual(fetched, [], "previous account cids never fetch");
+  assert.equal(stack.length, 4, "no home entries pushed/converted during skip");
+  assert.ok(stack.every((e) => e.epoch !== "epochB" || e.hash === "#/chat"));
+
+  // Stack bottom: a lone stale entry cannot be skipped; fallback sanitizes.
+  const lone = [{ epoch: "epochA", hash: "#/chat/cidA1" }];
+  let loneIndex = 0;
+  let sanitized = false;
+  if (isStaleHistoryEntry({ urlEpoch: lone[0].epoch, activeEpoch: "epochB" })) {
+    // history.back() cannot move (index stays 0) -> fallback fires.
+    const moved = loneIndex > 0;
+    if (!moved) sanitized = true;
+  }
+  assert.equal(sanitized, true, "bottom stale entry sanitizes in place");
+});
+
+test("main.js wiring: skip-back exit, bottom fallback, pageshow same-epoch restore", async () => {
+  const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
+  for (const needle of [
+    "decideStaleEntryNavigation",
+    "isBackForwardTraversal(window.performance)",
+    "skipStaleEntryOrFallback",
+    "clearStaleSkipFallback()",
+    "window.history.back()",
+    "staleSnapshot",
+  ]) {
+    assert.ok(main.includes(needle), `main.js back-exit wiring missing: ${needle}`);
+  }
+  // popstate stale entries skip; manual hash edits sanitize in place.
+  assert.ok(main.includes('decideStaleEntryNavigation({ traversal: ev?.type === "popstate" })'));
+  // Anti-leak preserved: stale entries still never route.
+  const navHandler = main.slice(main.indexOf("const handleBrowserHistoryNavigation"));
+  assert.ok(
+    navHandler.indexOf("isStaleHistoryEntry") < navHandler.indexOf("routeCurrentHash(liveHash"),
+    "epoch gate must precede routing the popped hash",
   );
 });

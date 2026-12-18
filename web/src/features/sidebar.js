@@ -189,6 +189,7 @@ export function createSidebar(options = {}) {
     onBeforeLeaveConversation = null,
     onTempChatDisposed = null,
     onPendingCidResolved = null,
+    onConversationDeleted = null,
     onLogout = null,
     onStateChange = null,
   } = options || {};
@@ -1183,6 +1184,8 @@ export function createSidebar(options = {}) {
     try {
       await api.deleteConversation(targetCid);
       store.removeOwnedCid?.(targetCid);
+      // Deleted chat media must vanish from Images Studio immediately.
+      try { onConversationDeleted?.(targetCid); } catch {}
       drafts?.discardDraft?.(targetCid);
       const latestState = store.getState();
       if (latestState.cid === targetCid && !latestState.isTemporary) {
@@ -1516,12 +1519,7 @@ export function createSidebar(options = {}) {
         accountName.setAttribute("data-account-username", "true");
         accountName.textContent =
           normalizeText(currentState.user.username) || "Account";
-        const accountRole = doc.createElement("span");
-        accountRole.className = "gem-ws-popover-account-role";
-        accountRole.setAttribute("data-account-role", "true");
-        accountRole.textContent = isAdminRole(currentState.user) ? "admin" : "user";
         accountHeader.appendChild(accountName);
-        accountHeader.appendChild(accountRole);
         sections.push([accountHeader]);
       }
       const navSection = [];
@@ -2242,6 +2240,9 @@ export function createSidebar(options = {}) {
 
     const profileLeft = doc.createElement("div");
     profileLeft.className = "gem-ws-profile-left";
+    // Display only (avatar + username + tier): completely non-interactive.
+    profileLeft.setAttribute("aria-hidden", "true");
+    try { profileLeft.inert = true; } catch {}
     const avatarEl = doc.createElement("span");
     avatarEl.className = avatarStreamUrl
       ? "gem-ws-profile-avatar has-img"
@@ -2290,7 +2291,6 @@ export function createSidebar(options = {}) {
         openSettingsMenu(settingsBtn, { includeTheme: false });
       };
       settingsBtn.addEventListener("click", openSidebarSettings);
-      profileLeft.addEventListener("click", openSidebarSettings);
       footerRow.appendChild(settingsBtn);
     }
     if (isAdminRole(state.user)) {

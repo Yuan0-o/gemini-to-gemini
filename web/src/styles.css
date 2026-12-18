@@ -3926,12 +3926,11 @@ html.dark .gem-ws-conv-item.is-active {
   flex: 1;
   padding: 4px 6px;
   border-radius: 9999px;
-  cursor: pointer;
-  transition: background-color 150ms ease;
-}
-
-.gem-ws-profile-left:hover {
-  background: var(--surface-hover);
+  /* Display only: no hover/active/click reaction at all. */
+  cursor: default;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .gem-ws-profile-avatar {
