@@ -25,13 +25,13 @@ test("camera input uses capture=environment and image accept", () => {
 });
 
 test("attachment stage labels are truthful", () => {
-  assert.match(
+  assert.equal(
     attachmentStageLabel({ status: ATTACHMENT_STATUS.UPLOADED, uploadStage: "staged", uploadPath: "staged://x" }),
-    /Ready to send · uploads to Gemini when you send/,
+    "Ready to send",
   );
   assert.equal(
     attachmentStageLabel({ status: ATTACHMENT_STATUS.UPLOADED, uploadStage: "google", uploadPath: "google://x" }),
-    "Ready in Gemini",
+    "In Gemini",
   );
   assert.match(
     attachmentStageLabel({ status: ATTACHMENT_STATUS.UPLOADING, progress: 40 }),
@@ -44,14 +44,14 @@ test("uploading_attachments status is visible, then ready replaces it", () => {
   const uploading = applyTurnSseDelta(base, "status", {
     stage: "uploading_attachments",
     phase: "uploading_attachments",
-    statusText: "Uploading attachments to Gemini… 4s",
+    statusText: "Sending to Gemini… 4s",
   });
-  assert.equal(uploading.thinking.title, "Uploading attachments to Gemini… 4s");
+  assert.equal(uploading.thinking.title, "Sending to Gemini… 4s");
   assert.equal(uploading.thinking.isThinking, true);
   const ready = applyTurnSseDelta(uploading, "status", {
     stage: "attachments_ready",
     phase: "attachments_ready",
-    statusText: "Attachments ready in Gemini",
+    statusText: "In Gemini",
   });
-  assert.equal(ready.thinking.title, "Attachments ready in Gemini");
+  assert.equal(ready.thinking.title, "In Gemini");
 });

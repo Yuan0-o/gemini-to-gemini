@@ -30,6 +30,7 @@ import {
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
+import { startAttachProgress } from "./attach-progress.mjs";
 import {
   READ_ATTACHMENT_STATE_FN,
   evaluateAttachmentSettle,
@@ -4057,31 +4058,29 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           // upstream composer now (eager attach is unsafe on the pooled
           // shared slot page — navigation/conversation switches would
           // clobber chips), so report elapsed progress until verified.
-          let attachProgressTimer = null;
           const attachStartedAt = Date.now();
-          const emitAttachProgress = () => {
-            if (controller.signal.aborted || Date.now() - attachStartedAt > 180_000) {
-              if (attachProgressTimer) clearInterval(attachProgressTimer);
-              attachProgressTimer = null;
-              return;
-            }
-            const secs = Math.max(0, Math.round((Date.now() - attachStartedAt) / 1000));
-            const label = secs > 0
-              ? `Uploading attachments to Gemini… ${secs}s`
-              : "Uploading attachments to Gemini…";
-            tripletEmitter.emitEvent("status", {
-              stage: "uploading_attachments",
-              phase: "uploading_attachments",
-              message: label,
-              statusText: label,
-              elapsedMs: Date.now() - attachStartedAt,
-              files: validStagedFiles.map((f) => String(f.name || "")),
-            });
+          let attachProgress = null;
+          const stopAttachProgress = (reason) => {
+            attachProgress?.stop(reason);
+            attachProgress = null;
           };
+          try {
           if (canUsePageNativeAttach && validStagedFiles.length > 0) {
-            emitAttachProgress();
-            attachProgressTimer = setInterval(emitAttachProgress, 2000);
-            attachProgressTimer.unref?.();
+            attachProgress = startAttachProgress({
+              signal: controller.signal,
+              emit: (elapsedMs) => {
+                const secs = Math.max(0, Math.round(elapsedMs / 1000));
+                const label = secs > 0 ? `Sending to Gemini… ${secs}s` : "Sending to Gemini…";
+                tripletEmitter.emitEvent("status", {
+                  stage: "uploading_attachments",
+                  phase: "uploading_attachments",
+                  message: label,
+                  statusText: label,
+                  elapsedMs,
+                  files: validStagedFiles.map((f) => String(f.name || "")),
+                });
+              },
+            });
             if (nativeX11Display) {
               const attachRes = await x11AttachFilesOnPage(page, validStagedFiles, {
                 display: nativeX11Display,
@@ -4092,7 +4091,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 throw createRelayError(
                   502,
                   "UPSTREAM_BUSY",
-                  "The attachment could not be added upstream; the message was not sent without it. Please retry."
+                  "Attachment failed · Retry"
                 );
               }
             } else {
@@ -4143,7 +4142,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 });
                 if (!reRes?.ok) {
                   throw createRelayError(502, "UPSTREAM_BUSY",
-                    "The attachment could not be added upstream; the message was not sent without it. Please retry.");
+                    "Attachment failed · Retry");
                 }
               } else {
                 await attachFilesOnPage(page, validStagedFiles, controller.signal);
@@ -4151,19 +4150,22 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               st = await readState();
               if (!present(st)) {
                 throw createRelayError(502, "UPSTREAM_BUSY",
-                  "The attachment is not present in the upstream composer; the message was not sent without it. Please retry.");
+                  "Attachment failed · Retry");
               }
             }
           }
 
-          if (attachProgressTimer) {
-            clearInterval(attachProgressTimer);
-            attachProgressTimer = null;
+          } catch (attachErr) {
+            stopAttachProgress(controller.signal.aborted ? "aborted" : "failed");
+            throw attachErr;
+          }
+          if (attachProgress) {
+            stopAttachProgress("ready");
             tripletEmitter.emitEvent("status", {
               stage: "attachments_ready",
               phase: "attachments_ready",
-              message: "Attachments ready in Gemini",
-              statusText: "Attachments ready in Gemini",
+              message: "In Gemini",
+              statusText: "In Gemini",
               elapsedMs: Date.now() - attachStartedAt,
             });
             try {

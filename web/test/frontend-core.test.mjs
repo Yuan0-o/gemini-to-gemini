@@ -201,7 +201,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Add files and tools", "Upload a file", "Upload an image", "Import a code folder",
     "Deep Research", "Canvas", "Create image", "Create video",
     "Create music", "Guided Learning", "Send", "Stop generating",
-    "Uploading ({progress}%)", "Cancel upload", "Upload again", "Remove attachment",
+    "Uploading ({progress}%)", "Cancel", "Retry", "Remove attachment",
     // Streaming state and reply controls (37)
     "Thinking...", "Thought for {seconds} seconds", "Show thinking", "Hide thinking",
     "Generating reply...", "Searching sources...", "Creating your image, please wait...", "Creating your video, please wait...",

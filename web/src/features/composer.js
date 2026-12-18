@@ -60,11 +60,11 @@ export function attachmentStageLabel(item) {
   if (item.status === ATTACHMENT_STATUS.UPLOADING || item.status === ATTACHMENT_STATUS.QUEUED) {
     return item.progressLabel || formatUploadProgress(item.progress);
   }
-  if (item.status === ATTACHMENT_STATUS.FAILED) return item.error || UI_COPY.feedback.serviceUnavailable;
+  if (item.status === ATTACHMENT_STATUS.FAILED) return "Failed";
   const staged = item.uploadStage === "staged" || String(item.uploadPath || "").startsWith("staged://");
   return staged
-    ? "Ready to send · uploads to Gemini when you send"
-    : "Ready in Gemini";
+    ? "Ready to send"
+    : "In Gemini";
 }
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
@@ -2144,7 +2144,7 @@ export function createComposer(options = {}) {
       subEl.textContent = item.progressLabel || formatUploadProgress(item.progress);
     } else if (item.status === ATTACHMENT_STATUS.FAILED) {
       subEl.className = "gem-attach-error";
-      subEl.textContent = item.error || UI_COPY.feedback.serviceUnavailable;
+      subEl.textContent = "Failed";
     } else if (isStagedOnly) {
       // Bytes are on our server only; Google receives the file when the
       // message is sent and the send waits for upstream confirmation.

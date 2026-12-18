@@ -564,7 +564,7 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       // status events were dropped here and the appStore phase is never
       // rendered, so the UI stayed on the staged copy even after the file
       // had reached Google.
-      next.thinking.title = statusMsg || "Uploading attachments to Gemini…";
+      next.thinking.title = statusMsg || "Sending to Gemini…";
       next.thinking.isThinking = true;
       next.isStreaming = true;
     } else if (payload.stage === "retrying" || /retrying|resending/i.test(statusMsg)) {
