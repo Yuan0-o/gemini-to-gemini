@@ -555,11 +555,11 @@ export function createServerRuntime({
       proxy: maskProxyUrl(resolveDefaultProxy()),
       relayMode: RELAY_MODE_LOCAL_10808,
       proxyReachable: Boolean(proxyReachable),
-      gatewayLoginUrl: gateway.cfg.loginUrl || "",
+      gatewayLoginUrl: gateway.effectiveLoginUrl(req.headers["x-forwarded-host"] || req.headers.host) || "",
     });
   });
 
-  app.get("/sw-escape.js", (_req, res) => { res.setHeader("Content-Type","application/javascript; charset=utf-8"); res.setHeader("Cache-Control","no-cache, no-store, must-revalidate"); res.setHeader("Service-Worker-Allowed","/"); res.send(gateway.swEscapeSource()); });
+  app.get("/sw-escape.js", (req, res) => { res.setHeader("Content-Type","application/javascript; charset=utf-8"); res.setHeader("Cache-Control","no-cache, no-store, must-revalidate"); res.setHeader("Service-Worker-Allowed","/"); res.send(gateway.swEscapeSource(req.headers["x-forwarded-host"] || req.headers.host)); });
 
   app.get("/api/ready", async (_req, res) => {
     const x11 = await x11ReadinessProbeFn().catch((err) => ({
