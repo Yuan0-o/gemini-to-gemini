@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { detectPreviewType } from "../src/features/attachment-preview.js";
-import { applyTurnSseDelta } from "../src/render/turn-renderer.js";
+import { applyTurnSseDelta, createCachedBlobFetcher } from "../src/render/turn-renderer.js";
 
 test("preview types cover canvas file formats; office previews inline by subtype", () => {
   assert.equal(detectPreviewType({ name: "r.pdf" }).type, "pdf");
@@ -64,4 +64,32 @@ test("file chip: click previews via attachment preview, download button download
   assert.match(preview, /fetchBlobOverride/);
   assert.match(preview, /Preview is not available for office documents/);
   assert.match(preview, /import\("\.\/office-preview\.js"\)/);
+});
+
+test("cached blob fetcher: rejection clears cache so retry succeeds", async () => {
+  let calls = 0;
+  const fetchBlob = createCachedBlobFetcher(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("transient 410");
+    return new Blob(["deck"]);
+  });
+  await assert.rejects(fetchBlob(), /transient 410/);
+  const blob = await fetchBlob();
+  assert.equal(await blob.text(), "deck");
+  assert.equal(calls, 2, "retry after rejection must re-fetch, not replay the failure");
+  // Success stays cached/shared.
+  assert.equal(await fetchBlob(), blob);
+  assert.equal(calls, 2);
+});
+
+test("cached blob fetcher: concurrent calls share one fetch", async () => {
+  let calls = 0;
+  const fetchBlob = createCachedBlobFetcher(async () => {
+    calls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return new Blob(["x"]);
+  });
+  const [a, b] = await Promise.all([fetchBlob(), fetchBlob()]);
+  assert.equal(a, b);
+  assert.equal(calls, 1);
 });

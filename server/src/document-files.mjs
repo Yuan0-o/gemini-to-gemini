@@ -94,8 +94,10 @@ const FORMAT_PATTERNS = [
   ["xls", /\.xls\b(?!\w)/i],
   ["csv", /\bcsv\b|\.csv\b/i],
   ["tsv", /\btsv\b|\.tsv\b/i],
-  ["pptx", /\bpptx\b|\.pptx\b|powerpoint\b|幻灯片|演示文稿/i],
-  ["ppt", /\bppt\b|\.ppt\b/i],
+  // Bare "ppt" means a modern PowerPoint deck (like bare "word"/"excel"
+  // -> docx/xlsx); only an explicit ".ppt" filename is legacy HTML ppt.
+  ["pptx", /\bpptx\b|\.pptx\b|\bppt\b|powerpoint\b|幻灯片|演示文稿/i],
+  ["ppt", /\.ppt\b(?!x)/i],
   ["md", /\bmarkdown\b|(?:^|[^a-z0-9_])\.?md(?![a-z0-9_])/i],
   ["html", /\bhtml?\b|\.html?\b|网页文件/i],
   ["json", /\bjson\b|\.json\b/i],
@@ -110,7 +112,7 @@ const FORMAT_PATTERNS = [
 const TARGET_FORMAT_ALIASES = Object.freeze({
   pdf: "pdf", docx: "docx", doc: "doc", word: "docx",
   xlsx: "xlsx", xls: "xls", excel: "xlsx", spreadsheet: "xlsx",
-  csv: "csv", tsv: "tsv", pptx: "pptx", ppt: "ppt", powerpoint: "pptx",
+  csv: "csv", tsv: "tsv", pptx: "pptx", ppt: "pptx", powerpoint: "pptx",
   md: "md", markdown: "md", html: "html", htm: "html", json: "json",
   txt: "txt", text: "txt", rtf: "rtf", zip: "zip",
   yaml: "yaml", yml: "yaml", xml: "xml", epub: "epub",
@@ -145,7 +147,9 @@ function targetFormatFromText(s) {
   )) {
     if (/^plain\s+text$/i.test(m[1] || "")) push(m.index, "txt");
     else if (m[2] && TARGET_FORMAT_ALIASES[m[2].toLowerCase()]) {
-      push(m.index, TARGET_FORMAT_ALIASES[m[2].toLowerCase()]);
+      // Explicit ".ppt"/".doc"/".xls" stays legacy; bare "ppt" -> pptx.
+      const token = m[2].toLowerCase();
+      push(m.index, String(m[1] || "").startsWith(".") ? token : TARGET_FORMAT_ALIASES[token]);
     }
   }
   // Chinese target token: "转成 md" / "导出为 MD" / "做成表格".
@@ -155,7 +159,8 @@ function targetFormatFromText(s) {
   );
   for (const m of s.matchAll(zhTargetRe)) {
     if (m[1] && TARGET_FORMAT_ALIASES[m[1].toLowerCase()]) {
-      push(m.index, TARGET_FORMAT_ALIASES[m[1].toLowerCase()]);
+      const token = m[1].toLowerCase();
+      push(m.index, m[0].toLowerCase().includes(`.${token}`) ? token : TARGET_FORMAT_ALIASES[token]);
     } else if (m[2] === "表格") push(m.index, "xlsx");
     else if (m[2] === "幻灯片" || m[2] === "演示文稿") push(m.index, "pptx");
     else if (m[2]) push(m.index, "pdf");
@@ -257,6 +262,14 @@ export function inferCanvasFileFormat(canvas = {}, { prompt = "" } = {}) {
   if (kind === "code" || kind === "react") {
     return CODE_LANGUAGE_EXT[language] || (kind === "react" ? "jsx" : "txt");
   }
+  // Collapsed code chip (kind lost): strict code language or a generic
+  // code-execution title is source code, never the requested document.
+  if (kind !== "document" && kind !== "html" && kind !== "svg" && kind !== "chart" && kind !== "genui") {
+    const languageExt = CODE_LANGUAGE_EXT[language] || "";
+    if (languageExt && STRICT_CODE_EXTS.has(languageExt)) return languageExt;
+    const stem = cleanStem(title, "").toLowerCase();
+    if (GENERIC_CODE_LABELS.has(stem)) return stem === "python" ? "py" : "txt";
+  }
   const promptFormat = inferFormatFromText(prompt, { genericFallback: false });
   if (promptFormat) return promptFormat;
   const subtitleFormat = inferFormatFromText(canvas.subtitle || "", { genericFallback: false });
@@ -298,38 +311,86 @@ function isDocumentLikeCanvas(canvas = {}) {
  * file with the same stem. H3: when a file was clearly requested but no
  * file/canvas exists, offer the reply itself as a local export.
  */
-const CODE_FILE_EXTS = new Set(Object.values(CODE_LANGUAGE_EXT));
+// Programming-language extensions only. Document/data formats that also
+// appear in CODE_LANGUAGE_EXT (md, txt, csv, html, json, xml, yaml, svg)
+// must never be misclassified as code: a real .pptx next to a legitimate
+// Report.md / summary.html canvas keeps both.
+export const STRICT_CODE_EXTS = new Set([
+  "py", "js", "ts", "jsx", "tsx", "java", "kt", "scala", "groovy", "c",
+  "cpp", "cs", "go", "rs", "swift", "dart", "rb", "php", "pl", "lua", "r",
+  "css", "scss", "sql", "sh", "ps1", "tex", "toml",
+]);
+
+const GENERIC_CODE_LABELS = new Set([
+  "code", "python", "script", "代码", "code execution",
+]);
+
+function genericCodeStem(value = "") {
+  return cleanStem(value || "", "").toLowerCase().replace(/\s+/g, " ").trim();
+}
 
 function isCodeCanvas(canvas = {}) {
-  const kind = String(canvas.kind || canvas.kindHint || "").toLowerCase();
+  const kind = String(canvas.kind || canvas.kindHint || canvas.canvasKind || "").toLowerCase();
   if (kind === "code" || kind === "react") return true;
   const language = String(canvas.language || "").toLowerCase();
-  if (kind !== "document" && language && CODE_LANGUAGE_EXT[language] && language !== "markdown" && language !== "md") {
+  const languageExt = CODE_LANGUAGE_EXT[language] || "";
+  if (kind !== "document" && languageExt && STRICT_CODE_EXTS.has(languageExt)) {
     return true;
   }
-  // Code-execution canvases are often titled just "code".
-  return cleanStem(canvas.title || "", "").toLowerCase() === "code";
+  // Collapsed chips often lose kind/language: a script filename title
+  // ("make_ppt.py") or a generic code-execution label ("code", "Python",
+  // "代码") is still a code canvas, not a document.
+  if (STRICT_CODE_EXTS.has(extensionOf(canvas.title || ""))) return true;
+  return GENERIC_CODE_LABELS.has(genericCodeStem(canvas.title || ""));
+}
+
+/**
+ * The literal "code / FILE" chip: a click-only card scraped from a
+ * <code-block> Download button. Extensionless + generic code stem (or a
+ * FILE fileType) is never a real generated file.
+ */
+export function isBogusClickOnlyCodeFile(file = {}) {
+  if (String(file?.source || "").toLowerCase() !== "click-only") return false;
+  const filename = String(file?.filename || file?.name || "");
+  const stem = genericCodeStem(filename);
+  if (!GENERIC_CODE_LABELS.has(stem)) return false;
+  const ext = extensionOf(filename);
+  const fileType = String(file?.fileType || "").trim().toUpperCase();
+  return !ext || fileType === "FILE" || ext === "file";
 }
 
 function isRealGeneratedFile(file = {}) {
   const source = String(file?.source || "").toLowerCase();
-  return source !== "canvas" && source !== "local-reply";
+  if (source === "canvas" || source === "local-reply") return false;
+  if (isBogusClickOnlyCodeFile(file)) return false;
+  return true;
 }
 
 /**
  * Drop previously synthesized code-block files when a real generated
  * file exists in the same turn (cached turns re-normalized after the
- * real file arrived). Real files and document-canvas files survive.
+ * real file arrived). Bogus extensionless click-only code chips are
+ * always dropped. Real files and document-canvas files survive, and
+ * surviving entries keep their original fileIndex (no renumbering).
  */
 export function dropSynthesizedCodeFiles(generatedFiles = []) {
-  const list = Array.isArray(generatedFiles) ? generatedFiles : [];
+  const list = (Array.isArray(generatedFiles) ? generatedFiles : []).filter(
+    (file) => !isBogusClickOnlyCodeFile(file)
+  );
   if (!list.some(isRealGeneratedFile)) return list;
   return list.filter((file) => {
-    if (String(file?.source || "").toLowerCase() !== "canvas") return true;
-    const kind = String(file?.kind || "").toLowerCase();
+    const source = String(file?.source || "").toLowerCase();
+    if (source === "local-reply") return false;
+    if (source !== "canvas") return true;
+    const kind = String(file?.canvasKind || file?.kind || "").toLowerCase();
     const format = normalizeFormat(file?.format || extensionOf(file?.filename || ""));
-    const stem = cleanStem(file?.filename || file?.name || "", "").toLowerCase();
-    return !(kind === "code" || kind === "react" || stem === "code" || CODE_FILE_EXTS.has(format));
+    const stem = genericCodeStem(file?.filename || file?.name || "");
+    return !(
+      kind === "code" ||
+      kind === "react" ||
+      GENERIC_CODE_LABELS.has(stem) ||
+      STRICT_CODE_EXTS.has(format)
+    );
   });
 }
 
@@ -369,6 +430,7 @@ export function synthesizeDocumentFiles(
       mimeType: mimeForFormat(format),
       language: String(canvas.language || ""),
       kind: String(canvas.kind || canvas.kindHint || ""),
+      canvasKind: String(canvas.kind || canvas.kindHint || ""),
       // Content rides along server-side only; normalizeGeneratedFiles
       // strips it from the client DTO. It lets the download branch render
       // locally without re-opening the upstream panel.
@@ -930,40 +992,92 @@ function buildPptx({ title, content }) {
     )
     .join("");
   const sldIds = slides.map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 2}"/>`).join("");
-  const presRels = slides
-    .map(
-      (_, i) =>
-        `<Relationship Id="rId${i + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
-    )
-    .join("");
+  const presRels =
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>' +
+    slides
+      .map(
+        (_, i) =>
+          `<Relationship Id="rId${i + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
+      )
+      .join("");
+  // Minimal master/layout/theme parts: without them PowerPoint/WPS/
+  // Keynote open locally synthesized decks with a repair warning.
+  const relsXml = (inner) =>
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    inner +
+    "</Relationships>";
+  const spTree =
+    "<p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree>";
+  const slideMasterXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    `<p:cSld>${spTree}</p:cSld>` +
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
+    '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>' +
+    "<p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>";
+  const slideLayoutXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" type="blank" preserve="1">' +
+    `<p:cSld name="Blank">${spTree}</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>`;
+  const themeXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme"><a:themeElements>' +
+    '<a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="44546A"/></a:dk2><a:lt2><a:srgbClr val="E7E6E6"/></a:lt2><a:accent1><a:srgbClr val="4472C4"/></a:accent1><a:accent2><a:srgbClr val="ED7D31"/></a:accent2><a:accent3><a:srgbClr val="A5A5A5"/></a:accent3><a:accent4><a:srgbClr val="FFC000"/></a:accent4><a:accent5><a:srgbClr val="5B9BD5"/></a:accent5><a:accent6><a:srgbClr val="70AD47"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme>' +
+    '<a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme>' +
+    '<a:fmtScheme name="Office"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>' +
+    '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>' +
+    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>' +
+    '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>' +
+    "</a:themeElements></a:theme>";
   return buildZip([
     {
       name: "[Content_Types].xml",
       data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' +
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>' +
         overrides +
         "</Types>",
     },
     {
       name: "_rels/.rels",
-      data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>',
+      data: relsXml(
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+      ),
     },
     {
       name: "ppt/presentation.xml",
       data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldSz cx="9144000" cy="6858000"/><p:sldIdLst>' +
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>' +
         sldIds +
-        "</p:sldIdLst></p:presentation>",
+        '</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>',
     },
     {
       name: "ppt/_rels/presentation.xml.rels",
-      data:
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-        presRels +
-        "</Relationships>",
+      data: relsXml(presRels),
     },
-    ...slides.map((s, i) => ({ name: `ppt/slides/slide${i + 1}.xml`, data: slideXml(s) })),
+    { name: "ppt/slideMasters/slideMaster1.xml", data: slideMasterXml },
+    {
+      name: "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+      data: relsXml(
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+      ),
+    },
+    { name: "ppt/slideLayouts/slideLayout1.xml", data: slideLayoutXml },
+    {
+      name: "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+      data: relsXml(
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
+      ),
+    },
+    { name: "ppt/theme/theme1.xml", data: themeXml },
+    ...slides.flatMap((s, i) => [
+      { name: `ppt/slides/slide${i + 1}.xml`, data: slideXml(s) },
+      {
+        name: `ppt/slides/_rels/slide${i + 1}.xml.rels`,
+        data: relsXml(
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        ),
+      },
+    ]),
   ]);
 }
 

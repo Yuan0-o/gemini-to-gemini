@@ -5,6 +5,7 @@ import {
   parseCsvPreview,
   truncateTextPreview,
   createPreviewHistory,
+  downloadPreviewAttachment,
   fileExtension,
 } from "../src/features/attachment-preview.js";
 import { partitionUserAttachments } from "../src/render/turn-renderer.js";
@@ -124,4 +125,90 @@ test("markdown preview wrapper carries gem-turn-markdown typography (del/s strik
   const src = readFileSync(new URL("../src/features/attachment-preview.js", import.meta.url), "utf8");
   assert.match(src, /gem-att-preview-markdown gem-turn-markdown/);
   assert.match(src, /text\/x-markdown/);
+});
+
+function fakeDownloadDoc() {
+  const anchors = [];
+  const doc = {
+    body: { appendChild() {} },
+    createElement(tag) {
+      const el = { tag, href: "", download: "", clicked: false, click() { this.clicked = true; }, remove() {} };
+      anchors.push(el);
+      return el;
+    },
+  };
+  return { doc, anchors };
+}
+
+test("preview download: fetchBlobOverride wins even when streamUrl is set", async () => {
+  const { doc, anchors } = fakeDownloadDoc();
+  let overrideCalls = 0;
+  const ok = await downloadPreviewAttachment({
+    name: "deck.pptx",
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    streamUrl: "/api/gemini/media/signed-token",
+    fetchBlobOverride: async () => { overrideCalls += 1; return new Blob(["pptx-bytes"]); },
+    win: {},
+    doc,
+  });
+  assert.equal(ok, true);
+  assert.equal(overrideCalls, 1, "generated-file recovery chain must not be bypassed by streamUrl");
+  assert.equal(anchors.length, 1);
+  assert.match(anchors[0].href, /^blob:/);
+  assert.equal(anchors[0].download, "deck.pptx");
+  assert.equal(anchors[0].clicked, true);
+});
+
+test("preview download: Android bridge saves the override blob, no anchor click", async () => {
+  const { doc, anchors } = fakeDownloadDoc();
+  const saved = [];
+  const win = { btoa: globalThis.btoa };
+  win.AndroidDownloadBridge = {
+    saveBase64FileAsync(requestId, filename, mimeType, base64) {
+      saved.push({ filename, mimeType, base64 });
+      win.__geminiAndroidDownloadResult(requestId, { ok: true, savedName: filename, bytesWritten: 5 });
+      return true;
+    },
+  };
+  let overrideCalls = 0;
+  const ok = await downloadPreviewAttachment({
+    name: "deck.pptx",
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    streamUrl: "/api/gemini/media/signed-token",
+    fetchBlobOverride: async () => { overrideCalls += 1; return new Blob(["hello"]); },
+    win,
+    doc,
+  });
+  assert.equal(ok, true);
+  assert.equal(overrideCalls, 1);
+  assert.deepEqual(saved, [{
+    filename: "deck.pptx",
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    base64: "aGVsbG8=",
+  }]);
+  assert.equal(anchors.length, 0, "Android WebView must not rely on <a download>");
+});
+
+test("preview download: GeminiAndroidBridge legacy bridge + streamUrl-only fetch", async () => {
+  const { doc, anchors } = fakeDownloadDoc();
+  const saved = [];
+  const win = {
+    btoa: globalThis.btoa,
+    GeminiAndroidBridge: {
+      saveBase64File(filename, mimeType, base64) { saved.push({ filename, mimeType, base64 }); return true; },
+    },
+  };
+  let streamFetches = 0;
+  const ok = await downloadPreviewAttachment({
+    name: "photo.png",
+    mimeType: "image/png",
+    streamUrl: "/api/gemini/media/signed-token",
+    fetchStreamBlob: async () => { streamFetches += 1; return new Blob(["img"]); },
+    win,
+    doc,
+  });
+  assert.equal(ok, true);
+  assert.equal(streamFetches, 1);
+  assert.deepEqual(saved, [{ filename: "photo.png", mimeType: "image/png", base64: "aW1n" }]);
+  assert.equal(anchors.length, 0);
 });

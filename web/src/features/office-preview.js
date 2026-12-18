@@ -11,7 +11,7 @@ import { ensureMammoth, ensureFflate } from "../render/render-vendors.js";
 
 export const PREVIEW_OFFICE_MAX_BYTES = 15 * 1024 * 1024;
 export const PREVIEW_OFFICE_MAX_UNZIPPED_BYTES = 30 * 1024 * 1024;
-export const PREVIEW_OFFICE_MAX_ENTRIES = 200;
+export const PREVIEW_OFFICE_MAX_ENTRIES = 600;
 export const PREVIEW_XLSX_MAX_SHEETS = 20;
 export const PREVIEW_XLSX_MAX_ROWS = 500;
 export const PREVIEW_XLSX_MAX_COLS = 50;
@@ -103,17 +103,36 @@ export function xmlUnescape(s = "") {
     .replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 }
 
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const localNameOf = (tag) => String(tag || "").split(":").pop() || "";
+
 function attr(tagAttrs, name) {
-  const m = String(tagAttrs || "").match(new RegExp(`(?:^|\\s)${name.replace(/[:]/g, "\\:")}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`));
+  // Match by local name so r:id / id / any-prefix:id all resolve, and a
+  // prefixed request (r:embed) matches whatever prefix the producer used.
+  const local = escapeRegExp(localNameOf(name));
+  const m = String(tagAttrs || "").match(
+    new RegExp(`(?:^|\\s)(?:[A-Za-z_][\\w.-]*:)?${local}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`),
+  );
   return m ? xmlUnescape(m[1] ?? m[2] ?? "") : "";
 }
 
-/** All <prefix:tag ...>inner</prefix:tag> (non-greedy; OOXML parts we read don't nest same-tag except p:sp/a:p handled by callers). */
+/**
+ * All <tag ...>inner</tag> / <tag .../> for a local name, with any (or no)
+ * namespace prefix. Self-closing tags are matched FIRST: the old regex let
+ * `[^>]*` swallow the `/` of e.g. <a:t xml:space="preserve"/> and then ate
+ * everything up to the next </a:t>, corrupting python-pptx slides.
+ * (Non-greedy; same-tag nesting is handled by the tree parser below.)
+ */
 function elements(xml, tag) {
+  const local = escapeRegExp(localNameOf(tag));
+  const prefix = "(?:[A-Za-z_][\\w.-]*:)?";
   const out = [];
-  const re = new RegExp(`<${tag}(\\s[^>]*)?>([\\s\\S]*?)</${tag}>|<${tag}(\\s[^>]*)?/>`, "g");
+  const re = new RegExp(
+    `<${prefix}${local}(\\s[^>]*?)?\\/>|<${prefix}${local}(\\s(?:[^>]*[^/>])?)?>([\\s\\S]*?)<\\/${prefix}${local}\\s*>`,
+    "g",
+  );
   let m;
-  while ((m = re.exec(xml))) out.push({ attrs: m[1] || m[3] || "", inner: m[2] || "" });
+  while ((m = re.exec(xml))) out.push({ attrs: m[1] || m[2] || "", inner: m[3] || "" });
   return out;
 }
 
@@ -121,17 +140,25 @@ function textOf(xml, tag) {
   return elements(xml, tag).map((e) => xmlUnescape(e.inner.replace(/<[^>]+>/g, ""))).join("");
 }
 
+/** Relationship Id -> { target, type }; handles <Relationship .../> and <Relationship ...></Relationship>. */
+function parseRelsDetailed(xml = "") {
+  const map = new Map();
+  for (const rel of elements(xml, "Relationship")) {
+    const id = attr(rel.attrs, "Id");
+    if (id) map.set(id, { target: attr(rel.attrs, "Target"), type: attr(rel.attrs, "Type") });
+  }
+  return map;
+}
+
 function parseRels(xml = "") {
   const map = new Map();
-  const re = /<Relationship\b([^>]*)\/>/g;
-  let m;
-  while ((m = re.exec(xml))) map.set(attr(m[1], "Id"), attr(m[1], "Target"));
+  for (const [id, rel] of parseRelsDetailed(xml)) map.set(id, rel.target);
   return map;
 }
 
 function resolveTarget(baseDir, target = "") {
   let t = String(target || "").replace(/\\/g, "/");
-  if (t.startsWith("/")) return t.slice(1);
+  if (t.startsWith("/")) return normalizeZipPath(t.slice(1));
   const parts = (baseDir ? baseDir.split("/") : []).filter(Boolean);
   for (const seg of t.split("/")) {
     if (seg === "..") parts.pop();
@@ -140,7 +167,163 @@ function resolveTarget(baseDir, target = "") {
   return parts.join("/");
 }
 
+/* ---------- XML tree (DOMParser in browser, tokenizer fallback) ----------
+ * Nodes are { local, attrs: Map<localName, value>, children: [node|string] }
+ * so pptx walking is by localName only: p:/a: prefixes, a default namespace
+ * (<sld>), or producer-specific prefixes all parse identically. */
+
+function domToTree(node) {
+  if (!node) return null;
+  if (node.nodeType === 3 || node.nodeType === 4) return node.nodeValue || "";
+  if (node.nodeType !== 1) return null;
+  const attrs = new Map();
+  for (const a of node.attributes || []) {
+    const local = a.localName || localNameOf(a.name);
+    if (!attrs.has(local)) attrs.set(local, a.value);
+  }
+  const children = [];
+  for (const child of node.childNodes || []) {
+    const converted = domToTree(child);
+    if (converted !== null && converted !== "") children.push(converted);
+  }
+  return { local: node.localName || localNameOf(node.tagName), attrs, children };
+}
+
+function parseXmlTreeFallback(xml) {
+  const root = { local: "#root", attrs: new Map(), children: [] };
+  const stack = [root];
+  const src = String(xml || "");
+  let i = 0;
+  while (i < src.length) {
+    const lt = src.indexOf("<", i);
+    if (lt === -1) {
+      const text = xmlUnescape(src.slice(i));
+      if (text) stack[stack.length - 1].children.push(text);
+      break;
+    }
+    if (lt > i) {
+      const text = xmlUnescape(src.slice(i, lt));
+      if (text) stack[stack.length - 1].children.push(text);
+    }
+    if (src.startsWith("<!--", lt)) {
+      const end = src.indexOf("-->", lt + 4);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith("<![CDATA[", lt)) {
+      const end = src.indexOf("]]>", lt + 9);
+      const text = end === -1 ? src.slice(lt + 9) : src.slice(lt + 9, end);
+      if (text) stack[stack.length - 1].children.push(text);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith("<?", lt) || src.startsWith("<!", lt)) {
+      const end = src.indexOf(">", lt + 2);
+      i = end === -1 ? src.length : end + 1;
+      continue;
+    }
+    // Tag end, respecting quoted attribute values.
+    let j = lt + 1;
+    let quote = "";
+    while (j < src.length) {
+      const ch = src[j];
+      if (quote) { if (ch === quote) quote = ""; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === ">") break;
+      j += 1;
+    }
+    if (j >= src.length) break;
+    const inside = src.slice(lt + 1, j);
+    i = j + 1;
+    if (inside.startsWith("/")) {
+      const local = localNameOf(inside.slice(1).trim());
+      // Pop to the matching open tag (tolerates minor malformation).
+      for (let k = stack.length - 1; k > 0; k -= 1) {
+        if (stack[k].local === local) { stack.length = k; break; }
+      }
+      continue;
+    }
+    const selfClosing = /\/\s*$/.test(inside);
+    const body = selfClosing ? inside.replace(/\/\s*$/, "") : inside;
+    const nameMatch = body.match(/^\s*([^\s/>]+)/);
+    if (!nameMatch) continue;
+    const attrs = new Map();
+    const attrRe = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    let am;
+    while ((am = attrRe.exec(body.slice(nameMatch[0].length)))) {
+      const local = localNameOf(am[1]);
+      if (!attrs.has(local)) attrs.set(local, xmlUnescape(am[2] ?? am[3] ?? ""));
+    }
+    const node = { local: localNameOf(nameMatch[1]), attrs, children: [] };
+    stack[stack.length - 1].children.push(node);
+    if (!selfClosing) stack.push(node);
+  }
+  return root.children.find((c) => typeof c === "object") || null;
+}
+
+export function parseXmlTree(xml) {
+  const src = String(xml || "");
+  if (!src.trim()) return null;
+  if (typeof DOMParser === "function") {
+    try {
+      const doc = new DOMParser().parseFromString(src, "application/xml");
+      if (doc?.documentElement && doc.documentElement.localName !== "parsererror") {
+        return domToTree(doc.documentElement);
+      }
+    } catch { /* fall through to tokenizer */ }
+  }
+  return parseXmlTreeFallback(src);
+}
+
+const treeAttr = (node, name) => node?.attrs?.get(localNameOf(name)) || "";
+const childElements = (node) => (node?.children || []).filter((c) => typeof c === "object");
+
+function findDescendant(node, local) {
+  if (!node || typeof node !== "object") return null;
+  if (node.local === local) return node;
+  for (const child of childElements(node)) {
+    const found = findDescendant(child, local);
+    if (found) return found;
+  }
+  return null;
+}
+
+function descendants(node, local, out = []) {
+  if (!node || typeof node !== "object") return out;
+  for (const child of childElements(node)) {
+    if (child.local === local) out.push(child);
+    descendants(child, local, out);
+  }
+  return out;
+}
+
+function treeText(node) {
+  if (typeof node === "string") return node;
+  return (node?.children || []).map(treeText).join("");
+}
+
 /* ---------- zip with caps ---------- */
+
+/** Strip leading ./ and / (and backslashes) from a ZIP entry path. */
+export function normalizeZipPath(path = "") {
+  let p = String(path || "").replace(/\\/g, "/");
+  while (p.startsWith("./")) p = p.slice(2);
+  while (p.startsWith("/")) p = p.slice(1);
+  return p;
+}
+
+/**
+ * Case-insensitive, normalized lookup into an unzipped files map, so
+ * ppt/media/Image1.PNG, ./ppt/slides/slide1.xml, /ppt/... all resolve.
+ */
+export function officeFileEntry(files, path) {
+  if (!files || !path) return undefined;
+  const wanted = normalizeZipPath(path).toLowerCase();
+  for (const key of Object.keys(files)) {
+    if (normalizeZipPath(key).toLowerCase() === wanted) return files[key];
+  }
+  return undefined;
+}
 
 export function unzipOffice(fflate, bytes) {
   let entries = 0;
@@ -164,10 +347,18 @@ export function unzipOffice(fflate, bytes) {
       return /\.(xml|rels|png|jpe?g|gif|webp|bmp)$/i.test(file.name);
     },
   });
-  return files;
+  const normalized = {};
+  for (const [name, data] of Object.entries(files)) {
+    const key = normalizeZipPath(name);
+    if (key && !(key in normalized)) normalized[key] = data;
+  }
+  return normalized;
 }
 
-const xmlOf = (files, path) => (files[path] ? dec.decode(files[path]) : "");
+const xmlOf = (files, path) => {
+  const data = officeFileEntry(files, path);
+  return data ? dec.decode(data) : "";
+};
 
 /* ---------- xlsx ---------- */
 
@@ -238,74 +429,159 @@ export function parseXlsx(files) {
 
 /* ---------- pptx ---------- */
 
-function slideParagraphs(spInner) {
+const isBoldRun = (runNode) => {
+  const rPr = childElements(runNode).find((c) => c.local === "rPr");
+  const b = treeAttr(rPr, "b").toLowerCase();
+  return b === "1" || b === "true" || b === "on";
+};
+
+/** Paragraphs of a txBody (or any node containing a:p), in document order. */
+function slideParagraphs(container) {
   const paras = [];
-  for (const p of elements(spInner, "a:p")) {
+  if (!container) return paras;
+  // a:p are direct children of txBody; fall back to descendants (tc etc.)
+  // without descending into a nested paragraph.
+  let pNodes = childElements(container).filter((c) => c.local === "p");
+  if (!pNodes.length) pNodes = descendants(container, "p");
+  for (const p of pNodes) {
     let text = "";
     let bold = false;
-    for (const r of elements(p.inner, "a:r")) {
-      text += textOf(r.inner, "a:t");
-      const rPr = r.inner.match(/<a:rPr\b([^>]*)/);
-      if (rPr && /\bb="1"/.test(rPr[1])) bold = true;
+    for (const child of childElements(p)) {
+      if (child.local === "r" || child.local === "fld") {
+        if (isBoldRun(child)) bold = true;
+        const t = childElements(child).find((c) => c.local === "t");
+        if (t) text += treeText(t);
+      } else if (child.local === "br") {
+        text += "\n";
+      } else if (child.local === "t") {
+        text += treeText(child); // bare a:t outside a run (rare)
+      }
     }
-    // bare a:t outside runs (rare)
-    if (!text) text = textOf(p.inner, "a:t");
-    const pPr = p.inner.match(/<a:pPr\b([^>]*)/);
-    const level = pPr ? Number(attr(pPr[1], "lvl")) || 0 : 0;
-    if (text.trim()) paras.push({ text, bold, level });
+    const pPr = childElements(p).find((c) => c.local === "pPr");
+    const level = Number(treeAttr(pPr, "lvl")) || 0;
+    const trimmed = text.replace(/\n+$/, "");
+    if (trimmed.trim()) paras.push({ text: trimmed, bold, level });
   }
   return paras;
 }
 
+function placeholderType(shapeNode) {
+  const ph = findDescendant(shapeNode, "ph");
+  return treeAttr(ph, "type");
+}
+
+function slideBlocks(slideRoot, slideRels, slideDir) {
+  const blocks = [];
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.local === "AlternateContent") {
+      // Choice and Fallback describe the same shape: take exactly one.
+      const kids = childElements(node);
+      const chosen = kids.find((c) => c.local === "Choice") || kids.find((c) => c.local === "Fallback");
+      if (chosen) for (const child of childElements(chosen)) walk(child);
+      return;
+    }
+    if (node.local === "pic") {
+      const blip = findDescendant(node, "blip");
+      const target = slideRels.get(treeAttr(blip, "embed"))?.target || "";
+      if (target) blocks.push({ type: "image", path: resolveTarget(slideDir, target) });
+      return;
+    }
+    if (node.local === "graphicFrame") {
+      const tbl = findDescendant(node, "tbl");
+      if (tbl) {
+        const rows = childElements(tbl)
+          .filter((c) => c.local === "tr")
+          .map((tr) => childElements(tr)
+            .filter((c) => c.local === "tc")
+            .map((tc) => slideParagraphs(findDescendant(tc, "txBody") || tc)
+              .map((para) => para.text).join("\n")));
+        if (rows.length) blocks.push({ type: "table", rows });
+        return;
+      }
+      const paras = slideParagraphs(findDescendant(node, "txBody"));
+      if (paras.length) blocks.push({ type: "text", paras });
+      return;
+    }
+    if (node.local === "sp" || node.local === "cxnSp") {
+      const phType = placeholderType(node);
+      const paras = slideParagraphs(findDescendant(node, "txBody") || node);
+      if (paras.length) {
+        blocks.push({ type: phType === "title" || phType === "ctrTitle" ? "title" : "text", paras });
+      }
+      return;
+    }
+    // grpSp / spTree / cSld / sld and other containers: recurse in order,
+    // skipping property subtrees that never contain shapes.
+    for (const child of childElements(node)) {
+      if (/Pr$/.test(child.local) && child.local !== "txBody") continue;
+      walk(child);
+    }
+  };
+  walk(findDescendant(slideRoot, "spTree") || slideRoot);
+  return blocks;
+}
+
+function slideNotes(notesXml) {
+  if (!notesXml) return [];
+  const root = parseXmlTree(notesXml);
+  if (!root) return [];
+  const notes = [];
+  const shapes = descendants(root, "sp");
+  if (shapes.length) {
+    for (const shape of shapes) {
+      const phType = placeholderType(shape);
+      if (["sldNum", "dt", "ftr", "hdr"].includes(phType)) continue;
+      for (const para of slideParagraphs(findDescendant(shape, "txBody") || shape)) {
+        notes.push(para.text);
+      }
+    }
+    return notes.filter((t) => t.trim());
+  }
+  return descendants(root, "p")
+    .map((p) => slideParagraphs({ children: [p] })[0]?.text || "")
+    .filter((t) => t.trim() && !/^\d+$/.test(t.trim()));
+}
+
 export function parsePptx(files) {
-  const pres = xmlOf(files, "ppt/presentation.xml");
-  const rels = parseRels(xmlOf(files, "ppt/_rels/presentation.xml.rels"));
+  const presRoot = parseXmlTree(xmlOf(files, "ppt/presentation.xml"));
+  const rels = parseRelsDetailed(xmlOf(files, "ppt/_rels/presentation.xml.rels"));
   let order = [];
-  const sldIdLst = elements(pres, "p:sldIdLst")[0]?.inner || "";
-  for (const id of elements(sldIdLst, "p:sldId")) {
-    const target = rels.get(attr(id.attrs, "r:id"));
+  const sldIdLst = findDescendant(presRoot, "sldIdLst");
+  for (const idNode of childElements(sldIdLst).filter((c) => c.local === "sldId")) {
+    const target = rels.get(treeAttr(idNode, "id"))?.target || "";
     if (target) order.push(resolveTarget("ppt", target));
   }
   if (!order.length) {
     order = Object.keys(files)
-      .filter((p) => /^ppt\/slides\/slide\d+\.xml$/.test(p))
-      .sort((a, b) => Number(a.match(/(\d+)/)[1]) - Number(b.match(/(\d+)/)[1]));
+      .map(normalizeZipPath)
+      .filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p))
+      .sort((a, b) => Number(a.match(/slide(\d+)/i)[1]) - Number(b.match(/slide(\d+)/i)[1]));
   }
   const total = order.length;
   order = order.slice(0, PREVIEW_PPTX_MAX_SLIDES);
   const slides = order.map((path) => {
-    const xml = xmlOf(files, path);
-    const slideRels = parseRels(xmlOf(files, path.replace(/slides\/(slide\d+\.xml)$/, "slides/_rels/$1.rels")));
-    const blocks = [];
-    // shapes in document order: split by p:sp / p:graphicFrame / p:pic
-    const shapeRe = /<p:(sp|graphicFrame|pic)\b[^>]*>([\s\S]*?)<\/p:\1>/g;
-    let m;
-    while ((m = shapeRe.exec(xml))) {
-      const [, kind, inner] = m;
-      if (kind === "pic") {
-        const blip = inner.match(/<a:blip\b([^>]*)/);
-        const target = blip ? slideRels.get(attr(blip[1], "r:embed")) : "";
-        if (target) blocks.push({ type: "image", path: resolveTarget("ppt/slides", target) });
-        continue;
-      }
-      if (inner.includes("<a:tbl")) {
-        const rows = elements(inner, "a:tr").map((tr) =>
-          elements(tr.inner, "a:tc").map((tc) => textOf(tc.inner, "a:t")));
-        if (rows.length) blocks.push({ type: "table", rows });
-        continue;
-      }
-      const ph = inner.match(/<p:ph\b([^>]*)/);
-      const phType = ph ? attr(ph[1], "type") : "";
-      const paras = slideParagraphs(inner);
-      if (paras.length) {
-        blocks.push({ type: phType === "title" || phType === "ctrTitle" ? "title" : "text", paras });
+    const slideDir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "ppt/slides";
+    const slideFile = path.slice(path.lastIndexOf("/") + 1);
+    const slideRels = parseRelsDetailed(
+      xmlOf(files, `${slideDir}/_rels/${slideFile}.rels`),
+    );
+    const root = parseXmlTree(xmlOf(files, path));
+    const blocks = root ? slideBlocks(root, slideRels, slideDir) : [];
+    // Speaker notes: resolve via the slide's notesSlide relationship
+    // (the notes part need not share the slide's number), path fallback.
+    let notesPath = "";
+    for (const rel of slideRels.values()) {
+      if (/notesSlide$/i.test(rel.type || "") && rel.target) {
+        notesPath = resolveTarget(slideDir, rel.target);
+        break;
       }
     }
-    const notesPath = path.replace("ppt/slides/slide", "ppt/notesSlides/notesSlide");
-    const notesXml = xmlOf(files, notesPath);
-    const notes = notesXml
-      ? elements(notesXml, "a:p").map((p) => textOf(p.inner, "a:t")).filter((t) => t.trim() && !/^\d+$/.test(t.trim()))
-      : [];
+    if (!notesPath) {
+      const num = slideFile.match(/slide(\d+)\.xml$/i)?.[1];
+      if (num) notesPath = `ppt/notesSlides/notesSlide${num}.xml`;
+    }
+    const notes = slideNotes(notesPath ? xmlOf(files, notesPath) : "");
     return { blocks, notes };
   });
   return { slides, total, truncated: total > PREVIEW_PPTX_MAX_SLIDES };
@@ -318,27 +594,55 @@ function imageMime(path = "") {
   return { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp" }[ext] || "application/octet-stream";
 }
 
+/** Infer the OOXML subtype from the archive's main part, if present. */
+export function inferOoxmlSubtype(files) {
+  if (officeFileEntry(files, "ppt/presentation.xml")) return "pptx";
+  if (officeFileEntry(files, "word/document.xml")) return "docx";
+  if (officeFileEntry(files, "xl/workbook.xml")) return "xlsx";
+  return "";
+}
+
+const LEGACY_TO_OOXML = { doc: "docx", xls: "xlsx", ppt: "pptx" };
+
 export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjectUrl, isDestroyed }) {
   const destroyed = () => Boolean(isDestroyed?.());
   if (bytes.length > PREVIEW_OFFICE_MAX_BYTES) {
     throw new OfficePreviewUnsupported("This document is too large to preview.");
   }
   const kind = sniffOfficeKind(bytes);
+  let effectiveSubtype = subtype;
+  let prefetchedFiles = null;
 
   if (subtype === "doc" || subtype === "xls" || subtype === "ppt") {
     if (kind === "ole2") {
       throw new OfficePreviewUnsupported("Preview is not available for legacy binary Office documents.");
     }
-    if (kind !== "html") {
+    if (kind === "html") {
+      const text = dec.decode(bytes.slice(0, 1024 * 1024));
+      const bodyMatch = text.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+      const wrap = doc.createElement("div");
+      wrap.className = "gem-att-preview-docx gem-markdown";
+      wrap.innerHTML = sanitizeOfficeHtml(bodyMatch ? bodyMatch[1] : text);
+      bodyEl.replaceChildren(wrap);
+      return;
+    }
+    if (kind !== "zip") {
       throw new OfficePreviewUnsupported("Preview is not available for this document.");
     }
-    const text = dec.decode(bytes.slice(0, 1024 * 1024));
-    const bodyMatch = text.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-    const wrap = doc.createElement("div");
-    wrap.className = "gem-att-preview-docx gem-markdown";
-    wrap.innerHTML = sanitizeOfficeHtml(bodyMatch ? bodyMatch[1] : text);
-    bodyEl.replaceChildren(wrap);
-    return;
+    // A real OOXML ZIP served with a legacy .ppt/.doc/.xls name: upgrade
+    // to the modern subtype (inferred from the main part when possible)
+    // instead of refusing to preview it.
+    const fflate = await ensureFflate();
+    if (destroyed()) return;
+    if (!fflate?.unzipSync) throw new OfficePreviewUnsupported("Preview is not available for this document.");
+    try {
+      prefetchedFiles = unzipOffice(fflate, bytes);
+    } catch (err) {
+      if (err?.unsupported) throw err;
+      throw new OfficePreviewUnsupported("This document could not be read.");
+    }
+    if (destroyed()) return;
+    effectiveSubtype = inferOoxmlSubtype(prefetchedFiles) || LEGACY_TO_OOXML[subtype];
   }
 
   if (kind === "ole2") {
@@ -348,7 +652,7 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
     throw new OfficePreviewUnsupported("This document could not be read.");
   }
 
-  if (subtype === "docx") {
+  if (effectiveSubtype === "docx") {
     const mammoth = await ensureMammoth();
     if (destroyed()) return;
     if (!mammoth?.convertToHtml) throw new OfficePreviewUnsupported("Preview is not available for this document.");
@@ -383,19 +687,21 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
     return;
   }
 
-  const fflate = await ensureFflate();
-  if (destroyed()) return;
-  if (!fflate?.unzipSync) throw new OfficePreviewUnsupported("Preview is not available for this document.");
-  let files;
-  try {
-    files = unzipOffice(fflate, bytes);
-  } catch (err) {
-    if (err?.unsupported) throw err;
-    throw new OfficePreviewUnsupported("This document could not be read.");
+  let files = prefetchedFiles;
+  if (!files) {
+    const fflate = await ensureFflate();
+    if (destroyed()) return;
+    if (!fflate?.unzipSync) throw new OfficePreviewUnsupported("Preview is not available for this document.");
+    try {
+      files = unzipOffice(fflate, bytes);
+    } catch (err) {
+      if (err?.unsupported) throw err;
+      throw new OfficePreviewUnsupported("This document could not be read.");
+    }
+    if (destroyed()) return;
   }
-  if (destroyed()) return;
 
-  if (subtype === "xlsx") {
+  if (effectiveSubtype === "xlsx") {
     const { sheets, truncated } = parseXlsx(files);
     if (!sheets.length) throw new OfficePreviewUnsupported("This spreadsheet has no sheets to preview.");
     const root = doc.createElement("div");
@@ -449,7 +755,7 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
     return;
   }
 
-  if (subtype === "pptx") {
+  if (effectiveSubtype === "pptx") {
     const { slides, total, truncated } = parsePptx(files);
     if (!slides.length) throw new OfficePreviewUnsupported("This presentation has no slides to preview.");
     const root = doc.createElement("div");
@@ -463,7 +769,7 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
       card.appendChild(badge);
       for (const block of slide.blocks) {
         if (block.type === "image") {
-          const data = files[block.path];
+          const data = officeFileEntry(files, block.path);
           if (!data) continue;
           const url = URL.createObjectURL(new Blob([data], { type: imageMime(block.path) }));
           onObjectUrl?.(url);

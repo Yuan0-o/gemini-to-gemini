@@ -9490,6 +9490,59 @@ export function classifyGeneratedFileStreamFailure(status, { authExpired = false
   return { status: 502, code: "UPSTREAM_BUSY", retryMode: "fetch" };
 }
 
+const ZIP_MAGIC_FORMATS = new Set(["pptx", "docx", "xlsx", "zip", "epub", "odt", "ods", "odp"]);
+
+/**
+ * Magic-byte gate before the 1-day cache: an HTML login/error page
+ * fetched for a .pptx/.docx/.xlsx/.zip (or a non-PDF for .pdf) must
+ * throw 502 instead of poisoning preview+download for a full day.
+ */
+export function assertGeneratedFileMagic(buffer, { filename = "", format = "" } = {}) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  const formats = new Set(
+    [normalizeFormat(format), normalizeFormat(extensionOf(filename))].filter(Boolean)
+  );
+  const isZip = buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b &&
+    ((buf[2] === 0x03 && buf[3] === 0x04) ||
+      (buf[2] === 0x05 && buf[3] === 0x06) ||
+      (buf[2] === 0x07 && buf[3] === 0x08));
+  for (const fmt of formats) {
+    if (ZIP_MAGIC_FORMATS.has(fmt) && !isZip) {
+      throw createRelayError(502, "UPSTREAM_BUSY", `The upstream ${fmt} download was not a valid file`);
+    }
+    if (fmt === "pdf" && buf.subarray(0, 4).toString("latin1") !== "%PDF") {
+      throw createRelayError(502, "UPSTREAM_BUSY", "The upstream pdf download was not a valid file");
+    }
+  }
+  return true;
+}
+
+/**
+ * Upstream suggestedFilename is often generic ("download"); when it
+ * lacks a known extension but the requested name has one (.pptx),
+ * keep the requested name so Content-Type/Disposition stay correct.
+ */
+export function preserveRequestedFilename(suggested = "", requested = "", fallback = "") {
+  const cleanSuggested = String(suggested || "").trim();
+  const cleanRequested = String(requested || "").trim();
+  const suggestedExt = normalizeFormat(extensionOf(cleanSuggested));
+  const requestedExt = normalizeFormat(extensionOf(cleanRequested));
+  const suggestedStem = cleanSuggested.replace(/\.[^.]+$/, "").trim().toLowerCase();
+  if (
+    cleanRequested &&
+    requestedExt &&
+    (!suggestedExt ||
+      suggestedExt === "bin" ||
+      // Generic upstream names ("download", Chromium's "download.txt")
+      // must not clobber the known requested extension.
+      (["download", "file", "untitled"].includes(suggestedStem) &&
+        suggestedExt !== requestedExt))
+  ) {
+    return cleanRequested;
+  }
+  return cleanSuggested || cleanRequested || String(fallback || "").trim();
+}
+
 /**
  * Structure-only DOM probe for missing generated files. Logs tag counts,
  * test-id kinds, reduced button-label kinds, anchor host+first-segment,
@@ -9980,10 +10033,24 @@ export async function downloadGeneratedFile(
           for await (const chunk of stream) chunks.push(Buffer.from(chunk));
         },
       });
+      const buffer = Buffer.concat(chunks);
+      const resolvedFilename = preserveRequestedFilename(
+        inner?.filename || resolvedName || "",
+        reqName,
+        "download.bin"
+      );
+      // Never cache an HTML interstitial as a .pptx/.pdf for a day.
+      assertGeneratedFileMagic(buffer, { filename: resolvedFilename, format: reqFormat });
+      const innerMime = String(inner?.mimeType || "");
       return {
-        buffer: Buffer.concat(chunks),
-        filename: inner?.filename || resolvedName || "download.bin",
-        mimeType: inner?.mimeType || resolvedMime,
+        buffer,
+        filename: resolvedFilename,
+        mimeType:
+          innerMime && innerMime !== "application/octet-stream"
+            ? innerMime
+            : mimeForFormat(reqFormat || extensionOf(resolvedFilename)) !== "application/octet-stream"
+              ? mimeForFormat(reqFormat || extensionOf(resolvedFilename))
+              : innerMime || resolvedMime,
       };
     });
     if (!entry?.buffer?.length) {
@@ -10317,10 +10384,24 @@ export async function downloadGeneratedFile(
             const allTurns = Array.from(
               document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
             );
+            const cleanTextNoIcons = (el) => {
+              if (!el) return "";
+              try {
+                const clone = el.cloneNode(true);
+                clone
+                  .querySelectorAll("mat-icon, gem-icon, svg, .cdk-visually-hidden, .visually-hidden, .sr-only")
+                  .forEach((n) => n.remove());
+                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+              } catch {
+                return String(el.textContent || "").replace(/\s+/g, " ").trim();
+              }
+            };
+            const chipCardSelector = `${chipSelector}, remy-output-artifact-card, drive-card, workspace-card`;
             const collectChips = (scope) =>
-              findDeepAll(scope, `${chipSelector}, remy-output-artifact-card, drive-card, workspace-card`).filter((ch) => {
+              findDeepAll(scope, chipCardSelector).filter((ch) => {
+                // Nested chip inside another chip: outer chip is the file.
+                if (ch.parentElement?.closest?.(chipCardSelector)) return false;
                 if (ch.tagName && ch.tagName.toLowerCase() === "a") {
-                  if (ch.closest("generated-file, generated-file-chip")) return false;
                   const href = String(ch.getAttribute("href") || ch.href || "");
                   return (
                     href.startsWith("blob:") ||
@@ -10329,21 +10410,58 @@ export async function downloadGeneratedFile(
                 }
                 return true;
               });
-            // Click-only cards: same rule as the extractor (download/export
-            // button + visible filename ancestor), addressed by ordinal.
+            // Click-only cards: EXACT same hardened rule as the extractor
+            // (code-block/pre/boundary exclusions, short filename label),
+            // addressed by ordinal, so extractor and downloader agree.
+            const CLICK_ONLY_EXCLUDED =
+              "generated-file, generated-file-chip, code-block, pre, .code-block, [class*='code-block'], code-immersive-panel, immersive-entry-chip, inline-preview, table-block, .table-footer, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources";
+            const CLICK_ONLY_BOUNDARY_TAGS = new Set([
+              "model-response", "response-container", "structured-content-container",
+              "message-content", "code-block", "pre", "table-block",
+            ]);
+            const CLICK_ONLY_FILENAME_RE =
+              /[^\s/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub)\b/i;
+            const clickOnlyCardHasFilenameLabel = (card, dlBtn) => {
+              const btnLabel = String(dlBtn.getAttribute?.("aria-label") || "")
+                .replace(/^(?:Download|Export)\s+/i, "")
+                .replace(/^(?:下载|导出)\s*/, "")
+                .trim();
+              if (btnLabel.length <= 160 && CLICK_ONLY_FILENAME_RE.test(btnLabel)) return true;
+              const candidates = card.querySelectorAll
+                ? card.querySelectorAll(
+                    ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .card-title, .title, .label, span, div, p"
+                  )
+                : [];
+              for (const el of candidates) {
+                const btnAncestor = el.closest?.("button");
+        if (el.closest?.("code-block, pre, mat-icon, gem-icon") || (btnAncestor && btnAncestor !== dlBtn)) continue;
+                const raw = String(el.textContent || "");
+                if (raw.includes("\n")) continue;
+                const text = cleanTextNoIcons(el);
+                if (!text || text.length > 160) continue;
+                if (/[=;{}<>"'`]/.test(text)) continue;
+                const nonIconChildren = Array.from(el.children || []).filter(
+                  (c) => !["mat-icon", "gem-icon", "svg"].includes(String(c.tagName || "").toLowerCase())
+                );
+                const isNameLabel = el.matches?.(
+                  ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title"
+                );
+                if (nonIconChildren.length > 0 && !isNameLabel) continue;
+                if (text.split(/\s+/).length > 6) continue;
+                if (CLICK_ONLY_FILENAME_RE.test(text)) return true;
+              }
+              return false;
+            };
             const collectClickOnly = (scope) => {
               const cards = [];
               for (const btn of findDeepAll(scope, clickOnlySelector)) {
-                if (
-                  btn.closest &&
-                  btn.closest(
-                    "generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources"
-                  )
-                ) continue;
+                if (btn.closest && btn.closest(CLICK_ONLY_EXCLUDED)) continue;
                 let card = btn.parentElement;
                 for (let depth = 0; depth < 4 && card && card !== scope; depth += 1) {
-                  const text = String(card.textContent || "");
-                  if (/\S+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|md|json|html?)\b/i.test(text)) {
+                  if (CLICK_ONLY_BOUNDARY_TAGS.has(String(card.tagName || "").toLowerCase())) break;
+                  const text = String(card.textContent || "").trim();
+                  const containsCode = Boolean(card.querySelector?.("code-block, pre"));
+                  if (!containsCode && text.length <= 400 && clickOnlyCardHasFilenameLabel(card, btn)) {
                     if (!cards.includes(card)) cards.push(card);
                     break;
                   }
@@ -10353,10 +10471,10 @@ export async function downloadGeneratedFile(
               return cards;
             };
             const chipName = (ch) => {
-              const nameEl = ch.querySelector?.(nameSelector);
+              const nameEl = findDeepAll(ch, nameSelector)[0] || ch.querySelector?.(nameSelector);
               const leaf = (() => {
-                for (const el of ch.querySelectorAll?.("span, div, p") || []) {
-                  const t = String(el.textContent || "").trim();
+                for (const el of findDeepAll(ch, "span, div, p")) {
+                  const t = cleanTextNoIcons(el);
                   if (t.length <= 160 && /\.[a-z0-9]{2,6}$/i.test(t) && !t.includes(" ")) return t;
                 }
                 return "";
@@ -10364,10 +10482,10 @@ export async function downloadGeneratedFile(
               return String(
                 ch.getAttribute?.("download") ||
                   nameEl?.getAttribute("title") ||
-                  nameEl?.textContent ||
+                  (nameEl ? cleanTextNoIcons(nameEl) : "") ||
                   ch.getAttribute?.("title") ||
                   leaf ||
-                  (ch.tagName && ch.tagName.toLowerCase() === "a" ? ch.textContent : "") ||
+                  (ch.tagName && ch.tagName.toLowerCase() === "a" ? cleanTextNoIcons(ch) : "") ||
                   ""
               ).trim();
             };
@@ -10419,9 +10537,10 @@ export async function downloadGeneratedFile(
             const isAnchor = targetChip.tagName && targetChip.tagName.toLowerCase() === "a";
             const anchorEl = isAnchor
               ? targetChip
-              : targetChip.querySelector(
+              : findDeepAll(
+                  targetChip,
                   "a[download][href], a[href*='googleusercontent.com'], a[href*='usercontent.google.com'], a[href^='blob:']"
-                );
+                )[0] || null;
             let directUrl = String(
               targetChip.getAttribute?.("data-download-url") ||
                 targetChip.getAttribute?.("data-url") ||
@@ -10434,16 +10553,41 @@ export async function downloadGeneratedFile(
               const mapped = window.__gemBlobUrlMap.get(directUrl);
               if (mapped && String(mapped).startsWith("https://")) directUrl = String(mapped).trim();
             }
-            const iconBtn = Array.from(targetChip.querySelectorAll?.("button") || []).find((b) =>
-              b.querySelector?.("mat-icon[fonticon='download'], mat-icon[fonticon='file_download'], gem-icon[fonticon='download']")
-            );
+            // Deep (Shadow DOM piercing) explicit download control.
+            // Material icons appear as fonticon, data-mat-icon-name, or
+            // ligature text (<mat-icon>download</mat-icon>).
+            const DOWNLOAD_ICON_NAMES = new Set(["download", "file_download", "save_alt"]);
+            const isDownloadIcon = (icon) => {
+              const named = String(
+                icon.getAttribute?.("fonticon") ||
+                  icon.getAttribute?.("data-mat-icon-name") ||
+                  icon.getAttribute?.("data-icon") ||
+                  ""
+              ).trim().toLowerCase();
+              if (DOWNLOAD_ICON_NAMES.has(named)) return true;
+              return DOWNLOAD_ICON_NAMES.has(String(icon.textContent || "").trim().toLowerCase());
+            };
+            const iconBtn = (() => {
+              for (const icon of findDeepAll(targetChip, "mat-icon, gem-icon")) {
+                if (!isDownloadIcon(icon)) continue;
+                return (
+                  icon.closest?.("button, [role='button'], a") || icon
+                );
+              }
+              return null;
+            })();
+            const explicitBtn = findDeepAll(
+              targetChip,
+              "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button button, button.download-icon-button"
+            )[0] || null;
+            // Explicit download button/anchor first: .chip-lr.clickable
+            // opens Gemini's preview modal instead of downloading.
             const clickTarget =
               (isAnchor ? targetChip : null) ||
-              targetChip.querySelector(
-                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button button, .chip-lr.clickable"
-              ) ||
+              explicitBtn ||
               iconBtn ||
               anchorEl ||
+              findDeepAll(targetChip, ".chip-lr.clickable")[0] ||
               targetChip;
             clickTarget.setAttribute("data-gem-dl-target", tag);
             clickTarget.scrollIntoView?.({ block: "center", behavior: "instant" });
@@ -10508,7 +10652,11 @@ export async function downloadGeneratedFile(
         }
 
         const suggestedFilename = sanitizeMediaFilename(
-          download.suggestedFilename?.() || reqName || located.fallbackName || "file.bin",
+          preserveRequestedFilename(
+            download.suggestedFilename?.() || "",
+            reqName,
+            located.fallbackName || "file.bin"
+          ),
           "file.bin"
         );
         const mimeType = sanitizeMimeType(

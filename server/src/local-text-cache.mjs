@@ -1,5 +1,6 @@
 import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
 import { isConversationTombstoned } from "./db.mjs";
+import { dropSynthesizedCodeFiles } from "./document-files.mjs";
 
 /**
  * Local Text-Only Conversation Cache & Sync Store (Ubuntu LAN Engine).
@@ -139,7 +140,9 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
       };
     });
 
-    const rawFiles = Array.isArray(t?.generatedFiles) ? t.generatedFiles : [];
+    const rawFiles = dropSynthesizedCodeFiles(
+      Array.isArray(t?.generatedFiles) ? t.generatedFiles : []
+    );
     const generatedFiles = rawFiles.map((f, fIdx) => {
       const safeFileIndex = Number.isInteger(f?.fileIndex) ? f.fileIndex : fIdx;
       const safeName = String(f?.name || f?.filename || f?.label || "file");
@@ -172,6 +175,9 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null) {
         ...(f?.previewTable && typeof f.previewTable === "object" ? { previewTable: f.previewTable } : {}),
         ...(f?.source ? { source: String(f.source) } : {}),
         ...(f?.canvasId ? { canvasId: String(f.canvasId) } : {}),
+        ...(f?.canvasKind || (f?.source === "canvas" && f?.kind)
+          ? { canvasKind: String(f.canvasKind || f.kind) }
+          : {}),
         ...(f?.format ? { format: String(f.format) } : {}),
         ...(f?.localExport ? { localExport: true } : {}),
         ...(f?.chipLocator && typeof f.chipLocator === "object" ? { chipLocator: f.chipLocator } : {}),
@@ -313,8 +319,10 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           return { ...rest, streamUrl: "" };
         })
       : [],
+    // Strip stale synthesized code chips ("code FILE", code.ppt) from
+    // previously cached conversations without an upstream re-sync.
     generatedFiles: Array.isArray(t?.generatedFiles)
-      ? t.generatedFiles.map((gf) => {
+      ? dropSynthesizedCodeFiles(t.generatedFiles).map((gf) => {
           if (gf?._upstreamUrl) {
             const signed = signOne({ ...gf, kind: "file" });
             const { kind: _kind, ...rest } = signed;

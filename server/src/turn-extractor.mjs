@@ -2139,8 +2139,23 @@ function __createBrowserTurnExtractor() {
       return false;
     };
 
+    const GENERATED_FILE_CHIP_TAGS =
+      "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']";
     const extractGeneratedFile = (fileNode, extractOpts = {}) => {
       if (!fileNode || visitedGeneratedFiles.has(fileNode)) return;
+      // A code block is reply content, never a generated file (its
+      // "Download code" button + a .pptx string in the source used to
+      // scrape as a literal "code / FILE" chip).
+      if (
+        fileNode.matches?.("code-block, pre") ||
+        fileNode.closest?.("code-block, pre")
+      ) {
+        return;
+      }
+      // Nested chip (inner file-chip inside <generated-file>): the outer
+      // chip already represents this file; extracting both duplicates it
+      // and shifts download chip indices.
+      if (fileNode.parentElement?.closest?.(GENERATED_FILE_CHIP_TAGS)) return;
       visitedGeneratedFiles.add(fileNode);
       const isAnchor = safeLowerTag(fileNode) === "a";
       generatedFileStats.matched += 1;
@@ -2213,6 +2228,15 @@ function __createBrowserTurnExtractor() {
       }
       if (filename && fileType && !filename.includes(".") && /^[A-Z0-9]{2,6}$/.test(fileType)) {
         filename = `${filename}.${fileType.toLowerCase()}`;
+      }
+      // Click-only cards must carry a real filename extension; an
+      // extensionless label ("code" from "Download code") is not a file.
+      if (
+        extractOpts.source === "click-only" &&
+        !/\.[a-z0-9]{2,10}$/i.test(String(filename || "").trim())
+      ) {
+        generatedFileStats.droppedNoName += 1;
+        return;
       }
 
       // Pending/hydrating placeholder: spinner, disabled download, no name yet.
@@ -3653,38 +3677,74 @@ function __createBrowserTurnExtractor() {
     )) {
       extractRichCard(extraCard);
     }
-    for (const extraGenFile of findDeepAll(
-      rootEl,
-      "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
-    )) {
-      if (
-        safeLowerTag(extraGenFile) === "generated-file-senna-preview" &&
-        extraGenFile.closest &&
-        extraGenFile.closest("generated-file, generated-file-chip")
-      ) {
+    for (const extraGenFile of findDeepAll(rootEl, GENERATED_FILE_CHIP_TAGS)) {
+      // Skip any chip nested inside another chip (not just senna-preview):
+      // the outer chip is the file, the inner one is its rendering.
+      if (extraGenFile.parentElement?.closest?.(GENERATED_FILE_CHIP_TAGS)) {
         continue;
       }
       extractGeneratedFile(extraGenFile);
     }
     // Click-only file cards: download button + visible filename label,
-    // no anchor and no generated-file tag.
+    // no anchor and no generated-file tag. Hardened against code blocks:
+    // a <code-block> "Download code" button whose Python source mentions
+    // "deck.pptx" must never scrape as a "code / FILE" chip.
+    const CLICK_ONLY_EXCLUDED =
+      "generated-file, generated-file-chip, code-block, pre, .code-block, [class*='code-block'], code-immersive-panel, immersive-entry-chip, inline-preview, table-block, .table-footer, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources";
+    const CLICK_ONLY_BOUNDARY_TAGS = new Set([
+      "model-response", "response-container", "structured-content-container",
+      "message-content", "code-block", "pre", "table-block",
+    ]);
+    const CLICK_ONLY_FILENAME_RE =
+      /[^\s/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub)\b/i;
+    // Filename must appear on a short leaf/label element (or the button's
+    // own aria-label), never in arbitrary multi-line prose/code text.
+    const clickOnlyCardHasFilenameLabel = (card, dlBtn) => {
+      const btnLabel = String(dlBtn.getAttribute?.("aria-label") || "")
+        .replace(/^(?:Download|Export)\s+/i, "")
+        .replace(/^(?:下载|导出)\s*/, "")
+        .trim();
+      if (btnLabel.length <= 160 && CLICK_ONLY_FILENAME_RE.test(btnLabel)) return true;
+      const candidates = card.querySelectorAll
+        ? card.querySelectorAll(
+            ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .card-title, .title, .label, span, div, p"
+          )
+        : [];
+      for (const el of candidates) {
+        const btnAncestor = el.closest?.("button");
+        if (el.closest?.("code-block, pre, mat-icon, gem-icon") || (btnAncestor && btnAncestor !== dlBtn)) continue;
+        const raw = String(el.textContent || "");
+        if (raw.includes("\n")) continue;
+        const text = cleanTextNoIcons(el);
+        if (!text || text.length > 160) continue;
+        if (/[=;{}<>"'`]/.test(text)) continue;
+        // Leaf-ish only: no element children besides icons.
+        const nonIconChildren = Array.from(el.children || []).filter(
+          (c) => !["mat-icon", "gem-icon", "svg"].includes(safeLowerTag(c))
+        );
+        const isNameLabel = el.matches?.(
+          ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title"
+        );
+        if (nonIconChildren.length > 0 && !isNameLabel) continue;
+        if (text.split(/\s+/).length > 6) continue;
+        if (CLICK_ONLY_FILENAME_RE.test(text)) return true;
+      }
+      return false;
+    };
     let clickOnlyOrdinal = 0;
     for (const dlBtn of findDeepAll(
       rootEl,
       "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出']"
     )) {
-      if (
-        dlBtn.closest &&
-        dlBtn.closest(
-          "generated-file, generated-file-chip, model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources"
-        )
-      ) {
+      if (dlBtn.closest && dlBtn.closest(CLICK_ONLY_EXCLUDED)) {
         continue;
       }
       let card = dlBtn.parentElement;
       for (let depth = 0; depth < 4 && card && card !== rootEl; depth += 1) {
-        const text = String(card.textContent || "");
-        if (/\S+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|md|json|html?)\b/i.test(text)) {
+        if (CLICK_ONLY_BOUNDARY_TAGS.has(safeLowerTag(card))) break;
+        const text = String(card.textContent || "").trim();
+        const containsCode = Boolean(card.querySelector?.("code-block, pre"));
+        if (!containsCode && text.length <= 400 && clickOnlyCardHasFilenameLabel(card, dlBtn)) {
           const before = generatedFiles.length;
           extractGeneratedFile(card, {
             source: "click-only",
@@ -5069,6 +5129,12 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       ? String(raw.source)
       : "";
     const canvasId = String(raw.canvasId || "").trim().slice(0, 200);
+    // Persist canvas kind so dropSynthesizedCodeFiles still recognizes
+    // code canvases after serialization / cache re-normalization.
+    const canvasKind =
+      source === "canvas"
+        ? String(raw.canvasKind || raw.kind || "").trim().toLowerCase().replace(/[^a-z-]/g, "").slice(0, 32)
+        : "";
     const format = String(raw.format || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const downloadUrl = cleanCid
       ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}` +
@@ -5154,6 +5220,7 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       ...(previewTable ? { previewTable } : {}),
       ...(source ? { source } : {}),
       ...(canvasId ? { canvasId } : {}),
+      ...(canvasKind ? { canvasKind } : {}),
       ...(format ? { format } : {}),
       ...(raw.localExport ? { localExport: true } : {}),
       ...(raw.chipLocator && typeof raw.chipLocator === "object"
@@ -5546,12 +5613,19 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   const rawGeneratedFiles = dropSynthesizedCodeFiles(
     Array.isArray(src.generatedFiles) ? src.generatedFiles : []
   );
+  // Synthesized entries index after the highest surviving DOM fileIndex:
+  // dropping a bogus chip must not shift real chips or collide with them.
+  const nextSynthesizedIndex =
+    rawGeneratedFiles.reduce((max, f) => {
+      const idx = Number(f?.fileIndex);
+      return Number.isInteger(idx) && idx >= 0 ? Math.max(max, idx + 1) : max;
+    }, rawGeneratedFiles.length);
   const synthesized =
     role === "model"
       ? synthesizeDocumentFiles(
           { canvases, generatedFiles: rawGeneratedFiles, markdown },
           { prompt: String(options.prompt || options.previousUserPrompt || ""), turnIndex }
-        ).map((entry, n) => ({ ...entry, fileIndex: rawGeneratedFiles.length + n }))
+        ).map((entry, n) => ({ ...entry, fileIndex: nextSynthesizedIndex + n }))
       : [];
   const generatedFiles =
     role === "model"

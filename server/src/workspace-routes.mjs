@@ -91,6 +91,24 @@ export function sanitizeRequestedModel(raw, tier = "") {
   return coerceModelForTier(raw, tier);
 }
 
+/**
+ * Cached generated-file lookup for the download route. Exact filename
+ * (case-insensitive) wins; fileIndex is only a fallback when filename
+ * is empty or unmatched, so indices shifted by chip filtering never
+ * cross-wire another file's chipLocator/fileId.
+ */
+export function findCachedGeneratedFile(files = [], { filename = "", fileIndex = 0 } = {}) {
+  const list = Array.isArray(files) ? files : [];
+  const wanted = String(filename || "").trim().toLowerCase();
+  if (wanted) {
+    const byName = list.find(
+      (f) => String(f?.filename || "").trim().toLowerCase() === wanted
+    );
+    if (byName) return byName;
+  }
+  return list.find((f) => Number(f?.fileIndex) === Number(fileIndex)) || null;
+}
+
 // Long-running generation tools (video/music/image/Deep Research) routinely
 // take minutes upstream. The slot layer only enables activity-based deadline
 // extension at >= 600s, so these requests must be given a bounded 600s base
@@ -3714,9 +3732,10 @@ export function createWorkspaceRouter({
         const turn = (cachedConv?.turns || []).find(
           (t) => Number(t.turnIndex) === turnIndex
         ) || (cachedConv?.turns || [])[turnIndex];
-        const file = (turn?.generatedFiles || []).find(
-          (f) => Number(f.fileIndex) === fileIndex || f.filename === filename
-        );
+        const file = findCachedGeneratedFile(turn?.generatedFiles || [], {
+          filename,
+          fileIndex,
+        });
         if (file) {
           blockIndex = Number.isInteger(file.blockIndex) ? file.blockIndex : 0;
           chipLocator = file.chipLocator || null;

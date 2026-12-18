@@ -360,6 +360,26 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
 }
 
 /**
+ * Memoized blob fetcher for a generated-file preview: concurrent/repeat
+ * calls share one promise, but a REJECTED promise is dropped so a later
+ * retry/download inside the preview actually re-fetches instead of
+ * replaying the transient failure forever.
+ */
+export function createCachedBlobFetcher(fetchFn) {
+  let cachedBlobPromise = null;
+  return () => {
+    if (!cachedBlobPromise) {
+      const promise = (async () => fetchFn())();
+      cachedBlobPromise = promise;
+      promise.catch(() => {
+        if (cachedBlobPromise === promise) cachedBlobPromise = null;
+      });
+    }
+    return cachedBlobPromise;
+  };
+}
+
+/**
  * Retry semantics: "fetch" = upstream already generated the turn/file, only
  * extraction/download failed (re-extract from cid, NEVER resend prompt);
  * "generate" = generation itself failed (regenerate/resend).
@@ -1894,7 +1914,14 @@ export function createTurnRenderer(options = {}) {
           // Click = preview (attachment preview: pdf/md/csv/code/image/
           // video inline; office = info + download). Download button
           // above downloads directly.
-          let cachedBlobPromise = null;
+          const cachedFetchBlob = createCachedBlobFetcher(() =>
+            fetchGeneratedFileBlob(file, {
+              api,
+              cid: currentCid,
+              fetchImpl:
+                typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch,
+            }),
+          );
           openAttachmentPreview({
             attachment: {
               name: file.filename || file.name,
@@ -1902,17 +1929,7 @@ export function createTurnRenderer(options = {}) {
               size: file.size,
               mediaId: file.mediaId || file.fileId,
               streamUrl: file.streamUrl || "",
-              fetchBlob: () => {
-                if (!cachedBlobPromise) {
-                  cachedBlobPromise = fetchGeneratedFileBlob(file, {
-                    api,
-                    cid: currentCid,
-                    fetchImpl:
-                      typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch,
-                  });
-                }
-                return cachedBlobPromise;
-              },
+              fetchBlob: () => cachedFetchBlob(),
             },
             cid: currentCid,
             apiClient: api,

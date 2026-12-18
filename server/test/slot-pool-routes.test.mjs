@@ -45,10 +45,11 @@ const {
   formatSafeErrorResponse,
   redactSensitiveErrorText,
   classifyGoogleMediaResponse,
+  isGeneratedFileContentType,
   matchRecentGoogleMediaForBlob,
   parseContentRangeTotal,
 } = slotPoolMod;
-const { createWorkspaceRouter } = workspaceRoutesMod;
+const { createWorkspaceRouter, findCachedGeneratedFile } = workspaceRoutesMod;
 
 test.after(() => {
   try {
@@ -3116,10 +3117,23 @@ test("classifyGoogleMediaResponse: generated-file types, attachment disposition,
     ["https://lh3.googleusercontent.com/rd-gg-dl/a.pdf", "application/pdf"],
     ["https://lh3.googleusercontent.com/rd-gg-dl/a.zip", "application/zip"],
     ["https://contribution.usercontent.google.com/download/a.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+    ["https://contribution.usercontent.google.com/download/a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    ["https://contribution.usercontent.google.com/download/a.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
     ["https://drive.usercontent.google.com/download?id=x", "text/csv"],
   ]) {
     assert.equal(classifyGoogleMediaResponse({ url, ct, cl: 100 })?.kind, "file", ct);
   }
+  // OOXML MIME types contain a dot inside the subtype
+  // (presentationml.presentation) and must classify as files.
+  for (const ct of [
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ]) {
+    assert.equal(isGeneratedFileContentType(ct), true, ct);
+    assert.equal(isGeneratedFileContentType(`${ct}; charset=binary`), true, ct);
+  }
+  assert.equal(isGeneratedFileContentType("text/html"), false);
   // Attachment disposition wins even for HTML/JSON generated files.
   assert.equal(
     classifyGoogleMediaResponse({
@@ -3168,4 +3182,20 @@ test("classifyGoogleMediaResponse: generated-file types, attachment disposition,
   const body = formatSafeErrorResponse(err);
   assert.equal(body.body.retryMode, "fetch");
   assert.equal(body.body.cid, "cid1");
+});
+
+test("findCachedGeneratedFile: exact filename wins over shifted fileIndex", () => {
+  const files = [
+    { filename: "other.pptx", fileIndex: 0, fileId: "gf-other", chipLocator: { kind: "clickOnly", ordinal: 0 } },
+    { filename: "Deck.PPTX", fileIndex: 1, fileId: "gf-deck", chipLocator: { kind: "clickOnly", ordinal: 1 } },
+  ];
+  // fileIndex points at other.pptx, filename must win (case-insensitive).
+  assert.equal(
+    findCachedGeneratedFile(files, { filename: "deck.pptx", fileIndex: 0 })?.fileId,
+    "gf-deck"
+  );
+  // Fallback to fileIndex only when filename empty/unmatched.
+  assert.equal(findCachedGeneratedFile(files, { filename: "", fileIndex: 0 })?.fileId, "gf-other");
+  assert.equal(findCachedGeneratedFile(files, { filename: "missing.pdf", fileIndex: 1 })?.fileId, "gf-deck");
+  assert.equal(findCachedGeneratedFile(files, { filename: "missing.pdf", fileIndex: 9 }), null);
 });

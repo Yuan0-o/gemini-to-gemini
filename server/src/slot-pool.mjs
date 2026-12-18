@@ -700,7 +700,7 @@ export function mediaKindFromContentType(ct) {
 // HTML are only "file" when explicitly an attachment / download path, so
 // ordinary page/script responses never bind as generated files.
 const GENERATED_FILE_MIME_RE =
-  /^(?:application\/(?:pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-excel|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.[a-z]+|epub\+zip|rtf|sql)|text\/(?:csv))$/i;
+  /^(?:application\/(?:pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-excel|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.[a-z0-9.-]+|epub\+zip|rtf|sql)|text\/(?:csv))$/i;
 export function isGeneratedFileContentType(ct) {
   const clean = String(ct || "").split(";")[0].trim().toLowerCase();
   return GENERATED_FILE_MIME_RE.test(clean);

@@ -158,3 +158,28 @@ test("DB cache: attachments survive append, switch-away reload, and attachment-l
     db.close();
   }
 });
+
+test("cached turns: canvasKind preserved, legacy code chips stripped on rehydrate", () => {
+  const legacy = [
+    {
+      turnIndex: 1,
+      role: "model",
+      markdown: "done",
+      generatedFiles: [
+        { fileId: "gf0", fileIndex: 0, filename: "code", name: "code", source: "click-only", fileType: "FILE" },
+        { fileId: "gf1", fileIndex: 1, filename: "deck.pptx", name: "deck.pptx", fileType: "PPTX" },
+        { fileId: "gf2", fileIndex: 2, filename: "code.ppt", name: "code", source: "canvas", format: "ppt" },
+        { fileId: "gf3", fileIndex: 3, filename: "Report.md", name: "Report.md", source: "canvas", format: "md", canvasKind: "document" },
+      ],
+      canvases: [],
+      media: [],
+      userAttachments: [],
+    },
+  ];
+  const { turns } = rehydrateCachedTurns(legacy, {});
+  assert.deepEqual(turns[0].generatedFiles.map((f) => f.filename), ["deck.pptx", "Report.md"]);
+  assert.equal(turns[0].generatedFiles[0].fileIndex, 1);
+  const { turns: stored } = sanitizeTurnsForLocalTextCache(turns, null);
+  assert.equal(stored[0].generatedFiles[1].canvasKind, "document");
+  assert.deepEqual(stored[0].generatedFiles.map((f) => f.filename), ["deck.pptx", "Report.md"]);
+});

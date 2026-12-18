@@ -27,7 +27,7 @@ const { GeneratedFileCache, GENERATED_FILE_CACHE_TTL_MS } = await import(
 );
 const { normalizeExtractedTurn, normalizeConversationTurns, GENERATED_FILE_CHIP_SELECTOR } =
   await import("../src/turn-extractor.mjs");
-const { downloadGeneratedFile, prefetchGeneratedFiles, sanitizeFileDomProbe, nativeExportFormatAliases, normalizeTurnWithGenUi } = await import(
+const { downloadGeneratedFile, prefetchGeneratedFiles, sanitizeFileDomProbe, nativeExportFormatAliases, normalizeTurnWithGenUi, assertGeneratedFileMagic, preserveRequestedFilename } = await import(
   "../src/slot-chat-actions.mjs"
 );
 
@@ -46,6 +46,8 @@ describe("format inference", () => {
       ["Build an Excel spreadsheet", "xlsx"],
       ["Give me a CSV file", "csv"],
       ["Make a PowerPoint presentation", "pptx"],
+      ["给我ppt", "pptx"],
+      ["make a ppt", "pptx"],
       ["Output markdown file", "md"],
       ["Save as plain text txt", "txt"],
       ["生成一个 PDF 文件", "pdf"],
@@ -249,6 +251,128 @@ describe("synthesizeDocumentFiles", () => {
   });
 });
 
+describe("code chip suppression (pptx regression)", () => {
+  it("bare ppt -> pptx, explicit .ppt stays legacy ppt", () => {
+    assert.equal(inferFormatFromText("给我ppt"), "pptx");
+    assert.equal(inferFormatFromText("make a ppt"), "pptx");
+    assert.equal(inferFormatFromText("export as .ppt"), "ppt");
+    assert.equal(inferFormatFromText("save as deck.ppt"), "ppt");
+    assert.equal(inferFormatFromText("转成 ppt"), "pptx");
+    assert.equal(inferFormatFromText("转成 .ppt"), "ppt");
+    assert.deepEqual(detectFileRequest("给我ppt"), { requested: true, format: "pptx" });
+  });
+
+  it("code canvases (kind/chip/script-title/generic label) never synthesize beside a real pptx", () => {
+    for (const canvas of [
+      { title: "code", kind: "code", language: "python", content: "prs.save('deck.pptx')" },
+      { title: "code", kind: "chip", content: "prs.save('deck.pptx')" },
+      { title: "make_ppt.py", kind: "chip", content: "prs.save('deck.pptx')" },
+      { title: "Python", kind: "chip", content: "prs.save('deck.pptx')" },
+      { title: "代码", kind: "chip", content: "prs.save('deck.pptx')" },
+      { title: "Code execution", kind: "chip", language: "", content: "print(1)" },
+    ]) {
+      const out = synthesizeDocumentFiles(
+        { canvases: [canvas], generatedFiles: [{ filename: "deck.pptx", fileType: "PPTX" }] },
+        { prompt: "给我ppt" }
+      );
+      assert.equal(out.length, 0, JSON.stringify(canvas));
+    }
+  });
+
+  it("document canvases (md/html/csv/json) survive beside a real pptx", () => {
+    const out = synthesizeDocumentFiles(
+      {
+        canvases: [
+          { title: "Report.md", kind: "document", content: DOC },
+          { title: "summary.html", kind: "document", content: "<p>hi</p>" },
+        ],
+        generatedFiles: [{ filename: "deck.pptx", fileType: "PPTX" }],
+      },
+      { prompt: "给我ppt" }
+    );
+    assert.deepEqual(out.map((f) => f.filename), ["Report.md", "summary.html"]);
+    assert.deepEqual(out.map((f) => f.canvasKind), ["document", "document"]);
+    const cleaned = dropSynthesizedCodeFiles([
+      { filename: "deck.pptx", fileType: "PPTX", fileIndex: 1 },
+      { filename: "Report.md", source: "canvas", format: "md", canvasKind: "document" },
+      { filename: "summary.html", source: "canvas", format: "html", canvasKind: "document" },
+      { filename: "data.csv", source: "canvas", format: "csv" },
+      { filename: "notes.py", source: "canvas", format: "py", canvasKind: "chip" },
+      { filename: "script", source: "canvas", format: "txt", canvasKind: "code" },
+      { filename: "reply.pptx", source: "local-reply", format: "pptx" },
+    ]);
+    assert.deepEqual(
+      cleaned.map((f) => f.filename),
+      ["deck.pptx", "Report.md", "summary.html", "data.csv"]
+    );
+    assert.equal(cleaned[0].fileIndex, 1, "real chip index is not shifted");
+  });
+
+  it("bogus click-only code chip is dropped even alone; real click-only survives", () => {
+    assert.deepEqual(
+      dropSynthesizedCodeFiles([
+        { filename: "code", name: "code", source: "click-only", fileType: "FILE", fileIndex: 0 },
+        { filename: "deck.pptx", fileType: "PPTX", fileIndex: 1 },
+      ]).map((f) => f.filename),
+      ["deck.pptx"]
+    );
+    assert.equal(
+      dropSynthesizedCodeFiles([
+        { filename: "code", name: "code", source: "click-only", fileType: "FILE" },
+      ]).length,
+      0
+    );
+    assert.equal(
+      dropSynthesizedCodeFiles([
+        { filename: "deck.pptx", source: "click-only", fileType: "PPTX" },
+      ]).length,
+      1
+    );
+  });
+
+  it("normalizer drops code FILE, preserves canvasKind and real fileIndex without collision", () => {
+    const turn = normalizeExtractedTurn(
+      {
+        role: "model",
+        markdown: "done",
+        generatedFiles: [
+          { filename: "code", name: "code", source: "click-only", fileType: "FILE", fileIndex: 0 },
+          { filename: "deck.pptx", name: "deck.pptx", fileType: "PPTX", fileIndex: 1 },
+        ],
+        canvases: [
+          { canvasId: "cv-code", title: "make_ppt.py", kindHint: "chip", content: "prs.save('deck.pptx')" },
+          { canvasId: "cv-doc", title: "Report.md", kindHint: "document", content: DOC },
+        ],
+      },
+      { cid: "convPptx", turnIndex: 1, prompt: "给我ppt" }
+    );
+    assert.deepEqual(turn.generatedFiles.map((f) => f.filename), ["deck.pptx", "Report.md"]);
+    assert.equal(turn.generatedFiles[0].fileIndex, 1);
+    assert.equal(turn.generatedFiles[1].fileIndex, 2, "synthesized index must not collide");
+    assert.equal(turn.generatedFiles[1].canvasKind, "document");
+  });
+
+
+  it("magic-byte gate and suggested-filename preservation", () => {
+    assert.equal(preserveRequestedFilename("download", "deck.pptx"), "deck.pptx");
+    assert.equal(preserveRequestedFilename("download.bin", "deck.pptx"), "deck.pptx");
+    assert.equal(preserveRequestedFilename("download.txt", "deck.pptx"), "deck.pptx");
+    assert.equal(preserveRequestedFilename("other.pptx", "deck.pptx"), "other.pptx");
+    assert.throws(
+      () => assertGeneratedFileMagic(Buffer.from("<html>login</html>"), { filename: "deck.pptx" }),
+      (err) => err.status === 502
+    );
+    assert.equal(
+      assertGeneratedFileMagic(Buffer.from([0x50, 0x4b, 0x03, 0x04, 1]), { filename: "deck.pptx" }),
+      true
+    );
+    assert.throws(
+      () => assertGeneratedFileMagic(Buffer.from("<html></html>"), { filename: "r.pdf" }),
+      (err) => err.status === 502
+    );
+  });
+});
+
 describe("local rendering", () => {
   it("builds valid files for every format", async () => {
     const pdf = await buildLocalFile({
@@ -269,6 +393,15 @@ describe("local rendering", () => {
       assert.equal(built.buffer.subarray(0, 2).toString(), "PK", format);
       assert.ok(built.buffer.includes(Buffer.from(part)), `${format} contains ${part}`);
       assert.ok(built.buffer.includes(Buffer.from("[Content_Types].xml")));
+    }
+    const pptx = await buildLocalFile({ title: "Report", content: DOC, format: "pptx" });
+    for (const part of [
+      "ppt/slideMasters/slideMaster1.xml",
+      "ppt/slideLayouts/slideLayout1.xml",
+      "ppt/theme/theme1.xml",
+      "ppt/slides/_rels/slide1.xml.rels",
+    ]) {
+      assert.ok(pptx.buffer.includes(Buffer.from(part)), `pptx contains ${part}`);
     }
     const docx = await buildLocalFile({ title: "Report", content: DOC, format: "docx" });
     assert.ok(docx.buffer.includes(Buffer.from("Quarterly Report")));
@@ -591,6 +724,185 @@ describe("browser extraction: shadow DOM, click-only, artifact, panel scope", ()
     assert.equal(clickOnly.length, 2, JSON.stringify(turn.generatedFiles));
     assert.deepEqual(clickOnly.map((f) => f.chipLocator.ordinal), [0, 1]);
     assert.equal(turn.generatedFileStats.clickOnlyCards, 2);
+  });
+
+  it("code-block Download button + real pptx extracts only the pptx (no code FILE)", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>done</p></div>
+      <code-block>
+        <div class="header"><span>python</span><button aria-label="Download code"></button></div>
+        <pre><code>from pptx import Presentation
+prs = Presentation()
+prs.save("deck.pptx")</code></pre>
+      </code-block>
+      <generated-file>
+        <span class="file-name-lr">deck.pptx</span>
+        <button aria-label="Download deck.pptx"></button>
+      </generated-file>`);
+    assert.deepEqual(
+      turn.generatedFiles.map((f) => f.filename),
+      ["deck.pptx"],
+      JSON.stringify(turn.generatedFiles)
+    );
+    assert.equal(turn.generatedFileStats.clickOnlyCards, 0);
+  });
+
+  it("nested file chip inside generated-file extracts once", async (t) => {
+    if (!page) return t.skip("no chromium");
+    const turn = await extract(`
+      <div class="markdown"><p>done</p></div>
+      <generated-file>
+        <div data-test-id="file-chip">
+          <span class="file-name-lr">nested.pdf</span>
+          <button aria-label="Download nested.pdf"></button>
+        </div>
+      </generated-file>
+      <generated-file>
+        <file-preview-chip>
+          <span class="file-name-lr">second.pdf</span>
+          <button aria-label="Download second.pdf"></button>
+        </file-preview-chip>
+      </generated-file>`);
+    assert.deepEqual(
+      turn.generatedFiles.map((f) => f.filename),
+      ["nested.pdf", "second.pdf"],
+      JSON.stringify(turn.generatedFiles)
+    );
+  });
+
+  it("downloadGeneratedFile: icon name, code-block first, shadow ligature button, generic suggested name", async (t) => {
+    if (!page) return t.skip("no chromium");
+    // Fresh page: setContent <script> only executes on a page's first
+    // setContent, and earlier extraction tests already used the shared one.
+    const dlPage = await browser.newPage();
+    await dlPage.setContent(`
+      <model-response>
+        <code-block>
+          <button aria-label="Download code"></button>
+          <pre><code>prs.save("deck.pptx")</code></pre>
+        </code-block>
+        <generated-file>
+          <span class="file-name-lr"><mat-icon>description</mat-icon>deck.pptx</span>
+          <div class="chip-lr clickable" id="preview-chip">preview</div>
+          <div id="dl-host"></div>
+        </generated-file>
+        <generated-file>
+          <span class="file-name-lr">other.pptx</span>
+          <button aria-label="Download other.pptx" id="other-btn"></button>
+        </generated-file>
+      </model-response>
+      <script>
+        window.__previewOpened = false;
+        document.getElementById("preview-chip").addEventListener("click", () => { window.__previewOpened = true; });
+        const root = document.getElementById("dl-host").attachShadow({ mode: "open" });
+        root.innerHTML = "<button id='dl-btn'><mat-icon>download</mat-icon></button>";
+        root.getElementById("dl-btn").addEventListener("click", () => {
+          const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 9, 9, 9]);
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(new Blob([bytes]));
+          a.download = "download";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+        document.getElementById("other-btn").addEventListener("click", () => {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3])]));
+          a.download = "other.pptx";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+      </script>`);
+    const runtime = {
+      slotId: "slot-pptx-dl",
+      page: dlPage,
+      context: { pages: () => [dlPage] },
+      ensureReady: async () => true,
+      enqueue: (fn) => fn(),
+      getProxyUrl: () => "",
+      getGoogleCookieHeader: async () => "",
+    };
+    const chunks = [];
+    let meta = {};
+    const result = await downloadGeneratedFile(runtime, {
+      userId: "alice",
+      cid: "convPptxDl",
+      turnIndex: 0,
+      fileIndex: 1,
+      filename: "deck.pptx",
+      _bypassCache: true,
+      onStreamReady: async ({ stream, filename, mimeType }) => {
+        meta = { filename, mimeType };
+        for await (const c of stream) chunks.push(c);
+      },
+    });
+    assert.equal(result.filename, "deck.pptx");
+    assert.equal(meta.filename, "deck.pptx");
+    assert.match(meta.mimeType, /presentationml\.presentation/);
+    assert.equal(Buffer.concat(chunks).subarray(0, 2).toString(), "PK");
+    assert.equal(await dlPage.evaluate(() => window.__previewOpened), false);
+    await dlPage.close().catch(() => {});
+  });
+
+  it("corrupt HTML for .pptx is rejected 502 and not cached", async () => {
+    const { Readable } = await import("node:stream");
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c-pptx-poison") });
+    const fakePage = {
+      url: () => "https://gemini.google.com/app/convPoison",
+      isClosed: () => false,
+      waitForSelector: async () => {},
+      evaluate: async (fn, arg) => {
+        if (arg && typeof arg === "object" && "fName" in arg) {
+          return {
+            ok: true,
+            fallbackName: "deck.pptx",
+            directUrl: "https://contribution.usercontent.google.com/download/deck.pptx",
+          };
+        }
+        return undefined;
+      },
+      locator: () => { throw new Error("direct href path must not click"); },
+      waitForEvent: async () => { throw new Error("direct href path must not wait"); },
+    };
+    const runtime = {
+      slotId: "slot-poison",
+      page: fakePage,
+      context: { pages: () => [fakePage] },
+      ensureReady: async () => true,
+      enqueue: (fn) => fn(),
+      generatedFileCache: cache,
+      getProxyUrl: () => "",
+      getGoogleCookieHeader: async () => "",
+    };
+    await assert.rejects(
+      downloadGeneratedFile(runtime, {
+        userId: "alice",
+        cid: "convPoison",
+        turnIndex: 1,
+        fileIndex: 0,
+        filename: "deck.pptx",
+        format: "pptx",
+        _useCache: true,
+        onStreamReady: async () => { throw new Error("must not stream poisoned file"); },
+        _streamRequest: async () => ({
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+          stream: Readable.from([Buffer.from("<html>login</html>")]),
+          abort: () => {},
+        }),
+      }),
+      (err) => err.status === 502
+    );
+    assert.equal(
+      cache.get({
+        ownerUserId: "alice", slotId: "slot-poison", cid: "convPoison",
+        turnIndex: 1, fileIndex: 0, filename: "deck.pptx", format: "pptx",
+      }),
+      null,
+      "poisoned entry must not be cached"
+    );
   });
 
   it("artifact card with .pdf becomes a file", async (t) => {
