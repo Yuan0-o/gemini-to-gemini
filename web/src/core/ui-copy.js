@@ -75,6 +75,7 @@ export const UI_COPY = deepFreeze({
     addFilesAndTools: "Add files and tools",
     uploadLocalFile: "Upload a file",
     uploadImage: "Upload an image",
+    takePhoto: "Take a photo",
     importCodeFolder: "Import a code folder",
     deepResearch: "Deep Research",
     canvasCollab: "Canvas",

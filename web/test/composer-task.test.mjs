@@ -852,7 +852,7 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   });
 
   // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
-  assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 3);
+  assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 4);
   assert.equal(COMPOSER_TOOL_ITEMS.length, 6);
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);
   composer.setMode("task");

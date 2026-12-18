@@ -48,8 +48,24 @@ export const ATTACHMENT_STATUS = Object.freeze({
 export const COMPOSER_UPLOAD_ACTIONS = Object.freeze([
   Object.freeze({ id: "upload_file", label: UI_COPY.composer.uploadLocalFile, icon: "paperclip" }),
   Object.freeze({ id: "upload_image", label: UI_COPY.composer.uploadImage, icon: "images" }),
+  Object.freeze({ id: "take_photo", label: UI_COPY.composer.takePhoto, icon: "camera" }),
   Object.freeze({ id: "import_folder", label: UI_COPY.composer.importCodeFolder, icon: "code" }),
 ]);
+
+// Truthful attachment stage copy: staged bytes live on our server and are
+// pushed into the upstream Gemini composer at send time (the send waits for
+// upstream confirmation). Never present staged as already in Gemini.
+export function attachmentStageLabel(item) {
+  if (!item) return "";
+  if (item.status === ATTACHMENT_STATUS.UPLOADING || item.status === ATTACHMENT_STATUS.QUEUED) {
+    return item.progressLabel || formatUploadProgress(item.progress);
+  }
+  if (item.status === ATTACHMENT_STATUS.FAILED) return item.error || UI_COPY.feedback.serviceUnavailable;
+  const staged = item.uploadStage === "staged" || String(item.uploadPath || "").startsWith("staged://");
+  return staged
+    ? "Ready to send · uploads to Gemini when you send"
+    : "Ready in Gemini";
+}
 
 export const COMPOSER_TOOL_ITEMS = Object.freeze([
   Object.freeze({ id: "deep_research", label: UI_COPY.composer.deepResearch, icon: "deepResearch" }),
@@ -599,6 +615,7 @@ export function createComposer(options = {}) {
   let fileInputEl = null;
   let imageInputEl = null;
   let folderInputEl = null;
+  let cameraInputEl = null;
   let textareaEl = null;
   let actionBtnEl = null;
   let micBtnEl = null;
@@ -1258,6 +1275,8 @@ export function createComposer(options = {}) {
       fileInputEl.click();
     } else if (kind === "upload_image" && imageInputEl && typeof imageInputEl.click === "function") {
       imageInputEl.click();
+    } else if (kind === "take_photo" && cameraInputEl && typeof cameraInputEl.click === "function") {
+      cameraInputEl.click();
     } else if (kind === "import_folder" && folderInputEl && typeof folderInputEl.click === "function") {
       folderInputEl.click();
     }
@@ -2130,7 +2149,7 @@ export function createComposer(options = {}) {
       // Bytes are on our server only; Google receives the file when the
       // message is sent and the send waits for upstream confirmation.
       subEl.className = "gem-attach-sub";
-      subEl.textContent = `${formatFileSize(item.size)} · On server, sends to Gemini with your message`;
+      subEl.textContent = `${formatFileSize(item.size)} · ${attachmentStageLabel(item)}`;
     } else {
       subEl.className = "gem-attach-sub";
       subEl.textContent = formatFileSize(item.size);
@@ -2231,6 +2250,19 @@ export function createComposer(options = {}) {
         const selected = imageInputEl.files ? Array.from(imageInputEl.files) : [];
         imageInputEl.value = "";
         if (selected.length > 0) void enqueueFiles(selected, { source: "image_picker" });
+      });
+    }
+    if (!cameraInputEl) {
+      cameraInputEl = doc.createElement("input");
+      cameraInputEl.type = "file";
+      cameraInputEl.accept = "image/*";
+      cameraInputEl.setAttribute("capture", "environment");
+      cameraInputEl.className = "gem-composer-hidden-input";
+      cameraInputEl.setAttribute("data-composer-input", "camera");
+      cameraInputEl.addEventListener("change", () => {
+        const selected = cameraInputEl.files ? Array.from(cameraInputEl.files) : [];
+        cameraInputEl.value = "";
+        if (selected.length > 0) void enqueueFiles(selected, { source: "camera" });
       });
     }
     if (!folderInputEl) {
@@ -2600,6 +2632,7 @@ export function createComposer(options = {}) {
     dock.appendChild(fileInputEl);
     dock.appendChild(imageInputEl);
     dock.appendChild(folderInputEl);
+    dock.appendChild(cameraInputEl);
 
     containerEl.innerHTML = "";
     containerEl.appendChild(dock);

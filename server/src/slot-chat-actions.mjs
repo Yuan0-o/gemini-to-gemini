@@ -4053,13 +4053,35 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             });
           await configureComposerForSend();
 
-          if (canUsePageNativeAttach && validStagedFiles.length > 0) {
+          // Live attachment progress: staged files are pushed into the
+          // upstream composer now (eager attach is unsafe on the pooled
+          // shared slot page — navigation/conversation switches would
+          // clobber chips), so report elapsed progress until verified.
+          let attachProgressTimer = null;
+          const attachStartedAt = Date.now();
+          const emitAttachProgress = () => {
+            if (controller.signal.aborted || Date.now() - attachStartedAt > 180_000) {
+              if (attachProgressTimer) clearInterval(attachProgressTimer);
+              attachProgressTimer = null;
+              return;
+            }
+            const secs = Math.max(0, Math.round((Date.now() - attachStartedAt) / 1000));
+            const label = secs > 0
+              ? `Uploading attachments to Gemini… ${secs}s`
+              : "Uploading attachments to Gemini…";
             tripletEmitter.emitEvent("status", {
               stage: "uploading_attachments",
               phase: "uploading_attachments",
-              message: "Uploading attachments to Gemini…",
-              statusText: "Uploading attachments to Gemini…",
+              message: label,
+              statusText: label,
+              elapsedMs: Date.now() - attachStartedAt,
+              files: validStagedFiles.map((f) => String(f.name || "")),
             });
+          };
+          if (canUsePageNativeAttach && validStagedFiles.length > 0) {
+            emitAttachProgress();
+            attachProgressTimer = setInterval(emitAttachProgress, 2000);
+            attachProgressTimer.unref?.();
             if (nativeX11Display) {
               const attachRes = await x11AttachFilesOnPage(page, validStagedFiles, {
                 display: nativeX11Display,
@@ -4132,6 +4154,24 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   "The attachment is not present in the upstream composer; the message was not sent without it. Please retry.");
               }
             }
+          }
+
+          if (attachProgressTimer) {
+            clearInterval(attachProgressTimer);
+            attachProgressTimer = null;
+            tripletEmitter.emitEvent("status", {
+              stage: "attachments_ready",
+              phase: "attachments_ready",
+              message: "Attachments ready in Gemini",
+              statusText: "Attachments ready in Gemini",
+              elapsedMs: Date.now() - attachStartedAt,
+            });
+            try {
+              console.info("[attach] ready_in_gemini", {
+                files: validStagedFiles.length,
+                elapsedMs: Date.now() - attachStartedAt,
+              });
+            } catch {}
           }
 
           // When continuing an existing conversation (initialCid), guarantee existing <model-response> turns

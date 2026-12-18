@@ -554,7 +554,20 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       next.goalStatus = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
     }
     const statusMsg = String(payload.message || payload.statusText || "").trim();
-    if (payload.stage === "retrying" || /retrying|resending/i.test(statusMsg)) {
+    if (
+      payload.stage === "uploading_attachments" ||
+      payload.phase === "uploading_attachments" ||
+      payload.stage === "attachments_ready" ||
+      payload.phase === "attachments_ready"
+    ) {
+      // Attachment-to-Gemini progress must be visible: previously these
+      // status events were dropped here and the appStore phase is never
+      // rendered, so the UI stayed on the staged copy even after the file
+      // had reached Google.
+      next.thinking.title = statusMsg || "Uploading attachments to Gemini…";
+      next.thinking.isThinking = true;
+      next.isStreaming = true;
+    } else if (payload.stage === "retrying" || /retrying|resending/i.test(statusMsg)) {
       next.thinking.title = statusMsg || "The upstream model channel is not responding; resending automatically…";
       next.thinking.isThinking = true;
     } else if (payload.thinkingTitle && !next.thinking.title) {
