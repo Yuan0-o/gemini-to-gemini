@@ -6,7 +6,12 @@ import {
   ATTACHMENT_STATUS,
   attachmentStageLabel,
 } from "../src/features/composer.js";
-import { applyTurnSseDelta } from "../src/render/turn-renderer.js";
+import {
+  applyTurnSseDelta,
+  ATTACHMENT_READY_DISPLAY_MS,
+  createAttachmentReadyClearTimer,
+  clearAttachmentReadyTitle,
+} from "../src/render/turn-renderer.js";
 
 test("camera action sits directly under Upload an image", () => {
   const ids = COMPOSER_UPLOAD_ACTIONS.map((a) => a.id);
@@ -113,4 +118,84 @@ test("attachment failure is terminal and locks out progress", () => {
     statusText: "In Gemini",
   });
   assert.equal(lateReady, failed);
+});
+
+// --- "In Gemini" must show for exactly 2s, then clear (thinking area) ---
+
+function fakeTimers() {
+  let nextId = 1;
+  const pending = new Map();
+  return {
+    setTimeoutFn: (fn, ms) => {
+      const id = nextId++;
+      pending.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeoutFn: (id) => pending.delete(id),
+    fireAll: () => {
+      const entries = [...pending.values()];
+      pending.clear();
+      for (const e of entries) e.fn();
+    },
+    pending,
+  };
+}
+
+test("ready clear timer fires once at exactly 2000ms", () => {
+  assert.equal(ATTACHMENT_READY_DISPLAY_MS, 2000);
+  const fake = fakeTimers();
+  const cleared = [];
+  const timer = createAttachmentReadyClearTimer({
+    setTimeoutFn: fake.setTimeoutFn,
+    clearTimeoutFn: fake.clearTimeoutFn,
+    onClear: (idx) => cleared.push(idx),
+  });
+  timer.schedule(3);
+  assert.equal(fake.pending.size, 1);
+  assert.equal([...fake.pending.values()][0].ms, 2000);
+  assert.deepEqual(cleared, []);
+  fake.fireAll();
+  assert.deepEqual(cleared, [3]);
+  assert.equal(timer.size, 0);
+  // No dead loop: nothing rescheduled.
+  assert.equal(fake.pending.size, 0);
+});
+
+test("ready clear timer: reschedule replaces, cancel/cancelAll release", () => {
+  const fake = fakeTimers();
+  const cleared = [];
+  const timer = createAttachmentReadyClearTimer({
+    setTimeoutFn: fake.setTimeoutFn,
+    clearTimeoutFn: fake.clearTimeoutFn,
+    onClear: (idx) => cleared.push(idx),
+  });
+  timer.schedule(1);
+  timer.schedule(1); // replaces, never stacks
+  assert.equal(fake.pending.size, 1);
+  timer.schedule(2);
+  assert.equal(timer.size, 2);
+  assert.equal(timer.cancel(1), true);
+  assert.equal(timer.cancel(99), false);
+  timer.cancelAll(); // conversation switch / unmount
+  assert.equal(timer.size, 0);
+  assert.equal(fake.pending.size, 0);
+  fake.fireAll();
+  assert.deepEqual(cleared, []);
+});
+
+test("clearAttachmentReadyTitle only clears the ready label", () => {
+  const base = { role: "model", markdown: "", thinking: { title: "", isThinking: false } };
+  const ready = applyTurnSseDelta(base, "status", {
+    stage: "attachments_ready",
+    phase: "attachments_ready",
+    statusText: "In Gemini",
+  });
+  assert.equal(ready.thinking.title, "In Gemini");
+  const cleared = clearAttachmentReadyTitle(ready);
+  assert.equal(cleared.thinking.title, "");
+  assert.equal(cleared.attachmentPhase, "ready");
+  // Real thinking title arriving within 2s is never wiped by the timer.
+  const thinking = applyTurnSseDelta(ready, "thinking", { title: "Analyzing the paper" });
+  assert.equal(clearAttachmentReadyTitle(thinking), thinking);
+  assert.equal(thinking.thinking.title, "Analyzing the paper");
 });

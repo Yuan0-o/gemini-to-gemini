@@ -32,6 +32,14 @@ import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
 import { startAttachProgress } from "./attach-progress.mjs";
 import {
+  COMPOSER_EDITOR_SELECTOR,
+  READ_COMPOSER_TEXT_FN,
+  FOCUS_COMPOSER_END_FN,
+  CLEAR_COMPOSER_TEXT_FN,
+  INSERT_COMPOSER_TEXT_FN,
+  promptPresentInEditor,
+} from "./composer-prompt.mjs";
+import {
   READ_ATTACHMENT_STATE_FN,
   evaluateAttachmentSettle,
   attachmentSettleTimeoutMs,
@@ -3276,7 +3284,7 @@ export async function configurePageComposer(
   return { tools: toolResults };
 }
 
-async function submitPromptOnPage(page, promptText) {
+async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}) {
   const textStr = String(promptText ?? "");
   const hasRealLocator = Boolean(page && typeof page.locator === "function" && page.keyboard && typeof page.keyboard.insertText === "function");
 
@@ -3291,42 +3299,77 @@ async function submitPromptOnPage(page, promptText) {
     }
 
     // 1. Click real editor via Playwright hit-test so Blink/Quill focuses and places caret reliably
-    const editorLoc = page
-      .locator(
-        'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea[data-test-id="composer-input"], rich-textarea textarea, textarea'
-      )
-      .first();
+    const editorLoc = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     const clickedEditor = await editorLoc.click({ timeout: 4000 }).then(() => true).catch(() => false);
-    if (clickedEditor) {
-      await page.keyboard.insertText(textStr).catch(() => {});
+    if (!clickedEditor) {
+      const exists = await page
+        .evaluate((sel) => Boolean(document.querySelector(sel)), COMPOSER_EDITOR_SELECTOR)
+        .catch(() => false);
+      if (!exists) {
+        throw createRelayError(502, "UPSTREAM_BUSY", "Could not find the upstream chat input box");
+      }
     }
 
-    // 2. Verify text actually landed in editor; if not, populate via DOM input event fallback
-    const filled = await page.evaluate((text) => {
-      const editor =
-        document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
-        document.querySelector('[contenteditable="true"][role="textbox"]') ||
-        document.querySelector('textarea[data-test-id="composer-input"]') ||
-        document.querySelector('textarea[aria-label*="Gemini" i]') ||
-        document.querySelector("rich-textarea textarea, textarea");
-      if (!editor) return { ok: false, error: "Could not find the upstream chat input box" };
-      const curVal = String(editor.value !== undefined ? editor.value : editor.textContent || "").trim();
-      if (!curVal && text.trim()) {
-        editor.focus?.();
-        if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
-          editor.value = text;
-          editor.dispatchEvent(new Event("input", { bubbles: true }));
-          editor.dispatchEvent(new Event("change", { bubbles: true }));
+    // 2. Enter the prompt, then READ BACK the composer and require it to
+    // contain the prompt. Non-empty is not enough: an attachment chip's
+    // file name reads as editor text even when typing missed, which sent
+    // the file upstream without the user's instruction. Re-enter if
+    // missing; never click send while a non-empty prompt is absent.
+    if (textStr.trim()) {
+      const readComposerText = () =>
+        page.evaluate(READ_COMPOSER_TEXT_FN, COMPOSER_EDITOR_SELECTOR).catch(() => "");
+      let verified = false;
+      for (let attempt = 1; attempt <= 3 && !verified; attempt += 1) {
+        if (attempt > 1) {
+          await editorLoc.click({ timeout: 4000 }).catch(() => {});
+        }
+        await page.evaluate(CLEAR_COMPOSER_TEXT_FN, COMPOSER_EDITOR_SELECTOR).catch(() => false);
+        await page.evaluate(FOCUS_COMPOSER_END_FN, COMPOSER_EDITOR_SELECTOR).catch(() => false);
+        if (attempt < 3) {
+          await page.keyboard.insertText(textStr).catch(() => {});
         } else {
-          editor.textContent = text;
-          editor.dispatchEvent(new Event("input", { bubbles: true }));
+          await page
+            .evaluate(INSERT_COMPOSER_TEXT_FN, { sel: COMPOSER_EDITOR_SELECTOR, text: textStr })
+            .catch(() => "");
+        }
+        await page.waitForTimeout?.(150).catch(() => {});
+        const landed = await readComposerText();
+        verified = promptPresentInEditor(landed, textStr);
+        if (!verified) {
+          try {
+            console.info("[attach] prompt_paste_retry", {
+              attempt,
+              promptChars: textStr.length,
+              editorChars: String(landed || "").length,
+              attachments: Number(attachmentCount) || 0,
+              path: "dom",
+            });
+          } catch {}
         }
       }
-      return { ok: true };
-    }, textStr);
-
-    if (!filled?.ok) {
-      throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "The upstream input box is unavailable");
+      if (!verified) {
+        const landed = await readComposerText();
+        try {
+          console.info("[attach] prompt_missing_before_send", {
+            promptChars: textStr.length,
+            editorChars: String(landed || "").length,
+            attachments: Number(attachmentCount) || 0,
+            path: "dom",
+          });
+        } catch {}
+        throw createRelayError(
+          502,
+          "UPSTREAM_BUSY",
+          "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
+        );
+      }
+      try {
+        console.info("[attach] prompt_verified", {
+          promptChars: textStr.length,
+          attachments: Number(attachmentCount) || 0,
+          path: "dom",
+        });
+      } catch {}
     }
 
     // Record pre-submit DOM counts/path so we NEVER double-submit in Task Mode when Angular takes >450ms to clear editor
@@ -3457,8 +3500,34 @@ async function submitPromptOnPage(page, promptText) {
     return;
   }
 
-  // Fallback for synthetic/unit-test mock pages without page.keyboard.insertText
-  const filled = await page.evaluate((text) => {
+  // Fallback for synthetic/unit-test mock pages without page.keyboard.insertText.
+  // Same atomicity rule: clear text (chips preserved), insert, read back,
+  // and only then click send.
+  await page.evaluate(CLEAR_COMPOSER_TEXT_FN, COMPOSER_EDITOR_SELECTOR).catch(() => false);
+  if (textStr.trim()) {
+    await page
+      .evaluate(INSERT_COMPOSER_TEXT_FN, { sel: COMPOSER_EDITOR_SELECTOR, text: textStr })
+      .catch(() => "");
+    const landed = await page
+      .evaluate(READ_COMPOSER_TEXT_FN, COMPOSER_EDITOR_SELECTOR)
+      .catch(() => "");
+    if (!promptPresentInEditor(landed, textStr)) {
+      try {
+        console.info("[attach] prompt_missing_before_send", {
+          promptChars: textStr.length,
+          editorChars: String(landed || "").length,
+          attachments: Number(attachmentCount) || 0,
+          path: "dom_fallback",
+        });
+      } catch {}
+      throw createRelayError(
+        502,
+        "UPSTREAM_BUSY",
+        "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
+      );
+    }
+  }
+  const filled = await page.evaluate(() => {
     const editor =
       document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
       document.querySelector('[contenteditable="true"][role="textbox"]') ||
@@ -3466,16 +3535,6 @@ async function submitPromptOnPage(page, promptText) {
       document.querySelector('textarea[aria-label*="Gemini" i]') ||
       document.querySelector("rich-textarea textarea, textarea");
     if (!editor) return { ok: false, error: "Could not find the upstream chat input box" };
-
-    editor.focus?.();
-    if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
-      editor.value = text;
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-      editor.dispatchEvent(new Event("change", { bubbles: true }));
-    } else {
-      editor.textContent = text;
-      editor.dispatchEvent(new Event("input", { bubbles: true }));
-    }
 
     const sendBtn =
       document.querySelector('button[data-test-id="send-button"]') ||
@@ -3490,7 +3549,7 @@ async function submitPromptOnPage(page, promptText) {
       return { ok: true, submittedBy: "click" };
     }
     return { ok: true, submittedBy: "enter" };
-  }, promptText);
+  });
 
   if (!filled?.ok) {
     throw createRelayError(502, "UPSTREAM_BUSY", filled?.error || "The upstream input box is unavailable");
@@ -4246,6 +4305,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 imageFormat: hasImageGenTool ? imageFormat : "",
                 withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
                 signal: controller.signal,
+                attachmentCount: validStagedFiles.length,
               };
               try {
                 await x11SubmitPromptOnPage(page, x11SubmitArgs);
@@ -4272,7 +4332,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
               }
             } else {
-              await submitPromptOnPage(page, promptText);
+              await submitPromptOnPage(page, promptText, {
+                attachmentCount: validStagedFiles.length,
+              });
             }
 
             try {

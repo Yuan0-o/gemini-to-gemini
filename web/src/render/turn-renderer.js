@@ -138,6 +138,72 @@ function formatThinkingHeaderText(thinking = {}) {
 
 const THINKING_TICK_MS = 500;
 
+/**
+ * "In Gemini" (attachments_ready) is a transient confirmation shown in
+ * the thinking/status area — that area belongs to the AI thinking
+ * display, so the label must clear itself after exactly 2 seconds and
+ * let thinking/streaming status take over. It must never hang there.
+ */
+export const ATTACHMENT_READY_DISPLAY_MS = 2000;
+export const ATTACHMENT_READY_TITLE = "In Gemini";
+
+/**
+ * One-shot-per-turn clear timer. schedule() replaces any pending timer
+ * for the turn (no stacking, no dead loop); cancel/cancelAll release
+ * timers on new turn, abort, conversation switch, and unmount/destroy.
+ * Timer functions are injectable for fake-timer tests.
+ */
+export function createAttachmentReadyClearTimer({
+  delayMs = ATTACHMENT_READY_DISPLAY_MS,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  onClear = null,
+} = {}) {
+  const timers = new Map(); // turnIndex -> timeout id
+  function cancel(turnIndex) {
+    const id = timers.get(turnIndex);
+    if (id === undefined) return false;
+    clearTimeoutFn(id);
+    timers.delete(turnIndex);
+    return true;
+  }
+  function cancelAll() {
+    for (const id of timers.values()) clearTimeoutFn(id);
+    timers.clear();
+  }
+  function schedule(turnIndex) {
+    cancel(turnIndex);
+    const id = setTimeoutFn(() => {
+      timers.delete(turnIndex);
+      onClear?.(turnIndex);
+    }, delayMs);
+    id?.unref?.();
+    timers.set(turnIndex, id);
+    return id;
+  }
+  return {
+    schedule,
+    cancel,
+    cancelAll,
+    has: (turnIndex) => timers.has(turnIndex),
+    get size() {
+      return timers.size;
+    },
+  };
+}
+
+/**
+ * Pure title clear: only clears while the title is still exactly the
+ * ready label. If real thinking/streaming already replaced it, the
+ * newer title is left untouched. Returns the same turn when no change.
+ */
+export function clearAttachmentReadyTitle(turn) {
+  if (!turn || turn.thinking?.title !== ATTACHMENT_READY_TITLE) return turn;
+  const next = cloneTurnSnapshot(turn);
+  next.thinking.title = "";
+  return next;
+}
+
 function clearElement(el) {
   if (!el) return;
   if (typeof el.innerHTML === "string") {
@@ -580,7 +646,7 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
         if (payload.goalStatus === undefined && !statusErrorEarly) return turn;
       } else if (isReady) {
         next.attachmentPhase = "ready";
-        next.thinking.title = "In Gemini";
+        next.thinking.title = ATTACHMENT_READY_TITLE;
         next.thinking.isThinking = true;
         next.isStreaming = true;
       } else if (statusErrorEarly) {
@@ -922,6 +988,19 @@ export function createTurnRenderer(options = {}) {
   // Thinking-process expanded state and stopwatch timer
   const thinkingExpandedByTurn = new Map();
   const thinkingTimers = new Map(); // turnIndex -> { intervalId, startedAtMs, baseSec }
+  // "In Gemini" auto-clear (2s): one-shot per turn, cancelled on
+  // conversation switch / destroy / title replacement. Never loops.
+  const attachmentReadyClearTimer = createAttachmentReadyClearTimer({
+    onClear: (turnIndex) => {
+      if (destroyed) return;
+      const arrIdx = resolveTurnArrayIndex(turnIndex);
+      if (arrIdx < 0) return;
+      const cleared = clearAttachmentReadyTitle(turns[arrIdx]);
+      if (cleared === turns[arrIdx]) return;
+      turns[arrIdx] = cleared;
+      rerenderSingleTurn(cleared.turnIndex);
+    },
+  });
   const citationsExpandedByTurn = new Map();
 
   // Sub-component resource tracking (fully released on conversation switch and destroy)
@@ -1000,6 +1079,25 @@ export function createTurnRenderer(options = {}) {
   function clearAllThinkingTimers() {
     for (const key of Array.from(thinkingTimers.keys())) {
       clearThinkingTimer(key);
+    }
+  }
+
+  /**
+   * After a turn update: if it just became attachments-ready, arm the
+   * 2s "In Gemini" clear; if the title was replaced/cleared by real
+   * thinking/streaming/done/error, cancel any pending clear.
+   */
+  function syncAttachmentReadyClearTimer(prevTurn, nextTurn) {
+    if (!nextTurn) return;
+    const idx = nextTurn.turnIndex;
+    const becameReady =
+      nextTurn.attachmentPhase === "ready" &&
+      nextTurn.thinking?.title === ATTACHMENT_READY_TITLE &&
+      prevTurn?.thinking?.title !== ATTACHMENT_READY_TITLE;
+    if (becameReady) {
+      attachmentReadyClearTimer.schedule(idx);
+    } else if (nextTurn.thinking?.title !== ATTACHMENT_READY_TITLE) {
+      attachmentReadyClearTimer.cancel(idx);
     }
   }
 
@@ -2806,6 +2904,7 @@ export function createTurnRenderer(options = {}) {
     closeModifyMenu();
     closeShareModal();
     clearAllThinkingTimers();
+    attachmentReadyClearTimer.cancelAll();
     editingTurnIndex = null;
     editDraftValue = "";
     feedbackInFlightByTurn.clear();
@@ -2822,6 +2921,7 @@ export function createTurnRenderer(options = {}) {
 
   function setTurns(nextTurns = [], { cid = undefined } = {}) {
     if (destroyed) return;
+    attachmentReadyClearTimer.cancelAll();
     if (cid !== undefined) {
       currentCid = String(cid ?? "").trim();
     }
@@ -2840,6 +2940,7 @@ export function createTurnRenderer(options = {}) {
         : updaterOrTurn;
     if (!updated || typeof updated !== "object") return false;
     turns[arrIdx] = cloneTurnSnapshot({ ...prev, ...updated, turnIndex: prev.turnIndex }, prev.turnIndex);
+    syncAttachmentReadyClearTimer(prev, turns[arrIdx]);
     rerenderSingleTurn(prev.turnIndex);
     return true;
   }
@@ -2853,9 +2954,11 @@ export function createTurnRenderer(options = {}) {
     }
     const arrIdx = resolveTurnArrayIndex(turnIndex);
     if (arrIdx < 0) return false;
-    const nextTurn = applyTurnSseDelta(turns[arrIdx], eventName, data);
-    if (nextTurn === turns[arrIdx]) return true; // deduped progress tick
+    const prevTurn = turns[arrIdx];
+    const nextTurn = applyTurnSseDelta(prevTurn, eventName, data);
+    if (nextTurn === prevTurn) return true; // deduped progress tick
     turns[arrIdx] = nextTurn;
+    syncAttachmentReadyClearTimer(prevTurn, nextTurn);
     rerenderSingleTurn(nextTurn.turnIndex);
     if (String(eventName).toLowerCase() === "done") {
       emitTurnsChange("stream");
@@ -2970,7 +3073,9 @@ export function createTurnRenderer(options = {}) {
           if (frame.event === "done" && typeof onDoneCustom === "function") return;
           const arrIdx = resolveTurnArrayIndex(targetTurnIndex);
           if (arrIdx < 0) return;
-          turns[arrIdx] = applyTurnSseDelta(turns[arrIdx], frame.event, frame.data);
+          const prevTurn = turns[arrIdx];
+          turns[arrIdx] = applyTurnSseDelta(prevTurn, frame.event, frame.data);
+          syncAttachmentReadyClearTimer(prevTurn, turns[arrIdx]);
           rerenderSingleTurn(turns[arrIdx].turnIndex);
         },
         onError: (err) => {
@@ -3857,6 +3962,7 @@ export function createTurnRenderer(options = {}) {
     closeModifyMenu();
     closeShareModal();
     clearAllThinkingTimers();
+    attachmentReadyClearTimer.cancelAll();
     cleanupAllTurnRecords();
     feedbackInFlightByTurn.clear();
     draftInFlightByTurn.clear();

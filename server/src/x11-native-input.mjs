@@ -9,6 +9,14 @@ import {
   attachmentSettleTimeoutMs,
   attachmentSeenTimeoutMs,
 } from "./attachment-settle.mjs";
+import {
+  COMPOSER_EDITOR_SELECTOR,
+  READ_COMPOSER_TEXT_FN,
+  FOCUS_COMPOSER_END_FN,
+  CLEAR_COMPOSER_TEXT_FN,
+  INSERT_COMPOSER_TEXT_FN,
+  promptPresentInEditor,
+} from "./composer-prompt.mjs";
 
 function logAttach(event, fields = {}) {
   try { console.info(`[attach] ${event}`, fields); } catch {}
@@ -1122,6 +1130,7 @@ export async function x11SubmitPromptOnPage(
     withLock = null,
     signal = null,
     onBeforePressEnter = null,
+    attachmentCount = 0,
   } = {}
 ) {
   const textStr = String(promptText ?? "");
@@ -1231,8 +1240,7 @@ export async function x11SubmitPromptOnPage(
     }
 
     // 2. Locate and click composer editor via genuine X11 pointer click
-    const editorSel =
-      'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea[data-test-id="composer-input"], rich-textarea textarea, textarea';
+    const editorSel = COMPOSER_EDITOR_SELECTOR;
     const edPt = await queryScreenPoint(page, editorSel);
     if (!edPt) {
       throw new Error("Could not find the upstream chat input box");
@@ -1244,44 +1252,64 @@ export async function x11SubmitPromptOnPage(
     await xdo(display, ["click", "1"], signal);
     await sleep(220, signal);
 
-    // 3. Populate prompt text cleanly via X11 clipboard + Ctrl+V (supports full UTF-8/Chinese & multi-line prompts)
-    if (textStr.length > 0) {
-      const existingEditorText = await page
-        .evaluate((sel) => {
-          const el = document.querySelector(sel);
-          if (!el) return "";
-          return String(el.value !== undefined ? el.value : el.innerText || el.textContent || "").trim();
-        }, editorSel)
-        .catch(() => "");
-
-      await writeX11Clipboard(display, textStr);
-      await sleep(110, signal);
-      if (existingEditorText) {
-        await xdo(display, ["key", "ctrl+a"], signal);
+    // 3. Populate prompt text via X11 clipboard + Ctrl+V, then READ BACK
+    // the composer and require it to contain the prompt. The old check
+    // ("editor non-empty") passed on the attachment chip's file name
+    // alone when the paste missed, sending the file without the prompt.
+    // Clearing is DOM text-only (chips preserved) — Ctrl+A+Backspace can
+    // delete a chip and drop focus so the paste goes nowhere.
+    const readComposerText = () =>
+      page.evaluate(READ_COMPOSER_TEXT_FN, editorSel).catch(() => "");
+    if (textStr.trim().length > 0) {
+      let verified = false;
+      for (let attempt = 1; attempt <= 3 && !verified; attempt += 1) {
+        if (attempt > 1) {
+          await xdo(display, ["click", "1"], signal);
+          await sleep(180, signal);
+        }
+        await page.evaluate(CLEAR_COMPOSER_TEXT_FN, editorSel).catch(() => false);
+        await page.evaluate(FOCUS_COMPOSER_END_FN, editorSel).catch(() => false);
         await sleep(60, signal);
-        await xdo(display, ["key", "BackSpace"], signal);
-        await sleep(60, signal);
+        if (attempt < 3) {
+          await writeX11Clipboard(display, textStr);
+          await sleep(110, signal);
+          await xdo(display, ["key", "ctrl+v"], signal);
+          await sleep(280, signal);
+        } else {
+          // Last resort: in-page insertText (preserves chips/Quill state).
+          await page
+            .evaluate(INSERT_COMPOSER_TEXT_FN, { sel: editorSel, text: textStr })
+            .catch(() => "");
+          await sleep(150, signal);
+        }
+        const landed = await readComposerText();
+        verified = promptPresentInEditor(landed, textStr);
+        if (!verified) {
+          logAttach("prompt_paste_retry", {
+            attempt,
+            promptChars: textStr.length,
+            editorChars: String(landed || "").length,
+            attachments: Number(attachmentCount) || 0,
+          });
+        }
       }
-      await xdo(display, ["key", "ctrl+v"], signal);
-      await sleep(280, signal);
-
-      // Verify paste actually landed inside editor; retry click + paste once if needed
-      const landed = await page
-        .evaluate((sel) => {
-          const el = document.querySelector(sel);
-          if (!el) return "";
-          return String(el.value !== undefined ? el.value : el.innerText || el.textContent || "").trim();
-        }, editorSel)
-        .catch(() => "");
-
-      if (!landed) {
-        await xdo(display, ["click", "1"], signal);
-        await sleep(180, signal);
-        await writeX11Clipboard(display, textStr);
-        await sleep(100, signal);
-        await xdo(display, ["key", "ctrl+v"], signal);
-        await sleep(260, signal);
+      if (!verified) {
+        const landed = await readComposerText();
+        logAttach("prompt_missing_before_send", {
+          promptChars: textStr.length,
+          editorChars: String(landed || "").length,
+          attachments: Number(attachmentCount) || 0,
+        });
+        const err = new Error(
+          "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
+        );
+        err.code = "PROMPT_NOT_IN_COMPOSER";
+        throw err;
       }
+      logAttach("prompt_verified", {
+        promptChars: textStr.length,
+        attachments: Number(attachmentCount) || 0,
+      });
     }
 
     if (typeof onBeforePressEnter === "function") {
@@ -1293,12 +1321,21 @@ export async function x11SubmitPromptOnPage(
       .evaluate(() => document.querySelectorAll("model-response, [data-role='model']").length)
       .catch(() => 0);
 
-    const preEditorText = await page
-      .evaluate((sel) => {
-        const el = document.querySelector(sel);
-        return el ? String(el.value !== undefined ? el.value : el.innerText || el.textContent || "").trim() : "";
-      }, editorSel)
-      .catch(() => "");
+    const preEditorText = String((await readComposerText()) || "").trim();
+    // Final atomicity gate: attachment + prompt go together or not at all.
+    if (textStr.trim().length > 0 && !promptPresentInEditor(preEditorText, textStr)) {
+      logAttach("prompt_missing_before_send", {
+        promptChars: textStr.length,
+        editorChars: preEditorText.length,
+        attachments: Number(attachmentCount) || 0,
+        stage: "pre_enter",
+      });
+      const err = new Error(
+        "The prompt text did not reach the Gemini composer, so the message was not sent without it. Please retry."
+      );
+      err.code = "PROMPT_NOT_IN_COMPOSER";
+      throw err;
+    }
     const hadTextBeforeEnter = preEditorText.length > 0;
 
     // 4. Submit with real X11 Return key (with real X11 Send-button click fallback if Return didn't submit)
