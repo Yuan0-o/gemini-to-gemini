@@ -25,6 +25,7 @@ import {
   decideBootAuthEpoch,
   decideRemoteAuthTransition,
   decideStaleEntryNavigation,
+  staleSkipFallbackDelayMs,
   isBackForwardTraversal,
   generateAuthEpoch,
   getUrlAuthEpoch,
@@ -393,11 +394,25 @@ function createAppController() {
       return;
     }
     clearStaleSkipFallback();
+    let canGoBack = null;
+    try {
+      if (typeof window.navigation?.canGoBack === "boolean") canGoBack = window.navigation.canGoBack;
+    } catch {}
+    if (canGoBack === false) {
+      staleSkipSteps = 0;
+      fallback();
+      return;
+    }
     staleSkipFallbackTimer = setTimeout(() => {
       staleSkipFallbackTimer = null;
       fallback();
-    }, 350);
+    }, staleSkipFallbackDelayMs({ canGoBack }));
     staleSkipFallbackTimer?.unref?.();
+    // Traversal committed (document unloading): never let the fallback
+    // replace() cancel the Back navigation and loop on the login page.
+    try {
+      window.addEventListener("pagehide", clearStaleSkipFallback, { once: true });
+    } catch {}
     try {
       window.history.back();
     } catch {
@@ -1987,7 +2002,11 @@ function createAppController() {
     const hasPendingInteractive = Boolean(
       Array.isArray(lastTurn?.interactiveCards) &&
         lastTurn.interactiveCards.some(
-          (c) => c && !c.nonBlocking && (c.status === "pending" || c.status === "executing"),
+          (c) =>
+            c && !c.nonBlocking && (c.status === "pending" || c.status === "executing") &&
+            !/python\s*code\s*output|analyzing\s*python\s*code/i.test(`${c.title || ""} ${c.body || ""}`) &&
+            !(Array.isArray(c.actions) && c.actions.length > 0 &&
+              c.actions.every((a) => /^(?:show|hide)\s+(?:code|output|details?)\b/i.test(String(a?.label || "").trim()))),
         ),
     );
     const isWaitingGoal = Boolean(

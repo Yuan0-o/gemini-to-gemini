@@ -11,6 +11,7 @@ import {
   isStaleHistoryEntry,
   parseAuthSyncMessage,
   resolvePostLoginHash,
+  staleSkipFallbackDelayMs,
 } from "../src/core/auth-session.js";
 import { createAppStore, composerPrefsStorageKeyForUser } from "../src/core/app-store.js";
 import { createDraftStore, buildDraftStorageKey } from "../src/core/draft-store.js";
@@ -462,4 +463,16 @@ test("main.js wiring: skip-back exit, bottom fallback, pageshow same-epoch resto
     navHandler.indexOf("isStaleHistoryEntry") < navHandler.indexOf("routeCurrentHash(liveHash"),
     "epoch gate must precede routing the popped hash",
   );
+});
+
+test("logout login-page back loop: fallback must not cancel cross-document Back", async () => {
+  // Short fallback fired while previous entry was still loading; its
+  // replace() cancelled Back and looped on the login page.
+  assert.ok(staleSkipFallbackDelayMs({ canGoBack: true }) >= 3000);
+  assert.ok(staleSkipFallbackDelayMs({}) >= 3000);
+  assert.equal(staleSkipFallbackDelayMs({ canGoBack: false }), 0);
+  const main = await readFile(new URL("../src/main.js", import.meta.url), "utf8");
+  assert.ok(main.includes("window.navigation?.canGoBack"));
+  assert.ok(main.includes('window.addEventListener("pagehide", clearStaleSkipFallback, { once: true })'));
+  assert.ok(!main.includes("}, 350);"), "350ms fallback caused the login back loop");
 });

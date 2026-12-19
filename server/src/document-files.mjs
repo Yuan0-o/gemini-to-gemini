@@ -582,7 +582,36 @@ export function isFileExecutionSource(code = "") {
   // Extensionless variable path with an unambiguous exporter call.
   if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
   if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
+  // Environment probing before generating a file: iterating quoted library
+  // names with __import__/find_spec and printing AVAILABLE, or scanning
+  // matplotlib fonts. Internal machinery, never reply content.
+  const docLibMention =
+    /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
+  if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
+  if (/matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts/i.test(c)) return true;
+  if (/Analyzing\s*Python\s*Code|PythonCode\s*output/i.test(c)) return true;
   return false;
+}
+
+const SHOW_CODE_ACTION_RE =
+  /^(?:show|hide)\s+(?:code|output|details?)\b|^显示代码$|^隐藏代码$|^查看代码$/i;
+
+/** Code-execution result card masquerading as a confirmation card. */
+export function isCodeExecutionCard(card = {}) {
+  if (!card || typeof card !== "object") return false;
+  const title = String(card.title || "");
+  const body = String(card.body || "");
+  const sourceTag = String(card.sourceTag || "").toLowerCase();
+  if (/python\s*code\s*output|analyzing\s*python\s*code/i.test(`${title} ${body}`)) return true;
+  if (/code-execution|executable-code|python-code|tool-code|analysis-code/.test(sourceTag)) return true;
+  const actions = Array.isArray(card.actions) ? card.actions : [];
+  const inputs = Array.isArray(card.inputs) ? card.inputs : [];
+  return (
+    actions.length > 0 &&
+    inputs.length === 0 &&
+    !card.elicitation &&
+    actions.every((a) => SHOW_CODE_ACTION_RE.test(String(a?.label || "").trim()))
+  );
 }
 
 const DOCUMENT_FILE_FORMATS = new Set([
@@ -617,15 +646,20 @@ export function stripFileExecutionSource(markdown = "", generatedFiles = [], { f
   // AnalyzingPythonCode tool sections (code + output) are internal
   // machinery, never reply/thinking content — strip incl. streaming tail.
   md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
+  md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
   if (!md.includes("```")) return md.trim() === String(markdown || "").trim() ? String(markdown || "") : md.trim();
+  const isExec = (code) =>
+    isFileExecutionSource(code) ||
+    (force &&
+      /(?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|reportlab|matplotlib\.font_manager)/i.test(code));
   let stripped = md.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
-    (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)
+    (whole, prefix, _fence, code) => (isExec(code) ? prefix : whole)
   );
   // Streaming: trailing unclosed fence must never leak execution source.
   stripped = stripped.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
-    (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)
+    (whole, prefix, _fence, code) => (isExec(code) ? prefix : whole)
   );
   if (stripped === md) return md;
   return stripped.replace(/(?:\r?\n){3,}/g, "\n\n").trim();

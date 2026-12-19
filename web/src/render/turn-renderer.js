@@ -490,8 +490,13 @@ function normalizeGoalStatusObj(rawStatus) {
 export function stripExecutionLeak(text = "") {
   let md = String(text || "");
   md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode)[\s\S]*$/i, "$1");
-  const isExec = (c) => /(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|xlwt)\b/i.test(c) &&
-    /(?:\.save\s*\(|to_excel|to_csv|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|\.(?:docx?|xlsx?|pptx?)\b)/i.test(c);
+  md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
+  const isExec = (c) =>
+    (/(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|xlwt)\b/i.test(c) &&
+      /(?:\.save\s*\(|to_excel|to_csv|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|\.(?:docx?|xlsx?|pptx?)\b)/i.test(c)) ||
+    (/['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|pandas)['"]/i.test(c) &&
+      /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) ||
+    /matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts|PythonCode\s*output/i.test(c);
   md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
     (w, p, _f, c) => (isExec(c) ? p : w));
   md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
@@ -554,11 +559,26 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     deepResearchPlan: normalizeResearchPlan(src.deepResearchPlan),
     actionConfirmation: normalizeActionConfirmation(src.actionConfirmation),
     interactiveCards: normalizeInteractiveCardsList(src.interactiveCards),
-    waitingForUser:
-      src.waitingForUser && typeof src.waitingForUser === "object" && src.waitingForUser.active
-        ? { active: true, message: String(src.waitingForUser.message || "Waiting for your input").trim() }
-        : null,
-    goalStatus: normalizeGoalStatusObj(src.goalStatus),
+    waitingForUser: (() => {
+      if (!(src.waitingForUser && typeof src.waitingForUser === "object" && src.waitingForUser.active)) return null;
+      const cards = normalizeInteractiveCardsList(src.interactiveCards);
+      const genuine = cards.some((c) => !c.nonBlocking && (c.status === "pending" || c.status === "executing")) ||
+        src.actionConfirmation?.status === "pending";
+      const hadBogus = Array.isArray(src.interactiveCards) && src.interactiveCards.length > cards.length;
+      const msg = String(src.waitingForUser.message || "Waiting for your input").trim();
+      if (hadBogus && !genuine && /^waiting for your (?:input|answer)$/i.test(msg)) return null;
+      return { active: true, message: msg };
+    })(),
+    goalStatus: (() => {
+      const gs = normalizeGoalStatusObj(src.goalStatus);
+      if (!gs || gs.status !== "waiting") return gs;
+      const cards = normalizeInteractiveCardsList(src.interactiveCards);
+      const genuine = cards.some((c) => !c.nonBlocking && (c.status === "pending" || c.status === "executing")) ||
+        src.actionConfirmation?.status === "pending" ||
+        (src.waitingForUser?.active && !/^waiting for your (?:input|answer)$/i.test(String(src.waitingForUser.message || "")));
+      const hadBogus = Array.isArray(src.interactiveCards) && src.interactiveCards.length > cards.length;
+      return hadBogus && !genuine ? null : gs;
+    })(),
     turnActions: {
       canEdit: rawActions.canEdit !== undefined ? Boolean(rawActions.canEdit) : role === "user",
       canRedo: rawActions.canRedo !== undefined ? Boolean(rawActions.canRedo) : role === "model",
@@ -873,9 +893,9 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
     const delta = String(payload.delta ?? "");
     if (payload.reset) {
       const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
-      next.markdown = next.markdown.slice(0, replaceFrom) + delta;
+      next.markdown = stripExecutionLeak(next.markdown.slice(0, replaceFrom) + delta);
     } else if (delta) {
-      next.markdown += delta;
+      next.markdown = stripExecutionLeak(next.markdown + delta);
     }
     if (next.thinking.isThinking && next.markdown.length > 0) {
       next.thinking.isThinking = false;
@@ -962,13 +982,24 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       next.interactiveCards = normalizeInteractiveCardsList(payload.interactiveCards);
     }
     if (payload.waitingForUser !== undefined) {
+      const genuine = next.interactiveCards.some(
+        (c) => !c.nonBlocking && (c.status === "pending" || c.status === "executing"),
+      );
+      const msg = String(payload.waitingForUser?.message || "Waiting for your input").trim();
       next.waitingForUser =
-        payload.waitingForUser && payload.waitingForUser.active
-          ? { active: true, message: String(payload.waitingForUser.message || "Waiting for your input").trim() }
+        payload.waitingForUser && payload.waitingForUser.active &&
+        (genuine || !/^waiting for your (?:input|answer)$/i.test(msg) ||
+          !(Array.isArray(payload.interactiveCards) && payload.interactiveCards.length > next.interactiveCards.length))
+          ? { active: true, message: msg }
           : null;
     }
     if (payload.goalStatus !== undefined) {
-      next.goalStatus = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
+      const gs = payload.goalStatus ? normalizeGoalStatusObj(payload.goalStatus) : null;
+      next.goalStatus =
+        gs?.status === "waiting" && !next.waitingForUser &&
+        Array.isArray(payload.interactiveCards) && payload.interactiveCards.length > next.interactiveCards.length
+          ? null
+          : gs;
     }
     return next;
   }

@@ -5,7 +5,7 @@ import {
   sanitizeMimeType,
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
-import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, mimeForFormat, healGeneratedFileMetadata, normalizeFileFormatBadge } from "./document-files.mjs";
+import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, isCodeExecutionCard, mimeForFormat, healGeneratedFileMetadata, normalizeFileFormatBadge } from "./document-files.mjs";
 
 export { synthesizeDocumentFiles } from "./document-files.mjs";
 
@@ -1270,7 +1270,7 @@ function __createBrowserTurnExtractor() {
     if (!node || node.nodeType !== 1 || typeof node.closest !== "function") return false;
     return Boolean(
       node.closest(
-        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, thinking-overlay, thinking-dots-animation, remy-goal-status-footer, code-block, pre, generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, sources-carousel-inline, source-inline-chip, .source-inline-chip-container, grounding-sources, expansion-link, .ec-anchor, table-block, .table-footer, .table-block-component, .horizontal-scroll-wrapper, table, thead, tbody, tfoot, tr, td, th, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
+        "message-actions, .response-footer, .turn-actions, model-thoughts, spark-thinking-steps, thinking-overlay, thinking-dots-animation, remy-goal-status-footer, code-block, pre, code-execution, executable-code, python-code, tool-code, analysis-code, [class*='code-execution'], [class*='executable-code'], [class*='python-code'], [class*='tool-code'], generated-file, generated-image, single-image, immersive-entry-chip, inline-preview, genui-sandbox, sources-carousel, sources-carousel-inline, source-inline-chip, .source-inline-chip-container, grounding-sources, expansion-link, .ec-anchor, table-block, .table-footer, .table-block-component, .horizontal-scroll-wrapper, table, thead, tbody, tfoot, tr, td, th, deep-research-plan, research-plan-card, agentic-plan-card, base-carousel, base-video, .base-video-card, remy-output-artifact-card, .draft-switcher, draft-switcher, response-container-header, bard-sidenav, input-area-v2"
       )
     );
   }
@@ -1657,7 +1657,7 @@ function __createBrowserTurnExtractor() {
       if (!label || label.length > 80) return false;
       const isDriveShareConfirm = effectiveSourceTag === "drive-share-confirmation-dialog";
       if (
-        /^(copy|复制|expand|collapse|展开|收起|show more|show less|see more|see less|更多|close|关闭|thumb|like|dislike|listen)$/i.test(label) ||
+        /^(copy|复制|expand|collapse|展开|收起|show more|show less|see more|see less|show code|hide code|show output|hide output|显示代码|隐藏代码|更多|close|关闭|thumb|like|dislike|listen)$/i.test(label) ||
         (!isDriveShareConfirm && /^share$/i.test(label))
       ) {
         return false;
@@ -3149,7 +3149,11 @@ function __createBrowserTurnExtractor() {
       if (docLib && extRef && saveCall) return true;
       if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
       if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
-      if (/Analyzing\s*Python\s*Code/i.test(c)) return true;
+      if (/Analyzing\s*Python\s*Code|PythonCode\s*output/i.test(c)) return true;
+      const docLibMention =
+        /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
+      if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
+      if (/matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts/i.test(c)) return true;
       return false;
     }
 
@@ -3672,7 +3676,7 @@ function __createBrowserTurnExtractor() {
       if (/view source details for citation|open sources dialog|more options/i.test(aria)) {
         return false;
       }
-      if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|更多|close|关闭|learn more|了解详情|review risks|查看风险|export|导出|open|打开)$/i.test(lbl)) {
+      if (/^(copy|复制|expand|collapse|展开|收起|show more|show less|show code|hide code|show output|hide output|显示代码|隐藏代码|更多|close|关闭|learn more|了解详情|review risks|查看风险|export|导出|open|打开)$/i.test(lbl)) {
         return false;
       }
       return true;
@@ -3968,14 +3972,11 @@ function __createBrowserTurnExtractor() {
         goalFooterEl.querySelector(".processing-state-text, [data-test-id='status-text']") || goalFooterEl
       );
       if (label) {
+        // Pause icon alone is the running-generation pause control, not a
+        // wait state; only the label proves waiting for the user.
         const isWaiting =
           /waiting for your input|waiting for input|waiting for user|needs? your (?:input|permission|confirmation)|等待.*输入|等待.*确认|需要.*确认|已暂停|paused/i.test(
             label
-          ) ||
-          Boolean(
-            goalFooterEl.querySelector(
-              '[fonticon="pause_circle"], [fonticon="pause"], [fonticon="pause_circle_outline"], [data-mat-icon-name="pause_circle"], [data-mat-icon-name="pause"]'
-            )
           );
         const isDone =
           !isWaiting &&
@@ -5419,6 +5420,7 @@ function normalizeInteractiveCards(rawCards, turnSeed = "") {
   for (let i = 0; i < rawCards.length; i += 1) {
     const c = rawCards[i];
     if (!c || typeof c !== "object") continue;
+    if (isCodeExecutionCard(c)) continue;
     const rawActions = Array.isArray(c.actions) ? c.actions : [];
     const actions = rawActions
       .map((a, idx) => {
@@ -5521,7 +5523,16 @@ function normalizeInteractiveCards(rawCards, turnSeed = "") {
   return out;
 }
 
-function normalizeWaitingForUser(rawWaiting, interactiveCards = [], actionConfirmation = null, goalStatus = null) {
+function normalizeWaitingForUser(rawWaiting, interactiveCards = [], actionConfirmation = null, goalStatus = null, hadBogusCard = false) {
+  const genuinePending =
+    actionConfirmation?.status === "pending" ||
+    (Array.isArray(interactiveCards) && interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking));
+  // Cached turns: waiting derived solely from a dropped code-execution
+  // card (generic message, no genuine pending card) must not resurrect.
+  if (hadBogusCard && !genuinePending && goalStatus?.status !== "complete") {
+    const msg = String(rawWaiting?.message || goalStatus?.label || "").trim();
+    if (!msg || /^waiting for your (?:input|answer)$/i.test(msg)) return null;
+  }
   if (rawWaiting && typeof rawWaiting === "object" && rawWaiting.active) {
     return {
       active: true,
@@ -5760,10 +5771,16 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   const actionConfirmation = role === "model" ? normalizeActionConfirmation(src.actionConfirmation) : null;
   const interactiveCards = role === "model" ? normalizeInteractiveCards(src.interactiveCards, turnSeed) : [];
   const rawGoalStatus = role === "model" ? normalizeGoalStatus(src.goalStatus) : null;
+  const hadBogusCard =
+    role === "model" && Array.isArray(src.interactiveCards) && src.interactiveCards.some(isCodeExecutionCard);
   const waitingForUser =
-    role === "model" ? normalizeWaitingForUser(src.waitingForUser, interactiveCards, actionConfirmation, rawGoalStatus) : null;
+    role === "model"
+      ? normalizeWaitingForUser(src.waitingForUser, interactiveCards, actionConfirmation, rawGoalStatus, hadBogusCard)
+      : null;
   const goalStatus =
-    rawGoalStatus || (waitingForUser?.active ? { status: "waiting", label: waitingForUser.message || "Waiting for your input" } : null);
+    hadBogusCard && !waitingForUser && rawGoalStatus?.status === "waiting"
+      ? null
+      : rawGoalStatus || (waitingForUser?.active ? { status: "waiting", label: waitingForUser.message || "Waiting for your input" } : null);
 
   // Turn actions
   const rawActions = src.turnActions && typeof src.turnActions === "object" ? src.turnActions : {};

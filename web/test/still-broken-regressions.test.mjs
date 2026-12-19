@@ -85,3 +85,29 @@ test("no inline xlsx previewTable expansion; click preview only", async () => {
   const src = await import("node:fs").then(fs=>fs.readFileSync(new URL("../src/render/turn-renderer.js", import.meta.url),"utf8"));
   assert.ok(!src.includes("gem-generated-file-table-preview"));
 });
+
+test("code-execution card never becomes Waiting-for-input; probing code stripped in delta", async () => {
+  const { cloneTurnSnapshot, applyTurnSseDelta, stripExecutionLeak } =
+    await import("../src/render/turn-renderer.js");
+  const probe = "for pkg in ['xlwt', 'openpyxl']:\n    m = __import__(pkg)\n    print(pkg, \"AVAILABLE\")";
+  assert.ok(!stripExecutionLeak("```python\n" + probe + "\n```").includes("xlwt"));
+  const turn = cloneTurnSnapshot({
+    role: "model", markdown: "Generating…",
+    interactiveCards: [{
+      kind: "confirmation", status: "pending", nonBlocking: false,
+      title: "Generating a legacy excel spreadsheetPythonCode output",
+      body: probe, actions: [{ label: "Show code", index: 0 }], inputs: [],
+    }],
+    waitingForUser: { active: true, message: "Waiting for your input" },
+    goalStatus: { status: "waiting", label: "Waiting for your input" },
+  }, 1);
+  assert.deepEqual(turn.interactiveCards, []);
+  assert.equal(turn.waitingForUser, null);
+  assert.equal(turn.goalStatus, null);
+  const streamed = applyTurnSseDelta(
+    { role: "model", markdown: "", thinking: {}, interactiveCards: [] },
+    "delta",
+    { delta: "```python\n" + probe + "\n```" },
+  );
+  assert.ok(!streamed.markdown.includes("xlwt"), streamed.markdown);
+});

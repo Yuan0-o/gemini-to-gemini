@@ -194,6 +194,20 @@ export function decideStaleEntryNavigation({ traversal = false } = {}) {
   return traversal ? "skip-back" : "replace-clean";
 }
 
+/**
+ * Grace period before a skip-back falls back to sanitizing in place.
+ * Back across a logout boundary is a cross-document navigation (the ?s=
+ * epoch differs): the current document stays alive while the previous
+ * entry loads, so a short timer fires mid-navigation, its replace()
+ * cancels the Back, and the user loops on the login page forever.
+ * Only fall back quickly when the Navigation API proves there is
+ * nowhere to go back to; otherwise wait long enough for the traversal
+ * to commit (pagehide cancels the timer in the caller).
+ */
+export function staleSkipFallbackDelayMs({ canGoBack = null } = {}) {
+  return canGoBack === false ? 0 : 4000;
+}
+
 export function isBackForwardTraversal(perf = globalThis.performance ?? null) {
   try {
     const entries = perf?.getEntriesByType?.("navigation");

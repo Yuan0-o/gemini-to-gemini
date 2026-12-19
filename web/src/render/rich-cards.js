@@ -292,6 +292,15 @@ export function normalizeInteractiveCardsList(rawCards) {
   for (let i = 0; i < rawCards.length; i += 1) {
     const c = rawCards[i];
     if (!c || typeof c !== "object") continue;
+    // Code-execution result card ("...PythonCode output" + Show code) is
+    // internal machinery, never a confirmation the user must answer.
+    if (
+      /python\s*code\s*output|analyzing\s*python\s*code/i.test(`${c.title || ""} ${c.body || ""}`) ||
+      /code-execution|executable-code|python-code|tool-code/.test(String(c.sourceTag || "").toLowerCase()) ||
+      (Array.isArray(c.actions) && c.actions.length > 0 &&
+        !(Array.isArray(c.inputs) && c.inputs.length > 0) && !c.elicitation &&
+        c.actions.every((a) => /^(?:show|hide)\s+(?:code|output|details?)\b|^显示代码$|^隐藏代码$/i.test(String(a?.label || "").trim())))
+    ) continue;
     const actions = (Array.isArray(c.actions) ? c.actions : [])
       .map((a, idx) => {
         const label = String(a?.label ?? "").trim();

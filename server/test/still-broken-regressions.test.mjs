@@ -662,3 +662,44 @@ wb.save(p)</code></pre></code-block></executable-code>
     await context.close().catch(() => {});
   });
 });
+
+describe("false Waiting-for-input from code-execution card", () => {
+  const probe = "for pkg in ['xlwt', 'xlrd', 'xlutils', 'openpyxl', 'pandas']:\n    try:\n        m = __import__(pkg)\n        print(pkg, \"AVAILABLE\")\n    except ImportError:\n        print(pkg, \"NOT available\")";
+  it("strips library-probing execution code and PythonCode output", () => {
+    assert.equal(isFileExecutionSource(probe), true);
+    const md = "Working on it.\n\n```python\n" + probe + "\n```\n\nGenerating a legacy excel spreadsheetPythonCode output\n" + probe;
+    const out = stripFileExecutionSource(md, [], { force: true });
+    assert.ok(!out.includes("xlwt"), out);
+    assert.ok(!out.includes("PythonCode"), out);
+  });
+  it("drops cached bogus card and its derived waiting/goal state", () => {
+    const turn = normalizeExtractedTurn({
+      role: "model", markdown: "Generating…",
+      interactiveCards: [{
+        kind: "confirmation", status: "pending", nonBlocking: false,
+        title: "Generating a legacy excel spreadsheetPythonCode output",
+        body: probe, codeBlock: probe,
+        actions: [{ label: "Show code", index: 0 }], inputs: [],
+      }],
+      waitingForUser: { active: true, message: "Waiting for your input" },
+      goalStatus: { status: "waiting", label: "Waiting for your input" },
+    }, { turnIndex: 1 });
+    assert.deepEqual(turn.interactiveCards, []);
+    assert.equal(turn.waitingForUser, null);
+    assert.equal(turn.goalStatus, null);
+  });
+  it("keeps genuine pending confirmation waiting", () => {
+    const turn = normalizeExtractedTurn({
+      role: "model", markdown: "Allow?",
+      interactiveCards: [{
+        kind: "permission", status: "pending", nonBlocking: false,
+        title: "Google Drive", body: "Connect?",
+        actions: [{ label: "No thanks", index: 0 }, { label: "Connect", index: 1 }], inputs: [],
+      }],
+      waitingForUser: { active: true, message: "Waiting for your input" },
+      goalStatus: { status: "waiting", label: "Waiting for your input" },
+    }, { turnIndex: 1 });
+    assert.equal(turn.interactiveCards.length, 1);
+    assert.equal(turn.waitingForUser?.active, true);
+  });
+});
