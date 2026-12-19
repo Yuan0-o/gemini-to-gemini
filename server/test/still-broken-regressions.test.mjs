@@ -672,6 +672,25 @@ describe("false Waiting-for-input from code-execution card", () => {
     assert.ok(!out.includes("xlwt"), out);
     assert.ok(!out.includes("PythonCode"), out);
   });
+  it("strips pkgutil probing during streaming and all code in thinking", () => {
+    const pkgProbe = "import pkgutil\nmods = [m.name for m in pkgutil.iter_modules(\nprint(mods)";
+    assert.equal(isFileExecutionSource(pkgProbe), true);
+    // Closed and trailing-unclosed (streaming) fences, no file chip yet.
+    assert.ok(!stripFileExecutionSource("```python\n" + pkgProbe + "\n```", []).includes("pkgutil"));
+    assert.ok(!stripFileExecutionSource("Creating file\n\n```python\n" + pkgProbe, []).includes("pkgutil"));
+    // Thinking: any fenced code hidden, even unrecognized/partial.
+    const think = normalizeExtractedTurn({
+      role: "model", markdown: "ok",
+      thinking: { title: "Creating a traditional Excel file using Python libraries",
+        text: "```python\n" + pkgProbe,
+        steps: [{ kind: "tool", text: "```python\nimport something_internal\nrun()" }] },
+    }, { turnIndex: 1 });
+    assert.ok(!think.thinking.text.includes("pkgutil"), think.thinking.text);
+    assert.deepEqual(think.thinking.steps, []);
+    // User-requested ordinary code in reply markdown survives.
+    const userCode = "```python\ndef fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n```";
+    assert.ok(stripFileExecutionSource(userCode, []).includes("fib"));
+  });
   it("drops cached bogus card and its derived waiting/goal state", () => {
     const turn = normalizeExtractedTurn({
       role: "model", markdown: "Generating…",

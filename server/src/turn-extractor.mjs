@@ -3153,6 +3153,17 @@ function __createBrowserTurnExtractor() {
       const docLibMention =
         /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
       if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
+      // Generic environment probing (pkgutil listing installed modules,
+      // find_spec/__import__ availability checks, pip/which/font scans):
+      // internal execution machinery regardless of which library it probes.
+      const envProbe =
+        /\bpkgutil\b|\biter_modules\s*\(|\bfind_spec\s*\(|\bimportlib\.metadata\b|\bdistributions\s*\(\)|\bshutil\.which\s*\(/i.test(c) ||
+        (/__import__\s*\(/i.test(c) && /(?:print\s*\(|ImportError|AVAILABLE)/i.test(c)) ||
+        (/\bexcept\s+(?:ImportError|ModuleNotFoundError)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+        (/\bsys\.(?:modules|path|version|executable)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+        (/\bsubprocess\b/i.test(c) && /\bpip\b|\bwhich\b|['"]-c['"]/i.test(c)) ||
+        (/(?:os\.listdir|glob\.glob|\.glob\s*\()/i.test(c) && /font/i.test(c));
+      if (envProbe) return true;
       if (/matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts/i.test(c)) return true;
       return false;
     }
@@ -5641,10 +5652,10 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   // Thinking
   const rawThinking = src.thinking && typeof src.thinking === "object" ? src.thinking : {};
   const thinkingTitle = /Analyzing\s*Python\s*Code/i.test(String(rawThinking.title ?? "")) ? "Thinking" : String(rawThinking.title ?? "").trim();
-  const thinkingText = stripFileExecutionSource(String(rawThinking.text ?? src.thoughts ?? "").trim(), [], { force: true });
+  const thinkingText = stripFileExecutionSource(String(rawThinking.text ?? src.thoughts ?? "").trim(), [], { force: true, thinking: true });
   const thinkingSteps = role === "model"
     ? normalizeThinkingSteps(rawThinking.steps)
-        .map((s) => ({ ...s, text: stripFileExecutionSource(s.text, [], { force: true }) }))
+        .map((s) => ({ ...s, text: stripFileExecutionSource(s.text, [], { force: true, thinking: true }) }))
         .filter((s) => s.text && !/Analyzing\s*Python\s*Code/i.test(s.text))
     : [];
   const durationSec = parseDurationSeconds(rawThinking.durationSec ?? src.thinkingDurationSec);

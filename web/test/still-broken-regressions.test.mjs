@@ -110,6 +110,15 @@ test("code-execution card never becomes Waiting-for-input; probing code stripped
     { delta: "```python\n" + probe + "\n```" },
   );
   assert.ok(!streamed.markdown.includes("xlwt"), streamed.markdown);
+  const pkgProbe = "import pkgutil\nmods = [m.name for m in pkgutil.iter_modules(\nprint(mods)";
+  assert.ok(!stripExecutionLeak("```python\n" + pkgProbe).includes("pkgutil"));
+  assert.ok(!stripExecutionLeak("```python\nimport internal_thing\nrun()", { thinking: true }).includes("internal_thing"));
+  const thinkStreamed = applyTurnSseDelta(
+    { role: "model", markdown: "", thinking: {}, interactiveCards: [] },
+    "thinking",
+    { delta: "```python\n" + pkgProbe },
+  );
+  assert.ok(!String(thinkStreamed.thinking.text || "").includes("pkgutil"));
 });
 
 test("thinking level caret: down initially, up when expanded", async () => {

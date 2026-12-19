@@ -487,11 +487,18 @@ function normalizeGoalStatusObj(rawStatus) {
 /**
  * Deep-clone a single Turn DTO snapshot for lossless atomic rollback when an upstream write fails.
  */
-export function stripExecutionLeak(text = "") {
+export function stripExecutionLeak(text = "", { thinking = false } = {}) {
   let md = String(text || "");
   md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode)[\s\S]*$/i, "$1");
   md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
   const isExec = (c) =>
+    thinking ||
+    /\bpkgutil\b|\biter_modules\s*\(|\bfind_spec\s*\(|\bimportlib\.metadata\b|\bdistributions\s*\(\)|\bshutil\.which\s*\(/i.test(c) ||
+    (/__import__\s*\(/i.test(c) && /(?:print\s*\(|ImportError|AVAILABLE)/i.test(c)) ||
+    (/\bexcept\s+(?:ImportError|ModuleNotFoundError)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+    (/\bsys\.(?:modules|path|version|executable)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+    (/\bsubprocess\b/i.test(c) && /\bpip\b|\bwhich\b|['"]-c['"]/i.test(c)) ||
+    (/(?:os\.listdir|glob\.glob|\.glob\s*\()/i.test(c) && /font/i.test(c)) ||
     (/(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|xlwt)\b/i.test(c) &&
       /(?:\.save\s*\(|to_excel|to_csv|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|\.(?:docx?|xlsx?|pptx?)\b)/i.test(c)) ||
     (/['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|pandas)['"]/i.test(c) &&
@@ -526,8 +533,8 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
     markdown: stripExecutionLeak(String(src.markdown ?? "")),
     thinking: {
       title: String(rawThinking.title ?? "").trim(),
-      text: stripExecutionLeak(String(rawThinking.text ?? "")),
-      steps: normalizeThinkingStepsList(rawThinking.steps),
+      text: stripExecutionLeak(String(rawThinking.text ?? ""), { thinking: true }),
+      steps: normalizeThinkingStepsList(rawThinking.steps).map((st) => ({ ...st, text: stripExecutionLeak(st.text, { thinking: true }) })).filter((st) => st.text),
       durationSec: Number.isFinite(Number(rawThinking.durationSec))
         ? Math.max(0, Number(rawThinking.durationSec))
         : 0,
@@ -802,14 +809,14 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
       next.thinking.title = /Analyzing\s*Python\s*Code/i.test(String(payload.title ?? "")) ? "Thinking" : String(payload.title ?? "").trim();
     }
     if (Array.isArray(payload.steps)) {
-      next.thinking.steps = normalizeThinkingStepsList(payload.steps).map((st)=>({...st,text:stripExecutionLeak(st.text)})).filter((st)=>st.text);
+      next.thinking.steps = normalizeThinkingStepsList(payload.steps).map((st)=>({...st,text:stripExecutionLeak(st.text,{thinking:true})})).filter((st)=>st.text);
     }
     const delta = String(payload.delta ?? "");
     if (payload.reset) {
       const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
-      next.thinking.text = stripExecutionLeak(next.thinking.text.slice(0, replaceFrom) + delta);
+      next.thinking.text = stripExecutionLeak(next.thinking.text.slice(0, replaceFrom) + delta, { thinking: true });
     } else if (delta) {
-      next.thinking.text = stripExecutionLeak(next.thinking.text + delta);
+      next.thinking.text = stripExecutionLeak(next.thinking.text + delta, { thinking: true });
     }
     if (Number.isFinite(Number(payload.durationSec))) {
       next.thinking.durationSec = Math.max(0, Number(payload.durationSec));

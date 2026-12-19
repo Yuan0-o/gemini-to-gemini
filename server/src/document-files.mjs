@@ -589,6 +589,17 @@ export function isFileExecutionSource(code = "") {
     /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
   if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
   if (/matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts/i.test(c)) return true;
+  // Generic environment probing (pkgutil listing installed modules,
+  // find_spec/__import__ availability checks, pip/which/font scans):
+  // internal execution machinery regardless of which library it probes.
+  const envProbe =
+    /\bpkgutil\b|\biter_modules\s*\(|\bfind_spec\s*\(|\bimportlib\.metadata\b|\bdistributions\s*\(\)|\bshutil\.which\s*\(/i.test(c) ||
+    (/__import__\s*\(/i.test(c) && /(?:print\s*\(|ImportError|AVAILABLE)/i.test(c)) ||
+    (/\bexcept\s+(?:ImportError|ModuleNotFoundError)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+    (/\bsys\.(?:modules|path|version|executable)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
+    (/\bsubprocess\b/i.test(c) && /\bpip\b|\bwhich\b|['"]-c['"]/i.test(c)) ||
+    (/(?:os\.listdir|glob\.glob|\.glob\s*\()/i.test(c) && /font/i.test(c));
+  if (envProbe) return true;
   if (/Analyzing\s*Python\s*Code|PythonCode\s*output/i.test(c)) return true;
   return false;
 }
@@ -641,14 +652,17 @@ function hasGeneratedDocumentFile(generatedFiles = []) {
  * Handles 3+ backtick fences (the extractor emits longer fences when
  * the code itself contains ```), CRLF, and trailing-space fences.
  */
-export function stripFileExecutionSource(markdown = "", generatedFiles = [], { force = false } = {}) {
+export function stripFileExecutionSource(markdown = "", generatedFiles = [], { force = false, thinking = false } = {}) {
   let md = String(markdown || "");
   // AnalyzingPythonCode tool sections (code + output) are internal
   // machinery, never reply/thinking content — strip incl. streaming tail.
   md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
   md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
   if (!md.includes("```")) return md.trim() === String(markdown || "").trim() ? String(markdown || "") : md.trim();
+  // Thinking is internal reasoning: fenced code there is execution
+  // machinery (probing/scripts), never shown — even partial streaming.
   const isExec = (code) =>
+    thinking ||
     isFileExecutionSource(code) ||
     (force &&
       /(?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|reportlab|matplotlib\.font_manager)/i.test(code));
