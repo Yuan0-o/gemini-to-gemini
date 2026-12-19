@@ -118,3 +118,12 @@ test("thinking level caret: down initially, up when expanded", async () => {
   assert.ok(css.includes(".gem-thinking-trigger.is-expanded .gem-thinking-caret"));
   assert.ok(!/^\.gem-thinking-caret \{\s*transform: rotate\(180deg\);/m.test(css));
 });
+
+test("temporary chat button has extra spacing from avatar", async () => {
+  const fs = await import("node:fs");
+  const css = fs.readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const main = fs.readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
+  assert.ok(main.includes("desktop-temp-btn"));
+  assert.match(css, /\.desktop-temp-btn \{\s*margin-right: 10px;/);
+  assert.match(css, /\.mobile-temp-btn \{\s*margin-right: 8px;/);
+});

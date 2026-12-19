@@ -1653,7 +1653,7 @@ function createAppController() {
 
     const desktopTempBtn = document.createElement("button");
     desktopTempBtn.type = "button";
-    desktopTempBtn.className = "top-icon-circle-btn";
+    desktopTempBtn.className = "top-icon-circle-btn desktop-temp-btn";
     desktopTempBtn.title = UI_COPY.nav.tempChat;
     desktopTempBtn.setAttribute("aria-label", UI_COPY.nav.tempChat);
     desktopTempBtn.setAttribute("data-top-action", "temp-chat");

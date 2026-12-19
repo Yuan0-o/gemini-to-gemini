@@ -4124,6 +4124,14 @@ html.dark .desktop-top-right {
   background: rgba(19, 19, 20, 0.88);
 }
 
+.desktop-temp-btn {
+  margin-right: 10px;
+}
+
+.mobile-temp-btn {
+  margin-right: 8px;
+}
+
 .top-icon-circle-btn {
   width: 36px;
   height: 36px;
