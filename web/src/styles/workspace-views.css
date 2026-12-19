@@ -696,15 +696,14 @@ html.dark .gem-ws-temp-banner {
 .gem-ws-popover-account {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: flex-start;
+  gap: 6px;
   padding: 8px 12px 6px;
   min-width: 0;
 }
 
 .gem-ws-popover-tier-badge {
   flex: none;
-  margin-left: auto;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--outline-low);
@@ -715,6 +714,7 @@ html.dark .gem-ws-temp-banner {
 }
 
 .gem-ws-popover-account-name {
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--on-surface);
