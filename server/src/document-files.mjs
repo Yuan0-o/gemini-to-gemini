@@ -148,7 +148,7 @@ const GENERIC_MIMES = new Set([
  * Shared by live extraction, cache sanitize/rehydrate, and migrated
  * timeline turns so every path serves the same canonical file.
  */
-export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fileIndex = null } = {}) {
+export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fileIndex = null, prompt = "" } = {}) {
   if (!file || typeof file !== "object") return file;
   const out = { ...file };
   const rawFilename = String(out.filename || out.name || out.label || "").trim();
@@ -160,8 +160,12 @@ export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fi
     normalizeFileFormatBadge(out.mimeType);
   // A known filename extension is authoritative (legacy .doc/.xls
   // stays legacy even under a WORD/EXCEL badge, and vice versa).
-  const format = (knownExt === "html" && ["doc","docx","xls","xlsx","ppt","pptx"].includes(badgeFormat))
+  const promptFormat = prompt ? inferFormatFromText(prompt, { genericFallback: false }) : "";
+  let format = (knownExt === "html" && ["doc","docx","xls","xlsx","ppt","pptx"].includes(badgeFormat))
     ? badgeFormat : knownExt || badgeFormat;
+  // Real PPT/DOC/XLS chip mislabelled HTML (badge+name html) but user
+  // asked for office: prompt format wins over html.
+  if (format === "html" && ["doc","docx","xls","xlsx","ppt","pptx"].includes(promptFormat)) format = promptFormat;
   let filename = rawFilename;
   if (filename && format && ["word", "excel", "powerpoint"].includes(ext)) {
     // A previous buggy pass appended the product badge as extension.
@@ -228,11 +232,12 @@ export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fi
 }
 
 /** Heal a generatedFiles list, preserving each entry's fileIndex. */
-export function healGeneratedFiles(files = [], { cid = "", turnIndex = null } = {}) {
+export function healGeneratedFiles(files = [], { cid = "", turnIndex = null, prompt = "" } = {}) {
   if (!Array.isArray(files)) return [];
-  return files.map((file, idx) =>
+  return dropSynthesizedCodeFiles(files).map((file, idx) =>
     healGeneratedFileMetadata(file, {
       cid,
+      prompt,
       turnIndex,
       fileIndex: Number.isInteger(Number(file?.fileIndex)) && file?.fileIndex !== undefined
         ? Number(file.fileIndex) : idx,

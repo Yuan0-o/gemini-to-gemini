@@ -280,18 +280,24 @@ const GENERATED_FILE_MIME_BY_EXT = Object.freeze({
 
 function normalizeGeneratedFileItem(raw, idx = 0) {
   if (!raw || typeof raw !== "object") return null;
+  if (String(raw.source || "").toLowerCase() === "local-reply" || raw.localExport ||
+      /^Save reply as /i.test(String(raw.name || ""))) return null;
   const name = String(raw.name ?? raw.filename ?? "").trim();
   let filename = String(raw.filename ?? name ?? "").trim();
   if (!name && !filename) return null;
   // Heal stale extensionless chips ("sample_document-v2" + DOCX/WORD,
   // "report_v1.2" + EXCEL) so preview/download use the real extension.
-  const badgeExt = extensionFromFileTypeBadge(raw.fileType) || extensionFromFileTypeBadge(raw.format);
+  const urlFormat = (() => { try { return new URL(String(raw.downloadUrl||""), "http://local.invalid").searchParams.get("format") || ""; } catch { return ""; } })();
+  const badgeExt = extensionFromFileTypeBadge(raw.fileType) || extensionFromFileTypeBadge(raw.format) ||
+    (["doc","docx","xls","xlsx","ppt","pptx"].includes(urlFormat) ? urlFormat : "");
   const currentExt = (filename.match(/\.([a-z0-9]{2,10})$/i)?.[1] || "").toLowerCase();
   const knownExt = GENERATED_FILE_MIME_BY_EXT[currentExt] ? currentExt : "";
-  const healedExt = knownExt || badgeExt;
+  const healedExt = (knownExt === "html" && ["doc","docx","xls","xlsx","ppt","pptx"].includes(badgeExt))
+    ? badgeExt : knownExt || badgeExt;
   if (filename && badgeExt && ["word", "excel", "powerpoint"].includes(currentExt)) {
     filename = `${filename.slice(0, filename.length - currentExt.length - 1)}.${badgeExt}`;
-  } else if (filename && badgeExt && !knownExt) {
+  } else if (filename && badgeExt && (!knownExt || (knownExt === "html" && healedExt !== "html"))) {
+    filename = filename.replace(/\.html?$/i, "");
     filename = `${filename.replace(/\.+$/, "")}.${badgeExt}`;
   }
   const rawUrl = String(raw.downloadUrl ?? "").trim();

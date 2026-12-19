@@ -1367,11 +1367,15 @@ export function createWorkspaceRouter({
     // Migrated/logical turns heal exactly like cached turns: extensionless
     // generated files gain their badge extension/MIME/downloadUrl and
     // leaked execution source is stripped before serving.
-    const healTurns = (turns) =>
-      (Array.isArray(turns) ? turns : []).map((t, idx) => {
+    const healTurns = (turns) => {
+      let prevPrompt = "";
+      return (Array.isArray(turns) ? turns : []).map((t, idx) => {
+        const prompt = prevPrompt;
+        if (String(t?.role || "").toLowerCase() === "user") prevPrompt = String(t?.markdown || "");
         const generatedFiles = Array.isArray(t?.generatedFiles)
           ? healGeneratedFiles(t.generatedFiles, {
               cid,
+              prompt,
               turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
             })
           : t?.generatedFiles;
@@ -1384,6 +1388,7 @@ export function createWorkspaceRouter({
           ),
         };
       });
+    };
     if (typeof migrationManager.getDisplayTimelineWithMapping === "function") {
       return healTurns(migrationManager.getDisplayTimelineWithMapping(cid));
     }

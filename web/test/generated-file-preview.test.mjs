@@ -48,7 +48,7 @@ test("generated_files delta preserves canvas source/format/localExport", () => {
   });
   assert.equal(next.generatedFiles[0].source, "canvas");
   assert.equal(next.generatedFiles[0].format, "docx");
-  assert.equal(next.generatedFiles[1].localExport, true);
+  assert.equal(next.generatedFiles.length, 1); // local-reply chip dropped
 });
 
 test("file chip: click previews via attachment preview, download button downloads", () => {

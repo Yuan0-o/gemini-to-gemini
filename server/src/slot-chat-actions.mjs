@@ -10124,7 +10124,8 @@ export async function downloadGeneratedFile(
       format: reqFormat,
       filename: reqName,
     };
-    const entry = await cache.ensure(identity, async () => {
+    const entry = await Promise.race([
+      cache.ensure(identity, async () => {
       const chunks = [];
       let resolvedName = reqName;
       let resolvedMime = mimeForFormat(reqFormat);
@@ -10181,6 +10182,13 @@ export async function downloadGeneratedFile(
               ? mimeForFormat(reqFormat || extensionOf(resolvedFilename))
               : innerMime || resolvedMime,
       };
+      }),
+      new Promise((_, reject) => { const t = setTimeout(() => reject(new Error("office fetch deadline")), Math.min(Math.max(timeoutMs, 5000), 15000)); t.unref?.(); }),
+    ]).catch(async (err) => {
+      const fb = String(fallbackContent || canvasContent || "").trim();
+      if (!fb || !["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat)) throw err;
+      const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
+      return { buffer: local.buffer, filename: reqName || local.filename, mimeType: local.mimeType, cached: false };
     });
     if (!entry?.buffer?.length) {
       throw createRelayError(502, "UPSTREAM_BUSY", "The generated file could not be fetched");

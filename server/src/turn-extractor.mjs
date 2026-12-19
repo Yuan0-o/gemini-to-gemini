@@ -5202,7 +5202,7 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     // badge extension, normalizes format/fileType, and upgrades MIME.
     const healed = healGeneratedFileMetadata(
       { ...raw, filename: sanitizedFilename, name: rawName || sanitizedFilename },
-      {}
+      { prompt: String(options?.prompt || options?.previousUserPrompt || "") }
     );
     const filename = sanitizeMediaFilename(healed.filename || sanitizedFilename, sanitizedFilename);
     const displayName = rawName || filename.replace(/\.[^.]+$/, "") || filename;
