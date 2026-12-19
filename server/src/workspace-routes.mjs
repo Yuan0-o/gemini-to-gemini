@@ -17,8 +17,8 @@ import {
 import {
   healGeneratedFileMetadata,
   healGeneratedFiles,
-  previewTableToMarkdown,
   stripFileExecutionSource,
+  stripKnownFileExtension,
 } from "./document-files.mjs";
 import {
   normalizeCid,
@@ -116,8 +116,8 @@ export function findCachedGeneratedFile(files = [], { filename = "", fileIndex =
     );
     if (byName) return byName;
     // Extensionless cached chip vs healed request name (or vice versa):
-    // same stem + compatible format still identifies the file.
-    const stemOf = (n) => String(n || "").trim().toLowerCase().replace(/\.[^.]+$/, "");
+    // strip only known extensions so dotted stems like report_v1.2.docx match.
+    const stemOf = (n) => stripKnownFileExtension(String(n || "").trim().toLowerCase());
     const wantedStem = stemOf(wanted);
     const byStem = list.find((f) => {
       const name = String(f?.filename || "").trim().toLowerCase();
@@ -3822,11 +3822,9 @@ export function createWorkspaceRouter({
       const source = String(req.query?.source || "").trim();
       const canvasId = String(req.query?.canvasId || "").trim();
       const format = String(req.query?.format || "").trim();
-      // Enrich canvas/local-reply downloads from the local text cache so
-      // local rendering works even after the 1-day file cache expires
-      // and the upstream panel is gone.
+      // Enrich canvas/generated-file metadata from the local text cache so
+      // fileId, chipLocator, and canvas metadata stay available across reloads.
       let canvasContent = "";
-      let fallbackContent = "";
       let docTitle = "";
       let blockIndex = 0;
       let chipLocator = null;
@@ -3858,13 +3856,7 @@ export function createWorkspaceRouter({
         if (canvas) {
           canvasContent = String(canvas.content || "");
           docTitle = docTitle || String(canvas.title || "");
-        } else if (source === "local-reply") {
-          canvasContent = String(turn?.markdown || "");
         }
-        if (file?.previewTable?.headers?.length) {
-          fallbackContent = previewTableToMarkdown(file.previewTable);
-        }
-        fallbackContent = fallbackContent || String(turn?.markdown || "");
       } catch {}
 
       if (typeof chatApi.downloadGeneratedFile !== "function") {
@@ -3886,8 +3878,7 @@ export function createWorkspaceRouter({
         blockIndex,
         chipLocator,
         canvasContent,
-        fallbackContent,
-        timeoutMs: 20_000,
+        timeoutMs: 45_000,
         signal: tracker.signal,
         onStreamReady: async ({ stream, filename: resolvedName, mimeType, contentLength = "", pipeline }) => {
           if (res.headersSent || res.writableEnded) {

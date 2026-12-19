@@ -24,6 +24,10 @@ import {
   isGoogleAuthUrl,
 } from "./gemini-auth-state.mjs";
 import {
+  isGeneratedFileContentType,
+  isGeneratedFileDownloadUrl,
+} from "./document-files.mjs";
+import {
   DEFAULT_LOCAL_PROXY_URL,
   RELAY_ERROR_CODES,
   createRelayError,
@@ -727,20 +731,7 @@ export function mediaKindFromContentType(ct) {
   return "";
 }
 
-// Non-AV generated-file MIME types (documents/archives/data). Scripts and
-// HTML are only "file" when explicitly an attachment / download path, so
-// ordinary page/script responses never bind as generated files.
-const GENERATED_FILE_MIME_RE =
-  /^(?:application\/(?:pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-excel|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.[a-z0-9.-]+|epub\+zip|rtf|sql)|text\/(?:csv))$/i;
-export function isGeneratedFileContentType(ct) {
-  const clean = String(ct || "").split(";")[0].trim().toLowerCase();
-  return GENERATED_FILE_MIME_RE.test(clean);
-}
-export function isGeneratedFileDownloadUrl(rawUrl) {
-  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:contribution|drive)\.usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(
-    String(rawUrl || "")
-  );
-}
+export { isGeneratedFileContentType, isGeneratedFileDownloadUrl };
 
 export function mediaKindFromUrlExtension(rawUrl) {
   const m = String(rawUrl || "").match(

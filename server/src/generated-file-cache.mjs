@@ -45,7 +45,7 @@ export function generatedFileCacheKey({
   filename = "",
 } = {}) {
   const identity = [
-    "render-v6", // invalidate single-column previewTable fallback files
+    "upstream-v7", // invalidate cached reply-text fallback files; upstream bytes only
     norm(ownerUserId),
     norm(slotId),
     norm(cid).replace(/^c_/, ""),

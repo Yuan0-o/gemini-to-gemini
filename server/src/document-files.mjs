@@ -1589,3 +1589,27 @@ export async function buildLocalFile({
   }
   return { filename, mimeType, buffer, format: fmt, language };
 }
+
+export const KNOWN_FILE_EXTENSION_RE =
+  /\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub|odt|ods|odp|png|jpe?g|webp|gif|svg|mp4|mp3|wav|bin)$/i;
+
+export function stripKnownFileExtension(name = "") {
+  return String(name || "").trim().replace(KNOWN_FILE_EXTENSION_RE, "");
+}
+
+// Non-AV generated-file MIME types (documents/archives/data). Scripts and
+// HTML are only "file" when explicitly an attachment / download path, so
+// ordinary page/script responses never bind as generated files.
+const GENERATED_FILE_MIME_RE =
+  /^(?:application\/(?:pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-excel|vnd\.ms-powerpoint|vnd\.openxmlformats-officedocument\.[a-z0-9.-]+|epub\+zip|rtf|sql)|text\/(?:csv))$/i;
+
+export function isGeneratedFileContentType(ct) {
+  const clean = String(ct || "").split(";")[0].trim().toLowerCase();
+  return GENERATED_FILE_MIME_RE.test(clean);
+}
+
+export function isGeneratedFileDownloadUrl(rawUrl) {
+  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:[a-z0-9-]+\.)?usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(
+    String(rawUrl || "")
+  );
+}

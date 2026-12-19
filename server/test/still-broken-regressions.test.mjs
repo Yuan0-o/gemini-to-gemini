@@ -115,12 +115,12 @@ describe("healGeneratedFileMetadata badges (docx/xlsx + legacy doc/xls)", () => 
     );
   });
 
-  it("cache key is render-v6 (stale single-column fallback entries evicted)", () => {
+  it("cache key is upstream-v7 (stale reply-text fallback entries evicted)", () => {
     const key = generatedFileCacheKey({ cid: "c1", filename: "a.docx", format: "docx" });
     assert.match(key, /^[a-f0-9]{64}$/);
     const src = fs.readFileSync(new URL("../src/generated-file-cache.mjs", import.meta.url), "utf8");
-    assert.ok(src.includes('"render-v6"'));
-    assert.ok(!src.includes('"render-v5"'));
+    assert.ok(src.includes('"upstream-v7"'));
+    assert.ok(!src.includes('"render-v6"'));
   });
 });
 

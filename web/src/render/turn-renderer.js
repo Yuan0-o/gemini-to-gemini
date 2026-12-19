@@ -365,12 +365,61 @@ export function appendDownloadParam(url) {
  * fetchMediaWithRecovery -> media/refresh), Playwright downloadUrl as
  * fallback. Never resends a prompt.
  */
-async function assertOfficeBlobMagic(blob, file) {
-  const ext = String(file?.filename || file?.name || "").split(".").pop().toLowerCase();
-  const fmt = String(file?.format || ext || "").toLowerCase();
-  if (!["docx","xlsx","pptx"].includes(fmt)) return;
-  const head = new Uint8Array(await blob.slice(0,4).arrayBuffer());
-  if (!(head[0]===0x50 && head[1]===0x4b)) throw new Error("Invalid office file");
+function normalizeOfficeFormat(file) {
+  const rawFmt = String(file?.format || "").trim().toLowerCase();
+  const ext = String(file?.filename || file?.name || "").trim().toLowerCase().match(/\.([a-z0-9]{2,6})$/)?.[1] || "";
+  const candidate = rawFmt || ext;
+  if (candidate === "word") return "docx";
+  if (candidate === "excel") return "xlsx";
+  if (candidate === "powerpoint") return "pptx";
+  return candidate;
+}
+
+export async function assertOfficeBlobMagic(blob, file) {
+  const fmt = normalizeOfficeFormat(file);
+  if (!["docx", "xlsx", "pptx", "doc", "xls", "ppt"].includes(fmt)) return;
+  const head = new Uint8Array(await blob.slice(0, 1024).arrayBuffer());
+  const isZip =
+    head.length >= 4 &&
+    head[0] === 0x50 &&
+    head[1] === 0x4b &&
+    ((head[2] === 0x03 && head[3] === 0x04) ||
+      (head[2] === 0x05 && head[3] === 0x06) ||
+      (head[2] === 0x07 && head[3] === 0x08));
+  if (["docx", "xlsx", "pptx"].includes(fmt)) {
+    if (!isZip) {
+      const err = new Error(`Invalid ${fmt} file returned from upstream`);
+      err.code = "UPSTREAM_BUSY";
+      err.retryMode = "fetch";
+      throw err;
+    }
+    return;
+  }
+  const isOle2 =
+    head.length >= 4 &&
+    head[0] === 0xd0 &&
+    head[1] === 0xcf &&
+    head[2] === 0x11 &&
+    head[3] === 0xe0;
+  const textHead = new TextDecoder("utf-8", { fatal: false })
+    .decode(head)
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .toLowerCase();
+  const isHtml = textHead.startsWith("<!doctype html") || textHead.startsWith("<html");
+  const isRtf = textHead.startsWith("{\\rtf");
+  const isOfficeXml =
+    !isHtml &&
+    (textHead.startsWith("<?xml") || /^<(?:w:worddocument|workbook|pkg:package)\b/.test(textHead)) &&
+    /(?:schemas-microsoft-com:office|mso-application|worddocument|spreadsheetml|presentationml|office:spreadsheet|schemas\.openxmlformats\.org|schemas\.microsoft\.com\/office)/i.test(
+      textHead
+    );
+  if (isHtml || !(isOle2 || isZip || isRtf || isOfficeXml)) {
+    const err = new Error(`Invalid ${fmt} file returned from upstream`);
+    err.code = "UPSTREAM_BUSY";
+    err.retryMode = "fetch";
+    throw err;
+  }
 }
 
 export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetchImpl = null } = {}) {
@@ -392,7 +441,9 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
   }
   const downloadUrl = String(file?.downloadUrl ?? "").trim();
   if (!downloadUrl) {
-    throw new Error("This file is not ready to download yet. Please retry fetching it.");
+    const err = new Error("This file is not ready to download yet. Please retry fetching it.");
+    err.retryMode = "fetch";
+    throw err;
   }
   const doFetch =
     fetchImpl || (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
@@ -400,12 +451,20 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
   const res = await doFetch(downloadUrl, { method: "GET", credentials: "same-origin" });
   if (!res.ok) {
     let errMsg = `File download failed (HTTP ${res.status})`;
+    let errCode = "";
+    let retryMode = res.status === 401 ? "generate" : "fetch";
     try {
       const errJson = await res.json();
       if (errJson?.error || errJson?.message) errMsg = String(errJson.error || errJson.message);
+      if (errJson?.code) errCode = String(errJson.code);
+      if (errJson?.retryMode === "fetch" || errJson?.retryMode === "generate") {
+        retryMode = errJson.retryMode;
+      }
     } catch {}
     const err = new Error(errMsg);
     err.status = res.status;
+    if (errCode) err.code = errCode;
+    err.retryMode = retryMode;
     throw err;
   }
   const blob = await res.blob();
@@ -1927,6 +1986,16 @@ export function createTurnRenderer(options = {}) {
       if (hasUrl) {
         let downloading = false;
         let retryBtn = null;
+        // Share one memoized blob fetcher between preview modal and download
+        // button; rejections are dropped so Retry download re-fetches cleanly.
+        const sharedFetchBlob = createCachedBlobFetcher(() =>
+          fetchGeneratedFileBlob(file, {
+            api,
+            cid: currentCid,
+            fetchImpl:
+              typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch,
+          }),
+        );
         const runDownload = async () => {
           if (downloading) return;
           downloading = true;
@@ -1935,13 +2004,7 @@ export function createTurnRenderer(options = {}) {
           dlBtn.innerHTML = Icons.spinnerRing;
           overlays?.toast?.(`Preparing download of ${file.filename}…`, { type: "info", duration: 2400 });
           try {
-            const fetchImpl =
-              typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
-            const blob = await fetchGeneratedFileBlob(file, {
-              api,
-              cid: currentCid,
-              fetchImpl,
-            });
+            const blob = await sharedFetchBlob();
             const androidBridge =
               win?.AndroidDownloadBridge ||
               win?.__geminiAndroidDownload ||
@@ -2016,17 +2079,8 @@ export function createTurnRenderer(options = {}) {
         });
         card.addEventListener("click", (ev) => {
           ev.preventDefault();
-          // Click = preview (attachment preview: pdf/md/csv/code/image/
-          // video inline; office = info + download). Download button
-          // above downloads directly.
-          const cachedFetchBlob = createCachedBlobFetcher(() =>
-            fetchGeneratedFileBlob(file, {
-              api,
-              cid: currentCid,
-              fetchImpl:
-                typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch,
-            }),
-          );
+          // Click = preview (real upstream bytes shared via memoized blob
+          // between preview modal and download button).
           openAttachmentPreview({
             attachment: {
               name: file.filename || file.name,
@@ -2036,7 +2090,7 @@ export function createTurnRenderer(options = {}) {
               size: file.size,
               mediaId: file.mediaId || file.fileId,
               streamUrl: file.streamUrl || "",
-              fetchBlob: () => cachedFetchBlob(),
+              fetchBlob: () => sharedFetchBlob(),
             },
             cid: currentCid,
             apiClient: api,

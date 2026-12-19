@@ -55,10 +55,12 @@ import {
   extensionOf,
   healGeneratedFileMetadata,
   inferFormatFromText,
+  isGeneratedFileContentType,
+  isGeneratedFileDownloadUrl,
   mimeForFormat,
   normalizeFileFormatBadge,
   normalizeFormat,
-  previewTableToMarkdown,
+  stripKnownFileExtension,
 } from "./document-files.mjs";
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
 
@@ -9638,11 +9640,22 @@ export function classifyGeneratedFileStreamFailure(status, { authExpired = false
 }
 
 const ZIP_MAGIC_FORMATS = new Set(["pptx", "docx", "xlsx", "zip", "epub", "odt", "ods", "odp"]);
+const LEGACY_OFFICE_FORMATS = new Set(["doc", "xls", "ppt"]);
+const OFFICE_FORMATS = new Set(["doc", "docx", "xls", "xlsx", "ppt", "pptx"]);
+
+function createInvalidGeneratedFileError(message) {
+  const err = createRelayError(502, "UPSTREAM_BUSY", message);
+  err.retryMode = "fetch";
+  return err;
+}
 
 /**
- * Magic-byte gate before the 1-day cache: an HTML login/error page
- * fetched for a .pptx/.docx/.xlsx/.zip (or a non-PDF for .pdf) must
- * throw 502 instead of poisoning preview+download for a full day.
+ * Magic-byte gate before the 1-day cache:
+ * - OOXML/ZIP formats require PK (0x50 0x4B) ZIP signature.
+ * - Legacy doc/xls/ppt require OLE2 (D0 CF 11 E0), ZIP (OOXML served under
+ *   legacy extension), RTF ({\rtf), or Office-XML — explicitly rejecting
+ *   <!doctype html / <html sign-in or error pages.
+ * - PDF requires %PDF.
  */
 export function assertGeneratedFileMagic(buffer, { filename = "", format = "" } = {}) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
@@ -9653,15 +9666,45 @@ export function assertGeneratedFileMagic(buffer, { filename = "", format = "" } 
     ((buf[2] === 0x03 && buf[3] === 0x04) ||
       (buf[2] === 0x05 && buf[3] === 0x06) ||
       (buf[2] === 0x07 && buf[3] === 0x08));
+  const isOle2 = buf.length >= 4 && buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0;
+  const head = buf.subarray(0, 1024).toString("utf8").replace(/^\uFEFF/, "").trimStart().toLowerCase();
+  const isHtml = head.startsWith("<!doctype html") || head.startsWith("<html");
+  const isRtf = head.startsWith("{\\rtf");
+  const isOfficeXml =
+    !isHtml &&
+    (head.startsWith("<?xml") || /^<(?:w:worddocument|workbook|pkg:package)\b/.test(head)) &&
+    /(?:schemas-microsoft-com:office|mso-application|worddocument|spreadsheetml|presentationml|office:spreadsheet|schemas\.openxmlformats\.org|schemas\.microsoft\.com\/office)/i.test(head);
+
   for (const fmt of formats) {
     if (ZIP_MAGIC_FORMATS.has(fmt) && !isZip) {
-      throw createRelayError(502, "UPSTREAM_BUSY", `The upstream ${fmt} download was not a valid file`);
+      throw createInvalidGeneratedFileError(`The upstream ${fmt} download was not a valid file`);
+    }
+    if (LEGACY_OFFICE_FORMATS.has(fmt) && (isHtml || !(isOle2 || isZip || isRtf || isOfficeXml))) {
+      throw createInvalidGeneratedFileError(`The upstream ${fmt} download was not a valid file`);
     }
     if (fmt === "pdf" && buf.subarray(0, 4).toString("latin1") !== "%PDF") {
-      throw createRelayError(502, "UPSTREAM_BUSY", "The upstream pdf download was not a valid file");
+      throw createInvalidGeneratedFileError("The upstream pdf download was not a valid file");
     }
   }
   return true;
+}
+
+function isValidGeneratedFileBytes(buffer, { filename = "", format = "" } = {}) {
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+  if (!buf.length) return false;
+  try {
+    assertGeneratedFileMagic(buf, { filename, format });
+    const fmt = normalizeFileFormatBadge(format) || normalizeFormat(format) || normalizeFormat(extensionOf(filename));
+    if (!["html", "htm", "json", "txt", "md", "markdown"].includes(fmt)) {
+      const head = buf.subarray(0, 512).toString("utf8").replace(/^\uFEFF/, "").trimStart().toLowerCase();
+      if (head.startsWith("<!doctype html") || head.startsWith("<html") || head.startsWith(")]}'")) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -9894,6 +9937,7 @@ export async function prefetchGeneratedFiles(
     const files = Array.isArray(turn?.generatedFiles) ? turn.generatedFiles : [];
     for (const rawFile of files) {
       if (!rawFile || rawFile.extractionState === "pending" || rawFile.extractionState === "unresolved") continue;
+      if (String(rawFile.source || "").toLowerCase() === "local-reply" || rawFile.localExport) continue;
       const file = healGeneratedFileMetadata(rawFile, {
         cid: cleanCid,
         turnIndex: Number.isInteger(turn.turnIndex) ? turn.turnIndex : -1,
@@ -9935,14 +9979,8 @@ export async function prefetchGeneratedFiles(
           title: String(canvas?.title || file.name || ""),
           blockIndex: Number.isInteger(file.blockIndex) ? file.blockIndex : 0,
           chipLocator: file.chipLocator || null,
-          canvasContent:
-            file.source === "local-reply"
-              ? String(turn.markdown || "")
-              : String(canvas?.content || ""),
-          fallbackContent: file.previewTable?.headers?.length
-            ? previewTableToMarkdown(file.previewTable)
-            : String(turn.markdown || ""),
-          timeoutMs: 15_000,
+          canvasContent: String(canvas?.content || ""),
+          timeoutMs: 45_000,
           onStreamReady: async ({ stream }) => {
             for await (const _chunk of stream) { /* cache layer buffers */ }
           },
@@ -10141,9 +10179,8 @@ export async function downloadGeneratedFile(
     blockIndex = 0,
     chipLocator = null,
     canvasContent = "",
-    fallbackContent = "",
     signal = null,
-    timeoutMs = 60_000,
+    timeoutMs = 45_000,
     onStreamReady = null,
     _streamRequest = proxyStreamRequest,
     _bypassCache = false,
@@ -10189,8 +10226,7 @@ export async function downloadGeneratedFile(
       format: reqFormat,
       filename: reqName,
     };
-    const entry = await Promise.race([
-      cache.ensure(identity, async () => {
+    const entry = await cache.ensure(identity, async () => {
       const chunks = [];
       let resolvedName = reqName;
       let resolvedMime = mimeForFormat(reqFormat);
@@ -10209,7 +10245,6 @@ export async function downloadGeneratedFile(
         blockIndex,
         chipLocator,
         canvasContent,
-        fallbackContent,
         signal,
         timeoutMs,
         _streamRequest,
@@ -10226,16 +10261,9 @@ export async function downloadGeneratedFile(
         reqName,
         "download.bin"
       );
-      // Never cache an HTML interstitial as a .pptx/.pdf for a day.
-      // Invalid upstream bytes (docx HTML) -> local render fallback.
-      try {
-        assertGeneratedFileMagic(buffer, { filename: resolvedFilename, format: reqFormat });
-      } catch (magicErr) {
-        const fb = String(fallbackContent || canvasContent || "").trim();
-        if (!fb || !["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat)) throw magicErr;
-        const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
-        return { buffer: local.buffer, filename: reqName || local.filename, mimeType: local.mimeType };
-      }
+      // Strict magic-byte gate before caching: reject HTML interstitials /
+      // corrupt Office payloads cleanly instead of caching or synthesizing.
+      assertGeneratedFileMagic(buffer, { filename: resolvedFilename, format: reqFormat });
       const innerMime = String(inner?.mimeType || "");
       return {
         buffer,
@@ -10247,16 +10275,11 @@ export async function downloadGeneratedFile(
               ? mimeForFormat(reqFormat || extensionOf(resolvedFilename))
               : innerMime || resolvedMime,
       };
-      }),
-      new Promise((_, reject) => { const t = setTimeout(() => reject(new Error("office fetch deadline")), Math.min(Math.max(timeoutMs, 5000), 15000)); t.unref?.(); }),
-    ]).catch(async (err) => {
-      const fb = String(fallbackContent || canvasContent || "").trim();
-      if (!fb || !["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat)) throw err;
-      const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
-      return { buffer: local.buffer, filename: reqName || local.filename, mimeType: local.mimeType, cached: false };
     });
     if (!entry?.buffer?.length) {
-      throw createRelayError(502, "UPSTREAM_BUSY", "The generated file could not be fetched");
+      const err = createRelayError(502, "UPSTREAM_BUSY", "The generated file could not be fetched");
+      err.retryMode = "fetch";
+      throw err;
     }
     if (typeof onStreamReady === "function") {
       await onStreamReady({
@@ -10365,15 +10388,24 @@ export async function downloadGeneratedFile(
   };
 
   try {
-    // Canvas / local-reply branch: Canvas UI stays removed; the document
-    // is delivered as a generated file. Order: Gemini native export,
-    // then local render from panel/cached content, then (only when no
-    // content is available) Export-to-Docs — never create a Drive doc
-    // when a local render works.
-    if (reqSource === "canvas" || reqSource === "local-reply") {
+    if (reqSource === "local-reply") {
+      const err = createRelayError(
+        404,
+        "NOT_FOUND",
+        "Local reply fallback downloads are disabled. Please download the upstream generated file."
+      );
+      err.retryMode = "fetch";
+      throw err;
+    }
+
+    // Canvas branch: for Office formats, use Gemini's native Canvas export or
+    // Google Docs/Sheets/Slides /export?format=docx|xlsx|pptx only — never
+    // synthesize an Office document from reply text or canvas markdown.
+    if (reqSource === "canvas") {
       const fmt = reqFormat || "pdf";
+      const isOfficeCanvas = OFFICE_FORMATS.has(fmt);
       const docTitle =
-        String(title || "").trim() || reqName.replace(/\.[^.]+$/, "") || "Document";
+        String(title || "").trim() || stripKnownFileExtension(reqName) || "Document";
       const emitBuffer = async (buffer, outName, outMime) => {
         if (typeof onStreamReady === "function") {
           await onStreamReady({
@@ -10386,11 +10418,6 @@ export async function downloadGeneratedFile(
         }
         return { ok: true, filename: outName, mimeType: outMime, source: reqSource };
       };
-
-      if (reqSource === "local-reply" && String(canvasContent || "").trim()) {
-        const local = await buildLocalFile({ title: docTitle, content: canvasContent, format: fmt });
-        return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
-      }
 
       let panelContent = String(canvasContent || "");
       let panelTitle = docTitle;
@@ -10439,10 +10466,8 @@ export async function downloadGeneratedFile(
             if (clicked?.ok !== false) {
               nativeRes = await attemptNativeCanvasExport(page, {
                 format: fmt,
-                timeoutMs: Math.min(timeoutMs, 20_000),
-                // Only allow creating a Drive doc when we have no
-                // content to render locally.
-                allowDocsExport: !content && !panelContent,
+                timeoutMs: Math.min(timeoutMs, 25_000),
+                allowDocsExport: isOfficeCanvas || (!content && !panelContent),
               }).catch(() => null);
             }
             return {
@@ -10464,12 +10489,12 @@ export async function downloadGeneratedFile(
         }
       } catch (err) {
         if (controller.signal.aborted) throw err;
-        // Fall through to local render from cached content.
       }
 
       if (native?.buffer?.length) {
         const nativeExt = normalizeFormat(extensionOf(native.filename || ""));
-        if (nativeExt === fmt || !panelContent.trim()) {
+        const nativeOk = !isOfficeCanvas || isValidGeneratedFileBytes(native.buffer, { filename: reqName || native.filename, format: fmt });
+        if (nativeOk && (nativeExt === fmt || isOfficeCanvas || !panelContent.trim())) {
           return emitBuffer(
             native.buffer,
             reqName || native.filename || `${panelTitle}.${fmt}`,
@@ -10484,10 +10509,6 @@ export async function downloadGeneratedFile(
           mimeForFormat(fmt)
         ).catch(() => null);
         if (directRes?.ok) return directRes;
-      }
-      if (panelContent.trim()) {
-        const local = await buildLocalFile({ title: panelTitle, content: panelContent, format: fmt });
-        return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
       }
       if (docUrl) {
         const idMatch = docUrl.match(/\/(?:document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/);
@@ -10505,14 +10526,26 @@ export async function downloadGeneratedFile(
           if (directRes?.ok) return directRes;
         }
       }
-      if (native?.buffer?.length) {
+      if (!isOfficeCanvas && panelContent.trim()) {
+        const local = await buildLocalFile({ title: panelTitle, content: panelContent, format: fmt });
+        return emitBuffer(local.buffer, reqName || local.filename, local.mimeType);
+      }
+      if (!isOfficeCanvas && native?.buffer?.length) {
         return emitBuffer(native.buffer, reqName || native.filename, mimeForFormat(fmt));
       }
-      throw createRelayError(
-        404,
-        "NOT_FOUND",
-        "Could not fetch the canvas document. Please retry fetching it."
-      );
+      const err = isOfficeCanvas
+        ? createRelayError(
+            502,
+            "UPSTREAM_BUSY",
+            "Could not export the upstream Office document from Canvas. Please retry downloading it."
+          )
+        : createRelayError(
+            404,
+            "NOT_FOUND",
+            "Could not fetch the canvas document. Please retry fetching it."
+          );
+      err.retryMode = "fetch";
+      throw err;
     }
 
     // Fast Path 0: Stream directly from 90s resolved URL cache with ZERO Playwright overhead!
@@ -10571,363 +10604,9 @@ export async function downloadGeneratedFile(
         }
 
         const tagId = `gem-dl-${crypto.randomBytes(6).toString("hex")}`;
-        const located = await page.evaluate(
-          ({ tIdx, fIdx, fName, tag, chipSelector, nameSelector, clickOnlySelector, locator }) => {
-            const findDeepAll = (root, selector, maxNodes = 3000) => {
-              const out = [];
-              const seen = new Set();
-              let visited = 0;
-              const stack = [root];
-              while (stack.length && visited < maxNodes) {
-                const cur = stack.pop();
-                if (!cur) continue;
-                visited += 1;
-                if (cur !== root && cur.nodeType === 1) {
-                  let m = false;
-                  try { m = cur.matches(selector); } catch {}
-                  if (m && !seen.has(cur)) { seen.add(cur); out.push(cur); }
-                }
-                if (cur.shadowRoot) stack.push(cur.shadowRoot);
-                if (cur.children) {
-                  for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
-                }
-              }
-              return out;
-            };
-            const allTurns = Array.from(
-              document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
-            );
-            const cleanTextNoIcons = (el) => {
-              if (!el) return "";
-              try {
-                const clone = el.cloneNode(true);
-                clone
-                  .querySelectorAll("mat-icon, gem-icon, svg, .cdk-visually-hidden, .visually-hidden, .sr-only")
-                  .forEach((n) => n.remove());
-                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
-              } catch {
-                return String(el.textContent || "").replace(/\s+/g, " ").trim();
-              }
-            };
-            const chipCardSelector = `${chipSelector}, remy-output-artifact-card, drive-card, workspace-card`;
-            const collectChips = (scope) =>
-              findDeepAll(scope, chipCardSelector).filter((ch) => {
-                // Nested chip inside another chip: outer chip is the file.
-                if (ch.parentElement?.closest?.(chipCardSelector)) return false;
-                if (ch.tagName && ch.tagName.toLowerCase() === "a") {
-                  const href = String(ch.getAttribute("href") || ch.href || "");
-                  return (
-                    href.startsWith("blob:") ||
-                    /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com|google\.com)\//i.test(href)
-                  );
-                }
-                return true;
-              });
-            // Click-only cards: EXACT same hardened rule as the extractor
-            // (code-block/pre/boundary exclusions, short filename label),
-            // addressed by ordinal, so extractor and downloader agree.
-            const CLICK_ONLY_EXCLUDED =
-              "generated-file, generated-file-chip, code-block, pre, .code-block, [class*='code-block'], code-immersive-panel, immersive-entry-chip, inline-preview, table-block, .table-footer, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources";
-            const CLICK_ONLY_BOUNDARY_TAGS = new Set([
-              "model-response", "response-container", "structured-content-container",
-              "message-content", "code-block", "pre", "table-block",
-            ]);
-            const CLICK_ONLY_FILENAME_RE =
-              /[^\s/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub)\b/i;
-            const clickOnlyCardHasFilenameLabel = (card, dlBtn) => {
-              const btnLabel = String(dlBtn.getAttribute?.("aria-label") || "")
-                .replace(/^(?:Download|Export)\s+/i, "")
-                .replace(/^(?:下载|导出)\s*/, "")
-                .trim();
-              if (btnLabel.length <= 160 && CLICK_ONLY_FILENAME_RE.test(btnLabel)) return true;
-              const candidates = card.querySelectorAll
-                ? card.querySelectorAll(
-                    ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .card-title, .title, .label, span, div, p"
-                  )
-                : [];
-              for (const el of candidates) {
-                const btnAncestor = el.closest?.("button");
-        if (el.closest?.("code-block, pre, mat-icon, gem-icon") || (btnAncestor && btnAncestor !== dlBtn)) continue;
-                const raw = String(el.textContent || "");
-                if (raw.includes("\n")) continue;
-                const text = cleanTextNoIcons(el);
-                if (!text || text.length > 160) continue;
-                if (/[=;{}<>"'`]/.test(text)) continue;
-                const nonIconChildren = Array.from(el.children || []).filter(
-                  (c) => !["mat-icon", "gem-icon", "svg"].includes(String(c.tagName || "").toLowerCase())
-                );
-                const isNameLabel = el.matches?.(
-                  ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title"
-                );
-                if (nonIconChildren.length > 0 && !isNameLabel) continue;
-                if (text.split(/\s+/).length > 6) continue;
-                if (CLICK_ONLY_FILENAME_RE.test(text)) return true;
-              }
-              return false;
-            };
-            const collectClickOnly = (scope) => {
-              const cards = [];
-              for (const btn of findDeepAll(scope, clickOnlySelector)) {
-                if (btn.closest && btn.closest(CLICK_ONLY_EXCLUDED)) continue;
-                let card = btn.parentElement;
-                for (let depth = 0; depth < 4 && card && card !== scope; depth += 1) {
-                  if (CLICK_ONLY_BOUNDARY_TAGS.has(String(card.tagName || "").toLowerCase())) break;
-                  const text = String(card.textContent || "").trim();
-                  const containsCode = Boolean(card.querySelector?.("code-block, pre"));
-                  if (!containsCode && text.length <= 400 && clickOnlyCardHasFilenameLabel(card, btn)) {
-                    if (!cards.includes(card)) cards.push(card);
-                    break;
-                  }
-                  card = card.parentElement;
-                }
-              }
-              return cards;
-            };
-            const chipName = (ch) => {
-              const nameEl = findDeepAll(ch, nameSelector)[0] || ch.querySelector?.(nameSelector);
-              const leaf = (() => {
-                for (const el of findDeepAll(ch, "span, div, p")) {
-                  const t = cleanTextNoIcons(el);
-                  if (t.length <= 160 && /\.[a-z0-9]{2,6}$/i.test(t) && !t.includes(" ")) return t;
-                }
-                return "";
-              })();
-              return String(
-                ch.getAttribute?.("download") ||
-                  nameEl?.getAttribute("title") ||
-                  (nameEl ? cleanTextNoIcons(nameEl) : "") ||
-                  ch.getAttribute?.("title") ||
-                  leaf ||
-                  (ch.tagName && ch.tagName.toLowerCase() === "a" ? cleanTextNoIcons(ch) : "") ||
-                  ""
-              ).trim();
-            };
-            const stemOf = (name) => String(name || "").trim().toLowerCase().replace(/\.[^.]+$/, "");
-            const pickFromScope = (scope, { filenameOnly = false } = {}) => {
-              if (!scope) return null;
-              const chips = collectChips(scope);
-              if (chips.length === 0) return null;
-              if (fName) {
-                const normReq = stemOf(fName);
-                const matched = chips.find((ch) => {
-                  const raw = chipName(ch).toLowerCase();
-                  return raw === fName.toLowerCase() || (normReq && stemOf(raw) === normReq);
-                });
-                if (matched) return matched;
-                if (filenameOnly) return null;
-              }
-              return filenameOnly ? null : chips[fIdx] || chips[0] || null;
-            };
-
-            let targetChip = null;
-            if (locator && locator.kind === "clickOnly") {
-              const ordinal = Number(locator.ordinal) || 0;
-              const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
-              targetChip =
-                collectClickOnly(scope)[ordinal] ||
-                collectClickOnly(document)[ordinal] ||
-                null;
-            }
-            if (!targetChip) {
-              targetChip =
-                (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx], { filenameOnly: Boolean(fName) }) : null) ||
-                (fName ? pickFromScope(document, { filenameOnly: true }) : null) ||
-                (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null) ||
-                pickFromScope(document);
-            }
-            if (!targetChip) {
-              // Click-only fallback by filename even without a locator.
-              const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
-              const cards = collectClickOnly(scope);
-              targetChip =
-                cards.find((c) => chipName(c).toLowerCase() === String(fName || "").toLowerCase()) ||
-                cards[0] ||
-                null;
-            }
-            if (!targetChip) {
-              return { ok: false, message: "Could not find the corresponding generated-file download card" };
-            }
-            targetChip.setAttribute("data-gem-dl-chip", tag);
-            // Hover-revealed download icons mount on mouseenter in some
-            // chip variants; dispatch before collecting candidates (the
-            // Node side also does a real Playwright hover + re-query).
-            try {
-              targetChip.scrollIntoView?.({ block: "center", behavior: "instant" });
-              for (const type of ["mouseenter", "mouseover", "mousemove"]) {
-                targetChip.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-              }
-            } catch {}
-            const isAnchor = targetChip.tagName && targetChip.tagName.toLowerCase() === "a";
-            const anchorEl = isAnchor
-              ? targetChip
-              : findDeepAll(
-                  targetChip,
-                  "a[download][href], a[href*='googleusercontent.com'], a[href*='usercontent.google.com'], a[href^='blob:']"
-                )[0] || null;
-            let directUrl = String(
-              targetChip.getAttribute?.("data-download-url") ||
-                targetChip.getAttribute?.("data-url") ||
-                anchorEl?.getAttribute?.("data-download-url") ||
-                anchorEl?.getAttribute?.("href") ||
-                anchorEl?.href ||
-                ""
-            ).trim();
-            if (directUrl.startsWith("blob:") && window.__gemBlobUrlMap) {
-              const mapped = window.__gemBlobUrlMap.get(directUrl);
-              if (mapped && String(mapped).startsWith("https://")) directUrl = String(mapped).trim();
-            }
-            // Deep (Shadow DOM piercing) explicit download control.
-            // Material icons appear as fonticon, data-mat-icon-name, or
-            // ligature text (<mat-icon>download</mat-icon>).
-            const DOWNLOAD_ICON_NAMES = new Set(["download", "file_download", "save_alt"]);
-            const isDownloadIcon = (icon) => {
-              const named = String(
-                icon.getAttribute?.("fonticon") ||
-                  icon.getAttribute?.("data-mat-icon-name") ||
-                  icon.getAttribute?.("data-icon") ||
-                  ""
-              ).trim().toLowerCase();
-              if (DOWNLOAD_ICON_NAMES.has(named)) return true;
-              return DOWNLOAD_ICON_NAMES.has(String(icon.textContent || "").trim().toLowerCase());
-            };
-            const iconBtn = (() => {
-              for (const icon of findDeepAll(targetChip, "mat-icon, gem-icon")) {
-                if (!isDownloadIcon(icon)) continue;
-                return (
-                  icon.closest?.("button, [role='button'], a") || icon
-                );
-              }
-              return null;
-            })();
-            const explicitBtn = findDeepAll(
-              targetChip,
-              "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button button, button.download-icon-button"
-            )[0] || null;
-            // Explicit download button/anchor first: .chip-lr.clickable
-            // opens Gemini's preview modal instead of downloading.
-            const clickCandidates = [];
-            for (const el of [
-              isAnchor ? targetChip : null, explicitBtn, iconBtn, anchorEl,
-              ...findDeepAll(targetChip, ".download-icon-button, [class*='download'] button, button[class*='download']"),
-              findDeepAll(targetChip, ".chip-lr.clickable")[0], targetChip,
-            ]) {
-              if (el && !clickCandidates.includes(el)) clickCandidates.push(el);
-            }
-            clickCandidates.forEach((el, idx) => el.setAttribute("data-gem-dl-target", `${tag}-${idx}`));
-            clickCandidates[0]?.scrollIntoView?.({ block: "center", behavior: "instant" });
-            return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length, hasExplicit: Boolean(explicitBtn || iconBtn) };
-          },
-          {
-            tIdx: reqTurnIdx,
-            fIdx: reqFileIdx,
-            fName: reqName,
-            tag: tagId,
-            chipSelector: GENERATED_FILE_CHIP_SELECTOR,
-            nameSelector: GENERATED_FILE_NAME_SELECTOR,
-            clickOnlySelector: CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR,
-            locator: chipLocator && typeof chipLocator === "object" ? chipLocator : null,
-          }
-        );
-
-        if (!located?.ok) {
-          void collectFileDomProbe(page, reqTurnIdx).catch(() => null);
-          throw createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
-        }
-
-        // Direct allowlisted href / blob-mapped URL: stream it without a
-        // Chromium download click (click can consume one-time URLs).
-        if (located.directUrl && isAllowedGoogleUrl(located.directUrl)) {
-          await page
-            .evaluate((tag) => {
-              document.querySelectorAll(`[data-gem-dl-target^="${tag}"]`).forEach((el) => {
-                el.removeAttribute("data-gem-dl-target");
-              });
-            }, tagId)
-            .catch(() => {});
-          const directName = sanitizeMediaFilename(
-            reqName || located.fallbackName || "file.bin",
-            "file.bin"
-          );
-          return {
-            mode: "https",
-            upstreamDlUrl: located.directUrl,
-            suggestedFilename: directName,
-            mimeType: sanitizeMimeType(inferMimeFromFilename(directName, mimeForFormat(reqFormat)), mimeForFormat(reqFormat)),
-            download: null,
-          };
-        }
-
-        let download = null;
-        let popupDownloadUrl = "";
-        let popupSuggestedName = "";
-        const popupPages = [];
-        const popupWaiters = new Set();
-        const browserContext = typeof page.context === "function" ? page.context() : null;
-        const onPopupPage = (popup) => {
-          if (!popup || popup === page) return;
-          popupPages.push(popup);
-          for (const waiter of [...popupWaiters]) waiter();
-        };
-        try { browserContext?.on?.("page", onPopupPage); } catch {}
-        const delayMs = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
-        const waitForPopup = async (ms) => {
-          if (popupPages.length) return popupPages.shift();
-          await Promise.race([
-            new Promise((resolve) => {
-              const waiter = () => { popupWaiters.delete(waiter); resolve(); };
-              popupWaiters.add(waiter);
-            }),
-            delayMs(ms),
-          ]);
-          return popupPages.length ? popupPages.shift() : null;
-        };
-        const captureFromPopup = async (popup, ms = 8000) => {
-          if (!popup || popup === page) return null;
-          try {
-            const popupDownload = await popup
-              .waitForEvent("download", { timeout: Math.min(Math.max(ms, 1000), 3000) })
-              .catch(() => null);
-            if (popupDownload) return popupDownload;
-            await popup.waitForLoadState?.("domcontentloaded", { timeout: 3000 }).catch(() => {});
-            const popupUrl = String(popup.url?.() || "");
-            const docsMatch = popupUrl.match(
-              /docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/
-            );
-            if (docsMatch && isAllowedGoogleUrl(popupUrl)) {
-              const exportFormat = ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt", "html"].includes(reqFormat)
-                ? reqFormat
-                : reqFormat === "doc" ? "docx"
-                : reqFormat === "xls" ? "xlsx"
-                : reqFormat === "ppt" ? "pptx"
-                : docsMatch[1] === "spreadsheets" ? "xlsx"
-                : docsMatch[1] === "presentation" ? "pptx" : "docx";
-              popupDownloadUrl =
-                `https://docs.google.com/${docsMatch[1]}/d/${docsMatch[2]}/export?format=${exportFormat}`;
-              popupSuggestedName = reqName
-                ? reqName.replace(/\.[^.]+$/, `.${exportFormat}`)
-                : `${located.fallbackName || "download"}.${exportFormat}`;
-              return { __popupUrl: true };
-            }
-            if (
-              isAllowedGoogleUrl(popupUrl) &&
-              /(?:export|download|googleusercontent|usercontent\.google)/i.test(popupUrl)
-            ) {
-              popupDownloadUrl = popupUrl;
-              popupSuggestedName = reqName || located.fallbackName || "";
-              return { __popupUrl: true };
-            }
-          } catch {} finally {
-            await popup.close?.().catch(() => {});
-          }
-          return null;
-        };
-        // Tag a Download/Export control inside Gemini's preview side
-        // panel / CDK overlay (not just mat-dialog): clicking the chip
-        // body often opens immersive-panel / file-preview-panel /
-        // mat-drawer instead of downloading directly.
-        const tagOverlayDownloadButton = async () => {
-          try {
-            return await page.evaluate((tag) => {
+        const runLocateChip = async () =>
+          page.evaluate(
+            ({ tIdx, fIdx, fName, tag, chipSelector, nameSelector, clickOnlySelector, locator }) => {
               const findDeepAll = (root, selector, maxNodes = 3000) => {
                 const out = [];
                 const seen = new Set();
@@ -10949,77 +10628,840 @@ export async function downloadGeneratedFile(
                 }
                 return out;
               };
-              const containers = findDeepAll(
-                document,
-                "mat-dialog-container, [role='dialog'], [role='alertdialog'], immersive-panel, file-preview-panel, generated-file-preview, mat-drawer, .cdk-overlay-container, [data-test-id*='file-preview'], [data-test-id*='preview-panel']"
+              const allTurns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
               );
-              const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
-              for (const container of containers) {
-                if (chip && container.contains && container.contains(chip)) continue;
-                for (const btn of findDeepAll(container, "button, [role='button'], a[href], a[download]")) {
-                  const label = `${btn.getAttribute?.("aria-label") || ""} ${btn.getAttribute?.("title") || ""} ${String(btn.textContent || "").trim().slice(0, 80)}`;
-                  const icon = btn.querySelector?.("mat-icon, gem-icon");
-                  const iconName = String(
-                    icon?.getAttribute?.("fonticon") ||
-                    icon?.getAttribute?.("data-mat-icon-name") ||
-                    icon?.textContent || ""
-                  ).trim().toLowerCase();
-                  if (
-                    /download|export|下载|导出/i.test(label) ||
-                    ["download", "file_download", "save_alt"].includes(iconName)
-                  ) {
-                    btn.setAttribute("data-gem-dl-overlay", tag);
-                    return true;
+              const cleanTextNoIcons = (el) => {
+                if (!el) return "";
+                try {
+                  const clone = el.cloneNode(true);
+                  clone
+                    .querySelectorAll("mat-icon, gem-icon, svg, .cdk-visually-hidden, .visually-hidden, .sr-only")
+                    .forEach((n) => n.remove());
+                  return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+                } catch {
+                  return String(el.textContent || "").replace(/\s+/g, " ").trim();
+                }
+              };
+              const chipCardSelector = `${chipSelector}, remy-output-artifact-card, drive-card, workspace-card`;
+              const collectChips = (scope) =>
+                findDeepAll(scope, chipCardSelector).filter((ch) => {
+                  // Nested chip inside another chip: outer chip is the file.
+                  if (ch.parentElement?.closest?.(chipCardSelector)) return false;
+                  if (ch.tagName && ch.tagName.toLowerCase() === "a") {
+                    const href = String(ch.getAttribute("href") || ch.href || "");
+                    return (
+                      href.startsWith("blob:") ||
+                      /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|googleapis\.com|google\.com)\//i.test(href)
+                    );
+                  }
+                  return true;
+                });
+              // Click-only cards: EXACT same hardened rule as the extractor
+              // (code-block/pre/boundary exclusions, short filename label),
+              // addressed by ordinal, so extractor and downloader agree.
+              const CLICK_ONLY_EXCLUDED =
+                "generated-file, generated-file-chip, code-block, pre, .code-block, [class*='code-block'], code-immersive-panel, immersive-entry-chip, inline-preview, table-block, .table-footer, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], model-thoughts, spark-thinking-steps, message-actions, .response-footer, .turn-actions, sources-carousel, grounding-sources";
+              const CLICK_ONLY_BOUNDARY_TAGS = new Set([
+                "model-response", "response-container", "structured-content-container",
+                "message-content", "code-block", "pre", "table-block",
+              ]);
+              const CLICK_ONLY_FILENAME_RE =
+                /[^\s/\\]+\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub)\b/i;
+              const clickOnlyCardHasFilenameLabel = (card, dlBtn) => {
+                const btnLabel = String(dlBtn.getAttribute?.("aria-label") || "")
+                  .replace(/^(?:Download|Export)\s+/i, "")
+                  .replace(/^(?:下载|导出)\s*/, "")
+                  .trim();
+                if (btnLabel.length <= 160 && CLICK_ONLY_FILENAME_RE.test(btnLabel)) return true;
+                const candidates = card.querySelectorAll
+                  ? card.querySelectorAll(
+                      ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .card-title, .title, .label, span, div, p"
+                    )
+                  : [];
+                for (const el of candidates) {
+                  const btnAncestor = el.closest?.("button");
+                  if (el.closest?.("code-block, pre, mat-icon, gem-icon") || (btnAncestor && btnAncestor !== dlBtn)) continue;
+                  const raw = String(el.textContent || "");
+                  if (raw.includes("\n")) continue;
+                  const text = cleanTextNoIcons(el);
+                  if (!text || text.length > 160) continue;
+                  if (/[=;{}<>"'`]/.test(text)) continue;
+                  const nonIconChildren = Array.from(el.children || []).filter(
+                    (c) => !["mat-icon", "gem-icon", "svg"].includes(String(c.tagName || "").toLowerCase())
+                  );
+                  const isNameLabel = el.matches?.(
+                    ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title"
+                  );
+                  if (nonIconChildren.length > 0 && !isNameLabel) continue;
+                  if (text.split(/\s+/).length > 6) continue;
+                  if (CLICK_ONLY_FILENAME_RE.test(text)) return true;
+                }
+                return false;
+              };
+              const collectClickOnly = (scope) => {
+                const cards = [];
+                for (const btn of findDeepAll(scope, clickOnlySelector)) {
+                  if (btn.closest && btn.closest(CLICK_ONLY_EXCLUDED)) continue;
+                  let card = btn.parentElement;
+                  for (let depth = 0; depth < 4 && card && card !== scope; depth += 1) {
+                    if (CLICK_ONLY_BOUNDARY_TAGS.has(String(card.tagName || "").toLowerCase())) break;
+                    const text = String(card.textContent || "").trim();
+                    const containsCode = Boolean(card.querySelector?.("code-block, pre"));
+                    if (!containsCode && text.length <= 400 && clickOnlyCardHasFilenameLabel(card, btn)) {
+                      if (!cards.includes(card)) cards.push(card);
+                      break;
+                    }
+                    card = card.parentElement;
+                  }
+                }
+                return cards;
+              };
+              const chipName = (ch) => {
+                const nameEl = findDeepAll(ch, nameSelector)[0] || ch.querySelector?.(nameSelector);
+                const leaf = (() => {
+                  for (const el of findDeepAll(ch, "span, div, p")) {
+                    const t = cleanTextNoIcons(el);
+                    if (t.length <= 160 && /\.[a-z0-9]{2,6}$/i.test(t) && !t.includes(" ")) return t;
+                  }
+                  return "";
+                })();
+                return String(
+                  ch.getAttribute?.("download") ||
+                    nameEl?.getAttribute("title") ||
+                    (nameEl ? cleanTextNoIcons(nameEl) : "") ||
+                    ch.getAttribute?.("title") ||
+                    leaf ||
+                    (ch.tagName && ch.tagName.toLowerCase() === "a" ? cleanTextNoIcons(ch) : "") ||
+                    ""
+                ).trim();
+              };
+              // Strip only known file extensions so dotted stems like
+              // report_v1.2.docx match extensionless chips named report_v1.2.
+              const KNOWN_EXT_RE =
+                /\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|tsv|txt|md|markdown|json|html?|xml|yaml|yml|rtf|epub|odt|ods|odp|png|jpe?g|webp|gif|svg|mp4|mp3|wav|bin)$/i;
+              const stemOf = (name) => String(name || "").trim().toLowerCase().replace(KNOWN_EXT_RE, "");
+              const pickFromScope = (scope, { filenameOnly = false } = {}) => {
+                if (!scope) return null;
+                const chips = collectChips(scope);
+                if (chips.length === 0) return null;
+                if (fName) {
+                  const normReq = stemOf(fName);
+                  const matched = chips.find((ch) => {
+                    const raw = chipName(ch).toLowerCase();
+                    return raw === fName.toLowerCase() || (normReq && stemOf(raw) === normReq);
+                  });
+                  if (matched) return matched;
+                  if (filenameOnly) return null;
+                }
+                return filenameOnly ? null : chips[fIdx] || chips[0] || null;
+              };
+
+              let targetChip = null;
+              if (locator && locator.kind === "clickOnly") {
+                const ordinal = Number(locator.ordinal) || 0;
+                const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
+                targetChip =
+                  collectClickOnly(scope)[ordinal] ||
+                  collectClickOnly(document)[ordinal] ||
+                  null;
+              }
+              if (!targetChip) {
+                targetChip =
+                  (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx], { filenameOnly: Boolean(fName) }) : null) ||
+                  (fName ? pickFromScope(document, { filenameOnly: true }) : null) ||
+                  (tIdx >= 0 && allTurns[tIdx] ? pickFromScope(allTurns[tIdx]) : null) ||
+                  pickFromScope(document);
+              }
+              if (!targetChip) {
+                // Click-only fallback by filename even without a locator.
+                const scope = (tIdx >= 0 && allTurns[tIdx]) || document;
+                const cards = collectClickOnly(scope);
+                const normReq = stemOf(fName);
+                targetChip =
+                  cards.find((c) => {
+                    const raw = chipName(c).toLowerCase();
+                    return raw === String(fName || "").toLowerCase() || (normReq && stemOf(raw) === normReq);
+                  }) ||
+                  cards[0] ||
+                  null;
+              }
+              if (!targetChip) {
+                return { ok: false, message: "Could not find the corresponding generated-file download card" };
+              }
+              targetChip.setAttribute("data-gem-dl-chip", tag);
+              // Hover-revealed download icons mount on mouseenter in some
+              // chip variants; dispatch before collecting candidates (the
+              // Node side also does a real Playwright hover + re-query).
+              try {
+                targetChip.scrollIntoView?.({ block: "center", behavior: "instant" });
+                for (const type of ["mouseenter", "mouseover", "mousemove"]) {
+                  targetChip.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+                }
+              } catch {}
+              const isAnchor = targetChip.tagName && targetChip.tagName.toLowerCase() === "a";
+              const anchorEl = isAnchor
+                ? targetChip
+                : findDeepAll(
+                    targetChip,
+                    "a[download][href], a[href*='googleusercontent.com'], a[href*='usercontent.google.com'], a[href^='blob:']"
+                  )[0] || null;
+              let directUrl = String(
+                targetChip.getAttribute?.("data-download-url") ||
+                  targetChip.getAttribute?.("data-url") ||
+                  anchorEl?.getAttribute?.("data-download-url") ||
+                  anchorEl?.getAttribute?.("href") ||
+                  anchorEl?.href ||
+                  ""
+              ).trim();
+              if (directUrl.startsWith("blob:") && window.__gemBlobUrlMap) {
+                const mapped = window.__gemBlobUrlMap.get(directUrl);
+                if (mapped && String(mapped).startsWith("https://")) directUrl = String(mapped).trim();
+              }
+              // Deep (Shadow DOM piercing) explicit download control.
+              // Material icons appear as fonticon, data-mat-icon-name, or
+              // ligature text (<mat-icon>download</mat-icon>).
+              const DOWNLOAD_ICON_NAMES = new Set(["download", "file_download", "save_alt"]);
+              const isDownloadIcon = (icon) => {
+                const named = String(
+                  icon.getAttribute?.("fonticon") ||
+                    icon.getAttribute?.("data-mat-icon-name") ||
+                    icon.getAttribute?.("data-icon") ||
+                    ""
+                ).trim().toLowerCase();
+                if (DOWNLOAD_ICON_NAMES.has(named)) return true;
+                return DOWNLOAD_ICON_NAMES.has(String(icon.textContent || "").trim().toLowerCase());
+              };
+              const iconBtn = (() => {
+                for (const icon of findDeepAll(targetChip, "mat-icon, gem-icon")) {
+                  if (!isDownloadIcon(icon)) continue;
+                  return (
+                    icon.closest?.("button, a") ||
+                    icon.closest?.("[role='button']") ||
+                    icon
+                  );
+                }
+                return null;
+              })();
+              const explicitBtn = findDeepAll(
+                targetChip,
+                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], a[aria-label*='Download' i], a[aria-label*='下载'], .download-icon-button button, button.download-icon-button, .download-icon-button a"
+              )[0] || null;
+              // Actual <button>/<a> targets first, wrapper divs (.download-icon-button,
+              // .chip-lr.clickable, targetChip) last so we trigger downloads directly
+              // before opening a preview modal.
+              const explicitInteractive = findDeepAll(
+                targetChip,
+                "button.download-icon-button, .download-icon-button button, [class*='download'] button, button[class*='download'], a.download-icon-button, .download-icon-button a, [class*='download'] a, a[class*='download']"
+              );
+              const otherInteractive = findDeepAll(targetChip, "button, a[href]").filter((el) => {
+                const lbl = `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""}`.toLowerCase();
+                return !/\b(?:copy|delete|remove|close|dismiss)\b|复制|删除|关闭/.test(lbl);
+              });
+              const wrapperTargets = [
+                ...findDeepAll(targetChip, ".download-icon-button, [role='button']"),
+                findDeepAll(targetChip, ".chip-lr.clickable")[0],
+                targetChip,
+              ];
+              const clickCandidates = [];
+              for (const el of [
+                isAnchor ? targetChip : null,
+                explicitBtn,
+                iconBtn,
+                anchorEl,
+                ...explicitInteractive,
+                ...otherInteractive,
+                ...wrapperTargets,
+              ]) {
+                if (el && !clickCandidates.includes(el)) clickCandidates.push(el);
+              }
+              clickCandidates.forEach((el, idx) => el.setAttribute("data-gem-dl-target", `${tag}-${idx}`));
+              clickCandidates[0]?.scrollIntoView?.({ block: "center", behavior: "instant" });
+              return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length, hasExplicit: Boolean(explicitBtn || iconBtn) };
+            },
+            {
+              tIdx: reqTurnIdx,
+              fIdx: reqFileIdx,
+              fName: reqName,
+              tag: tagId,
+              chipSelector: GENERATED_FILE_CHIP_SELECTOR,
+              nameSelector: GENERATED_FILE_NAME_SELECTOR,
+              clickOnlySelector: CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR,
+              locator: chipLocator && typeof chipLocator === "object" ? chipLocator : null,
+            }
+          );
+
+        const delayMs = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+        let located = await runLocateChip();
+
+        // Scroll virtualized conversation turns if the chip isn't mounted yet.
+        if (!located?.ok) {
+          const scrolled = await page
+            .evaluate((tIdx) => {
+              const turns = Array.from(
+                document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
+              );
+              const scroller =
+                document.querySelector("infinite-scroller, chat-window-content, .chat-history, [data-test-id='chat-history-container'], main") ||
+                document.scrollingElement ||
+                document.documentElement;
+              let moved = false;
+              if (tIdx >= 0 && turns[tIdx]) {
+                try {
+                  turns[tIdx].scrollIntoView({ block: "center", behavior: "instant" });
+                  moved = true;
+                } catch {}
+              } else if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
+                scroller.scrollTop = scroller.scrollHeight;
+                moved = true;
+              }
+              return moved;
+            }, reqTurnIdx)
+            .catch(() => false);
+          if (scrolled) {
+            await delayMs(350);
+            located = await runLocateChip();
+          }
+          if (!located?.ok) {
+            // Sweep through virtualized scroll heights from top to bottom.
+            const steps = [0.25, 0.5, 0.75, 1.0];
+            for (const frac of steps) {
+              if (controller.signal.aborted) break;
+              const didMove = await page
+                .evaluate((ratio) => {
+                  const scroller =
+                    document.querySelector("infinite-scroller, chat-window-content, .chat-history, [data-test-id='chat-history-container'], main") ||
+                    document.scrollingElement ||
+                    document.documentElement;
+                  if (!scroller || scroller.scrollHeight <= scroller.clientHeight + 20) return false;
+                  scroller.scrollTop = Math.floor((scroller.scrollHeight - scroller.clientHeight) * ratio);
+                  return true;
+                }, frac)
+                .catch(() => false);
+              if (!didMove) break;
+              await delayMs(300);
+              located = await runLocateChip();
+              if (located?.ok) break;
+            }
+          }
+        }
+
+        if (!located?.ok) {
+          void collectFileDomProbe(page, reqTurnIdx).catch(() => null);
+          const err = createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
+          err.retryMode = "fetch";
+          throw err;
+        }
+
+        // Direct allowlisted href / blob-mapped URL: stream it without a
+        // Chromium download click (click can consume one-time URLs).
+        if (located.directUrl && isAllowedGoogleUrl(located.directUrl)) {
+          await page
+            .evaluate((tag) => {
+              document.querySelectorAll(`[data-gem-dl-target^="${tag}"], [data-gem-dl-chip="${tag}"]`).forEach((el) => {
+                el.removeAttribute("data-gem-dl-target");
+                el.removeAttribute("data-gem-dl-chip");
+              });
+            }, tagId)
+            .catch(() => {});
+          const directName = sanitizeMediaFilename(
+            reqName || located.fallbackName || "file.bin",
+            "file.bin"
+          );
+          return {
+            mode: "https",
+            upstreamDlUrl: located.directUrl,
+            suggestedFilename: directName,
+            mimeType: sanitizeMimeType(inferMimeFromFilename(directName, mimeForFormat(reqFormat)), mimeForFormat(reqFormat)),
+            download: null,
+          };
+        }
+
+        const parseContentDispositionFilename = (cd = "") => {
+          const raw = String(cd || "");
+          if (!raw) return "";
+          const utf8 = raw.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+          if (utf8?.[1]) {
+            try { return decodeURIComponent(utf8[1].trim().replace(/^["']|["']$/g, "")); } catch {}
+          }
+          const quoted = raw.match(/filename\s*=\s*"([^"]+)"/i);
+          if (quoted?.[1]) return quoted[1].trim();
+          const bare = raw.match(/filename\s*=\s*([^;\r\n]+)/i);
+          if (bare?.[1]) return bare[1].trim().replace(/^["']|["']$/g, "");
+          return "";
+        };
+
+        const readStreamToBuffer = async (stream) => {
+          const chunks = [];
+          const onAbort = () => { try { stream.destroy?.(); } catch {} };
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          try {
+            for await (const chunk of stream) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            }
+            return Buffer.concat(chunks);
+          } finally {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
+        };
+
+        // Install non-destructive in-page URL.createObjectURL + <a download> hook
+        // to capture XHR/fetch -> Blob downloads that don't emit Playwright download events.
+        const blobHookInstalled = await page
+          .evaluate((tag) => {
+            try {
+              const store = (window.__gemDlBlobHooks = window.__gemDlBlobHooks || {});
+              const state = {
+                tag,
+                blobMap: new Map(),
+                blobs: [],
+                clicks: [],
+                origCreateObjectURL: URL.createObjectURL,
+                origAnchorClick: HTMLAnchorElement.prototype.click,
+              };
+              URL.createObjectURL = function (obj) {
+                const url = state.origCreateObjectURL.call(this, obj);
+                try {
+                  if (obj instanceof Blob) {
+                    state.blobMap.set(url, obj);
+                    state.blobs.push({
+                      url,
+                      blob: obj,
+                      name: typeof obj.name === "string" ? obj.name : "",
+                      type: String(obj.type || ""),
+                      size: Number(obj.size) || 0,
+                      at: Date.now(),
+                      consumed: false,
+                    });
+                    if (state.blobs.length > 30) {
+                      const old = state.blobs.shift();
+                      if (old?.url) state.blobMap.delete(old.url);
+                    }
+                  }
+                } catch {}
+                return url;
+              };
+              HTMLAnchorElement.prototype.click = function () {
+                try {
+                  const href = String(this.getAttribute("href") || this.href || "");
+                  const dlAttr = this.getAttribute("download");
+                  if (href.startsWith("blob:") && (dlAttr !== null || this.download || state.blobMap.has(href))) {
+                    state.clicks.push({
+                      href,
+                      download: String(dlAttr || this.download || ""),
+                      blob: state.blobMap.get(href) || null,
+                      at: Date.now(),
+                      consumed: false,
+                    });
+                  }
+                } catch {}
+                return state.origAnchorClick.apply(this, arguments);
+              };
+              store[tag] = state;
+              return true;
+            } catch {
+              return false;
+            }
+          }, tagId)
+          .catch(() => false);
+
+        const readCapturedBlobFromPage = async (sinceTs, { includeUnclicked = false } = {}) => {
+          if (!blobHookInstalled) return null;
+          const res = await page
+            .evaluate(async ({ tag, minTs, allowUnclicked }) => {
+              const state = window.__gemDlBlobHooks?.[tag];
+              if (!state) return null;
+              const toBase64 = async (blob) => {
+                const ab = await blob.arrayBuffer();
+                const bytes = new Uint8Array(ab);
+                if (!bytes.length || bytes.length > 64 * 1024 * 1024) return "";
+                let binary = "";
+                const chunk = 0x8000;
+                for (let i = 0; i < bytes.length; i += chunk) {
+                  binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                }
+                return btoa(binary);
+              };
+              // Priority 1: <a download href="blob:..."> click
+              for (let i = state.clicks.length - 1; i >= 0; i -= 1) {
+                const c = state.clicks[i];
+                if (c.consumed || c.at < minTs) continue;
+                let blob = c.blob || state.blobMap.get(c.href) || null;
+                if (!blob && c.href) {
+                  try {
+                    const r = await fetch(c.href);
+                    if (r.ok) blob = await r.blob();
+                  } catch {}
+                }
+                if (blob && blob.size > 0) {
+                  c.consumed = true;
+                  const b64 = await toBase64(blob);
+                  if (b64) {
+                    return {
+                      b64,
+                      filename: c.download || (typeof blob.name === "string" ? blob.name : ""),
+                      mimeType: String(blob.type || ""),
+                    };
                   }
                 }
               }
-              return false;
-            }, tagId);
+              // Priority 2: newly created file Blob (XHR/fetch -> URL.createObjectURL)
+              if (allowUnclicked) {
+                for (let i = state.blobs.length - 1; i >= 0; i -= 1) {
+                  const b = state.blobs[i];
+                  if (b.consumed || b.at < minTs || !b.blob || b.size <= 0) continue;
+                  const t = b.type.toLowerCase();
+                  if (/^(?:image|audio|video|font)\/|text\/(?:css|javascript)|application\/javascript/.test(t)) {
+                    continue;
+                  }
+                  const b64 = await toBase64(b.blob);
+                  if (b64) {
+                    b.consumed = true;
+                    return { b64, filename: b.name || "", mimeType: b.type || "" };
+                  }
+                }
+              }
+              return null;
+            }, { tag: tagId, minTs: sinceTs, allowUnclicked: includeUnclicked })
+            .catch(() => null);
+          if (!res?.b64) return null;
+          const buffer = Buffer.from(res.b64, "base64");
+          if (!buffer.length) return null;
+          if (!isValidGeneratedFileBytes(buffer, { filename: res.filename || reqName, format: reqFormat })) {
+            return null;
+          }
+          return {
+            __capturedBuffer: true,
+            buffer,
+            filename: res.filename || "",
+            mimeType: res.mimeType || "",
+          };
+        };
+
+        let capturedResult = null;
+        let popupDownloadUrl = "";
+        let popupSuggestedName = "";
+        const popupPages = [];
+        const popupWaiters = new Set();
+        const browserContext = typeof page.context === "function" ? page.context() : null;
+        const onPopupPage = (popup) => {
+          if (!popup || popup === page) return;
+          popupPages.push(popup);
+          for (const waiter of [...popupWaiters]) waiter();
+        };
+        try { browserContext?.on?.("page", onPopupPage); } catch {}
+        const waitForPopup = async (ms) => {
+          if (popupPages.length) return popupPages.shift();
+          await Promise.race([
+            new Promise((resolve) => {
+              const waiter = () => { popupWaiters.delete(waiter); resolve(); };
+              popupWaiters.add(waiter);
+            }),
+            delayMs(ms),
+          ]);
+          return popupPages.length ? popupPages.shift() : null;
+        };
+        const captureFromPopup = async (popup, ms = 8000) => {
+          if (!popup || popup === page) return null;
+          try {
+            const popupDownload = await popup
+              .waitForEvent("download", { timeout: Math.min(Math.max(ms, 1000), 4000) })
+              .catch(() => null);
+            if (popupDownload) {
+              const suggested = String(popupDownload.suggestedFilename?.() || "");
+              const stream = await popupDownload.createReadStream?.().catch(() => null);
+              if (stream) {
+                const buffer = await readStreamToBuffer(stream);
+                await popupDownload.delete?.().catch(() => {});
+                if (buffer.length) {
+                  return { __capturedBuffer: true, buffer, filename: suggested, mimeType: "" };
+                }
+              }
+              const dlUrl = String(popupDownload.url?.() || "").trim();
+              await popupDownload.delete?.().catch(() => {});
+              if (isAllowedGoogleUrl(dlUrl)) {
+                popupDownloadUrl = dlUrl;
+                popupSuggestedName = suggested || reqName || located.fallbackName || "";
+                return { __popupUrl: true };
+              }
+            }
+            await popup.waitForLoadState?.("domcontentloaded", { timeout: 3000 }).catch(() => {});
+            const popupUrl = String(popup.url?.() || "");
+            const docsMatch = popupUrl.match(
+              /docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/
+            );
+            if (docsMatch && isAllowedGoogleUrl(popupUrl)) {
+              const exportFormat = ["pdf", "docx", "xlsx", "pptx", "csv", "md", "txt", "html"].includes(reqFormat)
+                ? reqFormat
+                : reqFormat === "doc" ? "docx"
+                : reqFormat === "xls" ? "xlsx"
+                : reqFormat === "ppt" ? "pptx"
+                : docsMatch[1] === "spreadsheets" ? "xlsx"
+                : docsMatch[1] === "presentation" ? "pptx" : "docx";
+              popupDownloadUrl =
+                `https://docs.google.com/${docsMatch[1]}/d/${docsMatch[2]}/export?format=${exportFormat}`;
+              popupSuggestedName = reqName
+                ? `${stripKnownFileExtension(reqName) || "download"}.${exportFormat}`
+                : `${located.fallbackName || "download"}.${exportFormat}`;
+              return { __popupUrl: true };
+            }
+            if (
+              isAllowedGoogleUrl(popupUrl) &&
+              /(?:export|download|googleusercontent|usercontent\.google)/i.test(popupUrl)
+            ) {
+              popupDownloadUrl = popupUrl;
+              popupSuggestedName = reqName || located.fallbackName || "";
+              return { __popupUrl: true };
+            }
+          } catch {} finally {
+            await popup.close?.().catch(() => {});
+          }
+          return null;
+        };
+        // Tag the best Download/Export/format menuitem or button inside Gemini's
+        // preview panel or CDK overlay menu, supporting two-step Export -> format
+        // flows without clicking the same trigger twice.
+        const wantedAliases = nativeExportFormatAliases(reqFormat);
+        const tagOverlayDownloadButton = async () => {
+          try {
+            return await page.evaluate(
+              ({ tag, wantedFormat, aliases }) => {
+                const findDeepAll = (root, selector, maxNodes = 3000) => {
+                  const out = [];
+                  const seen = new Set();
+                  let visited = 0;
+                  const stack = [root];
+                  while (stack.length && visited < maxNodes) {
+                    const cur = stack.pop();
+                    if (!cur) continue;
+                    visited += 1;
+                    if (cur !== root && cur.nodeType === 1) {
+                      let m = false;
+                      try { m = cur.matches(selector); } catch {}
+                      if (m && !seen.has(cur)) { seen.add(cur); out.push(cur); }
+                    }
+                    if (cur.shadowRoot) stack.push(cur.shadowRoot);
+                    if (cur.children) {
+                      for (let i = cur.children.length - 1; i >= 0; i--) stack.push(cur.children[i]);
+                    }
+                  }
+                  return out;
+                };
+                document.querySelectorAll(`[data-gem-dl-overlay="${tag}"]`).forEach((el) =>
+                  el.removeAttribute("data-gem-dl-overlay")
+                );
+                const containers = findDeepAll(
+                  document,
+                  "[role='menu'], mat-menu, .cdk-overlay-container, mat-dialog-container, [role='dialog'], [role='alertdialog'], immersive-panel, file-preview-panel, generated-file-preview, mat-drawer, [data-test-id*='file-preview'], [data-test-id*='preview-panel'], [data-test-id*='export']"
+                );
+                const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
+                const scored = [];
+                const seen = new Set();
+                for (const container of containers) {
+                  if (chip && container.contains && container.contains(chip)) continue;
+                  const inMenu = Boolean(
+                    container.matches?.("[role='menu'], mat-menu, .cdk-overlay-container, [data-test-id*='export']")
+                  );
+                  for (const btn of findDeepAll(
+                    container,
+                    "[role='menuitem'], [role='option'], button, a[href], a[download], [role='button']"
+                  )) {
+                    if (seen.has(btn)) continue;
+                    seen.add(btn);
+                    if (btn.getAttribute?.("data-gem-dl-clicked") === tag) continue;
+                    if (btn.disabled || btn.getAttribute?.("aria-disabled") === "true") continue;
+                    const label = `${btn.getAttribute?.("aria-label") || ""} ${btn.getAttribute?.("title") || ""} ${String(btn.textContent || "").trim().slice(0, 120)}`.toLowerCase();
+                    const icon = btn.querySelector?.("mat-icon, gem-icon");
+                    const iconName = String(
+                      icon?.getAttribute?.("fonticon") ||
+                        icon?.getAttribute?.("data-mat-icon-name") ||
+                        icon?.textContent || ""
+                    ).trim().toLowerCase();
+                    const matchesAlias = (alias) => {
+                      const esc = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                      return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(label);
+                    };
+                    let score = -1;
+                    if (wantedFormat && (aliases || [wantedFormat]).some(matchesAlias)) {
+                      score = inMenu ? 130 : 110;
+                    } else if (
+                      /download|下载/.test(label) ||
+                      ["download", "file_download", "save_alt"].includes(iconName)
+                    ) {
+                      score = inMenu ? 95 : 90;
+                    } else if (
+                      (["doc", "docx"].includes(wantedFormat) && /\bdocs\b|google\s*文档/.test(label)) ||
+                      (["xls", "xlsx"].includes(wantedFormat) && /\bsheets\b|google\s*表格/.test(label)) ||
+                      (["ppt", "pptx"].includes(wantedFormat) && /\bslides\b|google\s*幻灯片/.test(label))
+                    ) {
+                      score = 75;
+                    } else if (/export|导出|share|分享/.test(label)) {
+                      score = 60;
+                    } else if (/\b(?:docs|sheets|slides)\b/.test(label)) {
+                      score = 50;
+                    }
+                    if (score >= 0) scored.push({ btn, score });
+                  }
+                }
+                if (!scored.length) return false;
+                scored.sort((a, b) => b.score - a.score);
+                scored[0].btn.setAttribute("data-gem-dl-overlay", tag);
+                return true;
+              },
+              { tag: tagId, wantedFormat: reqFormat, aliases: wantedAliases }
+            );
           } catch {
             return false;
           }
         };
+
         const clickAndCapture = async (locator, dlTimeout) => {
+          const clickStartTs = Date.now();
+          let settled = false;
+          let resolveResponse = null;
+          const responsePromise = new Promise((resolve) => { resolveResponse = resolve; });
+          const onResponse = async (resp) => {
+            if (settled) return;
+            try {
+              const status = Number(resp.status?.() || 0);
+              if (status < 200 || status >= 300) return;
+              const url = String(resp.url?.() || "");
+              if (!isAllowedGoogleUrl(url)) return;
+              const headers = resp.headers?.() || {};
+              const ct = String(headers["content-type"] || "").toLowerCase();
+              const cd = String(headers["content-disposition"] || "").toLowerCase();
+              const isAttach = cd.includes("attachment");
+              const isFileMime = isGeneratedFileContentType(ct);
+              const isFileUrl =
+                isGeneratedFileDownloadUrl(url) &&
+                !ct.includes("text/html") &&
+                !/json-rpc|batchexecute/i.test(url) &&
+                !/^(?:image|font|audio|video)\/|text\/css|javascript/i.test(ct);
+              if (!isAttach && !isFileMime && !isFileUrl) return;
+              const body = await resp.body?.().catch(() => null);
+              if (settled || !body?.length) return;
+              const parsedName = parseContentDispositionFilename(headers["content-disposition"] || "");
+              if (!isValidGeneratedFileBytes(body, { filename: parsedName || reqName, format: reqFormat })) {
+                return;
+              }
+              settled = true;
+              resolveResponse({
+                __capturedBuffer: true,
+                buffer: body,
+                filename: parsedName,
+                mimeType: ct,
+              });
+            } catch {}
+          };
+          try { page.on?.("response", onResponse); } catch {}
+
           const dlPromise = page
             .waitForEvent("download", { timeout: dlTimeout })
             .catch(() => null);
           const popupPromise = waitForPopup(dlTimeout).then(async (popup) =>
             popup ? captureFromPopup(popup, dlTimeout) : null
           );
-          await locator.click({ timeout: 10_000 });
-          // A preview panel / export menu may open instead of a
-          // download: poll briefly for its Download button and click
-          // it while the download/popup listeners stay armed.
-          let overlayStopped = false;
+
+          let stopPollers = false;
+          // In-page Blob hook poller: give native download/response a short
+          // 250ms head start, then check clicked <a download href="blob:...">
+          // and newly created file Blobs.
+          const blobPromise = (async () => {
+            if (!blobHookInstalled) return null;
+            const deadline = Date.now() + dlTimeout;
+            await delayMs(Math.min(250, dlTimeout));
+            while (!stopPollers && !settled && Date.now() < deadline) {
+              const elapsed = Date.now() - clickStartTs;
+              const captured = await readCapturedBlobFromPage(clickStartTs, {
+                includeUnclicked: elapsed >= 1200,
+              });
+              if (captured) return captured;
+              await delayMs(200);
+            }
+            return null;
+          })();
+
+          // Preview panel / two-step Export menu -> format item poller.
           const overlayPoll = (async () => {
-            const deadline = Date.now() + Math.min(3000, dlTimeout);
-            while (!overlayStopped && Date.now() < deadline) {
-              await delayMs(250);
+            const deadline = Date.now() + Math.min(6000, dlTimeout);
+            let clicksDone = 0;
+            while (!stopPollers && !settled && clicksDone < 2 && Date.now() < deadline) {
+              await delayMs(clicksDone === 0 ? 250 : 350);
+              if (stopPollers || settled) break;
               if (await tagOverlayDownloadButton()) {
+                clicksDone += 1;
                 try {
-                  await page
-                    .locator(`[data-gem-dl-overlay="${tagId}"]`)
-                    .first()
-                    .click({ timeout: 5000 });
+                  const overlayLoc = page.locator(`[data-gem-dl-overlay="${tagId}"]`).first();
+                  await page.evaluate((tag) => {
+                    const el = document.querySelector(`[data-gem-dl-overlay="${tag}"]`);
+                    if (el) el.setAttribute("data-gem-dl-clicked", tag);
+                  }, tagId).catch(() => {});
+                  await overlayLoc.click({ timeout: 5000 });
                 } catch {}
-                return true;
               }
             }
-            return false;
+            return clicksDone > 0;
           })();
-          const captured = await Promise.race([
-            dlPromise,
-            popupPromise,
-            delayMs(dlTimeout).then(() => null),
-          ]);
-          overlayStopped = true;
-          if (captured) return captured;
-          void overlayPoll.catch(() => {});
-          if (popupPages.length) {
-            return captureFromPopup(popupPages.shift(), 8000);
+
+          try {
+            await locator.click({ timeout: 10_000 });
+            const raceSources = [
+              dlPromise.then((d) => (d ? { __win: "dl", value: d } : null)),
+              responsePromise.then((r) => (r ? { __win: "resp", value: r } : null)),
+              blobPromise.then((b) => (b ? { __win: "blob", value: b } : null)),
+              popupPromise.then((p) => (p ? { __win: "popup", value: p } : null)),
+            ];
+            const firstNonNull = await new Promise((resolve) => {
+              let pending = raceSources.length;
+              let done = false;
+              const timer = setTimeout(() => {
+                if (!done) { done = true; resolve(null); }
+              }, dlTimeout);
+              timer.unref?.();
+              for (const p of raceSources) {
+                p.then(
+                  (res) => {
+                    if (done) {
+                      if (res?.__win === "dl") res.value?.delete?.().catch(() => {});
+                      return;
+                    }
+                    if (res) {
+                      done = true;
+                      clearTimeout(timer);
+                      resolve(res);
+                    } else if (--pending === 0) {
+                      done = true;
+                      clearTimeout(timer);
+                      resolve(null);
+                    }
+                  },
+                  () => {
+                    if (!done && --pending === 0) {
+                      done = true;
+                      clearTimeout(timer);
+                      resolve(null);
+                    }
+                  }
+                );
+              }
+            });
+            if (firstNonNull?.value) return firstNonNull.value;
+            // Final check for a late blob or popup right at the deadline.
+            const lateBlob = await readCapturedBlobFromPage(clickStartTs, { includeUnclicked: true });
+            if (lateBlob) return lateBlob;
+            if (popupPages.length) {
+              return captureFromPopup(popupPages.shift(), 8000);
+            }
+            return null;
+          } finally {
+            settled = true;
+            stopPollers = true;
+            try { page.off?.("response", onResponse); } catch {}
+            resolveResponse?.(null);
+            void overlayPoll.catch(() => {});
           }
-          return null;
         };
+
         try {
           const candidateCount = Math.max(1, Number(located.candidateCount) || 1);
           const candidateTags = [];
@@ -11027,8 +11469,8 @@ export async function downloadGeneratedFile(
           // visible on :hover, then re-query explicit buttons that
           // were absent during the initial locate.
           try {
-            const chipLocator = page.locator(`[data-gem-dl-chip="${tagId}"]`).first();
-            await chipLocator.hover({ timeout: 3000 }).catch(async () => {
+            const chipLoc = page.locator(`[data-gem-dl-chip="${tagId}"]`).first();
+            await chipLoc.hover({ timeout: 3000 }).catch(async () => {
               await page.evaluate((tag) => {
                 const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
                 if (!chip) return;
@@ -11063,11 +11505,14 @@ export async function downloadGeneratedFile(
                 return out;
               };
               let n = 0;
-              const fresh = findDeepAll(
+              const freshButtons = findDeepAll(
                 chip,
-                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], .download-icon-button, [class*='download'] button, button[class*='download']"
+                "button[aria-label*='Download' i], button[aria-label*='下载'], button[aria-label*='Export' i], button[aria-label*='导出'], button.download-icon-button, .download-icon-button button, [class*='download'] button, button[class*='download'], a[download], .download-icon-button a"
               ).filter((el) => !el.hasAttribute("data-gem-dl-target"));
-              for (const el of fresh) {
+              const freshWrappers = findDeepAll(chip, ".download-icon-button").filter(
+                (el) => !el.hasAttribute("data-gem-dl-target") && !freshButtons.includes(el)
+              );
+              for (const el of [...freshButtons, ...freshWrappers]) {
                 el.setAttribute("data-gem-dl-target", `${tag}-h${n}`);
                 n += 1;
               }
@@ -11080,31 +11525,44 @@ export async function downloadGeneratedFile(
           for (let ci = 0; ci < candidateCount; ci += 1) {
             candidateTags.push(`${tagId}-${ci}`);
           }
-          for (let ci = 0; ci < candidateTags.length && !download; ci += 1) {
+          const clickDeadline = Date.now() + Math.min(Math.max(timeoutMs, 5_000), 45_000);
+          for (let ci = 0; ci < candidateTags.length && !capturedResult; ci += 1) {
+            const remaining = clickDeadline - Date.now();
+            if (remaining <= 1000) break;
             const locator = page.locator(`[data-gem-dl-target="${candidateTags[ci]}"]`).first();
-            const dlTimeout = String(fallbackContent || "").trim()
-              ? 6_000
-              : ci === candidateTags.length - 1
-                ? Math.min(timeoutMs, 20_000) : 6_000;
+            const targetTimeout = ci === candidateTags.length - 1 ? 25_000 : 15_000;
+            const dlTimeout = Math.max(1000, Math.min(remaining, timeoutMs, targetTimeout));
             try {
-              download = await clickAndCapture(locator, dlTimeout);
+              capturedResult = await clickAndCapture(locator, dlTimeout);
             } catch {}
-            if (!download) {
-              // Overlay may have mounted after the capture window.
+            // Two-step Export menu -> format item retry before pressing Escape
+            // (overlay/menu may have mounted right after the candidate click).
+            for (let step = 0; step < 2 && !capturedResult; step += 1) {
+              const stepRemaining = clickDeadline - Date.now();
+              if (stepRemaining <= 1000) break;
               try {
-                if (await tagOverlayDownloadButton()) {
-                  download = await clickAndCapture(
-                    page.locator(`[data-gem-dl-overlay="${tagId}"]`).first(),
-                    6_000
-                  );
-                }
-              } catch {}
+                if (!(await tagOverlayDownloadButton())) break;
+                await page.evaluate((tag) => {
+                  const el = document.querySelector(`[data-gem-dl-overlay="${tag}"]`);
+                  if (el) el.setAttribute("data-gem-dl-clicked", tag);
+                }, tagId).catch(() => {});
+                capturedResult = await clickAndCapture(
+                  page.locator(`[data-gem-dl-overlay="${tagId}"]`).first(),
+                  Math.max(1000, Math.min(stepRemaining, timeoutMs, 15_000))
+                );
+              } catch {
+                break;
+              }
             }
-            if (!download) {
+            if (!capturedResult) {
               try { await page.keyboard.press("Escape"); } catch {}
             }
           }
-          if (!download) throw createRelayError(502, "UPSTREAM_BUSY", "Upstream file download did not start");
+          if (!capturedResult) {
+            const err = createRelayError(502, "UPSTREAM_BUSY", "Upstream file download did not start");
+            err.retryMode = "fetch";
+            throw err;
+          }
         } finally {
           try { browserContext?.off?.("page", onPopupPage); } catch {}
           for (const popup of popupPages.splice(0)) {
@@ -11112,18 +11570,50 @@ export async function downloadGeneratedFile(
           }
           await page
             .evaluate((tag) => {
+              try {
+                const state = window.__gemDlBlobHooks?.[tag];
+                if (state) {
+                  if (state.origCreateObjectURL) URL.createObjectURL = state.origCreateObjectURL;
+                  if (state.origAnchorClick) HTMLAnchorElement.prototype.click = state.origAnchorClick;
+                  delete window.__gemDlBlobHooks[tag];
+                }
+              } catch {}
               document.querySelectorAll(
-                `[data-gem-dl-target^="${tag}"], [data-gem-dl-chip="${tag}"], [data-gem-dl-overlay="${tag}"]`
+                `[data-gem-dl-target^="${tag}"], [data-gem-dl-chip="${tag}"], [data-gem-dl-overlay="${tag}"], [data-gem-dl-clicked="${tag}"]`
               ).forEach((el) => {
                 el.removeAttribute("data-gem-dl-target");
                 el.removeAttribute("data-gem-dl-chip");
                 el.removeAttribute("data-gem-dl-overlay");
+                el.removeAttribute("data-gem-dl-clicked");
               });
             }, tagId)
             .catch(() => {});
         }
 
-        if (download?.__popupUrl && popupDownloadUrl && isAllowedGoogleUrl(popupDownloadUrl)) {
+        if (capturedResult?.__capturedBuffer && Buffer.isBuffer(capturedResult.buffer)) {
+          const bufName = sanitizeMediaFilename(
+            preserveRequestedFilename(
+              capturedResult.filename || "",
+              reqName,
+              located.fallbackName || "file.bin"
+            ),
+            "file.bin"
+          );
+          const rawCt = String(capturedResult.mimeType || "").split(";")[0].trim().toLowerCase();
+          const fallbackMime = inferMimeFromFilename(bufName, mimeForFormat(reqFormat));
+          const resolvedMime = sanitizeMimeType(
+            rawCt && rawCt !== "application/octet-stream" ? rawCt : fallbackMime,
+            fallbackMime
+          );
+          return {
+            mode: "buffer",
+            buffer: capturedResult.buffer,
+            filename: bufName,
+            mimeType: resolvedMime,
+          };
+        }
+
+        if (capturedResult?.__popupUrl && popupDownloadUrl && isAllowedGoogleUrl(popupDownloadUrl)) {
           const popupName = sanitizeMediaFilename(
             preserveRequestedFilename(popupSuggestedName, reqName, located.fallbackName || "file.bin"),
             "file.bin"
@@ -11140,6 +11630,7 @@ export async function downloadGeneratedFile(
           };
         }
 
+        const download = capturedResult;
         const suggestedFilename = sanitizeMediaFilename(
           preserveRequestedFilename(
             download.suggestedFilename?.() || "",
@@ -11153,46 +11644,38 @@ export async function downloadGeneratedFile(
           mimeForFormat(reqFormat)
         );
 
-        const upstreamDlUrl = String(download.url?.() || "").trim();
-        if (isAllowedGoogleUrl(upstreamDlUrl)) {
-          // Do NOT cancel Chromium's download yet: if the direct re-fetch
-          // fails (one-time URL consumed by the click), the outer handler
-          // streams download.createReadStream() instead. Cancel+delete
-          // only after a successful direct stream / fallback.
-          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType, download };
-        }
-
-        // Fallback path (blob: URLs or local synthetic tests): stream from RAM tmpfs (/dev/shm) and immediately delete
-        const readStream = await download.createReadStream();
-        if (!readStream) {
-          const failure = await download.failure?.().catch(() => null);
-          throw createRelayError(502, "UPSTREAM_BUSY", failure || "Failed to initialize the upstream file download stream");
-        }
-
-        const abortRead = () => {
+        // Consume download.createReadStream() directly instead of issuing a
+        // second streamDirectHttpsUrl GET that burns one-time usercontent /
+        // rd-gg-dl tokens or hits HTML sign-in walls.
+        const readStream =
+          typeof download.createReadStream === "function"
+            ? await download.createReadStream().catch(() => null)
+            : null;
+        if (readStream) {
+          let buffer = Buffer.alloc(0);
           try {
-            readStream.destroy();
-          } catch {}
-        };
-        controller.signal.addEventListener("abort", abortRead, { once: true });
-
-        try {
-          if (typeof onStreamReady === "function") {
-            await onStreamReady({
-              stream: readStream,
-              filename: suggestedFilename,
-              mimeType,
-              pipeline,
-            });
-          } else {
-            readStream.destroy();
+            buffer = await readStreamToBuffer(readStream);
+          } finally {
+            await download.delete?.().catch(() => {});
           }
-        } finally {
-          controller.signal.removeEventListener("abort", abortRead);
-          await download.delete?.().catch(() => {});
+          if (buffer.length > 0) {
+            return { mode: "buffer", buffer, filename: suggestedFilename, mimeType };
+          }
         }
 
-        return { mode: "blob_done", filename: suggestedFilename, mimeType };
+        const upstreamDlUrl = String(download.url?.() || "").trim();
+        await download.delete?.().catch(() => {});
+        if (isAllowedGoogleUrl(upstreamDlUrl)) {
+          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType, download: null };
+        }
+        const failure = await download.failure?.().catch(() => null);
+        const err = createRelayError(
+          502,
+          "UPSTREAM_BUSY",
+          failure || "Failed to initialize the upstream file download stream"
+        );
+        err.retryMode = "fetch";
+        throw err;
       },
       {
         signal: controller.signal,
@@ -11201,6 +11684,24 @@ export async function downloadGeneratedFile(
         timeoutMs,
       }
     );
+
+    if (resolved?.mode === "buffer") {
+      if (typeof onStreamReady === "function") {
+        await onStreamReady({
+          stream: Readable.from([resolved.buffer]),
+          filename: resolved.filename,
+          mimeType: resolved.mimeType,
+          contentLength: String(resolved.buffer.length),
+          pipeline,
+        });
+      }
+      return {
+        ok: true,
+        filename: resolved.filename,
+        mimeType: resolved.mimeType,
+        zeroDiskDirectStream: false,
+      };
+    }
 
     if (resolved?.mode === "https") {
       const directRes = await streamDirectHttpsUrl(
@@ -11215,45 +11716,9 @@ export async function downloadGeneratedFile(
           mimeType: resolved.mimeType,
           at: Date.now(),
         });
-        if (resolved.download) {
-          void Promise.resolve(resolved.download.cancel?.())
-            .catch(() => {})
-            .then(() => resolved.download.delete?.())
-            .catch(() => {});
-        }
         return directRes;
       }
       resolvedGeneratedFileUrlCache.delete(cacheKey);
-      // One-time URL consumed by Chromium: stream its download instead of
-      // misreporting auth expiry.
-      if (resolved.download && typeof resolved.download.createReadStream === "function") {
-        try {
-          const readStream = await resolved.download.createReadStream();
-          if (readStream) {
-            try {
-              if (typeof onStreamReady === "function") {
-                await onStreamReady({
-                  stream: readStream,
-                  filename: resolved.suggestedFilename,
-                  mimeType: resolved.mimeType,
-                  pipeline,
-                });
-              } else {
-                readStream.destroy();
-              }
-            } finally {
-              await resolved.download.delete?.().catch(() => {});
-            }
-            return {
-              ok: true,
-              filename: resolved.suggestedFilename,
-              mimeType: resolved.mimeType,
-              zeroDiskDirectStream: false,
-            };
-          }
-        } catch {}
-        await resolved.download.delete?.().catch(() => {});
-      }
       const classified = classifyGeneratedFileStreamFailure(directRes?.status, {
         authExpired: Boolean(directRes?.authExpired),
       });
@@ -11274,20 +11739,14 @@ export async function downloadGeneratedFile(
 
     return { ok: true, filename: resolved?.filename || reqName, mimeType: resolved?.mimeType || "application/octet-stream" };
   } catch (err) {
-    // Office fallback: upstream chip download is fragile; locally render
-    // a valid doc/docx/xls/xlsx/ppt/pptx from cached turn content so
-    // preview+download always work (PDF already worked this way).
-    const fb = String(fallbackContent || canvasContent || "").trim();
-    if (fb && ["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat) && !controller.signal.aborted) {
-      try {
-        const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
-        if (typeof onStreamReady === "function") {
-          await onStreamReady({ stream: Readable.from([local.buffer]), filename: reqName || local.filename, mimeType: local.mimeType, contentLength: String(local.buffer.length), pipeline });
-        }
-        return { ok: true, filename: reqName || local.filename, mimeType: local.mimeType, localFallback: true };
-      } catch {}
+    if (isAbortError(err) || controller.signal.aborted) throw err;
+    const normalized = normalizeActionError(err);
+    if (!normalized.retryMode) {
+      normalized.retryMode = normalized.status === 401 ? "generate" : "fetch";
     }
-    throw normalizeActionError(err);
+    normalized.cid = normalized.cid || cleanCid;
+    if (normalized.turnIndex === undefined) normalized.turnIndex = reqTurnIdx;
+    throw normalized;
   } finally {
     cleanupLink();
   }

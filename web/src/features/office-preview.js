@@ -25,8 +25,17 @@ const dec = new TextDecoder("utf-8", { fatal: false });
 
 export function sniffOfficeKind(bytes) {
   if (!bytes?.length) return "unknown";
-  if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) return "zip";
-  if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) return "ole2";
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
+      (bytes[2] === 0x05 && bytes[3] === 0x06) ||
+      (bytes[2] === 0x07 && bytes[3] === 0x08))
+  ) {
+    return "zip";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) return "ole2";
   const head = dec.decode(bytes.slice(0, 512)).replace(/^﻿/, "").trimStart().toLowerCase();
   if (head.startsWith("<!doctype html") || head.startsWith("<html")) return "html";
   if (head.startsWith("{\\rtf")) return "rtf";
@@ -613,27 +622,12 @@ export async function renderOfficePreview({ subtype, bytes, doc, bodyEl, onObjec
   let effectiveSubtype = subtype;
   let prefetchedFiles = null;
 
-  if (kind === "html") {
-    const text = dec.decode(bytes.slice(0, 1024 * 1024));
-    const bodyMatch = text.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-    const wrap = doc.createElement("div");
-    wrap.className = "gem-att-preview-docx gem-markdown";
-    wrap.innerHTML = sanitizeOfficeHtml(bodyMatch ? bodyMatch[1] : text);
-    bodyEl.replaceChildren(wrap);
-    return;
-  }
   if (subtype === "doc" || subtype === "xls" || subtype === "ppt") {
     if (kind === "ole2") {
       throw new OfficePreviewUnsupported("Preview is not available for legacy binary Office documents.");
     }
     if (kind === "html") {
-      const text = dec.decode(bytes.slice(0, 1024 * 1024));
-      const bodyMatch = text.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
-      const wrap = doc.createElement("div");
-      wrap.className = "gem-att-preview-docx gem-markdown";
-      wrap.innerHTML = sanitizeOfficeHtml(bodyMatch ? bodyMatch[1] : text);
-      bodyEl.replaceChildren(wrap);
-      return;
+      throw new OfficePreviewUnsupported("This document could not be read.");
     }
     if (kind !== "zip") {
       throw new OfficePreviewUnsupported("Preview is not available for this document.");

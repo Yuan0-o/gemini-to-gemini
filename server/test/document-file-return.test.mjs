@@ -593,58 +593,78 @@ describe("download branch + auto-prefetch + cache integration", () => {
     return { result, meta, buffer: Buffer.concat(chunks) };
   }
 
-  it("canvas download renders locally when panel unavailable, then serves from cache", async () => {
+  it("non-office canvas caches with isolation; office canvas never synthesizes locally", async () => {
     let now = 20_000_000;
     const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c5"), nowFn: () => now });
     const runtime = fakeRuntime(cache);
-    const args = {
+    const pdfArgs = {
       userId: "alice",
       cid: "convDl1",
       turnIndex: 1,
       fileIndex: 0,
-      filename: "Report.docx",
+      filename: "Report.pdf",
       source: "canvas",
       canvasId: "cv1",
-      format: "docx",
+      format: "pdf",
       title: "Report",
       canvasContent: DOC,
       _useCache: true,
     };
-    const first = await collect(runtime, args);
-    assert.equal(first.buffer.subarray(0, 2).toString(), "PK");
+    const first = await collect(runtime, pdfArgs);
+    assert.equal(first.buffer.subarray(0, 4).toString("latin1"), "%PDF");
     assert.equal(first.result.cached, false);
     now += 60_000;
-    const second = await collect(runtime, { ...args, canvasContent: "" });
+    const second = await collect(runtime, { ...pdfArgs, canvasContent: "" });
     assert.equal(second.result.cached, true, "second access hits 1-day cache");
     assert.deepEqual(second.buffer, first.buffer);
     // Cross-account: bob cannot read alice's cached file (and has no content).
     await assert.rejects(
-      collect(runtime, { ...args, userId: "bob", canvasContent: "" }),
-      (err) => err.status === 404
+      collect(runtime, { ...pdfArgs, userId: "bob", canvasContent: "" }),
+      (err) => err.status === 404 && err.retryMode === "fetch"
     );
-    // After expiry, re-access re-fetches (local render) and re-caches.
+    // After expiry, re-access re-fetches and re-caches.
     now += GENERATED_FILE_CACHE_TTL_MS;
-    const third = await collect(runtime, args);
+    const third = await collect(runtime, pdfArgs);
     assert.equal(third.result.cached, false);
-    assert.equal(third.buffer.subarray(0, 2).toString(), "PK");
+    assert.equal(third.buffer.subarray(0, 4).toString("latin1"), "%PDF");
+
+    // Office canvas without upstream native/Docs export must fail cleanly (502, retryMode: fetch),
+    // never synthesize a fake docx from markdown.
+    await assert.rejects(
+      collect(runtime, {
+        userId: "alice",
+        cid: "convDl1",
+        turnIndex: 1,
+        fileIndex: 1,
+        filename: "Report.docx",
+        source: "canvas",
+        canvasId: "cv1",
+        format: "docx",
+        title: "Report",
+        canvasContent: DOC,
+        _useCache: true,
+      }),
+      (err) => err.status === 502 && err.retryMode === "fetch"
+    );
   });
 
-  it("local-reply download is labelled local export content", async () => {
+  it("local-reply fallback downloads are rejected cleanly with retryMode fetch", async () => {
     const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c6") });
     const runtime = fakeRuntime(cache);
-    const { buffer, meta } = await collect(runtime, {
-      userId: "alice",
-      cid: "convDl2",
-      turnIndex: 1,
-      filename: "reply.csv",
-      source: "local-reply",
-      format: "csv",
-      title: "Reply",
-      canvasContent: DOC,
-      _useCache: true,
-    });
-    assert.match(buffer.toString(), /Item,Amount/);
-    assert.match(meta.mimeType, /text\/csv/);
+    await assert.rejects(
+      collect(runtime, {
+        userId: "alice",
+        cid: "convDl2",
+        turnIndex: 1,
+        filename: "reply.csv",
+        source: "local-reply",
+        format: "csv",
+        title: "Reply",
+        canvasContent: DOC,
+        _useCache: true,
+      }),
+      (err) => err.status === 404 && err.retryMode === "fetch"
+    );
   });
 
   it("prefetch auto-fetches ready files once; re-entry does not refetch", async () => {
@@ -1122,5 +1142,416 @@ describe("extensionless docx chip", () => {
     }, { turnIndex: 1, cid: "abc123" });
     assert.equal(turn.generatedFiles[0].filename, "sample_document-v2.docx");
     assert.ok(turn.generatedFiles[0].downloadUrl.includes("sample_document-v2.docx"));
+  });
+});
+
+describe("upstream Office binary validation, 3-way capture & zero reply-text fallback", () => {
+  const PK_BYTES = (tag) => Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(tag)]);
+  const OLE2_BYTES = (tag) => Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]), Buffer.from(tag)]);
+  const RTF_BYTES = Buffer.from("{\\rtf1\\ansi Real upstream RTF document}");
+  const OFFICE_XML_BYTES = Buffer.from(
+    '<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"></Workbook>'
+  );
+  const HTML_SIGNIN = Buffer.from("<!DOCTYPE html><html><body>Sign in to Google</body></html>");
+  const HTML_ERR = Buffer.from("<html><head><title>403 Forbidden</title></head><body>Denied</body></html>");
+
+  it("assertGeneratedFileMagic enforces PK for docx/xlsx/pptx and OLE2/ZIP/RTF/Office-XML (no HTML) for doc/xls/ppt", () => {
+    for (const fmt of ["docx", "xlsx", "pptx"]) {
+      assert.equal(assertGeneratedFileMagic(PK_BYTES(fmt), { filename: `file.${fmt}`, format: fmt }), true);
+      for (const bad of [HTML_SIGNIN, HTML_ERR, OLE2_BYTES(fmt), Buffer.from("plain reply text")]) {
+        assert.throws(
+          () => assertGeneratedFileMagic(bad, { filename: `file.${fmt}`, format: fmt }),
+          (err) => err.status === 502 && err.retryMode === "fetch",
+          `${fmt} must reject non-PK bytes`
+        );
+      }
+    }
+    for (const fmt of ["doc", "xls", "ppt"]) {
+      assert.equal(assertGeneratedFileMagic(OLE2_BYTES(fmt), { filename: `file.${fmt}`, format: fmt }), true);
+      assert.equal(assertGeneratedFileMagic(PK_BYTES(fmt), { filename: `file.${fmt}`, format: fmt }), true);
+      assert.equal(assertGeneratedFileMagic(RTF_BYTES, { filename: `file.${fmt}`, format: fmt }), true);
+      assert.equal(assertGeneratedFileMagic(OFFICE_XML_BYTES, { filename: `file.${fmt}`, format: fmt }), true);
+      for (const bad of [HTML_SIGNIN, HTML_ERR, Buffer.from("plain reply text"), Buffer.from('{"error":"denied"}')]) {
+        assert.throws(
+          () => assertGeneratedFileMagic(bad, { filename: `file.${fmt}`, format: fmt }),
+          (err) => err.status === 502 && err.retryMode === "fetch",
+          `${fmt} must reject HTML/text`
+        );
+      }
+    }
+  });
+
+  it("all 6 Office formats serve exact upstream bytes and fail cleanly (502/410, retryMode: fetch) with zero reply-text fallback", async () => {
+    const { Readable } = await import("node:stream");
+    const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c-office-6fmt") });
+    const cases = [
+      { fmt: "docx", bytes: PK_BYTES("upstream-docx-exact-payload-1") },
+      { fmt: "xlsx", bytes: PK_BYTES("upstream-xlsx-exact-payload-2") },
+      { fmt: "pptx", bytes: PK_BYTES("upstream-pptx-exact-payload-3") },
+      { fmt: "doc", bytes: OLE2_BYTES("upstream-doc-exact-payload-4") },
+      { fmt: "xls", bytes: OLE2_BYTES("upstream-xls-exact-payload-5") },
+      { fmt: "ppt", bytes: OLE2_BYTES("upstream-ppt-exact-payload-6") },
+    ];
+    for (const { fmt, bytes } of cases) {
+      const filename = `exact_v1.2.${fmt}`;
+      const fakePage = {
+        url: () => `https://gemini.google.com/app/convExact_${fmt}`,
+        isClosed: () => false,
+        waitForSelector: async () => {},
+        evaluate: async (_fn, arg) => {
+          if (arg && typeof arg === "object" && "fName" in arg) {
+            return {
+              ok: true,
+              fallbackName: filename,
+              directUrl: `https://contribution.usercontent.google.com/download/${filename}`,
+            };
+          }
+          return undefined;
+        },
+        locator: () => { throw new Error("direct href path must not click"); },
+        waitForEvent: async () => { throw new Error("direct href path must not wait"); },
+      };
+      const runtime = {
+        slotId: `slot-exact-${fmt}`,
+        page: fakePage,
+        context: { pages: () => [fakePage] },
+        ensureReady: async () => true,
+        enqueue: (fn) => fn(),
+        generatedFileCache: cache,
+        getProxyUrl: () => "",
+        getGoogleCookieHeader: async () => "",
+      };
+      // 1. Valid upstream bytes -> exact byte-for-byte delivery & cached
+      const chunks = [];
+      const res = await downloadGeneratedFile(runtime, {
+        userId: "alice",
+        cid: `convExact_${fmt}`,
+        turnIndex: 1,
+        fileIndex: 0,
+        filename,
+        format: fmt,
+        canvasContent: "# Fake reply text that must NEVER be served",
+        _useCache: true,
+        _streamRequest: async () => ({
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+          stream: Readable.from([bytes]),
+          abort: () => {},
+        }),
+        onStreamReady: async ({ stream }) => {
+          for await (const c of stream) chunks.push(c);
+        },
+      });
+      assert.equal(res.ok, true, fmt);
+      assert.deepEqual(Buffer.concat(chunks), bytes, `${fmt} must return exact upstream bytes`);
+
+      // 2. Corrupt HTML from upstream -> 502 with retryMode: "fetch", NOT cached, zero reply-text fallback
+      await assert.rejects(
+        downloadGeneratedFile(runtime, {
+          userId: "alice",
+          cid: `convBadHtml_${fmt}`,
+          turnIndex: 1,
+          fileIndex: 0,
+          filename,
+          format: fmt,
+          canvasContent: "# Fake reply text that must NEVER be served",
+          _useCache: true,
+          _streamRequest: async () => ({
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+            stream: Readable.from([HTML_SIGNIN]),
+            abort: () => {},
+          }),
+          onStreamReady: async () => { throw new Error("must not stream HTML"); },
+        }),
+        (err) => err.status === 502 && err.retryMode === "fetch",
+        `${fmt} HTML must fail 502 fetch`
+      );
+      assert.equal(
+        cache.get({
+          ownerUserId: "alice",
+          slotId: `slot-exact-${fmt}`,
+          cid: `convBadHtml_${fmt}`,
+          turnIndex: 1,
+          fileIndex: 0,
+          filename,
+          format: fmt,
+        }),
+        null
+      );
+
+      // 3. Upstream 403/expired link -> 410 MEDIA_TOKEN_EXPIRED with retryMode: "fetch"
+      await assert.rejects(
+        downloadGeneratedFile(runtime, {
+          userId: "alice",
+          cid: `convExpired_${fmt}`,
+          turnIndex: 1,
+          fileIndex: 0,
+          filename,
+          format: fmt,
+          canvasContent: "# Fake reply text that must NEVER be served",
+          _useCache: true,
+          _streamRequest: async () => ({
+            status: 403,
+            headers: {},
+            stream: Readable.from([]),
+            abort: () => {},
+          }),
+          onStreamReady: async () => { throw new Error("must not stream expired"); },
+        }),
+        (err) => err.status === 410 && err.code === "MEDIA_TOKEN_EXPIRED" && err.retryMode === "fetch",
+        `${fmt} expired URL must fail 410 fetch`
+      );
+    }
+  });
+
+  it("consumes download.createReadStream() directly without secondary streamDirectHttpsUrl GET", async () => {
+    const { Readable } = await import("node:stream");
+    const exactBytes = PK_BYTES("one-time-usercontent-direct-stream");
+    let deleted = false;
+    let streamRequests = 0;
+    const fakeDownload = {
+      url: () => "https://contribution.usercontent.google.com/download/one-time-token-xyz",
+      suggestedFilename: () => "quarterly_v1.2.docx",
+      createReadStream: async () => Readable.from([exactBytes]),
+      delete: async () => { deleted = true; },
+      failure: async () => null,
+    };
+    const fakePage = {
+      url: () => "https://gemini.google.com/app/convDirectStream",
+      isClosed: () => false,
+      context: () => ({ on: () => {}, off: () => {} }),
+      on: () => {},
+      off: () => {},
+      waitForSelector: async () => {},
+      keyboard: { press: async () => {} },
+      evaluate: async (_fn, arg) => {
+        if (arg && typeof arg === "object" && "fName" in arg) {
+          return { ok: true, fallbackName: "quarterly_v1.2.docx", directUrl: "", candidateCount: 1, hasExplicit: true };
+        }
+        return false;
+      },
+      locator: () => ({
+        first: () => ({
+          hover: async () => {},
+          click: async () => {},
+        }),
+      }),
+      waitForEvent: async (ev) => (ev === "download" ? fakeDownload : null),
+    };
+    const runtime = {
+      slotId: "slot-direct-stream",
+      page: fakePage,
+      context: { pages: () => [fakePage] },
+      ensureReady: async () => true,
+      enqueue: (fn) => fn(),
+      getProxyUrl: () => "",
+      getGoogleCookieHeader: async () => "",
+    };
+    const chunks = [];
+    const res = await downloadGeneratedFile(runtime, {
+      userId: "alice",
+      cid: "convDirectStream",
+      turnIndex: 1,
+      fileIndex: 0,
+      filename: "quarterly_v1.2.docx",
+      format: "docx",
+      _bypassCache: true,
+      _streamRequest: async () => {
+        streamRequests += 1;
+        throw new Error("must not issue secondary GET when download.createReadStream() succeeds");
+      },
+      onStreamReady: async ({ stream }) => {
+        for await (const c of stream) chunks.push(c);
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(streamRequests, 0, "secondary streamDirectHttpsUrl GET must not run");
+    assert.equal(deleted, true, "temp download cleaned up");
+    assert.deepEqual(Buffer.concat(chunks), exactBytes);
+  });
+
+  it("3-way capture (response + in-page Blob hook + two-step Export menu + dotted filename)", async (t) => {
+    let browser = null;
+    try {
+      const { chromium } = await import("playwright");
+      browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] });
+    } catch {
+      return t.skip("no chromium");
+    }
+    try {
+      const mkRuntime = (p) => ({
+        slotId: "slot-3way",
+        page: p,
+        context: p.context(),
+        ensureReady: async () => true,
+        enqueue: (fn) => fn(),
+        getProxyUrl: () => "",
+        getGoogleCookieHeader: async () => "",
+      });
+
+      // (a) page.on("response") capture + dotted filename stemOf matching (report_v1.2 vs report_v1.2.xlsx)
+      {
+        const context = await browser.newContext();
+        const xlsxBytes = PK_BYTES("response-captured-xlsx-v1.2");
+        await context.route("https://contribution.usercontent.google.com/**", async (route) => {
+          await route.fulfill({
+            status: 200,
+            headers: {
+              "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "content-disposition": 'attachment; filename="report_v1.2.xlsx"',
+            },
+            body: xlsxBytes,
+          });
+        });
+        const p = await context.newPage();
+        await p.setContent(`
+          <model-response>
+            <generated-file>
+              <span class="file-name-lr">report_v1.2</span><span>XLSX</span>
+              <div class="download-icon-button">
+                <button id="real-btn" aria-label="Download report_v1.2.xlsx">Download</button>
+              </div>
+            </generated-file>
+          </model-response>
+          <script>
+            document.getElementById("real-btn").addEventListener("click", () => {
+              fetch("https://contribution.usercontent.google.com/download/report_v1.2.xlsx");
+            });
+          </script>`);
+        const chunks = [];
+        let meta = {};
+        await downloadGeneratedFile(mkRuntime(p), {
+          userId: "alice",
+          cid: "convRespCap",
+          turnIndex: 0,
+          fileIndex: 0,
+          filename: "report_v1.2.xlsx",
+          format: "xlsx",
+          _bypassCache: true,
+          onStreamReady: async ({ stream, filename, mimeType }) => {
+            meta = { filename, mimeType };
+            for await (const c of stream) chunks.push(c);
+          },
+        });
+        assert.equal(meta.filename, "report_v1.2.xlsx");
+        assert.deepEqual(Buffer.concat(chunks), xlsxBytes);
+        await context.close().catch(() => {});
+      }
+
+      // (b) In-page URL.createObjectURL + <a download href="blob:..."> hook when Chromium download does not fire
+      {
+        const p = await browser.newPage();
+        const docxBytes = PK_BYTES("blob-hook-captured-docx-bytes");
+        await p.setContent(`
+          <model-response>
+            <generated-file>
+              <span class="file-name-lr">memo.docx</span>
+              <button id="blob-btn" aria-label="Download memo.docx">Download</button>
+            </generated-file>
+          </model-response>
+          <script>
+            document.getElementById("blob-btn").addEventListener("click", () => {
+              const raw = new Uint8Array(${JSON.stringify(Array.from(docxBytes))});
+              const blob = new Blob([raw], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = url;
+              a.download = "memo.docx";
+              // Prevent Chromium's native download event so the in-page Blob hook must capture it.
+              a.addEventListener("click", (e) => e.preventDefault());
+              document.body.appendChild(a);
+              a.click();
+              URL.revokeObjectURL(url);
+              a.remove();
+            });
+          </script>`);
+        const chunks = [];
+        let meta = {};
+        await downloadGeneratedFile(mkRuntime(p), {
+          userId: "alice",
+          cid: "convBlobHook",
+          turnIndex: 0,
+          fileIndex: 0,
+          filename: "memo.docx",
+          format: "docx",
+          _bypassCache: true,
+          onStreamReady: async ({ stream, filename, mimeType }) => {
+            meta = { filename, mimeType };
+            for await (const c of stream) chunks.push(c);
+          },
+        });
+        assert.equal(meta.filename, "memo.docx");
+        assert.deepEqual(Buffer.concat(chunks), docxBytes);
+        await p.close().catch(() => {});
+      }
+
+      // (c) Two-step Export menu -> format item click before Escape
+      {
+        const p = await browser.newPage();
+        const pptxBytes = PK_BYTES("two-step-export-menu-pptx");
+        await p.setContent(`
+          <model-response>
+            <generated-file>
+              <span class="file-name-lr">slides.pptx</span>
+              <div class="chip-lr clickable" id="chip-open">slides.pptx</div>
+            </generated-file>
+          </model-response>
+          <script>
+            document.getElementById("chip-open").addEventListener("click", () => {
+              if (document.querySelector("immersive-panel")) return;
+              const panel = document.createElement("immersive-panel");
+              panel.innerHTML = '<button id="export-trigger" aria-label="Export">Export</button>';
+              document.body.appendChild(panel);
+              document.getElementById("export-trigger").addEventListener("click", () => {
+                if (document.querySelector("[role='menu']")) return;
+                const menu = document.createElement("div");
+                menu.setAttribute("role", "menu");
+                menu.innerHTML = '<button role="menuitem" id="fmt-pptx">Download as PowerPoint (.pptx)</button>';
+                document.body.appendChild(menu);
+                document.getElementById("fmt-pptx").addEventListener("click", () => {
+                  const raw = new Uint8Array(${JSON.stringify(Array.from(pptxBytes))});
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(new Blob([raw]));
+                  a.download = "slides.pptx";
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                });
+              });
+            });
+          </script>`);
+        const chunks = [];
+        let meta = {};
+        await downloadGeneratedFile(mkRuntime(p), {
+          userId: "alice",
+          cid: "convTwoStep",
+          turnIndex: 0,
+          fileIndex: 0,
+          filename: "slides.pptx",
+          format: "pptx",
+          _bypassCache: true,
+          onStreamReady: async ({ stream, filename, mimeType }) => {
+            meta = { filename, mimeType };
+            for await (const c of stream) chunks.push(c);
+          },
+        });
+        assert.equal(meta.filename, "slides.pptx");
+        assert.deepEqual(Buffer.concat(chunks), pptxBytes);
+        await p.close().catch(() => {});
+      }
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  });
+
+  it("source guard: zero fallbackContent wiring in workspace-routes/slot-chat-actions and cache is upstream-v7", () => {
+    const routesSrc = fs.readFileSync(new URL("../src/workspace-routes.mjs", import.meta.url), "utf8");
+    const actionsSrc = fs.readFileSync(new URL("../src/slot-chat-actions.mjs", import.meta.url), "utf8");
+    const cacheSrc = fs.readFileSync(new URL("../src/generated-file-cache.mjs", import.meta.url), "utf8");
+    assert.ok(!routesSrc.includes("fallbackContent"), "workspace-routes must not wire fallbackContent");
+    assert.ok(!actionsSrc.includes("fallbackContent"), "slot-chat-actions must not wire fallbackContent");
+    assert.ok(!actionsSrc.includes("office fetch deadline"), "15s office fetch deadline race must be removed");
+    assert.ok(cacheSrc.includes('"upstream-v7"'), "cache key prefix must be upstream-v7");
   });
 });
