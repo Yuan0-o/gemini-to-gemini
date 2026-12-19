@@ -1409,7 +1409,6 @@ async function attachPageMutationObserver(page, onMutation, { rootSelector = "ma
               .catch(() => {}),
             new Promise((resolve) => {
               timer = setTimeout(resolve, 500);
-              timer.unref?.();
             }),
           ]);
         } finally {
@@ -10051,7 +10050,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
     })
     .catch(() => false);
   if (!opened) return null;
-  await new Promise((r) => { const t = setTimeout(r, 600); t.unref?.(); });
+  await new Promise((r) => setTimeout(r, 600));
 
   const itemTag = `gem-canvas-export-${crypto.randomBytes(6).toString("hex")}`;
   const found = await page
@@ -10110,7 +10109,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
     }
     const newPage = await Promise.race([
       newPagePromise,
-      new Promise((r) => { const t = setTimeout(() => r(null), 1500); t.unref?.(); }),
+      new Promise((r) => setTimeout(() => r(null), 1500)),
     ]);
     if (newPage && newPage !== page) {
       const popupDownload = await newPage
@@ -10891,7 +10890,7 @@ export async function downloadGeneratedFile(
             }
           );
 
-        const delayMs = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+        const delayMs = (ms) => new Promise((r) => setTimeout(r, ms));
         let located = await runLocateChip();
 
         // Scroll virtualized conversation turns if the chip isn't mounted yet.
@@ -11157,7 +11156,7 @@ export async function downloadGeneratedFile(
               const waiter = () => { popupWaiters.delete(waiter); resolve(); };
               popupWaiters.add(waiter);
             }),
-            delayMs(ms),
+            new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }),
           ]);
           return popupPages.length ? popupPages.shift() : null;
         };
@@ -11417,7 +11416,6 @@ export async function downloadGeneratedFile(
               const timer = setTimeout(() => {
                 if (!done) { done = true; resolve(null); }
               }, dlTimeout);
-              timer.unref?.();
               for (const p of raceSources) {
                 p.then(
                   (res) => {
