@@ -1641,6 +1641,18 @@ export function createSidebar(options = {}) {
         accountName.textContent =
           normalizeText(currentState.user.username) || "Account";
         accountHeader.appendChild(accountName);
+        const tierBadgeText =
+          accountTierLabel(currentState.slotStatus?.accountTier) ||
+          accountTierLabel(currentState.slotStatus?.googleTier) ||
+          accountTierLabel(currentState.slotStatus?.health?.googleTier) ||
+          "";
+        if (tierBadgeText) {
+          const tierBadge = doc.createElement("span");
+          tierBadge.className = "gem-ws-popover-tier-badge";
+          tierBadge.setAttribute("data-account-tier", tierBadgeText.toLowerCase());
+          tierBadge.textContent = tierBadgeText;
+          accountHeader.appendChild(tierBadge);
+        }
         sections.push([accountHeader]);
       }
       const navSection = [];
