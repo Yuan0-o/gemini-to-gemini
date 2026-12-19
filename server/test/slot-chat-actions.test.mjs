@@ -1591,6 +1591,36 @@ test("M04.8 createShareLink enforces mode enum, visibility labels, temp isolatio
   }
 });
 
+
+test("public share link: slow-mounting dialog create button is still clicked", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  await page.setContent(`<!DOCTYPE html><html><body>
+    <button aria-label="Share conversation">Share</button>
+    <div id="root"></div>
+    <script>
+      document.querySelector("button").addEventListener("click", () => {
+        setTimeout(() => {
+          document.getElementById("root").innerHTML =
+            '<div role="dialog"><button id="create">Create public link</button></div>';
+          document.getElementById("create").addEventListener("click", () => {
+            setTimeout(() => {
+              document.querySelector('[role="dialog"]').innerHTML =
+                '<input readonly value="https://g.co/gemini/share/slowmount1">';
+            }, 200);
+          });
+        }, 700);
+      });
+    </script></body></html>`);
+  try {
+    const runtime = createMockSlotRuntime({ page });
+    const res = await createShareLink(runtime, { userId: "u1", cid: "cid-slow", mode: "upstream_public" });
+    assert.equal(res.url, "https://g.co/gemini/share/slowmount1");
+  } finally {
+    await context.close();
+  }
+});
+
 // ============================================================================
 // 9. openCanvas / syncCanvasEdit / exportCanvas (4 Formats, Pure Memory)
 // ============================================================================

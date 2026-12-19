@@ -6503,43 +6503,67 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
       try {
         const extracted = await page.evaluate(async () => {
           const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-          const shareTrigger =
-            document.querySelector('[data-test-id="share-conversation"]') ||
-            document.querySelector('[data-test-id="share"]') ||
-            document.querySelector('button[aria-label*="Share" i]') ||
-            document.querySelector('button[aria-label*="分享"]');
-          if (!shareTrigger || shareTrigger.disabled) {
+          const visible = (el) => {
+            if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+            const r = el.getBoundingClientRect?.();
+            return !r || (r.width > 0 && r.height > 0);
+          };
+          const labelOf = (el) =>
+            `${el.getAttribute?.("aria-label") || ""} ${el.textContent || ""}`.replace(/\s+/g, " ").trim();
+          const findShareTrigger = () => {
+            const preferred = document.querySelector(
+              '[data-test-id="share-conversation"], [data-test-id="share-button"], [data-test-id="share"]'
+            );
+            if (visible(preferred)) return preferred;
+            const buttons = Array.from(document.querySelectorAll("button")).filter(
+              (b) => visible(b) && !b.closest("message-actions, .response-footer, model-response")
+            );
+            return (
+              buttons.find((b) => /^(share conversation|share chat|分享对话|分享聊天)$/i.test(labelOf(b))) ||
+              buttons.find((b) => /\bshare\b|分享/i.test(labelOf(b))) ||
+              null
+            );
+          };
+          let shareTrigger = findShareTrigger();
+          if (!shareTrigger) {
+            // Share may live in the conversation overflow menu.
+            const moreBtn = Array.from(document.querySelectorAll("button")).find(
+              (b) => visible(b) && /more options|more actions|更多选项|更多操作/i.test(labelOf(b)) &&
+                !b.closest("message-actions, .response-footer, model-response")
+            );
+            if (moreBtn) {
+              moreBtn.click();
+              const menuDeadline = Date.now() + 3000;
+              while (Date.now() < menuDeadline && !shareTrigger) {
+                await wait(80);
+                shareTrigger =
+                  Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .mat-mdc-menu-panel button')).find(
+                    (b) => visible(b) && /\bshare\b|分享/i.test(labelOf(b))
+                  ) || findShareTrigger();
+              }
+            }
+          }
+          if (!shareTrigger) {
             return { ok: false, status: 404, code: "NOT_FOUND", message: "Could not find the upstream share entry" };
           }
           shareTrigger.click();
-          await wait(150);
 
           const findDialog = () =>
-            document.querySelector('[role="dialog"], mat-dialog-container, share-dialog, .share-dialog') || document;
-
-          const dialog = findDialog();
-          const createBtn =
-            dialog.querySelector('button[data-test-id="create-public-link"]') ||
-            dialog.querySelector('button[data-action="create-public-link"]') ||
-            Array.from(dialog.querySelectorAll("button")).find((b) =>
-              /create public link|create link|创建公开链接|生成公开链接/i.test(
-                `${b.getAttribute("aria-label") || ""} ${b.textContent || ""}`
-              )
+            document.querySelector(
+              'share-dialog, share-conversation-dialog, [data-test-id="share-dialog"], mat-dialog-container, [role="dialog"], .share-dialog'
             );
-          if (createBtn && !createBtn.disabled) {
-            createBtn.click();
-          }
-
-          const readUrlFromDialog = () => {
-            const dlg = findDialog();
+          const readUrlFromDialog = (dlg) => {
+            if (!dlg) return null;
             const errNode = dlg.querySelector('[data-test-id="share-error"], [data-share-error]');
-            if (errNode) {
-              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error") || "Sharing failed").trim() };
+            if (errNode && String(errNode.textContent || "").trim()) {
+              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error")).trim() };
             }
             const input =
               dlg.querySelector('input[data-test-id="share-url"]') ||
               dlg.querySelector('input[readonly][value^="https://"]') ||
-              dlg.querySelector('input[type="url"], input[type="text"]');
+              Array.from(dlg.querySelectorAll("input")).find(
+                (i) => typeof i.value === "string" && /^https:\/\/(?:g\.co\/gemini\/share\/|gemini\.google\.com\/share\/)/.test(i.value.trim())
+              );
             if (input && typeof input.value === "string" && input.value.trim().startsWith("https://")) {
               return { url: input.value.trim() };
             }
@@ -6550,21 +6574,35 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
               const u = String(link.getAttribute("href") || link.getAttribute("data-share-url") || "").trim();
               if (u.startsWith("https://")) return { url: u };
             }
-            return null;
+            const textHit = String(dlg.textContent || "").match(
+              /https:\/\/(?:g\.co\/gemini\/share\/[A-Za-z0-9_-]+|gemini\.google\.com\/share\/[A-Za-z0-9_-]+)/
+            );
+            return textHit ? { url: textHit[0] } : null;
           };
 
-          const deadline = Date.now() + 5000;
+          // The dialog and its create button mount asynchronously; checking
+          // once after a fixed 150ms missed slow mounts and timed out with
+          // no link. Poll, clicking create whenever it appears.
+          let createClicked = false;
+          const deadline = Date.now() + 15000;
           while (Date.now() < deadline) {
-            const hit = readUrlFromDialog();
-            if (hit?.error) {
-              return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: hit.error };
+            const dlg = findDialog();
+            const hit = readUrlFromDialog(dlg);
+            if (hit?.error) return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: hit.error };
+            if (hit?.url) return { ok: true, url: hit.url };
+            if (dlg && !createClicked) {
+              const createBtn =
+                dlg.querySelector('button[data-test-id="create-public-link"], button[data-action="create-public-link"]') ||
+                Array.from(dlg.querySelectorAll("button")).find((b) =>
+                  visible(b) && /create public link|create link|generate link|创建公开链接|生成公开链接|创建链接/i.test(labelOf(b))
+                );
+              if (createBtn) {
+                createClicked = true;
+                createBtn.click();
+              }
             }
-            if (hit?.url) {
-              return { ok: true, url: hit.url };
-            }
-            await wait(60);
+            await wait(80);
           }
-
           return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "Timed out waiting for the upstream to generate a public share link" };
         });
 
