@@ -8,6 +8,7 @@
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { UI_COPY } from "../core/ui-copy.js";
+import { accountTierLabel } from "../core/model-tier.js";
 import { THEME_OPTIONS } from "../core/theme-options.js";
 import {
   THEME_MODES,
@@ -331,7 +332,7 @@ export function createSidebar(options = {}) {
       ? `${st.user.id || ""}|${st.user.username || ""}|${st.user.role || ""}|${st.user.displayName || ""}|${st.user.avatarUrl || ""}|${st.user.tier || ""}`
       : "";
     const slot = st.slotStatus && typeof st.slotStatus === "object"
-      ? `${st.slotStatus.googleDisplayName || ""}|${st.slotStatus.googleTier || ""}|${st.slotStatus.googleAvatarStreamUrl || ""}`
+      ? `${st.slotStatus.googleDisplayName || ""}|${st.slotStatus.accountTier || ""}|${st.slotStatus.googleTier || ""}|${st.slotStatus.health?.googleTier || ""}|${st.slotStatus.googleAvatarStreamUrl || ""}`
       : "||";
     const packList = (arr) =>
       Array.isArray(arr)
@@ -2392,9 +2393,12 @@ export function createSidebar(options = {}) {
       normalizeText(state.slotStatus?.health?.googleDisplayName) ||
       "Gemini User";
     // Detected account tier only; never default to Ultra.
+    // Slot Google plan label: Pro/Ultra/Free/Plus. accountTier (from
+    // /models) is authoritative; googleTier label is the fallback.
     const tierText =
-      normalizeText(state.slotStatus?.googleTier) ||
-      normalizeText(state.slotStatus?.health?.googleTier) ||
+      accountTierLabel(state.slotStatus?.accountTier) ||
+      accountTierLabel(state.slotStatus?.googleTier) ||
+      accountTierLabel(state.slotStatus?.health?.googleTier) ||
       "";
     const avatarInitial = (displayName[0] || "G").toUpperCase();
     const avatarStreamUrl =

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
+  accountTierLabel,
   allowedModelIdsForTier,
   coerceModelForTier,
   inferTierFromModels,
@@ -109,4 +110,17 @@ test("legacy hydrogen aliases to helium (catalog, coercion, menu)", () => {
 test("three thinking levels: Low / Medium / High", () => {
   assert.deepEqual(THINKING_LEVEL_OPTIONS.map((o) => o.id), ["fast", "balanced", "deep"]);
   assert.deepEqual(THINKING_LEVEL_OPTIONS.map((o) => o.label), ["Low", "Medium", "High"]);
+});
+
+test("sidebar footer tier label reflects slot Google plan; unlock matches tier", () => {
+  assert.equal(accountTierLabel("free"), "Free");
+  assert.equal(accountTierLabel("plus"), "Plus");
+  assert.equal(accountTierLabel("pro"), "Pro");
+  assert.equal(accountTierLabel("ultra"), "Ultra");
+  assert.deepEqual(allowedModelIdsForTier("free"), ["auto"]);
+  assert.deepEqual(allowedModelIdsForTier("plus"), ["auto", "helium"]);
+  assert.deepEqual(allowedModelIdsForTier("pro"), ["auto", "helium", "neon"]);
+  assert.deepEqual(allowedModelIdsForTier("ultra"), ["auto", "helium", "neon", "carbon"]);
+  const src = fs.readFileSync(new URL("../src/features/sidebar.js", import.meta.url), "utf8");
+  assert.ok(src.includes("accountTierLabel(state.slotStatus?.accountTier)"));
 });
