@@ -763,14 +763,23 @@ function inlineMd(text = "") {
 
 export function parseMarkdownTable(lines, start) {
   const splitRow = (line) =>
-    line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+    line.trim().replace(/^\||\|$/g, "")
+      .replace(/\\\|/g, "\uE002").split("|")
+      .map((c) => c.trim().replace(/\uE002/g, "|"));
   if (start + 1 >= lines.length) return null;
-  if (!/^\s*\|?[\s:|-]+\|?\s*$/.test(lines[start + 1]) || !lines[start].includes("|")) return null;
+  if (!lines[start].includes("|")) return null;
+  const hasSeparator = /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[start + 1]) && lines[start + 1].includes("-");
+  // Separator-less pipe tables (previewTable fallback, htmlToMarkdown
+  // output): consecutive lines that both start and end with a pipe.
+  const pipeRow = (line) => /^\s*\|.*\|\s*$/.test(line || "");
+  if (!hasSeparator && !(pipeRow(lines[start]) && pipeRow(lines[start + 1]))) return null;
   const headers = splitRow(lines[start]);
   const rows = [];
-  let i = start + 2;
+  let i = start + (hasSeparator ? 2 : 1);
   while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
-    rows.push(splitRow(lines[i]));
+    const row = splitRow(lines[i]);
+    while (row.length < headers.length) row.push("");
+    rows.push(row.slice(0, Math.max(headers.length, row.length)));
     i += 1;
   }
   return { headers, rows, next: i };
@@ -1129,8 +1138,10 @@ function sheetRowsFromContent(content = "", title = "") {
     const rows = [];
     tables.forEach((t, idx) => {
       if (idx > 0) rows.push([]);
-      rows.push(t.headers.map(stripMarkdownInline));
-      for (const r of t.rows) rows.push(r.map(stripMarkdownInline));
+      const width = Math.max(t.headers.length, ...t.rows.map((r) => r.length));
+      const pad = (r) => { const out = r.map(stripMarkdownInline); while (out.length < width) out.push(""); return out; };
+      rows.push(pad(t.headers));
+      for (const r of t.rows) rows.push(pad(r));
     });
     return rows;
   }
@@ -1140,10 +1151,20 @@ function sheetRowsFromContent(content = "", title = "") {
   for (const b of blocks) {
     if (b.type === "table") continue;
     for (const line of String(b.text || "").split("\n")) {
+      if (!line.trim()) continue;
+      // Genuine code stays verbatim as single-cell rows (never comma-split).
+      if (b.type === "code") { rows.push([line]); continue; }
       // Split simple delimited lines into cells.
-      rows.push(line.includes("\t") ? line.split("\t") : line.includes(",") ? line.split(",").map((c) => c.trim()) : [line]);
+      rows.push(
+        line.includes("\t") ? line.split("\t")
+        : line.includes(" | ") ? line.split(" | ").map((c) => c.trim())
+        : line.includes(",") ? line.split(",").map((c) => c.trim())
+        : [line]
+      );
     }
   }
+  const width = Math.max(1, ...rows.map((r) => r.length));
+  for (const r of rows) while (r.length < width) r.push("");
   return rows.length ? rows : [[""]];
 }
 
@@ -1461,7 +1482,16 @@ export async function buildLocalFile({
   const filename = `${stem}.${fmt}`;
   const mimeType = mimeForFormat(fmt);
   const rawBody = String(content ?? "");
-  const body = isHtmlDocument(rawBody) && !["pdf","html","htm","doc"].includes(fmt) ? htmlToMarkdown(rawBody) : rawBody;
+  let body = isHtmlDocument(rawBody) && !["pdf","html","htm","doc"].includes(fmt) ? htmlToMarkdown(rawBody) : rawBody;
+  // Fallback content is often the raw reply markdown, which can carry
+  // leaked code-execution source (pkgutil/xlwt probing, save scripts).
+  // Strip execution blocks for document formats; genuine user-requested
+  // code blocks (no execution markers) survive. Code/text formats keep
+  // content verbatim except unambiguous execution source.
+  if (!isHtmlDocument(body)) {
+    const documentFmt = ["pdf","docx","doc","xlsx","xls","pptx","ppt","csv","tsv","rtf","odt","ods","odp"].includes(fmt);
+    body = stripFileExecutionSource(body, [], { force: documentFmt });
+  }
   let buffer;
   switch (fmt) {
     case "pdf":

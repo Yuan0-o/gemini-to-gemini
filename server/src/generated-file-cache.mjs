@@ -45,7 +45,7 @@ export function generatedFileCacheKey({
   filename = "",
 } = {}) {
   const identity = [
-    "render-v4", // invalidate pre-healing extensionless docx/xlsx + stale preview/download entries
+    "render-v5", // invalidate fallback files with leaked execution code / broken tables
     norm(ownerUserId),
     norm(slotId),
     norm(cid).replace(/^c_/, ""),

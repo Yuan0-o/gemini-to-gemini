@@ -405,6 +405,40 @@ describe("local rendering", () => {
     assert.deepEqual(JSON.parse(json.buffer.toString()), { a: 1 });
   });
 
+  it("xls/xlsx fallback strips execution code, keeps table layout and genuine code", async () => {
+    const leak = [
+      "Creating a traditional Excel file using Python libraries",
+      "```python",
+      "import pkgutil",
+      "mods = [m.name for m in pkgutil.iter_modules()]",
+      "print(mods)",
+      "```",
+      "| Item | Amount | Note |",
+      "| --- | --- | --- |",
+      "| Sales | 42 | a\\|b |",
+      "| Costs | 7 |",
+    ].join("\n");
+    const xls = await buildLocalFile({ title: "Budget", content: leak, format: "xls" });
+    const xlsText = xls.buffer.toString();
+    assert.ok(!xlsText.includes("pkgutil"), xlsText);
+    assert.match(xlsText, /<tr><td>Item<\/td><td>Amount<\/td><td>Note<\/td><\/tr>/);
+    assert.match(xlsText, /<tr><td>Sales<\/td><td>42<\/td><td>a\|b<\/td><\/tr>/);
+    assert.match(xlsText, /<tr><td>Costs<\/td><td>7<\/td><td><\/td><\/tr>/);
+    const xlsx = await buildLocalFile({ title: "Budget", content: leak, format: "xlsx" });
+    assert.ok(!xlsx.buffer.includes(Buffer.from("pkgutil")));
+    assert.ok(xlsx.buffer.includes(Buffer.from("Sales")));
+    // Separator-less pipe table (previewTable/htmlToMarkdown shape).
+    const bare = "| A | B |\n| 1 | 2 |\n| 3 |";
+    const bareXls = await buildLocalFile({ title: "T", content: bare, format: "xls" });
+    assert.match(bareXls.buffer.toString(), /<tr><td>A<\/td><td>B<\/td><\/tr><tr><td>1<\/td><td>2<\/td><\/tr><tr><td>3<\/td><td><\/td><\/tr>/);
+    // Genuine user-requested code survives in md/docx fallback.
+    const genuine = "# Code\n\n```python\ndef fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n```";
+    const md = await buildLocalFile({ title: "Code", content: genuine, format: "md" });
+    assert.ok(md.buffer.toString().includes("def fib"));
+    const docx = await buildLocalFile({ title: "Code", content: genuine, format: "docx" });
+    assert.ok(docx.buffer.includes(Buffer.from("fib")));
+  });
+
   it("zip writer produces a readable stored archive", () => {
     const zip = buildZip([{ name: "a.txt", data: "hello" }]);
     assert.equal(zip.readUInt32LE(0), 0x04034b50);

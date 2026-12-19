@@ -9939,7 +9939,12 @@ export async function prefetchGeneratedFiles(
               ? String(turn.markdown || "")
               : String(canvas?.content || ""),
           fallbackContent: file.previewTable?.headers?.length
-            ? [file.previewTable.headers.join(" | "), ...(file.previewTable.rows || []).map((r) => r.join(" | "))].join("\n")
+            ? (() => {
+                const esc = (c) => String(c ?? "").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+                const head = file.previewTable.headers;
+                return `| ${head.map(esc).join(" | ")} |\n| ${head.map(() => "---").join(" | ")} |\n` +
+                  (file.previewTable.rows || []).map((r) => `| ${head.map((_, i) => esc(r[i])).join(" | ")} |`).join("\n");
+              })()
             : String(turn.markdown || ""),
           timeoutMs: 15_000,
           onStreamReady: async ({ stream }) => {

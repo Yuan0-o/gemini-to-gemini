@@ -3861,9 +3861,9 @@ export function createWorkspaceRouter({
           canvasContent = String(turn?.markdown || "");
         }
         if (file?.previewTable?.headers?.length) {
-          const esc=(c)=>String(c??"").replace(/\|/g,"\\|");
+          const esc=(c)=>String(c??"").replace(/\|/g,"\\|").replace(/\s*\n\s*/g," ");
           fallbackContent = `| ${file.previewTable.headers.map(esc).join(" | ")} |\n| ${file.previewTable.headers.map(()=>"---").join(" | ")} |\n` +
-            (file.previewTable.rows||[]).map(r=>`| ${r.map(esc).join(" | ")} |`).join("\n");
+            (file.previewTable.rows||[]).map(r=>`| ${file.previewTable.headers.map((_,i)=>esc(r[i])).join(" | ")} |`).join("\n");
         }
         fallbackContent = fallbackContent || String(turn?.markdown || "");
       } catch {}
