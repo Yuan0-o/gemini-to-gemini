@@ -94,6 +94,10 @@ test("assessExpectedMediaWait holds, fails, or settles correctly", () => {
     assessExpectedMediaWait({ ...base, markdown: "Sorry, I cannot generate that video for you.", graceElapsedMs: 0 }).hold,
     false
   );
+  // Image-only finished upstream, extraction missed: hold longer, then
+  // extraction-failed (fetch retry), never media_missing/generate.
+  assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:30_000, upstreamFinished:true }).hold, true);
+  assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:46_000, upstreamFinished:true }).reason, "media_extraction_failed");
   // No media expected: never hold.
   assert.equal(assessExpectedMediaWait({ expectKinds: [], graceElapsedMs: 999_999 }).hold, false);
 });
@@ -351,7 +355,7 @@ test("runPageStreamingLoop fails instead of done with media=[] after grace", asy
           rawTurn: { role: "model", markdown: "Creating your video, please wait…", media: [] },
         }),
       }),
-    (err) => err?.code === "UPSTREAM_TIMEOUT" && /did not finish generating/.test(err.message)
+    (err) => err?.code === "UPSTREAM_TIMEOUT" && /could not be extracted/.test(err.message)
   );
 });
 

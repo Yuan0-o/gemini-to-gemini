@@ -283,6 +283,7 @@ export function assessExpectedMediaWait({
   graceElapsedMs = 0,
   graceMs = 0,
   awaitingConfirmation = false,
+  upstreamFinished = false,
 } = {}) {
   if (!Array.isArray(expectKinds) || expectKinds.length === 0 || awaitingConfirmation) {
     return { hold: false, fail: false, reason: "not_expected" };
@@ -312,10 +313,15 @@ export function assessExpectedMediaWait({
     : rawDropped
       ? Math.min(Math.max(Number(graceMs) || 20_000, 1), 20_000)
       : Math.max(Number(graceMs) || 0, 0);
-  if (Number(graceElapsedMs) < graceLimit) {
+  const effectiveGrace = upstreamFinished ? Math.max(graceLimit, Math.min(45_000, (Number(graceMs)||0)*3)) : graceLimit;
+  if (Number(graceElapsedMs) < effectiveGrace) {
     return { hold: true, fail: false, reason: hasPendingGenMedia ? "pending_media_grace" : "media_grace" };
   }
-  if (rawDropped) {
+  if (rawDropped || upstreamFinished) {
+    // Turn finished upstream (action bar/chips, no stop) but no media was
+    // extracted: image-only replies render inside shadow DOM / lazily and
+    // re-entry finds them. Never claim generation failed / resend prompt;
+    // retry must re-fetch from the existing conversation.
     return { hold: false, fail: true, reason: "media_extraction_failed" };
   }
   const text = String(markdown || "").trim();
@@ -2057,6 +2063,7 @@ export async function runPageStreamingLoop({
             graceElapsedMs: mediaWaitSince ? Date.now() - mediaWaitSince : 0,
             graceMs: mediaGraceMs,
             awaitingConfirmation: Boolean(snap.awaitingConfirmation),
+            upstreamFinished: Boolean(snap.hasActionBar && !snap.hasStopButton && !snap.hasActiveGenerationSignal),
           });
           if (assessment.reason === "media_present") {
             mediaWaitSince = null;
@@ -2719,16 +2726,26 @@ async function readModelTurnSnapshotFromPage(
             (targetEl.className || "").toString().toLowerCase().includes("streaming"))
       );
 
+      const deepQueryAll = (root, selector) => {
+        const out = []; const seen = new Set(); const stack = [root];
+        while (stack.length && out.length < 200) {
+          const cur = stack.pop(); if (!cur || seen.has(cur)) continue; seen.add(cur);
+          try { for (const el of cur.querySelectorAll?.(selector) || []) if (!out.includes(el)) out.push(el); } catch {}
+          if (cur.shadowRoot) stack.push(cur.shadowRoot);
+          for (const c of cur.children || []) stack.push(c);
+        }
+        return out;
+      };
       let hasPendingGenImage = Boolean(
         targetEl &&
-          Array.from(targetEl.querySelectorAll("generated-image, single-image")).some((gi) => {
+          deepQueryAll(targetEl, "generated-image, single-image").some((gi) => {
             const rect = gi.getBoundingClientRect();
             if (!rect || rect.width < 40 || rect.height < 40) return false;
             const cls = (gi.className || "").toString().toLowerCase();
             if (cls.includes("error") || cls.includes("failed") || gi.querySelector(".error-state, [data-error]")) {
               return false;
             }
-            const img = gi.querySelector("img");
+            const img = gi.querySelector("img") || deepQueryAll(gi, "img")[0] || null;
             if (!img) return true;
             const rawAttr =
               img.getAttribute("data-original-src") ||

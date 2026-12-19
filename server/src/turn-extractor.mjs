@@ -2932,7 +2932,7 @@ function __createBrowserTurnExtractor() {
       // Generated image or standalone content image
       const isGeneratedImageHost =
         tag === "generated-image" || tag === "single-image" || cls.includes("generated-image");
-      const imgEl = tag === "img" ? node : node.querySelector("img.image, button.image-button img, img");
+      const imgEl = tag === "img" ? node : (node.querySelector("img.image, button.image-button img, img") || findDeepAll(node, "img")[0] || null);
       if (!imgEl || isUiFileIconImg(imgEl)) {
         // A generated-image host with no <img> yet is a rendering placeholder.
         if (!imgEl && isGeneratedImageHost) noteMediaUrlState("image", "");
@@ -2945,7 +2945,7 @@ function __createBrowserTurnExtractor() {
         return;
       }
       visitedMediaNodes.add(imgEl);
-      const dlAnchor = node.querySelector ? node.querySelector("a[download], a[href*='googleusercontent']") : null;
+      const dlAnchor = node.querySelector ? (node.querySelector("a[download], a[href*='googleusercontent']") || findDeepAll(node, "a[download], a[href]")[0] || null) : null;
       const upstreamUrl = pickUpstreamUrl(imgEl, dlAnchor ? [dlAnchor] : []);
       if (!upstreamUrl || isLikelyAvatarUrl(upstreamUrl) || seenMediaUrls.has(upstreamUrl)) {
         if (!upstreamUrl && isGeneratedImageHost) noteMediaUrlState("image", upstreamUrl);
@@ -3844,7 +3844,8 @@ function __createBrowserTurnExtractor() {
     for (const extraAnchor of findDeepAll(rootEl, "a[download], a[href]")) {
       if (isGeneratedFileAnchor(extraAnchor)) extractGeneratedFile(extraAnchor);
     }
-    for (const extraMedia of rootEl.querySelectorAll(
+    for (const extraMedia of findDeepAll(
+      rootEl,
       "generated-image, single-image, generated-video, single-video, video, generated-audio, music-card, generated-music, audio, .generated-video, .video-card, .generated-audio, .music-card, .audio-player, .music-player"
     )) {
       if (
