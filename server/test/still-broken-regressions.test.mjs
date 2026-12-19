@@ -161,14 +161,11 @@ describe("execution-source stripping", () => {
     ]);
     assert.ok(!stripped.includes("output_path"), stripped);
     assert.ok(stripped.includes("Done."));
-    // No generated file: user-requested code stays.
-    assert.equal(stripFileExecutionSource(md, []), md);
+    // Streaming before chip exists: execution source still stripped.
+    assert.ok(!stripFileExecutionSource(md, []).includes("output_path"));
     // Canvas document file also counts; code canvas does not.
     assert.ok(!stripFileExecutionSource(md, [{ source: "canvas", filename: "s.docx", format: "docx" }]).includes("output_path"));
-    assert.equal(
-      stripFileExecutionSource(md, [{ source: "canvas", filename: "s.py", format: "py" }]),
-      md
-    );
+    assert.ok(!stripFileExecutionSource(md, [{ source: "canvas", filename: "s.py", format: "py" }]).includes("output_path"));
   });
 });
 

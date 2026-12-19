@@ -1042,8 +1042,9 @@ describe("file execution source leak", () => {
     assert.ok(!out.includes("from docx"));
     assert.ok(out.includes("Here is your file."));
   });
-  it("keeps visible code when no generated file", () => {
-    assert.ok(stripFileExecutionSource(md, []).includes("from docx"));
+  it("strips execution code even before chip exists (streaming)", () => {
+    assert.ok(!stripFileExecutionSource(md, []).includes("from docx"));
+    assert.ok(!stripFileExecutionSource("AnalyzingPythonCode\n"+code, []).includes("from docx"));
   });
   it("normalizeExtractedTurn heals cached leaked turn", () => {
     const turn = normalizeExtractedTurn({

@@ -3148,6 +3148,8 @@ function __createBrowserTurnExtractor() {
       if (literalSave && (docLib || /\.save\s*\(/i.test(c))) return true;
       if (docLib && extRef && saveCall) return true;
       if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
+      if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
+      if (/Analyzing\s*Python\s*Code/i.test(c)) return true;
       return false;
     }
 
@@ -3259,17 +3261,9 @@ function __createBrowserTurnExtractor() {
         // Code-execution source that produced a generated file in this turn
         // (python-docx/pptx/openpyxl script saving the .docx/.pptx/...) is
         // internal machinery, not reply text — official UI keeps it collapsed.
-        if (!insideCanvas && isFileExecutionSource(code)) {
-          let turnHasFile = generatedFiles.length > 0;
-          if (!turnHasFile) {
-            try {
-              const turnRoot = node.closest && node.closest("model-response, .response-container, message-content, .model-response-text");
-              turnHasFile = Boolean(turnRoot && findDeepAll(turnRoot,
-                "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, remy-output-artifact-card, drive-card, workspace-card, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']").length > 0);
-            } catch {}
-          }
-          if (turnHasFile) return "";
-        }
+        // Always strip execution source, even mid-stream before the
+        // file chip exists.
+        if (!insideCanvas && isFileExecutionSource(code)) return "";
         const fence = "`".repeat(Math.max(3, maxBacktickRun(code) + 1));
         return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
       }
@@ -5195,6 +5189,7 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
   for (let i = 0; i < rawList.length; i++) {
     const raw = rawList[i];
     if (!raw || typeof raw !== "object") continue;
+    if (String(raw.source || "").toLowerCase() === "local-reply" || raw.localExport) continue;
     const rawName = String(raw.name || raw.filename || "").trim();
     const sanitizedFilename = sanitizeMediaFilename(raw.filename || rawName || `file-${i + 1}.bin`, `file-${i + 1}.bin`);
     // Chip display names often omit the extension ("sample_document-v2" +
@@ -5633,9 +5628,13 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
 
   // Thinking
   const rawThinking = src.thinking && typeof src.thinking === "object" ? src.thinking : {};
-  const thinkingTitle = String(rawThinking.title ?? "").trim();
-  const thinkingText = String(rawThinking.text ?? src.thoughts ?? "").trim();
-  const thinkingSteps = role === "model" ? normalizeThinkingSteps(rawThinking.steps) : [];
+  const thinkingTitle = /Analyzing\s*Python\s*Code/i.test(String(rawThinking.title ?? "")) ? "Thinking" : String(rawThinking.title ?? "").trim();
+  const thinkingText = stripFileExecutionSource(String(rawThinking.text ?? src.thoughts ?? "").trim(), [], { force: true });
+  const thinkingSteps = role === "model"
+    ? normalizeThinkingSteps(rawThinking.steps)
+        .map((s) => ({ ...s, text: stripFileExecutionSource(s.text, [], { force: true }) }))
+        .filter((s) => s.text && !/Analyzing\s*Python\s*Code/i.test(s.text))
+    : [];
   const durationSec = parseDurationSeconds(rawThinking.durationSec ?? src.thinkingDurationSec);
   const isThinking = Boolean(rawThinking.isThinking ?? src.isThinking ?? false);
 

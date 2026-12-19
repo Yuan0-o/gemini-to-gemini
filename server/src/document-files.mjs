@@ -613,8 +613,11 @@ function hasGeneratedDocumentFile(generatedFiles = []) {
  * the code itself contains ```), CRLF, and trailing-space fences.
  */
 export function stripFileExecutionSource(markdown = "", generatedFiles = [], { force = false } = {}) {
-  const md = String(markdown || "");
-  if (!md.includes("```") || (!force && !hasGeneratedDocumentFile(generatedFiles))) return md;
+  let md = String(markdown || "");
+  // AnalyzingPythonCode tool sections (code + output) are internal
+  // machinery, never reply/thinking content — strip incl. streaming tail.
+  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
+  if (!md.includes("```")) return md.trim() === String(markdown || "").trim() ? String(markdown || "") : md.trim();
   let stripped = md.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
     (whole, prefix, _fence, code) => (isFileExecutionSource(code) ? prefix : whole)

@@ -487,6 +487,18 @@ function normalizeGoalStatusObj(rawStatus) {
 /**
  * Deep-clone a single Turn DTO snapshot for lossless atomic rollback when an upstream write fails.
  */
+export function stripExecutionLeak(text = "") {
+  let md = String(text || "");
+  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode)[\s\S]*$/i, "$1");
+  const isExec = (c) => /(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|xlwt)\b/i.test(c) &&
+    /(?:\.save\s*\(|to_excel|to_csv|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|\.(?:docx?|xlsx?|pptx?)\b)/i.test(c);
+  md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
+    (w, p, _f, c) => (isExec(c) ? p : w));
+  md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
+    (w, p, _f, c) => (isExec(c) ? p : w));
+  return md;
+}
+
 export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
   const src = turn && typeof turn === "object" ? turn : {};
   const role = String(src.role ?? "model").toLowerCase() === "user" ? "user" : "model";
@@ -506,10 +518,10 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
   return {
     turnIndex,
     role,
-    markdown: String(src.markdown ?? ""),
+    markdown: stripExecutionLeak(String(src.markdown ?? "")),
     thinking: {
       title: String(rawThinking.title ?? "").trim(),
-      text: String(rawThinking.text ?? ""),
+      text: stripExecutionLeak(String(rawThinking.text ?? "")),
       steps: normalizeThinkingStepsList(rawThinking.steps),
       durationSec: Number.isFinite(Number(rawThinking.durationSec))
         ? Math.max(0, Number(rawThinking.durationSec))
@@ -767,17 +779,17 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
 
   if (ev === "thinking") {
     if (payload.title !== undefined) {
-      next.thinking.title = String(payload.title ?? "").trim();
+      next.thinking.title = /Analyzing\s*Python\s*Code/i.test(String(payload.title ?? "")) ? "Thinking" : String(payload.title ?? "").trim();
     }
     if (Array.isArray(payload.steps)) {
-      next.thinking.steps = normalizeThinkingStepsList(payload.steps);
+      next.thinking.steps = normalizeThinkingStepsList(payload.steps).map((st)=>({...st,text:stripExecutionLeak(st.text)})).filter((st)=>st.text);
     }
     const delta = String(payload.delta ?? "");
     if (payload.reset) {
       const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
-      next.thinking.text = next.thinking.text.slice(0, replaceFrom) + delta;
+      next.thinking.text = stripExecutionLeak(next.thinking.text.slice(0, replaceFrom) + delta);
     } else if (delta) {
-      next.thinking.text += delta;
+      next.thinking.text = stripExecutionLeak(next.thinking.text + delta);
     }
     if (Number.isFinite(Number(payload.durationSec))) {
       next.thinking.durationSec = Math.max(0, Number(payload.durationSec));
