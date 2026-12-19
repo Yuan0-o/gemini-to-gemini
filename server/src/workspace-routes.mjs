@@ -3883,6 +3883,7 @@ export function createWorkspaceRouter({
         chipLocator,
         canvasContent,
         fallbackContent,
+        timeoutMs: 20_000,
         signal: tracker.signal,
         onStreamReady: async ({ stream, filename: resolvedName, mimeType, contentLength = "", pipeline }) => {
           if (res.headersSent || res.writableEnded) {

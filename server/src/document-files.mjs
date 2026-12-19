@@ -534,7 +534,10 @@ function isRealGeneratedFile(file = {}) {
  */
 export function dropSynthesizedCodeFiles(generatedFiles = []) {
   const list = (Array.isArray(generatedFiles) ? generatedFiles : []).filter(
-    (file) => !isBogusClickOnlyCodeFile(file)
+    (file) => !isBogusClickOnlyCodeFile(file) &&
+      // Premature synthesized chips (local-reply) must never show:
+      // only a real file returned by Gemini gets a chip.
+      String(file?.source || "").toLowerCase() !== "local-reply"
   );
   if (!list.some(isRealGeneratedFile)) return list;
   return list.filter((file) => {
@@ -633,7 +636,7 @@ export function synthesizeDocumentFiles(
   );
   const list = Array.isArray(canvases) ? canvases : [];
   list.forEach((canvas, idx) => {
-    if (!canvas || typeof canvas !== "object" || !isDocumentLikeCanvas(canvas)) return;
+    if (!canvas || typeof canvas !== "object" || canvas.pending || !isDocumentLikeCanvas(canvas)) return;
     // Gemini often shows the python-pptx script next to the real .pptx.
     // The script is reply content, not a second file: when a real
     // generated file exists, never synthesize one from a code block.
@@ -666,31 +669,6 @@ export function synthesizeDocumentFiles(
     existingStems.add(stem.toLowerCase());
   });
 
-  if (out.length === 0 && (!Array.isArray(generatedFiles) || generatedFiles.length === 0)) {
-    const req = detectFileRequest(prompt);
-    const body = String(markdown || "").trim();
-    if (req.requested && body) {
-      const format = req.format || "pdf";
-      const title = "Reply";
-      out.push({
-        source: "local-reply",
-        canvasId: "",
-        blockIndex: 0,
-        turnIndex,
-        title,
-        name: `Save reply as ${format.toUpperCase()} (local export)`,
-        filename: `reply.${format}`,
-        fileType: format.toUpperCase(),
-        format,
-        mimeType: mimeForFormat(format),
-        language: "markdown",
-        kind: "document",
-        canvasContent: body,
-        localExport: true,
-        extractionState: "ready",
-      });
-    }
-  }
   return out;
 }
 

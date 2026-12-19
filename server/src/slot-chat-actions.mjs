@@ -9874,6 +9874,10 @@ export async function prefetchGeneratedFiles(
             file.source === "local-reply"
               ? String(turn.markdown || "")
               : String(canvas?.content || ""),
+          fallbackContent: file.previewTable?.headers?.length
+            ? [file.previewTable.headers.join(" | "), ...(file.previewTable.rows || []).map((r) => r.join(" | "))].join("\n")
+            : String(turn.markdown || ""),
+          timeoutMs: 15_000,
           onStreamReady: async ({ stream }) => {
             for await (const _chunk of stream) { /* cache layer buffers */ }
           },
@@ -10157,7 +10161,15 @@ export async function downloadGeneratedFile(
         "download.bin"
       );
       // Never cache an HTML interstitial as a .pptx/.pdf for a day.
-      assertGeneratedFileMagic(buffer, { filename: resolvedFilename, format: reqFormat });
+      // Invalid upstream bytes (docx HTML) -> local render fallback.
+      try {
+        assertGeneratedFileMagic(buffer, { filename: resolvedFilename, format: reqFormat });
+      } catch (magicErr) {
+        const fb = String(fallbackContent || canvasContent || "").trim();
+        if (!fb || !["doc","docx","xls","xlsx","ppt","pptx"].includes(reqFormat)) throw magicErr;
+        const local = await buildLocalFile({ title: title || reqName, content: fb, format: reqFormat });
+        return { buffer: local.buffer, filename: reqName || local.filename, mimeType: local.mimeType };
+      }
       const innerMime = String(inner?.mimeType || "");
       return {
         buffer,
@@ -10997,8 +11009,10 @@ export async function downloadGeneratedFile(
           }
           for (let ci = 0; ci < candidateTags.length && !download; ci += 1) {
             const locator = page.locator(`[data-gem-dl-target="${candidateTags[ci]}"]`).first();
-            const dlTimeout = ci === candidateTags.length - 1
-              ? Math.min(timeoutMs, 35_000) : 8_000;
+            const dlTimeout = String(fallbackContent || "").trim()
+              ? 6_000
+              : ci === candidateTags.length - 1
+                ? Math.min(timeoutMs, 20_000) : 6_000;
             try {
               download = await clickAndCapture(locator, dlTimeout);
             } catch {}
@@ -11008,7 +11022,7 @@ export async function downloadGeneratedFile(
                 if (await tagOverlayDownloadButton()) {
                   download = await clickAndCapture(
                     page.locator(`[data-gem-dl-overlay="${tagId}"]`).first(),
-                    15_000
+                    6_000
                   );
                 }
               } catch {}

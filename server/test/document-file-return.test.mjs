@@ -191,11 +191,11 @@ describe("synthesizeDocumentFiles", () => {
       { prompt: "make a pdf" }
     );
     assert.equal(out.length, 0);
-    const [pending] = synthesizeDocumentFiles(
+    // Pending canvas = Gemini has not returned the file yet: no chip.
+    assert.equal(synthesizeDocumentFiles(
       { canvases: [{ title: "Report", kind: "chip", content: "", pending: true }] },
       {}
-    );
-    assert.equal(pending.extractionState, "pending");
+    ).length, 0);
   });
 
   it("does not synthesize a file from a code block when a real file exists", () => {
@@ -230,25 +230,8 @@ describe("synthesizeDocumentFiles", () => {
     assert.deepEqual(cleaned.map((f) => f.filename), ["sample_presentation.pptx", "Report.pdf"]);
   });
 
-  it("H3: offers Save reply as file only when clearly requested and nothing produced", () => {
-    const [entry] = synthesizeDocumentFiles(
-      { canvases: [], generatedFiles: [], markdown: "Here is your report." },
-      { prompt: "Generate an Excel file with the data" }
-    );
-    assert.equal(entry.source, "local-reply");
-    assert.equal(entry.localExport, true);
-    assert.match(entry.name, /Save reply as XLSX \(local export\)/);
-    assert.equal(
-      synthesizeDocumentFiles({ markdown: "hi" }, { prompt: "hello" }).length,
-      0
-    );
-    assert.equal(
-      synthesizeDocumentFiles(
-        { markdown: "hi", generatedFiles: [{ filename: "a.pdf" }] },
-        { prompt: "make a pdf" }
-      ).length,
-      0
-    );
+  it("no premature synthesized chip before a real file", () => {
+    assert.equal(synthesizeDocumentFiles({canvases:[],generatedFiles:[],markdown:"Making it"},{prompt:"make a pptx"}).length,0);
   });
 });
 
@@ -522,16 +505,9 @@ describe("normalizer synthesis (live + history)", () => {
     assert.equal(turns[1].generatedFiles[0].filename, "Sales.xlsx");
   });
 
-  it("H3 fallback appears in history when nothing was produced", () => {
-    const turns = normalizeConversationTurns(
-      [
-        { role: "user", markdown: "Generate a PDF report" },
-        { role: "model", markdown: "Your PDF is ready to download." },
-      ],
-      { cid: "conv11" }
-    );
-    assert.equal(turns[1].generatedFiles[0].source, "local-reply");
-    assert.equal(turns[1].generatedFiles[0].filename, "reply.pdf");
+  it("no synthesized chip in history when nothing produced", () => {
+    const turns=normalizeConversationTurns([{role:"user",markdown:"Generate a PDF report"},{role:"model",markdown:"Working"}],{cid:"conv11"});
+    assert.equal(turns[1].generatedFiles.length,0);
   });
 });
 
