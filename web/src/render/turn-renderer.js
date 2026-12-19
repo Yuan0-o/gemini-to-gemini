@@ -546,28 +546,66 @@ function normalizeGoalStatusObj(rawStatus) {
 /**
  * Deep-clone a single Turn DTO snapshot for lossless atomic rollback when an upstream write fails.
  */
-export function stripExecutionLeak(text = "", { thinking = false } = {}) {
+export function stripExecutionLeak(text = "", { thinking = false, hasFile = false } = {}) {
   let md = String(text || "");
-  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode)[\s\S]*$/i, "$1");
-  md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
-  const isExec = (c) =>
-    thinking ||
+  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|Executing\s*Python\s*Code|Running\s*Python\s*Code|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
+  md = md.replace(/(^|\n)[^\n]*(?:Python\s*Code\s*output|Code\s*execution\s*output)[^\n]*[\s\S]*$/i, "$1");
+  const isExecBase = (c) =>
     /\bpkgutil\b|\biter_modules\s*\(|\bfind_spec\s*\(|\bimportlib\.metadata\b|\bdistributions\s*\(\)|\bshutil\.which\s*\(/i.test(c) ||
     (/__import__\s*\(/i.test(c) && /(?:print\s*\(|ImportError|AVAILABLE)/i.test(c)) ||
     (/\bexcept\s+(?:ImportError|ModuleNotFoundError)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
     (/\bsys\.(?:modules|path|version|executable)\b/i.test(c) && /\bprint\s*\(/i.test(c)) ||
     (/\bsubprocess\b/i.test(c) && /\bpip\b|\bwhich\b|['"]-c['"]/i.test(c)) ||
     (/(?:os\.listdir|glob\.glob|\.glob\s*\()/i.test(c) && /font/i.test(c)) ||
-    (/(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|xlwt)\b/i.test(c) &&
-      /(?:\.save\s*\(|to_excel|to_csv|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|\.(?:docx?|xlsx?|pptx?)\b)/i.test(c)) ||
-    (/['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|pandas)['"]/i.test(c) &&
+    /\bfrom\s+(?:docx\.(?:shared|enum|oxml|table|section)|pptx\.(?:util|dml|enum|chart|oxml)|openpyxl\.(?:styles|utils|chart|drawing|worksheet|formatting)|reportlab\.(?:lib|platypus|pdfgen|pdfbase|graphics))\b/i.test(c) ||
+    /['"]\/mnt\/data\/[^'"]+['"]/.test(c) ||
+    (/\b(?:libreoffice|soffice|pandoc|wkhtmltopdf|pdftoppm|unoconv)\b/i.test(c) &&
+      /\b(?:subprocess|os\.system|os\.popen|check_output|check_call)\b|--headless|--convert-to/i.test(c)) ||
+    (/(?:from|import)\s+(?:docx|pptx|openpyxl|xlsxwriter|pandas|matplotlib|reportlab|fpdf|weasyprint|xlwt|xlrd|pypdf|pypdf2|fitz|pdfplumber|olefile|odf|odfpy|lxml|cairosvg|zipfile)\b/i.test(c) &&
+      /(?:\.save\s*\(|to_excel|to_csv|savefig|Document\s*\(|Workbook\s*\(|Presentation\s*\(|ExcelWriter\s*\(|SimpleDocTemplate\s*\(|FPDF\s*\(|load_workbook\s*\(|open_workbook\s*\(|\.(?:docx?|xlsx?|pptx?|pdf)\b)/i.test(c)) ||
+    (/['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas|pypdf|fitz)['"]/i.test(c) &&
       /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) ||
-    /matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts|PythonCode\s*output/i.test(c);
+    /matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts|Python\s*Code\s*output|Code\s*execution\s*output/i.test(c) ||
+    /^\s*(?:File\s+(?:saved|created|generated)\s+(?:to|at)|Successfully\s+(?:created|saved|generated)|Saved\s+to)\b[^\n]*\.(?:docx?|xlsx?|pptx?|pdf|csv|zip)\b/im.test(c);
+  // Strip unfenced raw Python execution blocks if rendered outside <pre>/<code-block>.
+  if (/(?:^|\n)[ \t]*(?:import|from)\s+[a-zA-Z_]/m.test(md)) {
+    const segs = md.split(/(\r?\n[ \t]*\r?\n)/);
+    let unfencedChanged = false;
+    for (let i = 0; i < segs.length; i += 2) {
+      const seg = segs[i];
+      if (!seg || seg.includes("```")) continue;
+      const lines = seg.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      if (lines.length < 2) continue;
+      const startsImport =
+        /^[ \t]*(?:import|from)\s+[a-zA-Z_][\w.]*/.test(lines[0]) ||
+        (/^[ \t]*#/.test(lines[0]) && /^[ \t]*(?:import|from)\s+[a-zA-Z_][\w.]*/.test(lines[1] || ""));
+      if (startsImport && isExecBase(seg)) {
+        segs[i] = "";
+        unfencedChanged = true;
+      }
+    }
+    if (unfencedChanged) md = segs.join("");
+  }
+  const isExec = (c, { unclosed = false } = {}) =>
+    thinking ||
+    isExecBase(c) ||
+    (hasFile &&
+      /(?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|reportlab|fpdf|weasyprint|pypdf|fitz|libreoffice|soffice|pandoc|matplotlib\.font_manager|\/mnt\/data\/|zipfile\.ZipFile|Traceback\s*\(most recent call last\)|ModuleNotFoundError)/i.test(c)) ||
+    (unclosed &&
+      hasFile &&
+      /^\s*(?:#!|#|import\s+[a-zA-Z_]|from\s+[a-zA-Z_][\w.]*\s+import\b|pip\s+install|libreoffice|soffice|python3?\s)/i.test(c));
+  const beforeFences = md;
   md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
     (w, p, _f, c) => (isExec(c) ? p : w));
   md = md.replace(/(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
-    (w, p, _f, c) => (isExec(c) ? p : w));
-  return md;
+    (w, p, _f, c) => (isExec(c, { unclosed: true }) ? p : w));
+  if (md !== beforeFences) {
+    md = md.replace(
+      /(^|\r?\n)[ \t]*(?:Show\s+code|Hide\s+code|Show\s+output|Hide\s+output|Code\s+execution|Python\s+code|显示代码|隐藏代码|查看代码)[ \t]*(?=\r?\n|$)/gi,
+      "$1"
+    );
+  }
+  return md === String(text || "") ? md : md.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
 }
 
 export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
@@ -586,10 +624,19 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
   const rawActive = Math.floor(Number(rawDrafts.activeIndex) || 0);
   const activeIndex = Math.min(totalCount - 1, Math.max(0, rawActive));
 
+  const normalizedGeneratedFiles = (Array.isArray(src.generatedFiles) ? src.generatedFiles : [])
+    .map((f, idx) => normalizeGeneratedFileItem(f, idx))
+    .filter(Boolean);
+  const hasDocFile = normalizedGeneratedFiles.some((f) =>
+    /^(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html|rtf|zip|epub|odt|ods|odp)$/i.test(
+      String(f.format || f.fileType || "")
+    )
+  );
+
   return {
     turnIndex,
     role,
-    markdown: stripExecutionLeak(String(src.markdown ?? "")),
+    markdown: stripExecutionLeak(String(src.markdown ?? ""), { hasFile: hasDocFile }),
     thinking: {
       title: String(rawThinking.title ?? "").trim(),
       text: stripExecutionLeak(String(rawThinking.text ?? ""), { thinking: true }),
@@ -604,9 +651,7 @@ export function cloneTurnSnapshot(turn, fallbackIndex = 0) {
       .map(normalizeRichCardItem)
       .filter(Boolean),
     media: Array.isArray(src.media) ? src.media.map((m) => ({ ...(m || {}) })) : [],
-    generatedFiles: (Array.isArray(src.generatedFiles) ? src.generatedFiles : [])
-      .map((f, idx) => normalizeGeneratedFileItem(f, idx))
-      .filter(Boolean),
+    generatedFiles: normalizedGeneratedFiles,
     canvases: (Array.isArray(src.canvases) ? src.canvases : [])
       .map((c, idx) => normalizeCanvasItem(c, idx))
       .filter(Boolean),
@@ -957,11 +1002,16 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
 
   if (ev === "delta") {
     const delta = String(payload.delta ?? "");
+    const hasFile = next.generatedFiles.some((f) =>
+      /^(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html|rtf|zip|epub|odt|ods|odp)$/i.test(
+        String(f.format || f.fileType || "")
+      )
+    );
     if (payload.reset) {
       const replaceFrom = Math.max(0, Number(payload.replaceFrom) || 0);
-      next.markdown = stripExecutionLeak(next.markdown.slice(0, replaceFrom) + delta);
+      next.markdown = stripExecutionLeak(next.markdown.slice(0, replaceFrom) + delta, { hasFile });
     } else if (delta) {
-      next.markdown = stripExecutionLeak(next.markdown + delta);
+      next.markdown = stripExecutionLeak(next.markdown + delta, { hasFile });
     }
     if (next.thinking.isThinking && next.markdown.length > 0) {
       next.thinking.isThinking = false;
@@ -1011,6 +1061,14 @@ export function applyTurnSseDelta(turn, eventName, data = {}) {
         if (norm) byId.set(norm.fileId, norm);
       });
       next.generatedFiles = Array.from(byId.values());
+    }
+    const hasFile = next.generatedFiles.some((f) =>
+      /^(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html|rtf|zip|epub|odt|ods|odp)$/i.test(
+        String(f.format || f.fileType || "")
+      )
+    );
+    if (hasFile && next.markdown) {
+      next.markdown = stripExecutionLeak(next.markdown, { hasFile: true });
     }
     return next;
   }

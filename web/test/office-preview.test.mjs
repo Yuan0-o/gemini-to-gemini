@@ -5,7 +5,7 @@ import { buildLocalFile } from "../../server/src/document-files.mjs";
 import { detectPreviewType } from "../src/features/attachment-preview.js";
 import {
   sniffOfficeKind, sanitizeOfficeHtml, unzipOffice, parseXlsx, parsePptx,
-  renderOfficePreview, officeFileEntry, inferOoxmlSubtype,
+  parseDocxFallbackHtml, renderOfficePreview, officeFileEntry, inferOoxmlSubtype,
   PREVIEW_OFFICE_MAX_ENTRIES, OfficePreviewUnsupported,
 } from "../src/features/office-preview.js";
 
@@ -267,4 +267,66 @@ test("renderOfficePreview: legacy subtype infers OOXML kind from main part", asy
   // .xls name, xlsx bytes -> spreadsheet renders instead of throwing.
   await renderOfficePreview({ subtype: "xls", bytes: await localBytes("xlsx"), doc, bodyEl });
   assert.match(bodyEl.textContent, /名称|甲|42/);
+});
+
+test("xlsx formula evaluator: evaluates missing-<v> formulas, shared formulas, cross-sheet refs, and marks fallbacks", async () => {
+  const enc = new TextEncoder();
+  const zip = fflate.zipSync({
+    "xl/workbook.xml": enc.encode(
+      `<workbook xmlns:r="urn:r"><sheets><sheet name="Summary" r:id="rId1"/><sheet name="Data Sheet" r:id="rId2"/></sheets></workbook>`,
+    ),
+    "xl/_rels/workbook.xml.rels": enc.encode(
+      `<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>`,
+    ),
+    "xl/worksheets/sheet1.xml": enc.encode(
+      `<worksheet><sheetData>` +
+      `<row r="1"><c r="A1"><v>10</v></c><c r="B1"><v>20</v></c><c r="C1"><f t="shared" si="0">A1+B1</f></c><c r="D1"><f>IF(C1&gt;25,"OK","LOW")</f></c></row>` +
+      `<row r="2"><c r="A2"><v>5</v></c><c r="B2"><v>15</v></c><c r="C2"><f t="shared" si="0"/></c><c r="D2"><f>IFERROR(A2/0,99)</f></c></row>` +
+      `<row r="3"><c r="A3"><f>SUM(C1:C2)</f></c><c r="B3"><f>AVERAGE(A1:B2)</f></c><c r="C3"><f>'Data Sheet'!A1*2</f></c><c r="D3"><f>SUMIF(A1:A2,"&gt;6",B1:B2)</f></c></row>` +
+      `<row r="4"><c r="A4"><f>B4+1</f></c><c r="B4"><f>A4+1</f></c><c r="C4"><f>UNKNOWNFUNC(1)</f></c><c r="D4"><f>COUNTIF(A1:A2,"&gt;=5")</f></c></row>` +
+      `</sheetData></worksheet>`,
+    ),
+    "xl/worksheets/sheet2.xml": enc.encode(
+      `<worksheet><sheetData><row r="1"><c r="A1"><v>21</v></c></row></sheetData></worksheet>`,
+    ),
+  });
+  const { sheets } = parseXlsx(unzipOffice(fflate, zip));
+  assert.deepEqual(sheets[0].rows[0], ["10", "20", "30", "OK"]);
+  assert.deepEqual(sheets[0].rows[1], ["5", "15", "20", "99"]);
+  assert.deepEqual(sheets[0].rows[2], ["50", "12.5", "42", "20"]);
+  assert.equal(sheets[0].rows[3][0], "=B4+1");
+  assert.equal(sheets[0].rows[3][1], "=A4+1");
+  assert.equal(sheets[0].rows[3][2], "=UNKNOWNFUNC(1)");
+  assert.equal(sheets[0].rows[3][3], "2");
+  assert.ok(sheets[0].formulaFallbacks.has("3:0"));
+  assert.ok(sheets[0].formulaFallbacks.has("3:1"));
+  assert.ok(sheets[0].formulaFallbacks.has("3:2"));
+  assert.ok(!sheets[0].formulaFallbacks.has("3:3"));
+
+  const { doc, bodyEl } = fakeOfficeDom();
+  await renderOfficePreview({ subtype: "xlsx", bytes: zip, doc, bodyEl });
+  const collectClasses = (node, out = []) => {
+    if (node.className) out.push(node.className);
+    for (const ch of node.children || []) collectClasses(ch, out);
+    return out;
+  };
+  assert.ok(collectClasses(bodyEl).includes("gem-att-preview-formula-fallback"));
+});
+
+test("parseDocxFallbackHtml extracts headings, tables, and Word textboxes", () => {
+  const enc = new TextEncoder();
+  const zip = fflate.zipSync({
+    "word/document.xml": enc.encode(
+      `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+      `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Report Title</w:t></w:r></w:p>` +
+      `<w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Textbox Note</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p>` +
+      `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>ColA</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Val1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+      `</w:body></w:document>`,
+    ),
+  });
+  const html = sanitizeOfficeHtml(parseDocxFallbackHtml(unzipOffice(fflate, zip)));
+  assert.match(html, /<h1>Report Title<\/h1>/);
+  assert.match(html, /<p>Textbox Note<\/p>/);
+  assert.match(html, /<th>ColA<\/th>/);
+  assert.match(html, /<td>Val1<\/td>/);
 });

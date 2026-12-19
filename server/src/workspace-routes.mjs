@@ -1385,7 +1385,15 @@ export function createWorkspaceRouter({
           ...(generatedFiles ? { generatedFiles } : {}),
           markdown: stripFileExecutionSource(
             String(t?.markdown || ""),
-            Array.isArray(generatedFiles) ? generatedFiles : []
+            Array.isArray(generatedFiles) ? generatedFiles : [],
+            {
+              force: Boolean(
+                prompt &&
+                  /docx?|xlsx?|pptx?|pdf|\bword\b|\bexcel\b|\bpowerpoint\b|\bppt\b|\bspreadsheet\b|\bslides?\b|\bdeck\b|文件|文档|表格|幻灯片|演示文稿/i.test(
+                    prompt
+                  )
+              ),
+            }
           ),
         };
       });

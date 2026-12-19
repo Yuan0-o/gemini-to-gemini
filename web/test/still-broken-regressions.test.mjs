@@ -136,3 +136,27 @@ test("temporary chat button has extra spacing from avatar", async () => {
   assert.match(css, /\.desktop-temp-btn \{\s*margin-right: 10px;/);
   assert.match(css, /\.mobile-temp-btn \{\s*margin-right: 8px;/);
 });
+
+test("stripExecutionLeak strips unfenced Python file-gen blocks, unclosed fences with hasFile, and toggle chrome", async () => {
+  const { stripExecutionLeak, applyTurnSseDelta } = await import("../src/render/turn-renderer.js");
+  const unfenced =
+    "Here is your report.\n\nfrom docx.shared import Inches\nfrom docx import Document\ndoc = Document()\ndoc.save('/mnt/data/out.docx')\n\nAll done.";
+  const cleanedUnfenced = stripExecutionLeak(unfenced);
+  assert.equal(cleanedUnfenced, "Here is your report.\n\nAll done.");
+
+  const withToggle =
+    "Summary ready.\n\nShow code\n```python\nimport subprocess\nsubprocess.run(['libreoffice', '--headless', '--convert-to', 'pdf', 'a.docx'])\n```\nHide code\n\nDownload below.";
+  const cleanedToggle = stripExecutionLeak(withToggle);
+  assert.equal(cleanedToggle, "Summary ready.\n\nDownload below.");
+
+  const streaming = stripExecutionLeak("Preparing file...\n```python\nimport openpyxl\nwb = ", { hasFile: true });
+  assert.equal(streaming, "Preparing file...");
+
+  // Arriving generated_files event retroactively strips leaked code from markdown.
+  const turn = applyTurnSseDelta(
+    { turnIndex: 0, role: "assistant", markdown: "Done.\n```python\nTraceback (most recent call last):\nModuleNotFoundError: No module named 'docx'\n```", generatedFiles: [] },
+    "generated_files",
+    { generatedFiles: [{ id: "f1", filename: "report.docx", format: "docx", streamUrl: "/api/media/f1" }] },
+  );
+  assert.equal(turn.markdown, "Done.");
+});

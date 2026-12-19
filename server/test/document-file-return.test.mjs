@@ -12,6 +12,8 @@ process.env.GENERATED_FILE_CACHE_DIR = path.join(testRoot, "file-cache");
 const {
   synthesizeDocumentFiles,
   dropSynthesizedCodeFiles,
+  isFileExecutionSource,
+  isGeneratedFileDownloadUrl,
   stripFileExecutionSource,
   inferCanvasFileFormat,
   inferFormatFromText,
@@ -1553,5 +1555,34 @@ describe("upstream Office binary validation, 3-way capture & zero reply-text fal
     assert.ok(!actionsSrc.includes("fallbackContent"), "slot-chat-actions must not wire fallbackContent");
     assert.ok(!actionsSrc.includes("office fetch deadline"), "15s office fetch deadline race must be removed");
     assert.ok(cacheSrc.includes('"upstream-v7"'), "cache key prefix must be upstream-v7");
+  });
+
+  it("strips unfenced execution blocks, /mnt/data/, libreoffice, toggle chrome, and matches rd-gg download URLs", () => {
+    assert.equal(isFileExecutionSource("from docx.shared import Pt\nprint('hi')"), true);
+    assert.equal(isFileExecutionSource("out = '/mnt/data/report.xlsx'"), true);
+    assert.equal(
+      isFileExecutionSource("import subprocess\nsubprocess.run(['soffice', '--headless', '--convert-to', 'pdf', 'a.docx'])"),
+      true
+    );
+    assert.equal(
+      isFileExecutionSource("File saved to report.docx"),
+      true
+    );
+    assert.equal(
+      isGeneratedFileDownloadUrl("https://lh3.googleusercontent.com/rd-gg/abc123"),
+      true
+    );
+
+    const unfenced = "Intro.\n\nfrom openpyxl.styles import Font\nimport openpyxl\nwb = openpyxl.Workbook()\nwb.save('a.xlsx')\n\nDone.";
+    assert.equal(stripFileExecutionSource(unfenced, []), "Intro.\n\nDone.");
+
+    const withChrome = "Result:\n\nShow code\n```python\nfrom docx import Document\nDocument().save('x.docx')\n```\nHide code\n\nEnjoy.";
+    assert.equal(stripFileExecutionSource(withChrome, []), "Result:\n\nEnjoy.");
+
+    const unclosedWithFile = "Working...\n```python\nimport os\n";
+    assert.equal(
+      stripFileExecutionSource(unclosedWithFile, [{ filename: "a.docx", format: "docx" }]),
+      "Working..."
+    );
   });
 });

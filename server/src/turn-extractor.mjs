@@ -3139,7 +3139,7 @@ function __createBrowserTurnExtractor() {
       const c = String(code || "");
       if (!c) return false;
       const docLib =
-        /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
+        /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd|pypdf|pypdf2|fitz|pdfplumber|pdfkit|olefile|odf|odfpy|lxml|cairosvg|tabulate)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd|pypdf|pypdf2|fitz|pdfplumber|pdfkit|olefile|odf|odfpy|lxml|cairosvg|tabulate)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
       const extRef = /\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
       const saveCall =
         /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream|\.writestr|ZipFile\s*\(|open\s*\([^)]*['"][wa]b?['"])/i.test(c);
@@ -3148,10 +3148,24 @@ function __createBrowserTurnExtractor() {
       if (literalSave && (docLib || /\.save\s*\(/i.test(c))) return true;
       if (docLib && extRef && saveCall) return true;
       if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
-      if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
-      if (/Analyzing\s*Python\s*Code|PythonCode\s*output/i.test(c)) return true;
+      if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter|SimpleDocTemplate|FPDF|load_workbook|open_workbook)\s*\(/i.test(c)) return true;
+      if (
+        /\bfrom\s+(?:docx\.(?:shared|enum|oxml|table|section)|pptx\.(?:util|dml|enum|chart|oxml)|openpyxl\.(?:styles|utils|chart|drawing|worksheet|formatting)|reportlab\.(?:lib|platypus|pdfgen|pdfbase|graphics))\b/i.test(c)
+      ) {
+        return true;
+      }
+      if (/['"]\/mnt\/data\/[^'"]+['"]/.test(c)) return true;
+      if (
+        /\b(?:libreoffice|soffice|pandoc|wkhtmltopdf|pdftoppm|unoconv)\b/i.test(c) &&
+        /\b(?:subprocess|os\.system|os\.popen|check_output|check_call)\b|--headless|--convert-to/i.test(c)
+      ) {
+        return true;
+      }
+      if (/\bfrom\s+PIL\s+import\b|\bimport\s+PIL\b/i.test(c) && extRef && saveCall) return true;
+      if (/Analyzing\s*Python\s*Code|Executing\s*Python\s*Code|Running\s*Python\s*Code|Python\s*Code\s*output|Code\s*execution\s*output/i.test(c)) return true;
+      if (/^\s*(?:File\s+(?:saved|created|generated)\s+(?:to|at)|Successfully\s+(?:created|saved|generated)|Saved\s+to)\b[^\n]*\.(?:docx?|xlsx?|pptx?|pdf|csv|zip)\b/im.test(c)) return true;
       const docLibMention =
-        /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
+        /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas|pypdf|fitz)['"]/i.test(c);
       if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
       // Generic environment probing (pkgutil listing installed modules,
       // find_spec/__import__ availability checks, pip/which/font scans):
@@ -3220,9 +3234,11 @@ function __createBrowserTurnExtractor() {
       // the python-docx script behind a generated .docx chip) are not reply
       // content. Math sources are exempt (handled above / below).
       if (!insideCanvas && tag !== "math" && tag !== "annotation" && !clsLower.includes("katex") && !clsLower.includes("math")) {
+        const testIdLower = String(node.getAttribute?.("data-test-id") || "").toLowerCase();
+        const nodeSig = `${tag} ${clsLower} ${testIdLower}`;
         let hiddenNode = Boolean(node.hidden) || node.getAttribute("aria-hidden") === "true" ||
-          node.getAttribute("aria-expanded") === "false" && /expansion|code-execution|execution/.test(tag + " " + clsLower) ||
-          /code-execution|code_execution|execution-code|executable-code|code-execution-result|tool-code/.test(tag + " " + clsLower);
+          node.getAttribute("aria-expanded") === "false" && /expansion|code-execution|execution/.test(nodeSig) ||
+          /code-execution|code_execution|execution-code|executable-code|code-execution-result|code-execution-output|code-output|execution-output|tool-code|tool-output|python-code-execution|analysis-code|sandbox-code|sandbox-output/.test(nodeSig);
         if (!hiddenNode && (tag === "mat-expansion-panel" || clsLower.includes("mat-expansion-panel"))) {
           // Angular Material puts aria-expanded on the panel HEADER, not
           // on the sibling content wrapper holding the code block.
@@ -3235,6 +3251,14 @@ function __createBrowserTurnExtractor() {
               : null;
             if (header && header.getAttribute("aria-expanded") === "false") hiddenNode = true;
             if (!hiddenNode && panel && panel.getAttribute && panel.getAttribute("aria-expanded") === "false") hiddenNode = true;
+            // Even while expanded during live execution, a code-execution drawer panel
+            // ("Show code" / "Hide code" / "Analyzing Python Code") is internal machinery.
+            if (!hiddenNode && header) {
+              const hdrText = cleanTextNoIcons(header);
+              if (/^(?:show|hide)\s+(?:code|output)|analyz(?:ing|e)\s+(?:python\s+)?code|executing\s+python|code\s+execution|python\s+code(?:\s+output)?|显示代码|隐藏代码|正在分析|代码执行/i.test(hdrText)) {
+                hiddenNode = true;
+              }
+            }
           } catch {}
         }
         if (!hiddenNode) {
@@ -5733,7 +5757,12 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   // Synthesized entries index after the highest surviving DOM fileIndex:
   // dropping a bogus chip must not shift real chips or collide with them.
   markdown = stripFileExecutionSource(markdown, rawGeneratedFiles, {
-    force: Boolean(options.prompt && /docx?|xlsx?|pptx?|pdf|文件|文档|表格|幻灯片/i.test(String(options.prompt))),
+    force: Boolean(
+      options.prompt &&
+        /docx?|xlsx?|pptx?|pdf|\bword\b|\bexcel\b|\bpowerpoint\b|\bppt\b|\bspreadsheet\b|\bslides?\b|\bdeck\b|文件|文档|表格|幻灯片|演示文稿/i.test(
+          String(options.prompt)
+        )
+    ),
   });
   const nextSynthesizedIndex =
     rawGeneratedFiles.reduce((max, f) => {

@@ -1374,6 +1374,11 @@ html.dark .gem-lb-info-prompt {
   text-overflow: ellipsis;
 }
 .gem-att-preview-table th { background: var(--surface-container, #f0f0f0); font-weight: 600; position: sticky; top: -14px; }
+.gem-att-preview-table td.gem-att-preview-formula-fallback,
+.gem-att-preview-table th.gem-att-preview-formula-fallback {
+  color: var(--on-surface-muted, #5f6368);
+  font-style: italic;
+}
 .gem-att-preview-note {
   padding: 12px 18px 32px;
   font-size: 12.5px;

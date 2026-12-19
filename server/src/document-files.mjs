@@ -566,7 +566,7 @@ export function isFileExecutionSource(code = "") {
   const c = String(code || "");
   if (!c) return false;
   const docLib =
-    /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
+    /(?:\bfrom\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd|pypdf|pypdf2|fitz|pdfplumber|pdfkit|olefile|odf|odfpy|lxml|cairosvg|tabulate)\b|\bimport\s+(?:docx|pptx|openpyxl|xlsxwriter|reportlab|fpdf|weasyprint|pandas|matplotlib|zipfile|xlwt|xlrd|pypdf|pypdf2|fitz|pdfplumber|pdfkit|olefile|odf|odfpy|lxml|cairosvg|tabulate)\b|require\(\s*['"](?:docx|pptxgenjs|exceljs|jszip)['"]\s*\))/i.test(c);
   const extRef = /\.(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|png|jpe?g|rtf|epub)\b/i.test(c);
   const saveCall =
     /(?:\.save|savefig|to_excel|to_csv|to_parquet|writeFileSync|writeFile|createWriteStream|\.writestr|ZipFile\s*\(|open\s*\([^)]*['"][wa]b?['"])/i.test(c);
@@ -581,12 +581,29 @@ export function isFileExecutionSource(code = "") {
   if (docLib && extRef && saveCall) return true;
   // Extensionless variable path with an unambiguous exporter call.
   if (docLib && /(?:to_excel|to_csv|savefig)\s*\(/i.test(c)) return true;
-  if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter)\s*\(/i.test(c)) return true;
+  if (docLib && /\b(?:Document|Workbook|Presentation|ExcelWriter|SimpleDocTemplate|FPDF|load_workbook|open_workbook)\s*\(/i.test(c)) return true;
+  // Office styling/layout submodule imports only appear in real file-generation scripts
+  // (also catches early streaming lines before Document()/Workbook() is emitted).
+  if (
+    /\bfrom\s+(?:docx\.(?:shared|enum|oxml|table|section)|pptx\.(?:util|dml|enum|chart|oxml)|openpyxl\.(?:styles|utils|chart|drawing|worksheet|formatting)|reportlab\.(?:lib|platypus|pdfgen|pdfbase|graphics))\b/i.test(c)
+  ) {
+    return true;
+  }
+  // Sandbox file paths (/mnt/data/...) or headless office conversion commands
+  if (/['"]\/mnt\/data\/[^'"]+['"]/.test(c)) return true;
+  if (
+    /\b(?:libreoffice|soffice|pandoc|wkhtmltopdf|pdftoppm|unoconv)\b/i.test(c) &&
+    /\b(?:subprocess|os\.system|os\.popen|check_output|check_call)\b|--headless|--convert-to/i.test(c)
+  ) {
+    return true;
+  }
+  // PIL / Pillow image creation written to disk in sandbox
+  if (/\bfrom\s+PIL\s+import\b|\bimport\s+PIL\b/i.test(c) && extRef && saveCall) return true;
   // Environment probing before generating a file: iterating quoted library
   // names with __import__/find_spec and printing AVAILABLE, or scanning
   // matplotlib fonts. Internal machinery, never reply content.
   const docLibMention =
-    /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas)['"]/i.test(c);
+    /['"](?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|xlutils|reportlab|fpdf|pandas|pypdf|fitz)['"]/i.test(c);
   if (docLibMention && /(?:__import__|importlib|find_spec|AVAILABLE|NOT available)/i.test(c)) return true;
   if (/matplotlib\.font_manager|fontManager\.ttflist|chinese_fonts/i.test(c)) return true;
   // Generic environment probing (pkgutil listing installed modules,
@@ -600,7 +617,16 @@ export function isFileExecutionSource(code = "") {
     (/\bsubprocess\b/i.test(c) && /\bpip\b|\bwhich\b|['"]-c['"]/i.test(c)) ||
     (/(?:os\.listdir|glob\.glob|\.glob\s*\()/i.test(c) && /font/i.test(c));
   if (envProbe) return true;
-  if (/Analyzing\s*Python\s*Code|PythonCode\s*output/i.test(c)) return true;
+  if (
+    /Analyzing\s*Python\s*Code|Executing\s*Python\s*Code|Running\s*Python\s*Code|Python\s*Code\s*output|Code\s*execution\s*output/i.test(c)
+  ) {
+    return true;
+  }
+  if (
+    /^\s*(?:File\s+(?:saved|created|generated)\s+(?:to|at)|Successfully\s+(?:created|saved|generated)|Saved\s+to)\b[^\n]*\.(?:docx?|xlsx?|pptx?|pdf|csv|zip)\b/im.test(c)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -652,20 +678,50 @@ function hasGeneratedDocumentFile(generatedFiles = []) {
  * Handles 3+ backtick fences (the extractor emits longer fences when
  * the code itself contains ```), CRLF, and trailing-space fences.
  */
+function stripUnfencedExecutionBlocks(md = "") {
+  const src = String(md || "");
+  if (!/(?:^|\n)[ \t]*(?:import|from)\s+[a-zA-Z_]/m.test(src)) return src;
+  const blocks = src.split(/(\r?\n[ \t]*\r?\n)/);
+  let changed = false;
+  for (let i = 0; i < blocks.length; i += 2) {
+    const seg = blocks[i];
+    if (!seg || seg.includes("```")) continue;
+    const lines = seg.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length < 2) continue;
+    const startsWithImport =
+      /^[ \t]*(?:import|from)\s+[a-zA-Z_][\w.]*/.test(lines[0]) ||
+      (/^[ \t]*#/.test(lines[0]) && /^[ \t]*(?:import|from)\s+[a-zA-Z_][\w.]*/.test(lines[1] || ""));
+    if (startsWithImport && isFileExecutionSource(seg)) {
+      blocks[i] = "";
+      changed = true;
+    }
+  }
+  return changed ? blocks.join("") : src;
+}
+
 export function stripFileExecutionSource(markdown = "", generatedFiles = [], { force = false, thinking = false } = {}) {
   let md = String(markdown || "");
-  // AnalyzingPythonCode tool sections (code + output) are internal
-  // machinery, never reply/thinking content — strip incl. streaming tail.
-  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
-  md = md.replace(/(^|\n)[^\n]*Python\s*Code\s*output[^\n]*[\s\S]*$/i, "$1");
-  if (!md.includes("```")) return md.trim() === String(markdown || "").trim() ? String(markdown || "") : md.trim();
+  const hasFile = hasGeneratedDocumentFile(generatedFiles);
+  const strict = Boolean(force || hasFile);
+  // AnalyzingPythonCode / code-execution tool sections (code + output) are
+  // internal machinery, never reply/thinking content — strip incl. streaming tail.
+  md = md.replace(/(^|\n)[ \t]*(?:Analyzing\s*Python\s*Code|AnalyzingPythonCode|Executing\s*Python\s*Code|Running\s*Python\s*Code|正在分析\s*Python\s*代码)[\s\S]*$/i, "$1");
+  md = md.replace(/(^|\n)[^\n]*(?:Python\s*Code\s*output|Code\s*execution\s*output)[^\n]*[\s\S]*$/i, "$1");
+  md = stripUnfencedExecutionBlocks(md);
+  if (!md.includes("```")) {
+    const cleaned = md.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
+    return cleaned === String(markdown || "").trim() ? String(markdown || "") : cleaned;
+  }
   // Thinking is internal reasoning: fenced code there is execution
   // machinery (probing/scripts), never shown — even partial streaming.
-  const isExec = (code) =>
+  const isExec = (code, { unclosed = false } = {}) =>
     thinking ||
     isFileExecutionSource(code) ||
-    (force &&
-      /(?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|reportlab|matplotlib\.font_manager)/i.test(code));
+    (strict &&
+      /(?:docx|pptx|openpyxl|xlsxwriter|xlwt|xlrd|reportlab|fpdf|weasyprint|pypdf|fitz|libreoffice|soffice|pandoc|matplotlib\.font_manager|\/mnt\/data\/|zipfile\.ZipFile|Traceback\s*\(most recent call last\)|ModuleNotFoundError|File\s+(?:saved|created)\b|Successfully\s+(?:created|saved)\b)/i.test(code)) ||
+    (unclosed &&
+      strict &&
+      /^\s*(?:#!|#|import\s+[a-zA-Z_]|from\s+[a-zA-Z_][\w.]*\s+import\b|pip\s+install|libreoffice|soffice|python3?\s)/i.test(code));
   let stripped = md.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n\2`*[ \t]*(?=\r?\n|$)/g,
     (whole, prefix, _fence, code) => (isExec(code) ? prefix : whole)
@@ -673,9 +729,16 @@ export function stripFileExecutionSource(markdown = "", generatedFiles = [], { f
   // Streaming: trailing unclosed fence must never leak execution source.
   stripped = stripped.replace(
     /(^|\r?\n)(`{3,})[^\r\n]*\r?\n([\s\S]*)$/,
-    (whole, prefix, _fence, code) => (isExec(code) ? prefix : whole)
+    (whole, prefix, _fence, code) => (isExec(code, { unclosed: true }) ? prefix : whole)
   );
-  if (stripped === md) return md;
+  if (stripped !== md) {
+    // Drop orphaned tool-toggle chrome left immediately around stripped code blocks.
+    stripped = stripped.replace(
+      /(^|\r?\n)[ \t]*(?:Show\s+code|Hide\s+code|Show\s+output|Hide\s+output|Code\s+execution|Python\s+code|显示代码|隐藏代码|查看代码)[ \t]*(?=\r?\n|$)/gi,
+      "$1"
+    );
+  }
+  if (stripped === md && md === String(markdown || "")) return md;
   return stripped.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
 }
 
@@ -1609,7 +1672,7 @@ export function isGeneratedFileContentType(ct) {
 }
 
 export function isGeneratedFileDownloadUrl(rawUrl) {
-  return /googleusercontent\.com\/(?:rd-gg-dl|gg-dl|gg|fife)\/|(?:[a-z0-9-]+\.)?usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(
+  return /googleusercontent\.com\/(?:rd-gg-dl|rd-gg|gg-dl|gg|fife)\/|(?:[a-z0-9-]+\.)?usercontent\.google\.com\/|storage\.(?:googleapis|cloud\.google)\.com\/|docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(
     String(rawUrl || "")
   );
 }

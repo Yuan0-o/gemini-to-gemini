@@ -10139,6 +10139,27 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
       if (newPage && newPage !== page) await newPage.close?.().catch(() => {});
       return { docUrl };
     }
+    // Gemini's "Export to Docs / Sheets / Slides" often renders an "Open Docs"
+    // snackbar link on the current page instead of auto-opening a popup tab.
+    if (allowDocsExport && typeof page.evaluate === "function") {
+      const snackDeadline = Date.now() + Math.min(4000, Math.max(1000, timeoutMs));
+      while (Date.now() < snackDeadline) {
+        const foundLink = await page
+          .evaluate(() => {
+            const links = Array.from(document.querySelectorAll("a[href*='docs.google.com/']"));
+            for (let i = links.length - 1; i >= 0; i -= 1) {
+              const href = String(links[i].getAttribute("href") || links[i].href || "");
+              if (/^https:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[a-zA-Z0-9_-]+/i.test(href)) {
+                return href;
+              }
+            }
+            return "";
+          })
+          .catch(() => "");
+        if (foundLink) return { docUrl: foundLink };
+        await new Promise((r) => { const t = setTimeout(r, 300); t.unref?.(); });
+      }
+    }
     return null;
   } catch {
     return null;
