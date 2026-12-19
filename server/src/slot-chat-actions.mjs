@@ -1409,6 +1409,7 @@ async function attachPageMutationObserver(page, onMutation, { rootSelector = "ma
               .catch(() => {}),
             new Promise((resolve) => {
               timer = setTimeout(resolve, 500);
+              timer.unref?.();
             }),
           ]);
         } finally {
@@ -10050,7 +10051,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
     })
     .catch(() => false);
   if (!opened) return null;
-  await new Promise((r) => setTimeout(r, 600));
+  await new Promise((r) => { const t = setTimeout(r, 600); t.unref?.(); });
 
   const itemTag = `gem-canvas-export-${crypto.randomBytes(6).toString("hex")}`;
   const found = await page
@@ -10109,7 +10110,7 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
     }
     const newPage = await Promise.race([
       newPagePromise,
-      new Promise((r) => setTimeout(() => r(null), 1500)),
+      new Promise((r) => { const t = setTimeout(() => r(null), 1500); t.unref?.(); }),
     ]);
     if (newPage && newPage !== page) {
       const popupDownload = await newPage
@@ -11416,6 +11417,7 @@ export async function downloadGeneratedFile(
               const timer = setTimeout(() => {
                 if (!done) { done = true; resolve(null); }
               }, dlTimeout);
+              timer.unref?.();
               for (const p of raceSources) {
                 p.then(
                   (res) => {
