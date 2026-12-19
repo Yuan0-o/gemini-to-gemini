@@ -2075,13 +2075,13 @@ async function extractRawConversationFromUpstream(
             const planStatusText = planPillEl
               ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
               : "";
-            // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Hydrogen", "Auto")
+            // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Helium", "Auto")
             const modeBtn =
               document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
               document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
               Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                 const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+                return /^(auto|helium|hydrogen|neon|carbon)(\s|$)/i.test(t);
               });
             const rawModelText = modeBtn
               ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -2091,7 +2091,7 @@ async function extractRawConversationFromUpstream(
             let activeModel = "";
             if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
             else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
-            else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+            else if (/\b(helium|hydrogen)\b/i.test(rawModelText)) activeModel = "helium";
             else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
             const rawTitle = String(document.title || "")
               .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
@@ -2173,7 +2173,7 @@ async function extractRawConversationFromUpstream(
                 document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
                 Array.from(document.querySelectorAll("input-area-v2 button, .input-area-container button")).find((b) => {
                   const t = String(b.innerText || b.textContent || "").replace(/\s+/g, " ").trim();
-                  return /^(auto|hydrogen|neon|carbon)(\s|$)/i.test(t);
+                  return /^(auto|helium|hydrogen|neon|carbon)(\s|$)/i.test(t);
                 });
               const rawModelText = modeBtn
                 ? String(modeBtn.innerText || modeBtn.textContent || modeBtn.getAttribute("aria-label") || "")
@@ -2183,7 +2183,7 @@ async function extractRawConversationFromUpstream(
               let activeModel = "";
               if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
             else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
-              else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+              else if (/\b(helium|hydrogen)\b/i.test(rawModelText)) activeModel = "helium";
               else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
               const rawTitle = String(document.title || "")
                 .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
@@ -3554,8 +3554,9 @@ export async function extractLiveConversationFromOpenPage(
             .trim()
         : "";
       let activeModel = "";
-      if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
-      else if (/\bhydrogen\b/i.test(rawModelText)) activeModel = "hydrogen";
+      if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
+      else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+      else if (/\b(helium|hydrogen)\b/i.test(rawModelText)) activeModel = "helium";
       else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
       const rawTitle = String(document.title || "")
         .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")

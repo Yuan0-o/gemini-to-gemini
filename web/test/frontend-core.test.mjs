@@ -197,8 +197,8 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "Pin", "Unpin", "Delete chat", "Light",
     "Dark", "System", "Rose Blush", "Jade Ink", "Log out",
     // Composer and streaming upload (24)
-    "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking depth: Fast / Balanced / Deep",
-    "Thinking depth", "Fast", "Balanced", "Deep thinking",
+    "Ask Gemini", "Ask a question, or drop in images and files...", "Select model", "Thinking level: Low / Medium / High",
+    "Thinking depth", "Low", "Medium", "High",
     "Add files and tools", "Upload a file", "Upload an image", "Import a code folder",
     "Deep Research", "Canvas", "Create image", "Create video",
     "Create music", "Guided Learning", "Send", "Stop generating",

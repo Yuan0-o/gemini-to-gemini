@@ -205,14 +205,14 @@ export function createExtendableDeadline(timeoutMs, onTimeout) {
 const KNOWN_ERROR_CODES = new Set(SLOT_ERROR_CODES);
 
 // Fallback menu before the upstream scrape lands. Unknown tier never
-// grants Carbon, so this is Auto/Hydrogen/Neon; getModels() narrows or
+// grants Carbon, so this is Auto/Helium/Neon; getModels() narrows or
 // widens it once the account tier is detected.
 export const DEFAULT_ULTRA_MODELS = Object.freeze(modelsForTier(""));
 
 export const DEFAULT_THINKING_LEVELS = Object.freeze([
-  { id: "fast", label: "Fast", labelEn: "Fast", subtitle: "Fast and efficient" },
-  { id: "balanced", label: "Balanced", labelEn: "Balanced", subtitle: "Balanced depth" },
-  { id: "deep", label: "Deep", labelEn: "Deep", subtitle: "Extra thorough" },
+  { id: "fast", label: "Low", labelEn: "Low", subtitle: "Fast and efficient" },
+  { id: "balanced", label: "Medium", labelEn: "Medium", subtitle: "Balanced depth" },
+  { id: "deep", label: "High", labelEn: "High", subtitle: "Extra thorough" },
 ]);
 
 const COOKIE_SNAPSHOT_URLS = Object.freeze([
@@ -3135,7 +3135,7 @@ export class GeminiSlotRuntime {
               document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
               Array.from(document.querySelectorAll("button")).find(
                 (b) =>
-                  /\b(Auto|Neon|Hydrogen|Gemini)\b/i.test((b.textContent || "").trim()) &&
+                  /\b(Auto|Helium|Hydrogen|Neon|Carbon|Gemini)\b/i.test((b.textContent || "").trim()) &&
                   b.closest("input-area-v2, .input-area-container, main")
               );
             if (!trigger) return null;
@@ -3147,7 +3147,7 @@ export class GeminiSlotRuntime {
             let modelEls = Array.from(menuRoot.querySelectorAll("gem-menu-item[data-mode-id]"));
             if (modelEls.length === 0) {
               modelEls = Array.from(menuRoot.querySelectorAll('[role="menuitemradio"]')).filter(
-                (el) => !el.closest(".cdk-overlay-popover") && !/^(low|medium|high|fast|balanced|deep|低|中|高|快速|均衡|深度)\b/i.test((el.innerText || "").trim())
+                (el) => !el.closest(".cdk-overlay-popover") && !/^(low|medium|high|minimal|fast|balanced|deep|低|中|高|极简|快速|均衡|深度)\b/i.test((el.innerText || "").trim())
               );
             }
             const models = [];
@@ -3174,9 +3174,9 @@ export class GeminiSlotRuntime {
                 id = "auto";
                 triggerLabel = "Auto";
                 taskAllowed = false;
-              } else if (lowSub.includes("hydrogen")) {
-                id = "hydrogen";
-                triggerLabel = "Hydrogen";
+              } else if (lowSub.includes("helium") || lowSub.includes("hydrogen")) {
+                id = "helium";
+                triggerLabel = "Helium";
               } else if (lowSub.includes("neon")) {
                 id = "neon";
                 triggerLabel = "Neon";
@@ -3195,7 +3195,7 @@ export class GeminiSlotRuntime {
 
         const scrapedModels = Array.isArray(scraped?.models) ? scraped.models : [];
         // Tier: label scrape wins, upstream menu entitlement is fallback
-        // (Carbon in menu => Ultra, Neon => Pro, Hydrogen => Plus).
+        // (Carbon in menu => Ultra, Neon => Pro, Helium => Plus).
         const accountTier = resolveAccountTier(this.cachedGoogleProfile?.tier, scrapedModels);
         if (accountTier && !normalizeAccountTier(this.cachedGoogleProfile?.tier)) {
           this.cachedGoogleProfile.tier = accountTierLabel(accountTier);

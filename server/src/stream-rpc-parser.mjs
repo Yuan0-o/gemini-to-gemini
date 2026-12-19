@@ -103,7 +103,7 @@ function createAbortError(reason) {
 export function normalizeThinkingLevel(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
-  if (s === "fast" || s === "low" || s === "快速" || s === "低") return "fast";
+  if (s === "fast" || s === "low" || s === "minimal" || s === "快速" || s === "低" || s === "极简") return "fast";
   if (s === "balanced" || s === "medium" || s === "均衡" || s === "中") return "balanced";
   if (s === "deep" || s === "high" || s === "深度思考" || s === "高") return "deep";
   return "";

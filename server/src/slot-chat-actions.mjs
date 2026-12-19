@@ -34,7 +34,7 @@ import {
 } from "./stream-rpc-parser.mjs";
 import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
-import { coerceModelForTier } from "./model-tier.mjs";
+import { coerceModelForTier, normalizeModelId } from "./model-tier.mjs";
 import { startAttachProgress } from "./attach-progress.mjs";
 import {
   COMPOSER_EDITOR_SELECTOR,
@@ -123,7 +123,7 @@ const MUTATION_BRIDGE_FN = "__gemM04MutationSignal";
 const KNOWN_RELAY_CODES = new Set(RELAY_ERROR_CODES);
 
 const THINKING_LEVEL_MATCHERS = Object.freeze({
-  fast: ["fast", "low", "快速", "低"],
+  fast: ["fast", "low", "minimal", "快速", "低", "极简"],
   balanced: ["balanced", "medium", "均衡", "中"],
   deep: ["deep", "high", "深度思考", "深度", "高"],
 });
@@ -3196,7 +3196,7 @@ export async function configurePageComposer(
             const alreadyActive =
               Boolean(trigger) &&
               ((w === "auto" && currentTriggerText.includes("auto")) ||
-                (w === "hydrogen" && currentTriggerText.includes("hydrogen")) ||
+                (w === "helium" && /helium|hydrogen/.test(currentTriggerText)) ||
                 (w === "neon" && currentTriggerText.includes("neon")) ||
                 (w === "carbon" && currentTriggerText.includes("carbon")));
 
@@ -3227,7 +3227,7 @@ export async function configurePageComposer(
                 const hit = items.find((el) => {
                   const id = String(el.getAttribute("data-mode-id") || "").toLowerCase();
                   const t = String(el.textContent || "").toLowerCase();
-                  return id === w || t.includes(w);
+                  return id === w || t.includes(w) || (w === "helium" && t.includes("hydrogen"));
                 });
                 if (hit) {
                   hit.click();
@@ -3251,7 +3251,7 @@ export async function configurePageComposer(
               const curTxt = String(trigger?.textContent || "").trim().toLowerCase();
               const alreadyMatches =
                 thinkingWords.some((w) => curTxt.includes(w)) ||
-                (wantedThinking === "balanced" && !/\b(low|high)\b|低|高|快速|深度/i.test(curTxt));
+                (wantedThinking === "balanced" && !/\b(low|high|minimal)\b|低|高|极简|快速|深度/i.test(curTxt));
               if (trigger && !alreadyMatches) {
                 trigger.click();
                 openedMenu = true;
@@ -4510,10 +4510,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           const cookieHeader = (await runtime.getGoogleCookieHeader?.("https://gemini.google.com")) || "";
           const KNOWN_MODE_IDS = {
             auto: "1d44b34bcaa1c04d",
-            hydrogen: "56fdd199312815e2",
             neon: "797f3d0293f288ad",
           };
-          const normModelKey = String(model || "").trim().toLowerCase();
+          const normModelKey = normalizeModelId(model);
           const matchedModelEntry = Array.isArray(runtime.lastModels?.models)
             ? runtime.lastModels.models.find(
                 (m) => String(m?.id || "").toLowerCase() === normModelKey || String(m?.triggerLabel || "").toLowerCase() === normModelKey
@@ -4642,7 +4641,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
           const requestedModelLower = String(model || "").trim().toLowerCase();
           // Default unspecified turns to 'auto', while honoring explicit
-          // user model choices (Hydrogen / Neon).
+          // user model choices (Helium / Neon).
           const effectivePageModel = !requestedModelLower ? "auto" : model;
 
           const nativeX11Display = /gemini\.google\.com/i.test(String(page.url?.() || ""))

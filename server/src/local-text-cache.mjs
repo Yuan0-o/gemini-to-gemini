@@ -43,7 +43,7 @@ function normalizeModelId(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
   if (s === "auto" || s.includes("auto")) return "auto";
-  if (s === "hydrogen" || s.includes("hydrogen")) return "hydrogen";
+  if (s === "helium" || s.includes("helium") || s.includes("hydrogen")) return "helium";
   if (s === "neon" || s.includes("neon")) return "neon";
   if (s === "carbon" || s.includes("carbon")) return "carbon";
   return s.slice(0, 40);

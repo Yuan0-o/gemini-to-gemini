@@ -32,6 +32,7 @@ import {
   allowedModelIdsForTier,
   coerceModelForTier,
   normalizeAccountTier,
+  normalizeModelId,
 } from "../core/model-tier.js";
 
 export const COMPOSER_PLUS_OVERLAY_ID = "gem-composer-plus-popover";
@@ -104,10 +105,10 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
     subtitle: "Adapts to your needs",
   }),
   Object.freeze({
-    id: "hydrogen",
-    triggerLabel: "Hydrogen",
+    id: "helium",
+    triggerLabel: "Helium",
     title: "Everyday help",
-    subtitle: "4 Hydrogen",
+    subtitle: "Helium",
   }),
   Object.freeze({
     id: "neon",
@@ -467,8 +468,8 @@ function normalizeModelEntry(raw) {
   };
 }
 
-// Model menu by account tier: Free=[Auto], Plus=[Auto,Hydrogen],
-// Pro=[Auto,Hydrogen,Neon], Ultra=[+Carbon]. Unknown tier never Carbon.
+// Model menu by account tier: Free=[Auto], Plus=[Auto,Helium],
+// Pro=[Auto,Helium,Neon], Ultra=[+Carbon]. Unknown tier never Carbon.
 export function resolveAvailableModels(models = [], mode = "chat", tier = "") {
   const allowed = new Set(allowedModelIdsForTier(tier));
   const source = Array.isArray(models) && models.length > 0 ? models : DEFAULT_COMPOSER_MODELS;
@@ -476,13 +477,20 @@ export function resolveAvailableModels(models = [], mode = "chat", tier = "") {
   for (const item of source) {
     const clean = normalizeModelEntry(item);
     if (!clean) continue;
-    const id = clean.id.toLowerCase();
+    const id = normalizeModelId(clean.id);
     if (!allowed.has(id) || byId.has(id)) continue;
     byId.set(id, { ...clean, id });
   }
-  const ordered = [...allowed].map(
-    (id) => byId.get(id) || normalizeModelEntry(DEFAULT_COMPOSER_MODELS.find((m) => m.id === id)),
-  );
+  const ordered = [...allowed].map((id) => {
+    const catalog = DEFAULT_COMPOSER_MODELS.find((m) => m.id === id);
+    const scraped = byId.get(id);
+    if (!scraped) return normalizeModelEntry(catalog);
+    // Catalog labels win so legacy scraped entries (e.g. Hydrogen) relabel
+    // to the current model name (Helium).
+    return catalog
+      ? { ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle }
+      : scraped;
+  });
   return ordered.filter(Boolean);
 }
 
@@ -1518,6 +1526,9 @@ export function createComposer(options = {}) {
       tlTrigger.setAttribute("data-thinking-toggle", "true");
       tlTrigger.appendChild(createIconSpan(doc, "gem-popover-left-check", ""));
       tlTrigger.appendChild(createTextSpan(doc, "gem-popover-label", "Thinking level"));
+      tlTrigger.appendChild(
+        createTextSpan(doc, "gem-thinking-current", getThinkingLabel(activeThinking)),
+      );
       const tlCaret = createIconSpan(doc, "gem-thinking-caret", Icons.chevronDown);
       tlTrigger.appendChild(tlCaret);
 

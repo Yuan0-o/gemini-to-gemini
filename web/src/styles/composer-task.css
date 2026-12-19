@@ -734,7 +734,6 @@ html.dark .gem-attach-progress-track {
 }
 
 
-html.dark 
 .gem-thinking-trigger {
   gap: 10px;
   padding: 10px 14px 10px 10px;
@@ -749,6 +748,12 @@ html.dark .gem-thinking-trigger.is-expanded {
   background: #333538;
 }
 
+.gem-thinking-current {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--on-surface-variant, #444746);
+}
+
 .gem-thinking-caret {
   width: 18px;
   height: 18px;
@@ -759,7 +764,13 @@ html.dark .gem-thinking-trigger.is-expanded {
   transition: transform 180ms ease;
 }
 
-.gem-thinking-trigger.is-expanded .gem-thinking-caret {
+.gem-thinking-trigger.is-expanded .gem-thinking-current {
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--on-surface-variant, #444746);
+}
+
+.gem-thinking-caret {
   transform: rotate(180deg);
 }
 

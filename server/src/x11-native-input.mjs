@@ -881,7 +881,7 @@ export async function x11SelectImageOptionOnPage(
 }
 
 /**
- * Selects Gemini model (Auto / Hydrogen / Neon) via genuine OS X11 pointer clicks.
+ * Selects Gemini model (Auto / Helium / Neon / Carbon) via genuine OS X11 pointer clicks.
  * Caller must already hold the X11 focus lock and have called page.bringToFront().
  */
 export async function x11SelectModelOnPage(page, { display, model = "", cursor = { x: 240, y: 260 }, signal = null } = {}) {

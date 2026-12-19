@@ -8,16 +8,16 @@ import {
   normalizeAccountTier,
   resolveAccountTier,
 } from "../src/core/model-tier.js";
-import { DEFAULT_COMPOSER_MODELS, resolveAvailableModels } from "../src/features/composer.js";
+import { DEFAULT_COMPOSER_MODELS, THINKING_LEVEL_OPTIONS, resolveAvailableModels } from "../src/features/composer.js";
 
-test("tier matrix: Free=Auto, Plus=+Hydrogen, Pro=+Neon, Ultra=+Carbon", () => {
+test("tier matrix: Free=Auto, Plus=+Helium, Pro=+Neon, Ultra=+Carbon", () => {
   assert.deepEqual(allowedModelIdsForTier("free"), ["auto"]);
-  assert.deepEqual(allowedModelIdsForTier("plus"), ["auto", "hydrogen"]);
-  assert.deepEqual(allowedModelIdsForTier("pro"), ["auto", "hydrogen", "neon"]);
-  assert.deepEqual(allowedModelIdsForTier("ultra"), ["auto", "hydrogen", "neon", "carbon"]);
+  assert.deepEqual(allowedModelIdsForTier("plus"), ["auto", "helium"]);
+  assert.deepEqual(allowedModelIdsForTier("pro"), ["auto", "helium", "neon"]);
+  assert.deepEqual(allowedModelIdsForTier("ultra"), ["auto", "helium", "neon", "carbon"]);
   // Unknown tier never grants Carbon.
-  assert.deepEqual(allowedModelIdsForTier(""), ["auto", "hydrogen", "neon"]);
-  assert.deepEqual(allowedModelIdsForTier("bogus"), ["auto", "hydrogen", "neon"]);
+  assert.deepEqual(allowedModelIdsForTier(""), ["auto", "helium", "neon"]);
+  assert.deepEqual(allowedModelIdsForTier("bogus"), ["auto", "helium", "neon"]);
 });
 
 test("tier label parsing incl. Chinese variants", () => {
@@ -31,10 +31,10 @@ test("tier label parsing incl. Chinese variants", () => {
 
 test("menu inference + label wins", () => {
   assert.equal(inferTierFromModels([{ id: "auto" }]), "free");
-  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "hydrogen" }]), "plus");
-  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "hydrogen" }, { id: "neon" }]), "pro");
+  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }]), "plus");
+  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }]), "pro");
   assert.equal(
-    inferTierFromModels([{ id: "auto" }, { id: "hydrogen" }, { id: "neon" }, { id: "carbon" }]),
+    inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }, { id: "carbon" }]),
     "ultra",
   );
   assert.equal(resolveAccountTier("Pro", [{ id: "carbon" }]), "pro");
@@ -45,7 +45,7 @@ test("coercion: over-tier models fall back to Auto", () => {
   assert.equal(coerceModelForTier("carbon", "pro"), "auto");
   assert.equal(coerceModelForTier("carbon", "ultra"), "carbon");
   assert.equal(coerceModelForTier("neon", "plus"), "auto");
-  assert.equal(coerceModelForTier("hydrogen", "free"), "auto");
+  assert.equal(coerceModelForTier("helium", "free"), "auto");
   assert.equal(coerceModelForTier("neon", "pro"), "neon");
   assert.equal(coerceModelForTier("", "pro"), "");
 });
@@ -53,18 +53,18 @@ test("coercion: over-tier models fall back to Auto", () => {
 test("resolveAvailableModels filters by tier and fills catalog entries", () => {
   const all = [
     { id: "auto" },
-    { id: "hydrogen" },
+    { id: "helium" },
     { id: "neon" },
     { id: "carbon" },
   ];
   assert.deepEqual(resolveAvailableModels(all, "chat", "free").map((m) => m.id), ["auto"]);
-  assert.deepEqual(resolveAvailableModels(all, "chat", "plus").map((m) => m.id), ["auto", "hydrogen"]);
-  assert.deepEqual(resolveAvailableModels(all, "chat", "pro").map((m) => m.id), ["auto", "hydrogen", "neon"]);
+  assert.deepEqual(resolveAvailableModels(all, "chat", "plus").map((m) => m.id), ["auto", "helium"]);
+  assert.deepEqual(resolveAvailableModels(all, "chat", "pro").map((m) => m.id), ["auto", "helium", "neon"]);
   assert.deepEqual(
     resolveAvailableModels(all, "chat", "ultra").map((m) => m.id),
-    ["auto", "hydrogen", "neon", "carbon"],
+    ["auto", "helium", "neon", "carbon"],
   );
-  assert.deepEqual(resolveAvailableModels([], "chat", "pro").map((m) => m.id), ["auto", "hydrogen", "neon"]);
+  assert.deepEqual(resolveAvailableModels([], "chat", "pro").map((m) => m.id), ["auto", "helium", "neon"]);
   const carbon = resolveAvailableModels([], "chat", "ultra").find((m) => m.id === "carbon");
   assert.equal(carbon.triggerLabel, "Carbon");
   assert.equal(carbon.subtitle, "4 Carbon");
@@ -84,4 +84,26 @@ test("composer textarea single-line height matches 38px buttons (vertical center
   assert.match(ta, /min-height:\s*var\(--gem-composer-single-line\)/);
   assert.match(ta, /padding:\s*7px 4px/);
   assert.match(ta, /line-height:\s*24px/);
+});
+
+test("legacy hydrogen aliases to helium (catalog, coercion, menu)", () => {
+  assert.equal(coerceModelForTier("hydrogen", "plus"), "helium");
+  assert.equal(coerceModelForTier("4 Hydrogen", "pro"), "helium");
+  assert.equal(coerceModelForTier("hydrogen", "free"), "auto");
+  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "hydrogen" }]), "plus");
+  const models = resolveAvailableModels(
+    [{ id: "hydrogen", label: "Hydrogen", triggerLabel: "Hydrogen" }],
+    "chat",
+    "plus",
+  );
+  assert.deepEqual(models.map((m) => m.id), ["auto", "helium"]);
+  const helium = models.find((m) => m.id === "helium");
+  assert.equal(helium.triggerLabel, "Helium");
+  assert.equal(DEFAULT_COMPOSER_MODELS.find((m) => m.id === "helium").subtitle, "Helium");
+  assert.ok(!DEFAULT_COMPOSER_MODELS.some((m) => m.id === "hydrogen"));
+});
+
+test("three thinking levels: Low / Medium / High", () => {
+  assert.deepEqual(THINKING_LEVEL_OPTIONS.map((o) => o.id), ["fast", "balanced", "deep"]);
+  assert.deepEqual(THINKING_LEVEL_OPTIONS.map((o) => o.label), ["Low", "Medium", "High"]);
 });

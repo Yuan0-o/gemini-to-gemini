@@ -110,7 +110,7 @@ function createInitialCanvasState() {
 
 export function normalizeThinkingLevel(raw) {
   const val = String(raw ?? "").trim().toLowerCase();
-  if (val === "fast" || val === "low" || val === "quick") return "fast";
+  if (val === "fast" || val === "low" || val === "quick" || val === "minimal") return "fast";
   if (val === "deep" || val === "high" || val === "max") return "deep";
   if (val === "balanced" || val === "medium" || val === "normal" || val === "auto") return "balanced";
   return "balanced";
@@ -132,7 +132,7 @@ function normalizeId(value) {
   return String(value ?? "").trim();
 }
 
-// Tier-aware model sanitize: Free=Auto, Plus=+Hydrogen, Pro=+Neon,
+// Tier-aware model sanitize: Free=Auto, Plus=+Helium, Pro=+Neon,
  // Ultra=+Carbon; unknown tier never grants Carbon.
 export function sanitizeModelId(id, tier = "") {
   return coerceModelForTier(id, tier);
@@ -142,7 +142,7 @@ export function sanitizeModelId(id, tier = "") {
 // the slot status/models land, so an Ultra user's Carbon pref survives.
 function normalizePersistedModelId(id) {
   const clean = normalizeModelId(id);
-  return ["auto", "hydrogen", "neon", "carbon"].includes(clean) ? clean : "";
+  return ["auto", "helium", "neon", "carbon"].includes(clean) ? clean : "";
 }
 
 export function tierFromSlotStatus(slotStatus) {

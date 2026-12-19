@@ -274,7 +274,7 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 
   assert.equal(store2.getState().model, "neon");
   assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "chat", model: "neon" });
 
-  // 未知等级：模型列表含 Carbon 须过滤，目录补齐 Auto/Hydrogen/Neon
+  // 未知等级：模型列表含 Carbon 须过滤，目录补齐 Auto/Helium/Neon（旧 hydrogen 条目别名迁移）
   const drafts = createDraftStore({ storage: createMemoryStorage() });
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
   const container = doc.createElement("div");

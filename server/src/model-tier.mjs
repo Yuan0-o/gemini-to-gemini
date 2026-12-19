@@ -1,10 +1,12 @@
 // Account-tier model gating.
 //
 // Official Gemini model picker by Google AI plan:
-//   Free  -> Auto only (Hydrogen serves behind Auto, no manual entries)
-//   Plus  -> Auto + Hydrogen
-//   Pro   -> Auto + Hydrogen + Neon
-//   Ultra -> Auto + Hydrogen + Neon + Carbon
+//   Free  -> Auto only (Helium serves behind Auto, no manual entries)
+//   Plus  -> Auto + Helium
+//   Pro   -> Auto + Helium + Neon
+//   Ultra -> Auto + Helium + Neon + Carbon
+// Helium replaced Hydrogen upstream (2026-12); legacy "hydrogen" ids
+// alias to "helium" everywhere so cached prefs/conversations migrate.
 //
 // Tier is detected from the slot's signed-in Google account (tier label
 // scraped from the Gemini page) and, as a fallback, inferred from the
@@ -14,7 +16,7 @@
 
 export const MODEL_CATALOG = Object.freeze([
   Object.freeze({ id: "auto", triggerLabel: "Auto", title: "Auto", subtitle: "Adapts to your needs", taskAllowed: false }),
-  Object.freeze({ id: "hydrogen", triggerLabel: "Hydrogen", title: "Everyday help", subtitle: "4 Hydrogen", taskAllowed: true }),
+  Object.freeze({ id: "helium", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", taskAllowed: true }),
   Object.freeze({ id: "neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", taskAllowed: true }),
   Object.freeze({ id: "carbon", triggerLabel: "Carbon", title: "Code & complex work", subtitle: "4 Carbon", taskAllowed: true }),
 ]);
@@ -25,11 +27,11 @@ const TIER_LABELS = Object.freeze({ free: "Free", plus: "Plus", pro: "Pro", ultr
 
 const ALLOWED_BY_TIER = Object.freeze({
   free: Object.freeze(["auto"]),
-  plus: Object.freeze(["auto", "hydrogen"]),
-  pro: Object.freeze(["auto", "hydrogen", "neon"]),
-  ultra: Object.freeze(["auto", "hydrogen", "neon", "carbon"]),
+  plus: Object.freeze(["auto", "helium"]),
+  pro: Object.freeze(["auto", "helium", "neon"]),
+  ultra: Object.freeze(["auto", "helium", "neon", "carbon"]),
   // Unknown: never Carbon.
-  "": Object.freeze(["auto", "hydrogen", "neon"]),
+  "": Object.freeze(["auto", "helium", "neon"]),
 });
 
 export function normalizeAccountTier(raw) {
@@ -54,6 +56,8 @@ export function allowedModelIdsForTier(tier) {
 export function normalizeModelId(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
+  // Legacy alias: Hydrogen was replaced by Helium upstream.
+  if (s.includes("hydrogen")) return "helium";
   const hit = MODEL_CATALOG.find((m) => s === m.id || s.includes(m.id));
   return hit ? hit.id : s;
 }
@@ -87,12 +91,14 @@ export function filterModelsForTier(models, tier) {
   return allowed.map((id) => {
     const scraped = byId.get(id);
     const catalog = MODEL_CATALOG.find((m) => m.id === id);
-    return scraped && typeof scraped === "object" ? { ...catalog, ...scraped, id } : { ...catalog };
+    return scraped && typeof scraped === "object"
+      ? { ...catalog, ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle }
+      : { ...catalog };
   });
 }
 
 // Infer entitlement from the upstream menu itself: Carbon offered means
-// Ultra, Neon means Pro, a manual Hydrogen entry means Plus, Auto-only
+// Ultra, Neon means Pro, a manual Helium entry means Plus, Auto-only
 // means Free. Returns "" when the list carries no signal.
 export function inferTierFromModels(models) {
   const ids = new Set(
@@ -100,7 +106,7 @@ export function inferTierFromModels(models) {
   );
   if (ids.has("carbon")) return "ultra";
   if (ids.has("neon")) return "pro";
-  if (ids.has("hydrogen")) return "plus";
+  if (ids.has("helium")) return "plus";
   if (ids.has("auto")) return "free";
   return "";
 }
