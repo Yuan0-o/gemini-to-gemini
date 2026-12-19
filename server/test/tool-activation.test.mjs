@@ -98,6 +98,10 @@ test("assessExpectedMediaWait holds, fails, or settles correctly", () => {
   // extraction-failed (fetch retry), never media_missing/generate.
   assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:30_000, upstreamFinished:true }).hold, true);
   assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:46_000, upstreamFinished:true }).reason, "media_extraction_failed");
+  // Active generation without recognised placeholder: never fail at grace.
+  assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:999_999, hasActiveGenerationSignal:true }).reason, "pending_media");
+  // Empty reply, no active signal, grace elapsed: extraction/fetch, not generate.
+  assert.equal(assessExpectedMediaWait({ expectKinds:["image"], graceMs:20_000, markdown:"", graceElapsedMs:21_000 }).reason, "media_extraction_failed");
   // No media expected: never hold.
   assert.equal(assessExpectedMediaWait({ expectKinds: [], graceElapsedMs: 999_999 }).hold, false);
 });

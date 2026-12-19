@@ -303,7 +303,12 @@ export function assessExpectedMediaWait({
   ) {
     return { hold: false, fail: false, reason: "text_answer_without_media" };
   }
-  if (hasPendingGenMedia && hasActiveGenerationSignal) {
+  // Active generation (stop button/spinner/busy) means upstream is still
+  // working even when the pending-media placeholder is not recognised
+  // (new/shadow DOM, small placeholder). The grace clock must not run
+  // from submit and fail image generation at 20s mid-flight; the loop
+  // resets the clock on "pending_media" and the loop deadline bounds it.
+  if (hasActiveGenerationSignal && !upstreamFinished) {
     return { hold: true, fail: false, reason: "pending_media" };
   }
   const graceLimit = hasPendingGenMedia
@@ -317,7 +322,7 @@ export function assessExpectedMediaWait({
   if (Number(graceElapsedMs) < effectiveGrace) {
     return { hold: true, fail: false, reason: hasPendingGenMedia ? "pending_media_grace" : "media_grace" };
   }
-  if (rawDropped || upstreamFinished) {
+  if (rawDropped || upstreamFinished || (!hasActiveGenerationSignal && !String(markdown || "").trim())) {
     // Turn finished upstream (action bar/chips, no stop) but no media was
     // extracted: image-only replies render inside shadow DOM / lazily and
     // re-entry finds them. Never claim generation failed / resend prompt;
@@ -2057,7 +2062,12 @@ export async function runPageStreamingLoop({
             expectKinds: expectMediaKinds,
             media: mediaNow,
             rawMediaCount: Array.isArray(snap.rawTurn.media) ? snap.rawTurn.media.length : 0,
-            hasPendingGenMedia: Boolean(snap.hasPendingGenMedia || snap.hasPendingGenImage),
+            hasPendingGenMedia: Boolean(
+              snap.hasPendingGenMedia || snap.hasPendingGenImage ||
+              Number(snap.rawTurn.pendingMedia?.total) > 0 ||
+              Number(snap.rawTurn.unresolvedBlobMedia?.total) > 0 ||
+              Number(normalized?.mediaStats?.droppedUnresolvedBlob || 0) > 0
+            ),
             hasActiveGenerationSignal: Boolean(snap.hasActiveGenerationSignal),
             markdown: normalized?.markdown || snap.rawTurn.markdown || "",
             graceElapsedMs: mediaWaitSince ? Date.now() - mediaWaitSince : 0,
