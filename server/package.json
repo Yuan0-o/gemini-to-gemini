@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "start": "node --max-http-header-size=131072 src/server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=2 test/*.test.mjs"
   },
   "dependencies": {
     "express": "^4.21.2",

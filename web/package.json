@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=2 test/*.test.mjs"
   },
   "dependencies": {
     "dompurify": "^3.2.4",
