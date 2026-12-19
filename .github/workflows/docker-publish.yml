@@ -13,6 +13,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [web-0, web-1, web-2, server]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,12 +28,17 @@ jobs:
           npm --prefix server ci --no-audit --no-fund
           npm --prefix web ci --no-audit --no-fund
           npx --prefix server playwright install chromium
-      - name: Web tests and build
+      - name: Tests (${{ matrix.shard }})
         run: |
-          npm --prefix web test
-          npm --prefix web run build
-      - name: Server tests
-        run: npm --prefix server test
+          if [ "${{ matrix.shard }}" = "server" ]; then
+            npm --prefix server test
+          else
+            idx="${{ matrix.shard }}"; idx="${idx#web-}"
+            files=$(ls web/test/*.test.mjs | awk -v i="$idx" 'NR % 3 == i')
+            echo "$files"
+            node --test --test-concurrency=2 $files
+            if [ "$idx" = "0" ]; then npm --prefix web run build; fi
+          fi
 
   build-push:
     needs: test
