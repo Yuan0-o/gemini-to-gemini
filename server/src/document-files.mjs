@@ -785,6 +785,22 @@ export function parseMarkdownTable(lines, start) {
   return { headers, rows, next: i };
 }
 
+/**
+ * Senna previewTable -> markdown table for local xls/xlsx fallback.
+ * Width is the widest row, NOT headers.length: a dashboard sheet's first
+ * row is a merged title (1 cell) while data rows have many columns —
+ * truncating rows to the header width collapsed the preview to 1 column.
+ */
+export function previewTableToMarkdown(previewTable) {
+  const headers = Array.isArray(previewTable?.headers) ? previewTable.headers : [];
+  const rows = Array.isArray(previewTable?.rows) ? previewTable.rows : [];
+  if (!headers.length && !rows.length) return "";
+  const width = Math.max(headers.length, ...rows.map((r) => (Array.isArray(r) ? r.length : 0)), 1);
+  const esc = (c) => String(c ?? "").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+  const line = (r) => `| ${Array.from({ length: width }, (_, i) => esc(Array.isArray(r) ? r[i] : "")).join(" | ")} |`;
+  return [line(headers), `| ${Array.from({ length: width }, () => "---").join(" | ")} |`, ...rows.map(line)].join("\n");
+}
+
 /** All markdown tables in a document as {headers, rows} (for csv/xlsx). */
 export function extractMarkdownTables(content = "") {
   const lines = String(content || "").split(/\r?\n/);

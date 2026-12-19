@@ -58,6 +58,7 @@ import {
   mimeForFormat,
   normalizeFileFormatBadge,
   normalizeFormat,
+  previewTableToMarkdown,
 } from "./document-files.mjs";
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
 
@@ -9939,12 +9940,7 @@ export async function prefetchGeneratedFiles(
               ? String(turn.markdown || "")
               : String(canvas?.content || ""),
           fallbackContent: file.previewTable?.headers?.length
-            ? (() => {
-                const esc = (c) => String(c ?? "").replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
-                const head = file.previewTable.headers;
-                return `| ${head.map(esc).join(" | ")} |\n| ${head.map(() => "---").join(" | ")} |\n` +
-                  (file.previewTable.rows || []).map((r) => `| ${head.map((_, i) => esc(r[i])).join(" | ")} |`).join("\n");
-              })()
+            ? previewTableToMarkdown(file.previewTable)
             : String(turn.markdown || ""),
           timeoutMs: 15_000,
           onStreamReady: async ({ stream }) => {

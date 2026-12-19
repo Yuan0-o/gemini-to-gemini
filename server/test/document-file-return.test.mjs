@@ -18,6 +18,7 @@ const {
   normalizeFormat,
   detectFileRequest,
   buildLocalFile,
+  previewTableToMarkdown,
   buildZip,
   crc32,
   htmlToMarkdown,
@@ -437,6 +438,29 @@ describe("local rendering", () => {
     assert.ok(md.buffer.toString().includes("def fib"));
     const docx = await buildLocalFile({ title: "Code", content: genuine, format: "docx" });
     assert.ok(docx.buffer.includes(Buffer.from("fib")));
+  });
+
+  it("previewTable with merged-title header keeps all columns in xlsx fallback", async () => {
+    // Dashboard sheet: first row is a merged title (1 cell), data rows wide.
+    const md = previewTableToMarkdown({
+      headers: ["Budget dashboard"],
+      rows: [
+        ["Category", "Budget", "Actual"],
+        ["Rent", "3000", "3000"],
+        ["Food", "1500", "1200"],
+      ],
+    });
+    assert.match(md, /\| Budget dashboard \|  \|  \|/);
+    assert.match(md, /\| Category \| Budget \| Actual \|/);
+    const xlsx = await buildLocalFile({ title: "Budget", content: md, format: "xlsx" });
+    for (const cell of ["Category", "Budget", "Actual", "Rent", "Food"]) {
+      assert.ok(xlsx.buffer.includes(Buffer.from(cell)), cell);
+    }
+    // Multi-column cells land in B/C columns, not stacked in column A.
+    assert.ok(xlsx.buffer.includes(Buffer.from('r="B3"')));
+    assert.ok(xlsx.buffer.includes(Buffer.from('r="C4"')));
+    const xls = await buildLocalFile({ title: "Budget", content: md, format: "xls" });
+    assert.match(xls.buffer.toString(), /<tr><td>Category<\/td><td>Budget<\/td><td>Actual<\/td><\/tr>/);
   });
 
   it("zip writer produces a readable stored archive", () => {

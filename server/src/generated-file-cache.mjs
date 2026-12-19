@@ -45,7 +45,7 @@ export function generatedFileCacheKey({
   filename = "",
 } = {}) {
   const identity = [
-    "render-v5", // invalidate fallback files with leaked execution code / broken tables
+    "render-v6", // invalidate single-column previewTable fallback files
     norm(ownerUserId),
     norm(slotId),
     norm(cid).replace(/^c_/, ""),
