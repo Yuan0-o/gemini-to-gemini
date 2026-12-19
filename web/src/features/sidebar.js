@@ -333,7 +333,7 @@ export function createSidebar(options = {}) {
       : "";
     const slot = st.slotStatus && typeof st.slotStatus === "object"
       ? `${st.slotStatus.googleDisplayName || ""}|${st.slotStatus.accountTier || ""}|${st.slotStatus.googleTier || ""}|${st.slotStatus.health?.googleTier || ""}|${st.slotStatus.googleAvatarStreamUrl || ""}`
-      : "||";
+      : "||||";
     const packList = (arr) =>
       Array.isArray(arr)
         ? arr

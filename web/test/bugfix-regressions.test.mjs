@@ -480,7 +480,7 @@ test("Bug #5: 侧边栏无关状态更新不重建列表 DOM，__pending__ 点�
   store.setActiveTurns([{ turnIndex: 0, role: "user", markdown: "hi" }]);
   store.setSlotStatus({ ready: true });
   const rowAfter = host.querySelector('[data-cid="c2"]');
-  assert.equal(rowAfter, rowBefore, "无关 store 更新绝不可销毁重建侧边栏 DOM 行");
+  assert.ok(rowAfter === rowBefore, "无关 store 更新绝不可销毁重建侧边栏 DOM 行");
 
   // 点击 __pending__ 不得篡改 cid 或触发 onSelectConversation
   await sidebar.selectConversation("__pending__");
@@ -573,8 +573,8 @@ test("Bug #6: __pending__<reqId> 点击不污染 store.cid，切换会话原地�
   assert.ok(rowC2Before && rowC3Before);
   await sidebar.selectConversation("c3");
   assert.equal(store.getState().cid, "c3");
-  assert.equal(host.querySelector('[data-cid="c2"]'), rowC2Before, "切换会话时 c2 节点引用必须原地保留");
-  assert.equal(host.querySelector('[data-cid="c3"]'), rowC3Before, "切换会话时 c3 节点引用必须原地保留");
+  assert.ok(host.querySelector('[data-cid="c2"]') === rowC2Before, "切换会话时 c2 节点引用必须原地保留");
+  assert.ok(host.querySelector('[data-cid="c3"]') === rowC3Before, "切换会话时 c3 节点引用必须原地保留");
   assert.ok(rowC3Before.className.includes("is-active"), "c3 应原地获得 is-active");
   assert.ok(!rowC2Before.className.includes("is-active"), "c2 应原地移除 is-active");
 
