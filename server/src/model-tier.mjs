@@ -10,9 +10,10 @@
 //
 // Tier is detected from the slot's signed-in Google account (tier label
 // scraped from the Gemini page) and, as a fallback, inferred from the
-// model menu the upstream page actually offers. Unknown tier never
-// grants Carbon: it allows up to Neon so a Pro slot whose label scrape
-// missed still works, while Carbon stays Ultra-only.
+// model menu the upstream page actually offers. Carbon is Ultra-only
+// and requires an explicit Ultra label: upstream menus can show Carbon
+// as a locked upsell entry on Pro accounts, so mere menu presence must
+// never infer Ultra. Unknown tier never grants Carbon.
 
 export const MODEL_CATALOG = Object.freeze([
   Object.freeze({ id: "auto", triggerLabel: "Auto", title: "Auto", subtitle: "Adapts to your needs", taskAllowed: false }),
@@ -38,11 +39,16 @@ export function normalizeAccountTier(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
   if (ACCOUNT_TIERS.includes(s)) return s;
-  if (/\bultra\b|至尊|旗舰/.test(s)) return "ultra";
-  if (/\bpro\b|专业版|高级版/.test(s)) return "pro";
-  if (/\bplus\b|增强版/.test(s)) return "plus";
-  if (/\bfree\b|免费/.test(s)) return "free";
-  return "";
+  // A label mentioning several plans (e.g. "Google AI Pro · Upgrade to
+  // Ultra") describes the lower, owned plan plus an upsell target.
+  // Return the lowest mentioned tier so upsell copy can never grant
+  // Carbon to a Pro account.
+  const mentioned = [];
+  if (/\bfree\b|免费/.test(s)) mentioned.push("free");
+  if (/\bplus\b|增强版/.test(s)) mentioned.push("plus");
+  if (/\bpro\b|专业版|高级版/.test(s)) mentioned.push("pro");
+  if (/\bultra\b|至尊|旗舰/.test(s)) mentioned.push("ultra");
+  return mentioned[0] || "";
 }
 
 export function accountTierLabel(tier) {
@@ -85,6 +91,7 @@ export function filterModelsForTier(models, tier) {
   const allowed = allowedModelIdsForTier(tier);
   const byId = new Map();
   for (const m of Array.isArray(models) ? models : []) {
+    if (m && typeof m === "object" && isUnavailableModelEntry(m)) continue;
     const id = normalizeModelId(m?.id ?? m);
     if (id && allowed.includes(id) && !byId.has(id)) byId.set(id, m);
   }
@@ -97,14 +104,35 @@ export function filterModelsForTier(models, tier) {
   });
 }
 
-// Infer entitlement from the upstream menu itself: Carbon offered means
-// Ultra, Neon means Pro, a manual Helium entry means Plus, Auto-only
-// means Free. Returns "" when the list carries no signal.
+// Locked/disabled/upsell menu entries are not entitlement. Upstream
+// shows Carbon (and sometimes Neon) as an upgrade teaser on lower
+// plans, so those entries must not raise the inferred tier.
+export function isUnavailableModelEntry(m) {
+  if (!m || typeof m !== "object") return false;
+  if (m.available === false || m.disabled === true || m.locked === true) return true;
+  const flags = [m.ariaDisabled, m["aria-disabled"], m.state, m.availability]
+    .map((v) => String(v ?? "").trim().toLowerCase())
+    .join(" ");
+  if (/\b(true|disabled|locked|unavailable|upsell|upgrade)\b/.test(flags)) return true;
+  const text = [m.title, m.subtitle, m.label, m.badge, m.description]
+    .map((v) => String(v ?? ""))
+    .join(" ")
+    .toLowerCase();
+  return /\b(upgrade|locked|ultra only|pro only|plus only)\b|升级|仅限\s*(ultra|pro|plus)|需要\s*(ultra|pro|plus)/.test(text);
+}
+
+// Infer entitlement from the upstream menu itself, capped at Pro:
+// Neon means Pro, a manual Helium entry means Plus, Auto-only means
+// Free. Carbon in the menu never infers Ultra (locked upsell on Pro);
+// only an explicit Ultra account label grants Carbon. Returns "" when
+// the list carries no signal.
 export function inferTierFromModels(models) {
   const ids = new Set(
-    (Array.isArray(models) ? models : []).map((m) => normalizeModelId(m?.id ?? m)).filter(Boolean),
+    (Array.isArray(models) ? models : [])
+      .filter((m) => !isUnavailableModelEntry(m))
+      .map((m) => normalizeModelId(m?.id ?? m))
+      .filter(Boolean),
   );
-  if (ids.has("carbon")) return "ultra";
   if (ids.has("neon")) return "pro";
   if (ids.has("helium")) return "plus";
   if (ids.has("auto")) return "free";

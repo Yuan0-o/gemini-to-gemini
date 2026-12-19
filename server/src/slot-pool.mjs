@@ -86,7 +86,6 @@ import {
   coerceModelForTier,
   filterModelsForTier,
   modelsForTier,
-  normalizeAccountTier,
   resolveAccountTier,
 } from "./model-tier.mjs";
 /**
@@ -3036,7 +3035,9 @@ export class GeminiSlotRuntime {
     if (signedIn) {
       this.consecutiveFailures = 0;
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
-      if (domInfo.tier) this.cachedGoogleProfile.tier = domInfo.tier;
+      if (domInfo.tier && !/^\s*(upgrade|get|try)\b/i.test(domInfo.tier) && !/升级/.test(domInfo.tier)) {
+        this.cachedGoogleProfile.tier = domInfo.tier;
+      }
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
       }
@@ -3175,8 +3176,15 @@ export class GeminiSlotRuntime {
                 id = "carbon";
                 triggerLabel = "Carbon";
               }
-              if (checked) activeModel = id;
-              models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed });
+              const menuText = (el.innerText || "").toLowerCase();
+              const locked =
+                el.getAttribute("aria-disabled") === "true" ||
+                radio?.getAttribute("aria-disabled") === "true" ||
+                el.hasAttribute("disabled") ||
+                /\b(disabled|locked)\b/.test(String(el.className || "").toLowerCase()) ||
+                /\b(upgrade|ultra only|pro only|plus only)\b|升级|仅限\s*(ultra|pro|plus)/.test(menuText);
+              if (checked && !locked) activeModel = id;
+              models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed, available: !locked, locked });
             }
             return { triggerText, models, activeModel };
           })
@@ -3185,12 +3193,12 @@ export class GeminiSlotRuntime {
         await this.page.keyboard?.press?.("Escape").catch(() => {});
 
         const scrapedModels = Array.isArray(scraped?.models) ? scraped.models : [];
-        // Tier: label scrape wins, upstream menu entitlement is fallback
-        // (Carbon in menu => Ultra, Neon => Pro, Helium => Plus).
+        // Tier: explicit label scrape wins; upstream menu inference is a
+        // capped fallback (Neon => Pro, Helium => Plus, Auto => Free).
+        // Carbon in the menu is a locked upsell on Pro and must never
+        // infer Ultra, and inferred tiers are never cached as the
+        // account label.
         const accountTier = resolveAccountTier(this.cachedGoogleProfile?.tier, scrapedModels);
-        if (accountTier && !normalizeAccountTier(this.cachedGoogleProfile?.tier)) {
-          this.cachedGoogleProfile.tier = accountTierLabel(accountTier);
-        }
         const tierModels = filterModelsForTier(scrapedModels, accountTier);
         const result =
           scraped && scrapedModels.length >= 1

@@ -33,10 +33,13 @@ test("menu inference + label wins", () => {
   assert.equal(inferTierFromModels([{ id: "auto" }]), "free");
   assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }]), "plus");
   assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }]), "pro");
+  // Carbon in the menu is a locked upsell on Pro; never infer Ultra.
   assert.equal(
     inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }, { id: "carbon" }]),
-    "ultra",
+    "pro",
   );
+  assert.equal(inferTierFromModels([{ id: "carbon" }]), "");
+  assert.equal(normalizeAccountTier("Google AI Pro · Upgrade to Ultra"), "pro");
   assert.equal(resolveAccountTier("Pro", [{ id: "carbon" }]), "pro");
   assert.equal(resolveAccountTier("", [{ id: "neon" }]), "pro");
 });

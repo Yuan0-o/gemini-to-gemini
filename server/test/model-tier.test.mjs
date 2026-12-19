@@ -34,6 +34,21 @@ test("tier detection: label parsing + menu inference fallback", () => {
   assert.equal(inferTierFromModels([{ id: "neon" }]), "pro");
   assert.equal(resolveAccountTier("", [{ id: "auto" }, { id: "helium" }, { id: "neon" }]), "pro");
   assert.equal(resolveAccountTier("Pro", [{ id: "carbon" }]), "pro");
+  // Locked Carbon upsell in a Pro menu must never infer Ultra.
+  assert.equal(
+    inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }, { id: "carbon" }]),
+    "pro",
+  );
+  assert.equal(
+    resolveAccountTier("", [{ id: "auto" }, { id: "helium" }, { id: "neon" }, { id: "carbon", locked: true }]),
+    "pro",
+  );
+  assert.equal(inferTierFromModels([{ id: "carbon" }]), "");
+  assert.equal(normalizeAccountTier("Google AI Pro · Upgrade to Ultra"), "pro");
+  assert.deepEqual(
+    filterModelsForTier([{ id: "carbon", locked: true }, { id: "neon" }], "pro").map((m) => m.id),
+    ["auto", "helium", "neon"],
+  );
 });
 
 test("modelsForTier / filterModelsForTier catalog order + Carbon definition", () => {
