@@ -770,7 +770,7 @@ html.dark .gem-thinking-trigger.is-expanded {
   color: var(--on-surface-variant, #444746);
 }
 
-.gem-thinking-caret {
+.gem-thinking-trigger.is-expanded .gem-thinking-caret {
   transform: rotate(180deg);
 }
 

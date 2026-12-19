@@ -111,3 +111,10 @@ test("code-execution card never becomes Waiting-for-input; probing code stripped
   );
   assert.ok(!streamed.markdown.includes("xlwt"), streamed.markdown);
 });
+
+test("thinking level caret: down initially, up when expanded", async () => {
+  const css = await import("node:fs").then((fs) =>
+    fs.readFileSync(new URL("../src/styles/composer-task.css", import.meta.url), "utf8"));
+  assert.ok(css.includes(".gem-thinking-trigger.is-expanded .gem-thinking-caret"));
+  assert.ok(!/^\.gem-thinking-caret \{\s*transform: rotate\(180deg\);/m.test(css));
+});
