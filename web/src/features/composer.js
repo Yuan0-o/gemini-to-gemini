@@ -141,21 +141,21 @@ export function tierFromComposerState(state) {
 // Pill visibility must not depend on a single status flag: after a
 // restart / slot switch the capability flag can read false until the
 // upstream scrape lands, while tier (Pro/Ultra) is already known.
-// Explicit policy off still hides it; send strict-verifies upstream.
+// Explicit admin policy "enabled" always shows the entry; explicit
+// policy restrictions hide it; send still strict-verifies upstream.
 export function taskModeAvailableFromState(state) {
   const policy = String(state?.slotStatus?.taskModePolicy || "").toLowerCase();
   if (policy === "disabled") return false;
   if (policy === "admin_only" && state?.role !== "admin") return false;
+  if (policy === "dedicated_only" && state?.slotStatus?.isSharedSlot && state?.role !== "admin") return false;
+  if (policy === "enabled") return true;
   if (state?.slotStatus?.taskModeNegative || state?.slotStatus?.health?.taskModeNegative) return false;
   const tier = tierFromComposerState(state);
   if (tier === "free") return false;
-  const confirmed = Boolean(
-    state?.slotStatus?.taskModeAvailable ?? state?.slotStatus?.health?.taskModeAvailable,
-  );
-  // Plus/unknown: only when Task was actually seen upstream. Pro/Ultra
-  // presumed until a conclusive negative (send strict-verifies).
-  if (tier === "plus" || !tier) return confirmed;
-  return true;
+  const serverAvail =
+    state?.slotStatus?.taskModeAvailable ?? state?.slotStatus?.health?.taskModeAvailable;
+  if (serverAvail === true) return true;
+  return tier === "pro" || tier === "ultra";
 }
 
 // Thinking level is a Chat-only control (server drops it in Task and
@@ -2866,6 +2866,7 @@ export function createComposer(options = {}) {
       nextState.activeStream !== prevState.activeStream ||
       nextState.queueState !== prevState.queueState ||
       nextState.role !== prevState.role ||
+      nextState.slotStatus?.taskModePolicy !== prevState.slotStatus?.taskModePolicy ||
       taskModeAvailableFromState(nextState) !== taskModeAvailableFromState(prevState) ||
       tierFromComposerState(nextState) !== tierFromComposerState(prevState);
 

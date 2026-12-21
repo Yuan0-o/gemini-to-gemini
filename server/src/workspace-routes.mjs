@@ -1817,17 +1817,19 @@ export function createWorkspaceRouter({
     }
     modePolicy = normalizeTaskPolicy(modePolicy, TASK_MODE_DEFAULT_POLICY);
     takeoverPolicy = normalizeTaskPolicy(takeoverPolicy, TASK_TAKEOVER_DEFAULT_POLICY);
+    const forceEnabled = modePolicy === "enabled";
     const slotTier = normalizeAccountTier(slotPool.getSlotTier?.(slotId) || runtime?.getAccountTier?.() || "");
     const effectiveAvail = runtime?.effectiveTaskModeAvailable?.();
-    const explicitNeg = Boolean(runtime?.cachedGoogleProfile?.taskModeNegative);
+    const explicitNeg = !forceEnabled && Boolean(runtime?.cachedGoogleProfile?.taskModeNegative);
     const tierPresumed = !explicitNeg && (slotTier === "pro" || slotTier === "ultra");
     const capability = Boolean(
-      !explicitNeg &&
-        (rawCapability ||
-          effectiveAvail ||
-          runtime?.lastHealth?.taskModeAvailable ||
-          runtime?.cachedGoogleProfile?.taskModeAvailable ||
-          tierPresumed),
+      forceEnabled ||
+        (!explicitNeg &&
+          (rawCapability ||
+            effectiveAvail ||
+            runtime?.lastHealth?.taskModeAvailable ||
+            runtime?.cachedGoogleProfile?.taskModeAvailable ||
+            tierPresumed)),
     );
     const shared = isSharedSlotFor(slotId);
     const user = req?.user || {};
@@ -3027,6 +3029,8 @@ export function createWorkspaceRouter({
         taskModeAvailable: taskAccess.taskModeAvailable,
         taskModeNegative: taskAccess.taskModeNegative,
         taskTakeoverAvailable: taskAccess.taskTakeoverAvailable,
+        taskModePolicy: taskAccess.taskModePolicy,
+        taskTakeoverPolicy: taskAccess.taskTakeoverPolicy,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -3048,7 +3052,10 @@ export function createWorkspaceRouter({
     }
     const access = taskAccessFor(req, ctx.slotId, ctx.runtime);
     const upstreamCid = resolveUpstreamCid(ctx) || cid;
-    if (!access.policyAllowed || (!access.detectedCapability && !isKnownTaskConversation(ctx, upstreamCid))) {
+    if (
+      !access.policyAllowed ||
+      (!access.detectedCapability && access.taskModePolicy !== "enabled" && !isKnownTaskConversation(ctx, upstreamCid))
+    ) {
       throw createSlotError(403, "FORBIDDEN", "Task mode is not available for your account on this slot.");
     }
     if (requireTakeover && !access.takeoverPolicyAllowed) {
@@ -4357,7 +4364,10 @@ export function createWorkspaceRouter({
         );
         return;
       }
-      const taskModel = coerceTaskModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
+      const slotTier = normalizeAccountTier(slotPool.getSlotTier?.(ctx.slotId) || "");
+      const taskModel =
+        coerceTaskModel(body.model, slotTier) ||
+        (access.taskModePolicy === "enabled" ? coerceTaskModel(body.model, "plus") : null);
       if (!taskModel) {
         sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Task mode needs a Helium, Neon, or Carbon model, which this account tier does not include."));
         return;

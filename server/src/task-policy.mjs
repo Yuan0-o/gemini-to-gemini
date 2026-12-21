@@ -174,17 +174,57 @@ export function isSharedSlotConsentBlocked({
 // Upstream Task capability detection
 // ---------------------------------------------------------------------------
 
-const TASK_LABELS = new Set(["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"]);
-const CHAT_LABELS = new Set(["chat", "chat mode", "对话", "对话模式", "聊天"]);
-const UPSELL_RE = /\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b|升级|解锁/;
+const TASK_LABELS = new Set([
+  "task",
+  "tasks",
+  "task mode",
+  "agent",
+  "agent mode",
+  "任务",
+  "任务模式",
+  "任務",
+  "任務模式",
+  "智能体",
+  "智能体模式",
+  "智慧體",
+  "智慧體模式",
+]);
+const CHAT_LABELS = new Set([
+  "chat",
+  "chat mode",
+  "对话",
+  "对话模式",
+  "對話",
+  "對話模式",
+  "聊天",
+]);
+const TASK_DESC_RE =
+  /^(?:switch to|select|use|切换到|切換到|开启|開啟)\s*(?:task|tasks|task mode|agent|agent mode|任务|任务模式|任務|任務模式|智能体|智能体模式|智慧體|智慧體模式)(?:\b|(?=$|[\s,，。：:()（）]))/i;
+const CHAT_DESC_RE =
+  /^(?:switch to|select|use|切换到|切換到|开启|開啟)\s*(?:chat|chat mode|对话|对话模式|對話|對話模式|聊天)(?:\b|(?=$|[\s,，。：:()（）]))/i;
+const UPSELL_RE = /\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b|升级|升級|解锁|解鎖/;
 const TOGGLE_NOISE_TOKENS = new Set([
   "new",
   "beta",
   "preview",
   "experimental",
+  "labs",
+  "新",
+  "测试版",
+  "測試版",
+  "实验",
+  "實驗",
+  "预览",
+  "預覽",
+  "抢先体验",
+  "搶先體驗",
   "forum",
+  "checklist",
+  "assignment",
   "sparkles",
   "bolt",
+  "computer",
+  "web",
   "psychology",
   "smart",
   "task_alt",
@@ -200,10 +240,10 @@ const TOGGLE_NOISE_TOKENS = new Set([
   "desktop_windows",
 ]);
 const TOGGLE_LIGATURE_PREFIX_RE =
-  /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
+  /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|(?:forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
 
 /** Strip icon-ligature tokens (task_alt, robot_2, chat_bubble, forum, auto_awesome…)
- * and New/Beta badges Google renders inside the pill buttons. */
+ * and New/Beta/localized badges Google renders inside the pill buttons. */
 export function normalizeToggleLabel(raw) {
   let s = String(raw || "").trim();
   for (let i = 0; i < 4; i += 1) {
@@ -222,18 +262,31 @@ export function normalizeToggleLabel(raw) {
 
 function candidateMode(c) {
   const dataMode = String(c.dataMode || "").trim().toLowerCase();
-  if (dataMode === "task" || dataMode === "agent") return "task";
+  if (dataMode === "task" || dataMode === "tasks" || dataMode === "agent") return "task";
   if (dataMode === "chat") return "chat";
-  for (const raw of [c.label, c.ariaLabel, c.title]) {
+  const fields = [
+    { raw: c.label, descriptive: false },
+    { raw: c.ariaLabel, descriptive: true },
+    { raw: c.title, descriptive: true },
+  ];
+  for (const { raw, descriptive } of fields) {
     const label = normalizeToggleLabel(raw);
     if (!label || UPSELL_RE.test(label)) continue;
     if (TASK_LABELS.has(label)) return "task";
     if (CHAT_LABELS.has(label)) return "chat";
+    if (descriptive && !/scheduled/.test(label)) {
+      if (TASK_DESC_RE.test(label)) return "task";
+      if (CHAT_DESC_RE.test(label)) return "chat";
+    }
   }
   const testId = String(c.testId || "").toLowerCase();
-  if (testId && !/scheduled/.test(testId)) {
-    if (/(^|[-_])(task|agent)([-_]|$)/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) return "task";
-    if (/(^|[-_])chat([-_]|$)/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) return "chat";
+  if (
+    testId &&
+    !/scheduled|stop|cancel|plan|confirm|control|browser|takeover|relinquish/.test(testId) &&
+    /(mode|toggle|tab|button|switch|pill|chip)/.test(testId)
+  ) {
+    if (/(^|[-_])(tasks?|agent|remy|spark)([-_]|$)/.test(testId)) return "task";
+    if (/(^|[-_])chat([-_]|$)/.test(testId)) return "chat";
   }
   return "";
 }
@@ -252,7 +305,7 @@ export function classifyTaskToggleEvidence(candidates = []) {
     if (!c || typeof c !== "object") continue;
     if (c.visible === false || c.disabled === true || c.ariaDisabled === true) continue;
     const label = normalizeToggleLabel(c.label || c.ariaLabel || "");
-    if (UPSELL_RE.test(label) && /\btask\b|任务/.test(label)) upsell = true;
+    if (UPSELL_RE.test(label) && /\b(tasks?|agent)\b|任务|任務|智能体/.test(label)) upsell = true;
     const mode = candidateMode(c);
     if (mode === "task") hasTask = true;
     if (mode === "chat") hasChat = true;
@@ -295,8 +348,9 @@ export function mergeTaskCapability(previous, evidence) {
  *   composer-zone candidates toward a 1000 cap so shadowRoots are always walked.
  * - Unwraps `mat-button-toggle` / `mdc-segmented-button` hosts to inner `<button>`.
  * - Checks broadened active states (ARIA, data-state, MDC/Material classes).
- * - Computes `isHydratedZeroState` + visible `composerControls` snapshot so
- *   accounts lacking Task upstream learn `taskModeNegative` conclusively.
+ * - Computes `isHydratedZeroState` + visible `composerControls` snapshot for
+ *   diagnostics, without marking passive zero-state absence (`!hasChat && !hasTask`)
+ *   as `conclusive: true` negative.
  */
 export function inspectComposerModeInPage(opts) {
   const o = opts && typeof opts === "object" ? opts : {};
@@ -304,17 +358,49 @@ export function inspectComposerModeInPage(opts) {
   const doClick = Boolean(o.click);
   const wantPoint = Boolean(o.wantPoint);
 
-  const TASK = ["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"];
-  const CHAT = ["chat", "chat mode", "对话", "对话模式", "聊天"];
-  const UPSELL = /\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b|升级|解锁/;
+  const TASK = [
+    "task",
+    "tasks",
+    "task mode",
+    "agent",
+    "agent mode",
+    "任务",
+    "任务模式",
+    "任務",
+    "任務模式",
+    "智能体",
+    "智能体模式",
+    "智慧體",
+    "智慧體模式",
+  ];
+  const CHAT = ["chat", "chat mode", "对话", "对话模式", "對話", "對話模式", "聊天"];
+  const TASK_DESC_RE =
+    /^(?:switch to|select|use|切换到|切換到|开启|開啟)\s*(?:task|tasks|task mode|agent|agent mode|任务|任务模式|任務|任務模式|智能体|智能体模式|智慧體|智慧體模式)(?:\b|(?=$|[\s,，。：:()（）]))/i;
+  const CHAT_DESC_RE =
+    /^(?:switch to|select|use|切换到|切換到|开启|開啟)\s*(?:chat|chat mode|对话|对话模式|對話|對話模式|聊天)(?:\b|(?=$|[\s,，。：:()（）]))/i;
+  const UPSELL = /\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b|升级|升級|解锁|解鎖/;
   const NOISE_TOKENS = new Set([
     "new",
     "beta",
     "preview",
     "experimental",
+    "labs",
+    "新",
+    "测试版",
+    "測試版",
+    "实验",
+    "實驗",
+    "预览",
+    "預覽",
+    "抢先体验",
+    "搶先體驗",
     "forum",
+    "checklist",
+    "assignment",
     "sparkles",
     "bolt",
+    "computer",
+    "web",
     "psychology",
     "smart",
     "task_alt",
@@ -330,7 +416,7 @@ export function inspectComposerModeInPage(opts) {
     "desktop_windows",
   ]);
   const LIGATURE_PREFIX_RE =
-    /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
+    /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|(?:forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
 
   const norm = (raw) => {
     let s = String(raw || "").trim();
@@ -363,19 +449,39 @@ export function inspectComposerModeInPage(opts) {
   };
 
   const LEAF_ICON_SEL =
-    "mat-icon, google-symbol, svg, i.material-icons, .material-icons, .google-material-symbols, .material-symbols-outlined, .material-symbols-rounded";
+    "mat-icon, gem-icon, google-symbol, svg, i.material-icons, .material-icons, .google-symbols, .google-material-symbols, .material-symbols-outlined, .material-symbols-rounded, [data-mat-icon-type], [aria-hidden='true'].icon";
   const cleanText = (el) => {
     try {
       const clone = el.cloneNode(true);
-      clone.querySelectorAll?.(LEAF_ICON_SEL).forEach((n) => n.remove());
-      return clone.textContent || "";
+      clone.querySelectorAll?.(LEAF_ICON_SEL).forEach((n) => {
+        try {
+          n.replaceWith(" ");
+        } catch {
+          n.remove();
+        }
+      });
+      const parts = [];
+      const stack = [clone];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur) continue;
+        if (cur.nodeType === 3) {
+          const v = String(cur.nodeValue || "").trim();
+          if (v) parts.push(v);
+        } else if (cur.childNodes && cur.childNodes.length) {
+          for (let i = cur.childNodes.length - 1; i >= 0; i -= 1) {
+            stack.push(cur.childNodes[i]);
+          }
+        }
+      }
+      return parts.join(" ");
     } catch {
       return el.textContent || "";
     }
   };
 
   const SKIP_CLOSEST_SEL =
-    "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, mat-nav-list, model-response, user-query, [role='menu']";
+    "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, mat-nav-list, model-response, user-query, [role='menu']";
   const shouldSkipNode = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = String(el.tagName || "").toLowerCase();
@@ -384,7 +490,6 @@ export function inspectComposerModeInPage(opts) {
       tag === "side-navigation-v2" ||
       tag === "conversations-list" ||
       tag === "mat-sidenav" ||
-      tag === "nav" ||
       tag === "mat-nav-list" ||
       tag === "model-response" ||
       tag === "user-query" ||
@@ -401,7 +506,7 @@ export function inspectComposerModeInPage(opts) {
   };
 
   const MATCH_SEL =
-    'button[data-mode], [role="tab"], [role="radio"], mat-button-toggle, mdc-segmented-button, .mdc-segmented-button__segment, button, [role="button"]';
+    'button[data-mode], [data-mode], [role="tab"], [role="radio"], [role="option"], [role="switch"], mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, button, [role="button"], label, [data-test-id*="mode" i], [data-test-id*="task" i], [data-test-id*="agent" i], [data-test-id*="remy" i]';
   const visitedSubtrees = new Set();
   const seenCandidates = new Set();
   const candidates = [];
@@ -445,24 +550,70 @@ export function inspectComposerModeInPage(opts) {
   }
   walk(document.body || document.documentElement || document, 0);
 
+  const classTokens = (node) => {
+    const raw = typeof node?.className === "string" ? node.className : String(node?.getAttribute?.("class") || "");
+    return raw ? raw.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  };
+  const radioForLabel = (el) => {
+    if (!el || String(el.tagName || "").toLowerCase() !== "label") return null;
+    try {
+      if (el.control && String(el.control.tagName || "").toLowerCase() === "input") return el.control;
+    } catch {}
+    try {
+      const inner = el.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (inner) return inner;
+    } catch {}
+    try {
+      const forId = el.getAttribute("for");
+      if (forId) {
+        const root = el.getRootNode?.() || document;
+        const target = root.getElementById?.(forId) || document.getElementById?.(forId);
+        if (target && String(target.tagName || "").toLowerCase() === "input") return target;
+      }
+    } catch {}
+    return null;
+  };
+
+  const DISABLED_CLASSES = new Set([
+    "is-disabled",
+    "disabled",
+    "locked",
+    "mat-mdc-button-disabled",
+    "mdc-segmented-button__segment--disabled",
+    "mat-button-toggle-disabled",
+    "mdc-evolution-chip--disabled",
+    "mat-mdc-chip-disabled",
+  ]);
+  const hasDisabledClass = (node) => classTokens(node).some((tok) => DISABLED_CLASSES.has(tok));
+
   const isDisabledEl = (el) => {
     if (!el) return true;
     if (
       el.disabled === true ||
       el.getAttribute("aria-disabled") === "true" ||
       el.hasAttribute("disabled") ||
-      /\b(disabled|locked)\b/.test(String(el.className || "").toLowerCase())
+      hasDisabledClass(el)
     ) {
       return true;
     }
-    const host = el.closest?.("mat-button-toggle, mdc-segmented-button, .mdc-segmented-button__segment");
-    if (host && (host.getAttribute("aria-disabled") === "true" || host.hasAttribute("disabled"))) {
+    const radio = radioForLabel(el);
+    if (radio && (radio.disabled === true || radio.getAttribute("aria-disabled") === "true" || radio.hasAttribute("disabled"))) {
+      return true;
+    }
+    const host = el.closest?.("mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment");
+    if (host && (host.getAttribute("aria-disabled") === "true" || host.hasAttribute("disabled") || hasDisabledClass(host))) {
       return true;
     }
     const tag = String(el.tagName || "").toLowerCase();
-    if (tag === "mat-button-toggle" || tag === "mdc-segmented-button") {
+    if (tag === "mat-button-toggle" || tag === "mat-chip-option" || tag === "mdc-segmented-button") {
       const innerBtn = el.querySelector?.("button");
-      if (innerBtn && (innerBtn.disabled === true || innerBtn.getAttribute("aria-disabled") === "true" || innerBtn.hasAttribute("disabled"))) {
+      if (
+        innerBtn &&
+        (innerBtn.disabled === true ||
+          innerBtn.getAttribute("aria-disabled") === "true" ||
+          innerBtn.hasAttribute("disabled") ||
+          hasDisabledClass(innerBtn))
+      ) {
         return true;
       }
     }
@@ -472,16 +623,32 @@ export function inspectComposerModeInPage(opts) {
   const unwrapTarget = (el) => {
     if (!el) return el;
     const tag = String(el.tagName || "").toLowerCase();
-    const cls = String(el.className || "").toLowerCase();
-    if (tag !== "button" && (tag === "mat-button-toggle" || tag === "mdc-segmented-button" || /\bmdc-segmented-button\b/.test(cls))) {
+    const toks = classTokens(el);
+    if (
+      tag !== "button" &&
+      (tag === "mat-button-toggle" ||
+        tag === "mat-chip-option" ||
+        tag === "mdc-segmented-button" ||
+        toks.includes("mdc-segmented-button") ||
+        toks.includes("mdc-evolution-chip"))
+    ) {
       const inner = el.querySelector?.("button");
       if (inner && isVis(inner)) return inner;
     }
     return el;
   };
 
-  const ACTIVE_CLS_RE =
-    /\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked|mdc-segmented-button__segment--selected)\b/;
+  const ACTIVE_CLASSES = new Set([
+    "selected",
+    "active",
+    "is-active",
+    "is-selected",
+    "mdc-tab--active",
+    "mat-button-toggle-checked",
+    "mdc-segmented-button__segment--selected",
+    "mdc-evolution-chip--selected",
+    "mat-mdc-chip-selected",
+  ]);
   const isNodeActive = (node) => {
     if (!node) return false;
     if (
@@ -494,36 +661,53 @@ export function inspectComposerModeInPage(opts) {
     ) {
       return true;
     }
-    return ACTIVE_CLS_RE.test(String(node.className || "").toLowerCase());
+    return classTokens(node).some((tok) => ACTIVE_CLASSES.has(tok));
   };
   const isActiveEl = (el) => {
     if (!el) return false;
     if (isNodeActive(el)) return true;
-    const parent = el.closest?.("mat-button-toggle, mdc-segmented-button, .mdc-segmented-button__segment, [role='tab'], [role='radio']");
+    const radio = radioForLabel(el);
+    if (radio && radio.checked === true) return true;
+    const parent = el.closest?.(
+      "mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, [role='tab'], [role='radio'], [role='option'], [role='switch']"
+    );
     if (parent && parent !== el && isNodeActive(parent)) return true;
     const child = el.querySelector?.(
-      "button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [aria-current='true'], [data-state='active'], [data-active='true'], .mdc-segmented-button__segment--selected, .mat-button-toggle-checked"
+      "button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [aria-current='true'], [data-state='active'], [data-active='true'], .mdc-segmented-button__segment--selected, .mat-button-toggle-checked, .mdc-evolution-chip--selected, .mat-mdc-chip-selected, input[type='radio']:checked, input[type='checkbox']:checked"
     );
     return Boolean(child);
   };
 
   const classifyEl = (el) => {
     const dm = String(el.getAttribute("data-mode") || "").trim().toLowerCase();
-    if (dm === "task" || dm === "agent") return "task";
+    if (dm === "task" || dm === "tasks" || dm === "agent") return "task";
     if (dm === "chat") return "chat";
-    for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
+    const fields = [
+      { raw: cleanText(el), descriptive: false },
+      { raw: el.getAttribute("aria-label"), descriptive: true },
+      { raw: el.getAttribute("title"), descriptive: true },
+    ];
+    for (const { raw, descriptive } of fields) {
       const label = norm(raw);
       if (!label) continue;
       if (UPSELL.test(label)) {
-        if (/\b(task|agent)\b|任务|智能体/.test(label)) return "upsell";
+        if (/\b(tasks?|agent)\b|任务|任務|智能体/.test(label)) return "upsell";
         continue;
       }
       if (TASK.includes(label)) return "task";
       if (CHAT.includes(label)) return "chat";
+      if (descriptive && !/scheduled/.test(label)) {
+        if (TASK_DESC_RE.test(label)) return "task";
+        if (CHAT_DESC_RE.test(label)) return "chat";
+      }
     }
     const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
-    if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
-      if (/(^|[-_])(task|agent)([-_]|$)/.test(testId)) return "task";
+    if (
+      testId &&
+      !/scheduled|stop|cancel|plan|confirm|control|browser|takeover|relinquish/.test(testId) &&
+      /(mode|toggle|tab|button|switch|pill|chip)/.test(testId)
+    ) {
+      if (/(^|[-_])(tasks?|agent|remy|spark)([-_]|$)/.test(testId)) return "task";
       if (/(^|[-_])chat([-_]|$)/.test(testId)) return "chat";
     }
     return "";
@@ -592,7 +776,7 @@ export function inspectComposerModeInPage(opts) {
   }
 
   const available = hasTask;
-  const conclusive = hasTask || hasChat || upsell || (isHydratedZeroState && !hasDisabledTask);
+  const conclusive = hasTask || hasChat || upsell;
   const reason = hasTask
     ? "task_toggle_found"
     : hasDisabledTask
@@ -602,7 +786,7 @@ export function inspectComposerModeInPage(opts) {
         : hasChat
           ? "chat_only_toggle"
           : isHydratedZeroState
-            ? "zero_state_no_task_toggle"
+            ? "zero_state_no_mode_toggle"
             : "inconclusive";
 
   let found = false;

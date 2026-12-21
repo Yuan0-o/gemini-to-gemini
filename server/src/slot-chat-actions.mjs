@@ -3251,10 +3251,12 @@ export async function configurePageComposer(
         try {
           const btnLoc = page
             .locator("main, input-area-v2")
-            .locator('button:visible, [role="tab"]:visible, [role="radio"]:visible')
+            .locator(
+              'button:visible, [role="tab"]:visible, [role="radio"]:visible, [role="option"]:visible, [role="switch"]:visible, mat-chip-option:visible, label:visible'
+            )
             .filter({
               hasText:
-                /^\s*(?:[a-z0-9_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i,
+                /^\s*(?:[a-z0-9_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|任務|任務模式|智能体|智能体模式|智慧體|智慧體模式)(?:\s*(?:New|Beta|Preview|Labs|新|测试版|測試版|实验|實驗|预览|預覽))?\s*$/i,
             })
             .first();
           if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
@@ -3270,25 +3272,25 @@ export async function configurePageComposer(
       }
       const chatOnly = Boolean(state?.chatFound && !state?.found) || Boolean(state?.upgradeFound && !state?.found);
       const zeroStateUnavailable = Boolean(state?.isHydratedZeroState) && !state?.found && !state?.disabled && !chatOnly;
-      if (chatOnly || zeroStateUnavailable) {
+      if (chatOnly) {
         reportEvidence({
           available: false,
           conclusive: true,
-          ...(zeroStateUnavailable
-            ? {
-                reason: "zero_state_no_task_toggle",
-                currentModelText: state?.currentModelText || "",
-                composerControls: state?.composerControls || [],
-              }
-            : {}),
         });
+      } else if (zeroStateUnavailable) {
+        try {
+          console.info("[task] zero_state_controls", {
+            currentModelText: String(state?.currentModelText || ""),
+            controls: Array.isArray(state?.composerControls) ? state.composerControls.slice(0, 25) : [],
+          });
+        } catch {}
       }
       const reason = state?.disabled
         ? "task_toggle_disabled"
         : chatOnly
           ? "task_toggle_chat_only"
           : zeroStateUnavailable
-            ? "zero_state_no_task_toggle"
+            ? "zero_state_no_mode_toggle"
             : state?.clicked
               ? "task_toggle_clicked_not_active"
               : "task_toggle_missing";
@@ -3297,7 +3299,7 @@ export async function configurePageComposer(
         : chatOnly
           ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
           : zeroStateUnavailable
-            ? "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent."
+            ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
             : state?.clicked
               ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
               : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
@@ -3316,7 +3318,7 @@ export async function configurePageComposer(
       err.code = "TASK_TOGGLE_UNVERIFIED";
       err.status = 502;
       err.reason = reason;
-      err.showRetry = !(state?.disabled || chatOnly || zeroStateUnavailable);
+      err.showRetry = !(state?.disabled || chatOnly);
       err.taskToggle = state;
       throw err;
     }
@@ -3325,9 +3327,12 @@ export async function configurePageComposer(
       try {
         const btnLoc = page
           .locator("main, input-area-v2")
-          .locator('button:visible, [role="tab"]:visible, [role="radio"]:visible')
+          .locator(
+            'button:visible, [role="tab"]:visible, [role="radio"]:visible, [role="option"]:visible, [role="switch"]:visible, mat-chip-option:visible, label:visible'
+          )
           .filter({
-            hasText: /^\s*(?:[a-z0-9_]+\s*)*(Chat|Chat mode|对话|对话模式|聊天)(?:\s*(?:New|Beta|Preview))?\s*$/i,
+            hasText:
+              /^\s*(?:[a-z0-9_]+\s*)*(Chat|Chat mode|对话|对话模式|對話|對話模式|聊天)(?:\s*(?:New|Beta|Preview|Labs|新|测试版|測試版|实验|實驗|预览|預覽))?\s*$/i,
           })
           .first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {

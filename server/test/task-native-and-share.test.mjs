@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import express from "express";
 import { chromium } from "playwright";
 
@@ -16,6 +20,7 @@ import { x11EnsureChatModeOnPage, x11SubmitPromptOnPage } from "../src/x11-nativ
 import { detectTaskToggleInPage, inspectComposerModeInPage, normalizeToggleLabel } from "../src/task-policy.mjs";
 import { inspectActiveGenerationOnPage } from "../src/active-generation.mjs";
 import { createWorkspaceRouter } from "../src/workspace-routes.mjs";
+import { createSlotPool } from "../src/slot-pool.mjs";
 
 let sharedBrowser = null;
 test.before(async () => {
@@ -233,9 +238,13 @@ test("workspace-routes: tier-presumed taskAccess, task/release watchRequestId, /
 
   let taskModeNegative = false;
   let slotTier = "pro";
+  let taskModePolicy = "auto";
   const runtime = {
     slotId: "slot-pro-1",
     page,
+    get taskModePolicy() {
+      return taskModePolicy;
+    },
     lastHealth: { online: true, googleSignedIn: true, taskModeAvailable: false },
     cachedGoogleProfile: {
       taskModeAvailable: false,
@@ -244,7 +253,11 @@ test("workspace-routes: tier-presumed taskAccess, task/release watchRequestId, /
       },
     },
     getAccountTier: () => slotTier,
-    effectiveTaskModeAvailable: () => !taskModeNegative && (slotTier === "pro" || slotTier === "ultra"),
+    effectiveTaskModeAvailable: () => {
+      if (taskModePolicy === "disabled") return false;
+      if (taskModePolicy === "enabled") return true;
+      return !taskModeNegative && (slotTier === "pro" || slotTier === "ultra");
+    },
     findOpenPageForCid: () => page,
     getPageForCid: () => page,
     registerAbort: () => {},
@@ -342,10 +355,31 @@ test("workspace-routes: tier-presumed taskAccess, task/release watchRequestId, /
     assert.equal(negRes.json.taskModeAvailable, false, "explicit negative disables tier presumption");
     taskModeNegative = false;
 
-    // 2b. Non-task conversation on a slot with no detected toggle is gated 403 on /task/release,
+    // 2b. Under policy=auto with no detected toggle, non-task conv is gated 403 on /task/release,
     // while a known task conversation (cid-task-live) is allowed even before /app toggle scrape.
     const gatedRes = await reqJson("POST", "/api/gemini/task/release", { cid: "cid-plain-chat", reason: "user" });
-    assert.equal(gatedRes.status, 403);
+    assert.equal(gatedRes.status, 403, "non-task conversation is gated 403 without detected toggle or enabled policy");
+
+    // 2c. Explicit admin policy "enabled" forces taskModeAvailable:true on /status & /models even on free tier + stale negative,
+    // and grants /task/release on that slot before upstream toggle scrape.
+    slotTier = "free";
+    taskModeNegative = true;
+    taskModePolicy = "enabled";
+    const enStatus = await reqJson("GET", "/api/gemini/status");
+    assert.equal(enStatus.status, 200);
+    assert.equal(enStatus.json.taskModePolicy, "enabled");
+    assert.equal(enStatus.json.taskModeAvailable, true, "policy=enabled forces taskModeAvailable:true on /status");
+    assert.equal(enStatus.json.taskModeNegative, false, "policy=enabled clears taskModeNegative on /status");
+    const enModels = await reqJson("GET", "/api/gemini/models");
+    assert.equal(enModels.status, 200);
+    assert.equal(enModels.json.taskModePolicy, "enabled");
+    assert.equal(enModels.json.taskModeAvailable, true, "policy=enabled forces taskModeAvailable:true on /models");
+    assert.equal(enModels.json.taskModeNegative, false, "policy=enabled clears taskModeNegative on /models");
+    const enRelease = await reqJson("POST", "/api/gemini/task/release", { cid: "cid-plain-chat", reason: "user" });
+    assert.equal(enRelease.status, 200, "policy=enabled unlocks task context even before toggle scrape");
+    slotTier = "pro";
+    taskModePolicy = "auto";
+    taskModeNegative = false;
 
     // 3. POST /task/release starts watch job and returns watchRequestId when generating / plan running
     const relRes = await reqJson("POST", "/api/gemini/task/release", { cid: "cid-task-live", reason: "user" });
@@ -717,12 +751,13 @@ test("X11 Task submission: selects model FIRST before Task toggle, aborts cleanl
   try {
     await page.goto(`http://127.0.0.1:${port}/app`, { waitUntil: "domcontentloaded" });
 
-    // Hydrated zero-state /app without Task toggle -> conclusive negative
+    // Passive detectTaskToggleInPage on hydrated /app without any toggle (e.g. Auto / pre-hydration)
+    // MUST return conclusive: false so it never poisons taskModeNegative = true!
     const zeroEv = await page.evaluate(detectTaskToggleInPage);
     assert.equal(zeroEv.isHydratedZeroState, true);
     assert.equal(zeroEv.available, false);
-    assert.equal(zeroEv.conclusive, true);
-    assert.equal(zeroEv.reason, "zero_state_no_task_toggle");
+    assert.equal(zeroEv.conclusive, false, "passive zero-state absence must stay inconclusive");
+    assert.equal(zeroEv.reason, "zero_state_no_mode_toggle");
     assert.ok(Array.isArray(zeroEv.composerControls) && zeroEv.composerControls.length > 0);
 
     const callOrder = [];
@@ -751,9 +786,8 @@ test("X11 Task submission: selects model FIRST before Task toggle, aborts cleanl
         }),
       (err) =>
         err.code === "TASK_TOGGLE_UNVERIFIED" &&
-        err.reason === "zero_state_no_task_toggle" &&
-        err.showRetry === false &&
-        /not enabled on this Google workspace upstream/i.test(err.message),
+        err.reason === "zero_state_no_mode_toggle" &&
+        err.showRetry === true,
     );
     assert.equal(pasted.length, 0, "must NEVER paste prompt when Task toggle fails before paste");
     const editorText = await page.evaluate(() => document.getElementById("ed").textContent || "");
@@ -761,12 +795,158 @@ test("X11 Task submission: selects model FIRST before Task toggle, aborts cleanl
     const selIdx = callOrder.indexOf("selectModel:neon");
     const modeIdx = callOrder.indexOf("ensureMode:task");
     assert.ok(selIdx >= 0 && modeIdx > selIdx, `selectModel must run before ensureMode, got ${JSON.stringify(callOrder)}`);
-    assert.equal(evidenceLog.length, 1);
-    assert.equal(evidenceLog[0].available, false);
-    assert.equal(evidenceLog[0].conclusive, true);
-    assert.equal(evidenceLog[0].reason, "zero_state_no_task_toggle");
+    assert.equal(evidenceLog.length, 0, "zero-state miss must NOT emit conclusive negative evidence");
   } finally {
     await new Promise((resolve) => srv.close(resolve));
     await context.close();
+  }
+});
+
+test("Task toggle detector: handles <gem-icon>, .google-symbols, <nav>, disabled:opacity-50, Traditional Chinese, radio labels, and mat-chip-option", async () => {
+  // Verify single-word Material Symbol ligatures + localized badges without breaking plain "Chat" or "Schedule task"
+  assert.equal(normalizeToggleLabel("Chat"), "chat");
+  assert.equal(normalizeToggleLabel("Chat mode"), "chat mode");
+  assert.equal(normalizeToggleLabel("forumChat"), "chat");
+  assert.equal(normalizeToggleLabel("chatChat"), "chat");
+  assert.equal(normalizeToggleLabel("checklistTask"), "task");
+  assert.equal(normalizeToggleLabel("assignmentTasks"), "tasks");
+  assert.equal(normalizeToggleLabel("boltTask"), "task");
+  assert.equal(normalizeToggleLabel("Task 測試版"), "task");
+  assert.equal(normalizeToggleLabel("任務 新"), "任務");
+  assert.equal(normalizeToggleLabel("Schedule task"), "schedule task");
+
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // 1. Live gemini.google.com pattern: <nav> wrapper + <gem-icon> + <span class="google-symbols"> + Tailwind disabled:opacity-50
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <nav aria-label="Mode switcher">
+            <button id="chat-btn" class="disabled:opacity-50 is-active" aria-pressed="true">
+              <span class="google-symbols">forum</span><span>Chat</span>
+            </button>
+            <button id="task-btn" class="disabled:opacity-50" aria-pressed="false">
+              <gem-icon><span class="google-symbols">checklist</span></gem-icon><span>Task</span><span class="badge">Labs</span>
+            </button>
+          </nav>
+        </input-area-v2>
+      </main>
+    </body></html>`);
+
+    const det1 = await page.evaluate(detectTaskToggleInPage);
+    assert.equal(det1.hasChat, true, "must detect Chat with .google-symbols inside <nav> and disabled:opacity-50");
+    assert.equal(det1.hasTask, true, "must detect Task with <gem-icon> inside <nav> and disabled:opacity-50");
+    assert.equal(det1.hasDisabledTask, false, "disabled:opacity-50 utility class must NOT count as disabled");
+    assert.equal(det1.available, true);
+    assert.equal(det1.conclusive, true);
+
+    // 2. Traditional Chinese + visible <label> wrapping opacity-0 <input type="radio">
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <nav>
+          <label id="chat-lbl"><input type="radio" name="m" value="chat" checked style="opacity:0"><span>對話</span></label>
+          <label id="task-lbl"><input type="radio" name="m" value="task" style="opacity:0"><span>任務</span><span>測試版</span></label>
+        </nav>
+      </main>
+    </body></html>`);
+
+    const det2 = await page.evaluate(inspectComposerModeInPage, { targetMode: "task", click: true });
+    assert.equal(det2.hasChat, true, "must detect Traditional Chinese 對話");
+    assert.equal(det2.hasTask, true, "must detect Traditional Chinese 任務");
+    assert.equal(det2.found, true);
+    assert.equal(det2.clicked, true);
+    const det2After = await page.evaluate(inspectComposerModeInPage, { targetMode: "task" });
+    assert.equal(det2After.active, true, "clicking radio <label> must activate Task");
+
+    // 3. Descriptive aria-label + mat-chip-option
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <mat-chip-option id="chip-chat" class="mdc-evolution-chip mdc-evolution-chip--selected" aria-label="Switch to Chat mode">
+          <button><span>對話模式</span></button>
+        </mat-chip-option>
+        <mat-chip-option id="chip-task" class="mdc-evolution-chip" aria-label="Switch to Task mode" data-test-id="remy-mode-chip">
+          <button><span>Tasks</span></button>
+        </mat-chip-option>
+      </main>
+    </body></html>`);
+    const det3 = await page.evaluate(detectTaskToggleInPage);
+    assert.equal(det3.hasChat, true);
+    assert.equal(det3.hasTask, true);
+    assert.equal(det3.available, true);
+  } finally {
+    await context.close();
+  }
+});
+
+test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable, reloadSlots syncs policy + clears stale negative, getSlotTier falls back to DB", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE gemini_slots (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      proxy_override TEXT NOT NULL DEFAULT '',
+      task_mode_policy TEXT NOT NULL DEFAULT 'auto',
+      task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only',
+      account_tier TEXT NOT NULL DEFAULT '',
+      profile_dir TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+  `);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "g2g-task-hidden-"));
+  const profileDir = path.join(tmpRoot, "p1");
+  const cacheBaseDir = path.join(tmpRoot, "cache");
+  db.prepare(
+    "INSERT INTO gemini_slots(id, name, enabled, task_mode_policy, task_takeover_policy, account_tier, profile_dir, created_at, updated_at) VALUES (?, ?, 1, 'auto', 'dedicated_only', 'pro', ?, '2026-01-01', '2026-01-01')"
+  ).run("slot-1", "Slot 1", profileDir);
+
+  const pool = createSlotPool({ db, cacheBaseDir });
+  try {
+    // Cold runtime tier lookup falls back to SQLite account_tier
+    assert.equal(pool.getSlotTier("slot-1"), "pro", "cold slot must fall back to DB account_tier");
+
+    const rt = pool.getSlotRuntime("slot-1");
+    rt.lastHealth.googleSignedIn = true;
+    // Passive inconclusive zero-state evidence must NOT poison taskModeNegative
+    rt._applyTaskEvidence({
+      available: false,
+      conclusive: false,
+      isHydratedZeroState: true,
+      reason: "zero_state_no_mode_toggle",
+    });
+    assert.equal(Boolean(rt.cachedGoogleProfile.taskModeNegative), false);
+    assert.equal(rt.effectiveTaskModeAvailable(true), true, "Pro slot stays available on passive zero-state miss");
+
+    // Simulate stale negative (e.g. from chat-only observation) on a free/unscraped slot
+    rt.cachedGoogleProfile.tier = "free";
+    rt._applyTaskEvidence({ available: false, conclusive: true, hasChat: true, hasTask: false });
+    assert.equal(rt.cachedGoogleProfile.taskModeNegative, true);
+    assert.equal(rt.effectiveTaskModeAvailable(true), false);
+
+    // Admin updates DB to task_mode_policy = 'enabled' and calls reloadSlots()
+    db.prepare("UPDATE gemini_slots SET task_mode_policy = 'enabled' WHERE id = ?").run("slot-1");
+    await pool.reloadSlots();
+
+    assert.equal(rt.taskModePolicy, "enabled", "reloadSlots must sync rt.taskModePolicy");
+    assert.equal(rt.cachedGoogleProfile.taskModeNegative, false, "reloadSlots must clear stale taskModeNegative on policy change");
+    assert.equal(rt.effectiveTaskModeAvailable(true), true, "policy=enabled forces effectiveTaskModeAvailable(true) even on free tier");
+    assert.equal(rt.lastHealth.taskModeAvailable, true, "reloadSlots recomputes lastHealth.taskModeAvailable");
+    assert.equal(rt.lastHealth.taskModeNegative, false, "reloadSlots recomputes lastHealth.taskModeNegative");
+    assert.equal(rt.effectiveTaskModeAvailable(false), false, "signed-out slot still returns false");
+
+    // Admin disables Task
+    db.prepare("UPDATE gemini_slots SET task_mode_policy = 'disabled' WHERE id = ?").run("slot-1");
+    await pool.reloadSlots();
+    assert.equal(rt.taskModePolicy, "disabled");
+    assert.equal(rt.effectiveTaskModeAvailable(true), false, "policy=disabled always returns false");
+    assert.equal(rt.lastHealth.taskModeAvailable, false);
+  } finally {
+    await pool.shutdownAll();
+    db.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

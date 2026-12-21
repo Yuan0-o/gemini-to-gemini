@@ -190,6 +190,20 @@ test("app-store setSlotStatus: stale taskModeAvailable:false on Pro/Ultra never 
   adminStore.setSlotStatus({ accountTier: "pro", taskModeAvailable: false, taskModePolicy: "admin_only" });
   assert.equal(adminStore.getState().mode, "task");
 
+  // Policy dedicated_only on shared slot flips non-admin to chat, keeps task for admin
+  store.setSlotStatus({ accountTier: "pro", taskModeAvailable: true, taskModePolicy: "auto", isSharedSlot: true });
+  store.setMode("task");
+  store.setSlotStatus({ accountTier: "pro", taskModeAvailable: true, taskModePolicy: "dedicated_only", isSharedSlot: true });
+  assert.equal(store.getState().mode, "chat");
+  adminStore.setSlotStatus({ accountTier: "pro", taskModeAvailable: true, taskModePolicy: "dedicated_only", isSharedSlot: true });
+  assert.equal(adminStore.getState().mode, "task");
+
+  // Policy enabled exempts stale taskModeNegative & free tier from resetting task -> chat
+  store.setSlotStatus({ accountTier: "free", taskModePolicy: "enabled", taskModeAvailable: false, taskModeNegative: true });
+  store.setMode("task");
+  store.setSlotStatus({ accountTier: "free", taskModePolicy: "enabled", taskModeAvailable: false, taskModeNegative: true });
+  assert.equal(store.getState().mode, "task");
+
   store.destroy();
   adminStore.destroy();
 });
@@ -368,14 +382,33 @@ test("turn-renderer executeShare: loading state, copyable URL button, and server
   overlays.destroy();
 });
 
-test("tier merge + separate chat/task models + picker quota endpoint wiring", async () => {
+test("tier + Task metadata merge across partial same-slot updates + separate chat/task models + picker quota endpoint wiring", async () => {
   const storage = memoryStorage();
   const store = createAppStore({ doc: null, win: null, themeStorage: storage, initialState: { user: { id: "u1", username: "ZZY", role: "user" } } });
-  store.setSlotStatus({ slotId: "s1", accountTier: "pro", taskModeAvailable: true });
-  store.setSlotStatus({ slotId: "s1", ready: true }); // refresh without tier
-  assert.equal(store.getState().slotStatus.accountTier, "pro", "tier survives status refresh");
-  store.setSlotStatus({ slotId: "s2", ready: true }); // different slot: no inherit
+  store.setSlotStatus({
+    slotId: "s1",
+    accountTier: "pro",
+    taskModePolicy: "enabled",
+    taskTakeoverPolicy: "admin_only",
+    taskModeAvailable: true,
+    taskTakeoverAvailable: false,
+    isSharedSlot: true,
+  });
+  // Partial same-slot update (like admin-console login sync) preserves tier & Task metadata
+  store.setSlotStatus({ slotId: "s1", ready: true, online: true });
+  assert.equal(store.getState().slotStatus.accountTier, "pro", "tier survives partial status refresh");
+  assert.equal(store.getState().slotStatus.taskModePolicy, "enabled", "taskModePolicy survives partial status refresh");
+  assert.equal(store.getState().slotStatus.taskTakeoverPolicy, "admin_only", "taskTakeoverPolicy survives partial status refresh");
+  assert.equal(store.getState().slotStatus.taskModeAvailable, true, "taskModeAvailable survives partial status refresh");
+  assert.equal(store.getState().slotStatus.taskTakeoverAvailable, false, "taskTakeoverAvailable survives partial status refresh");
+  assert.equal(store.getState().slotStatus.isSharedSlot, true, "isSharedSlot survives partial status refresh");
+
+  // Switching to a different slot must NOT inherit previous slot's tier or Task policy/availability
+  store.setSlotStatus({ slotId: "s2", ready: true });
   assert.equal(store.getState().slotStatus.accountTier, undefined);
+  assert.equal(store.getState().slotStatus.taskModePolicy, undefined);
+  assert.equal(store.getState().slotStatus.taskModeAvailable, undefined);
+
   store.setSlotStatus({ slotId: "s1", accountTier: "pro", taskModeAvailable: true });
   store.setModel("helium");
   store.setMode("task");
@@ -388,6 +421,9 @@ test("tier merge + separate chat/task models + picker quota endpoint wiring", as
 
   const mainJs = fs.readFileSync(MAIN_JS_PATH, "utf8");
   assert.match(mainJs, /getSlotQuotas/, "picker fetches quota for all slots on login");
+  // Client-side error handler must NOT set taskModeNegative on zero_state_no_task_toggle or when policy === enabled
+  assert.doesNotMatch(mainJs, /errReasonLower === "zero_state_no_task_toggle"/);
+  assert.match(mainJs, /errReasonLower === "task_toggle_chat_only"[\s\S]{0,80}curSlotPolicy !== "enabled"/);
   const calls = [];
   const api = createApiClient({ fetchImpl: async (url) => {
     calls.push(String(url));

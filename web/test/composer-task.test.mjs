@@ -1237,6 +1237,27 @@ test("Task pill tier table + thinking visibility", () => {
   assert.equal(taskModeAvailableFromState(st("",{})), false, "unknown only if confirmed");
   assert.equal(taskModeAvailableFromState(st("",{taskModeAvailable:true})), true);
   assert.equal(taskModeAvailableFromState(st("pro",{taskModeNegative:true})), false);
+  // Explicit policy="enabled" forces Task pill visible across every tier & even with stale taskModeNegative
+  for (const tier of ["", "free", "plus", "pro", "ultra"]) {
+    assert.equal(
+      taskModeAvailableFromState(st(tier, { taskModePolicy: "enabled", taskModeAvailable: false, taskModeNegative: true })),
+      true,
+      `policy=enabled must show Task pill for tier=${tier || "(unknown)"}`,
+    );
+  }
+  // dedicated_only hides Task for non-admins on shared slots, allows admins and dedicated slots
+  assert.equal(
+    taskModeAvailableFromState(st("pro", { taskModePolicy: "dedicated_only", isSharedSlot: true, taskModeAvailable: true })),
+    false,
+  );
+  assert.equal(
+    taskModeAvailableFromState({ role: "admin", mode: "chat", slotStatus: { accountTier: "pro", taskModePolicy: "dedicated_only", isSharedSlot: true, taskModeAvailable: true } }),
+    true,
+  );
+  assert.equal(
+    taskModeAvailableFromState(st("pro", { taskModePolicy: "dedicated_only", isSharedSlot: false, taskModeAvailable: true })),
+    true,
+  );
   assert.equal(thinkingVisibleFromState({ mode:"task", slotStatus:{accountTier:"pro"} }), false);
   assert.equal(thinkingVisibleFromState(st("pro")), true);
   assert.equal(thinkingVisibleFromState(st("free")), false);
@@ -1321,19 +1342,32 @@ test("Empty Task composer locks identical height to Chat despite wrapped placeho
     assert.equal(store.getState().mode, "chat");
     assert.equal(taskModeAvailableFromState(store.getState()), false);
 
-    // Non-retryable zero-state Task error surfaces honest copy with showRetry=false
+    // Non-retryable explicit showRetry=false surfaces honest copy with showRetry=false
     const tr = translateError(
       {
         status: 502,
         code: "TASK_TOGGLE_UNVERIFIED",
-        reason: "zero_state_no_task_toggle",
+        reason: "task_toggle_chat_only",
         showRetry: false,
-        message: "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent.",
+        message: "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat.",
       },
       { role: "user" },
     );
     assert.equal(tr.showRetry, false);
-    assert.match(tr.message, /not enabled on this Google workspace upstream/);
+    assert.match(tr.message, /not available on this account upstream/);
+
+    // Transient zero_state_no_mode_toggle stays retriable
+    const trRetry = translateError(
+      {
+        status: 502,
+        code: "TASK_TOGGLE_UNVERIFIED",
+        reason: "zero_state_no_mode_toggle",
+        showRetry: true,
+        message: "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry.",
+      },
+      { role: "user" },
+    );
+    assert.equal(trRetry.showRetry, true);
   } finally {
     globalThis.getComputedStyle = prevGetComputedStyle;
     composer.destroy();

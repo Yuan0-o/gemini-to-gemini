@@ -888,20 +888,53 @@ export function createAppStore(options = {}) {
 
   function setSlotStatus(slotStatus) {
     let next = slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus;
-    // Merge, don't replace, tier: a status refresh without tier fields
-    // must not wipe a known tier (that un-hid Carbon / hid Task). Only
-    // carry over for the same slot — a switch must not inherit tier.
-    if (next && typeof next === "object" && !tierFromSlotStatus(next)) {
-      const prev = state.slotStatus;
-      const prevTier = tierFromSlotStatus(prev);
+    // Merge, don't replace, tier & Task metadata for the same slot: a partial
+    // status refresh without tier/Task fields (e.g. from admin-console or auth
+    // handlers) must not wipe a known tier, taskModePolicy, or capability flag.
+    // Only carry over for the same slot — a switch must never inherit metadata.
+    const prev = state.slotStatus;
+    if (next && typeof next === "object" && prev && typeof prev === "object") {
       const idOf = (s) => String(s?.slotId || s?.id || s?.target || "").trim();
       const sameSlot = !idOf(next) || !idOf(prev) || idOf(next) === idOf(prev);
-      if (prevTier && sameSlot) {
-        next = {
-          ...next,
-          accountTier: prevTier,
-          health: { ...(next.health || {}), accountTier: prevTier },
-        };
+      if (sameSlot) {
+        if (!tierFromSlotStatus(next)) {
+          const prevTier = tierFromSlotStatus(prev);
+          if (prevTier) {
+            next = {
+              ...next,
+              accountTier: prevTier,
+              health: { ...(next.health || {}), accountTier: prevTier },
+            };
+          }
+        }
+        const merged = { ...next };
+        const mergedHealth = next.health && typeof next.health === "object" ? { ...next.health } : null;
+        if (merged.taskModePolicy === undefined && prev.taskModePolicy !== undefined) {
+          merged.taskModePolicy = prev.taskModePolicy;
+        }
+        if (merged.taskTakeoverPolicy === undefined && prev.taskTakeoverPolicy !== undefined) {
+          merged.taskTakeoverPolicy = prev.taskTakeoverPolicy;
+        }
+        if (merged.isSharedSlot === undefined && prev.isSharedSlot !== undefined) {
+          merged.isSharedSlot = prev.isSharedSlot;
+        }
+        if (merged.taskTakeoverAvailable === undefined && prev.taskTakeoverAvailable !== undefined) {
+          merged.taskTakeoverAvailable = prev.taskTakeoverAvailable;
+        }
+        const nextAvail = merged.taskModeAvailable ?? mergedHealth?.taskModeAvailable;
+        const prevAvail = prev.taskModeAvailable ?? prev.health?.taskModeAvailable;
+        if (nextAvail === undefined && prevAvail !== undefined) {
+          merged.taskModeAvailable = prevAvail;
+          if (mergedHealth) mergedHealth.taskModeAvailable = prevAvail;
+        }
+        const nextNeg = merged.taskModeNegative ?? mergedHealth?.taskModeNegative;
+        const prevNeg = prev.taskModeNegative ?? prev.health?.taskModeNegative;
+        if (nextNeg === undefined && prevNeg !== undefined) {
+          merged.taskModeNegative = prevNeg;
+          if (mergedHealth) mergedHealth.taskModeNegative = prevNeg;
+        }
+        if (mergedHealth) merged.health = mergedHealth;
+        next = merged;
       }
     }
     const tier = tierFromSlotStatus(next);
@@ -916,19 +949,26 @@ export function createAppStore(options = {}) {
     };
     if (state.mode === "task") {
       const effectiveTier = tier || tierFromSlotStatus(state.slotStatus);
-      const taskModel = coerceTaskModel(patch.model || state.model, effectiveTier);
-      if (taskModel) patch.model = taskModel;
       // Align with taskModeAvailableFromState: a stale taskModeAvailable:false
       // on a Pro/Ultra slot must NOT silently flip Task back to Chat. Only
-      // reset on a new conversation when policy explicitly disables Task,
-      // upstream conclusively reports taskModeNegative, or tier is
-      // conclusively Free/Plus with available === false.
+      // reset on a new conversation when policy explicitly restricts Task,
+      // upstream conclusively reports taskModeNegative (unless policy is
+      // "enabled"), or tier is conclusively Free/Plus with available === false
+      // (unless policy is "enabled").
       const policy = String(next?.taskModePolicy ?? state.slotStatus?.taskModePolicy ?? "").toLowerCase();
+      const isShared = Boolean(next?.isSharedSlot ?? state.slotStatus?.isSharedSlot);
+      const forceEnabled = policy === "enabled";
+      const taskModel =
+        coerceTaskModel(patch.model || state.model, effectiveTier) ||
+        (forceEnabled ? coerceTaskModel(patch.model || state.model, "plus") : null);
+      if (taskModel) patch.model = taskModel;
       const policyBlocks =
-        policy === "disabled" || (policy === "admin_only" && state.role !== "admin");
-      const negative = Boolean(next?.taskModeNegative || next?.health?.taskModeNegative);
+        policy === "disabled" ||
+        (policy === "admin_only" && state.role !== "admin") ||
+        (policy === "dedicated_only" && isShared && state.role !== "admin");
+      const negative = !forceEnabled && Boolean(next?.taskModeNegative || next?.health?.taskModeNegative);
       const available = next?.taskModeAvailable ?? next?.health?.taskModeAvailable;
-      const conclusiveNonProTier = effectiveTier === "free" || effectiveTier === "plus";
+      const conclusiveNonProTier = !forceEnabled && (effectiveTier === "free" || effectiveTier === "plus");
       const shouldResetToChat = policyBlocks || negative || (available === false && conclusiveNonProTier);
       if (shouldResetToChat && !state.cid && (state.activeTurns || []).length === 0) {
         patch.mode = "chat";

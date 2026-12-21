@@ -94,6 +94,7 @@ import {
   coerceModelForTier,
   filterModelsForTier,
   modelsForTier,
+  normalizeAccountTier,
   resolveAccountTier,
 } from "./model-tier.mjs";
 import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
@@ -1019,18 +1020,21 @@ export class GeminiSlotRuntime {
     }
     if (this.lastHealth && typeof this.lastHealth === "object") {
       this.lastHealth.taskModeAvailable = this.effectiveTaskModeAvailable();
-      this.lastHealth.taskModeNegative = Boolean(this.cachedGoogleProfile.taskModeNegative);
+      this.lastHealth.taskModeNegative =
+        this.taskModePolicy !== "enabled" && Boolean(this.cachedGoogleProfile.taskModeNegative);
     }
   }
 
-  // Effective capability for status/UI/send gating. Detected toggle wins;
-  // otherwise Pro/Ultra accounts are presumed Task-capable unless a
-  // conclusive chat-only pill was seen. Send still strict-verifies the
-  // upstream toggle and fails fast, so a wrong presumption never silently
-  // degrades to Chat.
+  // Effective capability for status/UI/send gating. Explicit admin
+  // taskModePolicy === "enabled" affirms Task capability; "disabled"
+  // always turns it off. Otherwise detected toggle wins, and Pro/Ultra
+  // accounts are presumed Task-capable unless a conclusive chat-only /
+  // upsell pill was seen. Send still strict-verifies the upstream toggle
+  // and fails fast, so a wrong presumption never silently degrades to Chat.
   effectiveTaskModeAvailable(signedInOverride = null) {
     const signedIn = signedInOverride ?? this.lastHealth?.googleSignedIn;
-    if (!signedIn) return false;
+    if (!signedIn || this.taskModePolicy === "disabled") return false;
+    if (this.taskModePolicy === "enabled") return true;
     if (this.cachedGoogleProfile?.taskModeAvailable) return true;
     if (this.cachedGoogleProfile?.taskModeNegative) {
       // Conclusive-negative expires after 4h so one bad check cannot
@@ -3252,7 +3256,10 @@ export class GeminiSlotRuntime {
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
       taskModeAvailable: this.effectiveTaskModeAvailable(signedIn),
-      taskModeNegative: signedIn ? Boolean(this.cachedGoogleProfile?.taskModeNegative) : false,
+      taskModeNegative:
+        signedIn && this.taskModePolicy !== "enabled"
+          ? Boolean(this.cachedGoogleProfile?.taskModeNegative)
+          : false,
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
       availableModels: filterModelsForTier(this.lastModels?.models, this.getAccountTier()),
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
@@ -3458,7 +3465,8 @@ export class GeminiSlotRuntime {
       this.lastHealth.googleSignedIn && !this.disposed && !this.isLoginLocked() && this.enabled
     );
     const taskModeAvailable = this.effectiveTaskModeAvailable();
-    const taskModeNegative = Boolean(this.cachedGoogleProfile?.taskModeNegative);
+    const taskModeNegative =
+      this.taskModePolicy !== "enabled" && Boolean(this.cachedGoogleProfile?.taskModeNegative);
     return {
       id: this.slotId,
       slotId: this.slotId,
@@ -3832,6 +3840,8 @@ export class SlotPoolManager extends EventEmitter {
       rt._loginLocked = this.loginLocks.has(id);
       this.runtimes.set(id, rt);
     } else {
+      const prevTaskModePolicy = rt.taskModePolicy;
+      const prevTaskTakeoverPolicy = rt.taskTakeoverPolicy;
       rt.name = String(row.name || id);
       rt.description = String(row.description || "");
       rt.profileDir = String(row.profile_dir || rt.profileDir);
@@ -3840,6 +3850,18 @@ export class SlotPoolManager extends EventEmitter {
       rt.taskTakeoverPolicy = normalizeTaskPolicy(row.task_takeover_policy, DEFAULT_TASK_TAKEOVER_POLICY);
       rt.enabled = Boolean(row.enabled);
       rt._loginLocked = this.loginLocks.has(id);
+      if (rt.taskModePolicy !== prevTaskModePolicy || rt.taskTakeoverPolicy !== prevTaskTakeoverPolicy) {
+        if (rt.cachedGoogleProfile && typeof rt.cachedGoogleProfile === "object") {
+          rt.cachedGoogleProfile.taskModeNegative = false;
+          rt.cachedGoogleProfile.taskModeNegativeAt = 0;
+          rt._loggedZeroStateControls = false;
+        }
+        if (rt.lastHealth && typeof rt.lastHealth === "object") {
+          rt.lastHealth.taskModeAvailable = rt.effectiveTaskModeAvailable();
+          rt.lastHealth.taskModeNegative =
+            rt.taskModePolicy !== "enabled" && Boolean(rt.cachedGoogleProfile?.taskModeNegative);
+        }
+      }
     }
     return rt;
   }
@@ -5095,12 +5117,32 @@ export class SlotPoolManager extends EventEmitter {
         continue;
       }
       const launchedProxy = rt._launchedProxyUrl || "";
+      const prevProxy = rt.getProxyUrl();
+      const prevTaskModePolicy = rt.taskModePolicy;
+      const prevTaskTakeoverPolicy = rt.taskTakeoverPolicy;
       rt.name = String(row.name || slotId);
       rt.description = String(row.description || "");
       rt.profileDir = String(row.profile_dir || rt.profileDir);
       rt.proxyOverride = String(row.proxy_override || "");
+      rt.taskModePolicy = normalizeTaskPolicy(row.task_mode_policy, DEFAULT_TASK_MODE_POLICY);
+      rt.taskTakeoverPolicy = normalizeTaskPolicy(row.task_takeover_policy, DEFAULT_TASK_TAKEOVER_POLICY);
       rt.enabled = Boolean(row.enabled);
       const nextProxy = rt.getProxyUrl();
+      const policyChanged =
+        rt.taskModePolicy !== prevTaskModePolicy || rt.taskTakeoverPolicy !== prevTaskTakeoverPolicy;
+      const proxyChanged = nextProxy !== prevProxy || (launchedProxy && launchedProxy !== nextProxy);
+      if (policyChanged || proxyChanged) {
+        if (rt.cachedGoogleProfile && typeof rt.cachedGoogleProfile === "object") {
+          rt.cachedGoogleProfile.taskModeNegative = false;
+          rt.cachedGoogleProfile.taskModeNegativeAt = 0;
+          rt._loggedZeroStateControls = false;
+        }
+      }
+      if (rt.lastHealth && typeof rt.lastHealth === "object") {
+        rt.lastHealth.taskModeAvailable = rt.effectiveTaskModeAvailable();
+        rt.lastHealth.taskModeNegative =
+          rt.taskModePolicy !== "enabled" && Boolean(rt.cachedGoogleProfile?.taskModeNegative);
+      }
 
       // If proxy changed (global OR slot override) while browser is running and not login-locked, recycle browser so new proxy takes effect immediately
       if (launchedProxy && launchedProxy !== nextProxy && rt.context && !this.loginLocks.has(slotId)) {
@@ -5342,10 +5384,17 @@ export class SlotPoolManager extends EventEmitter {
   }
 
   // Synchronous tier lookup for request-time model coercion. Unknown
-  // tier ("") never grants Carbon.
+  // tier ("") never grants Carbon. Falls back to persisted SQLite tier on
+  // cold runtimes before models/profile have been scraped.
   getSlotTier(slotId) {
     const rt = this.runtimes.get(slotId);
-    return rt && typeof rt.getAccountTier === "function" ? rt.getAccountTier() : "";
+    const liveTier = rt && typeof rt.getAccountTier === "function" ? rt.getAccountTier() : "";
+    if (liveTier) return liveTier;
+    try {
+      return normalizeAccountTier(this.getSlotRow(slotId)?.account_tier || "");
+    } catch {
+      return "";
+    }
   }
 
   coerceSlotModel(slotId, model) {

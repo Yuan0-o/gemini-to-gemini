@@ -1269,18 +1269,18 @@ export async function x11SubmitPromptOnPage(
         const chatOnly = Boolean(st.chatFound && !st.found) || Boolean(st.upgradeFound && !st.found);
         const zeroStateUnavailable =
           Boolean(st.isHydratedZeroState) && !st.found && !st.disabled && !chatOnly;
-        if (chatOnly || zeroStateUnavailable) {
+        if (chatOnly) {
           try {
             onTaskEvidence?.({
               available: false,
               conclusive: true,
-              ...(zeroStateUnavailable
-                ? {
-                    reason: "zero_state_no_task_toggle",
-                    currentModelText: st.currentModelText || "",
-                    composerControls: st.composerControls || [],
-                  }
-                : {}),
+            });
+          } catch {}
+        } else if (zeroStateUnavailable) {
+          try {
+            console.info("[task] zero_state_controls", {
+              currentModelText: String(st.currentModelText || ""),
+              controls: Array.isArray(st.composerControls) ? st.composerControls.slice(0, 25) : [],
             });
           } catch {}
         }
@@ -1289,7 +1289,7 @@ export async function x11SubmitPromptOnPage(
           : chatOnly
             ? "task_toggle_chat_only"
             : zeroStateUnavailable
-              ? "zero_state_no_task_toggle"
+              ? "zero_state_no_mode_toggle"
               : st.found
                 ? "task_toggle_clicked_not_active"
                 : "task_toggle_missing";
@@ -1298,7 +1298,7 @@ export async function x11SubmitPromptOnPage(
           : chatOnly
             ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
             : zeroStateUnavailable
-              ? "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent."
+              ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
               : st.found
                 ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
                 : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
@@ -1318,7 +1318,7 @@ export async function x11SubmitPromptOnPage(
         err.status = 502;
         err.toolId = "task";
         err.reason = reason;
-        err.showRetry = !(st.disabled || chatOnly || zeroStateUnavailable);
+        err.showRetry = !(st.disabled || chatOnly);
         err.taskToggle = st;
         throw err;
       }

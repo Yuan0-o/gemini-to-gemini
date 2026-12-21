@@ -4301,11 +4301,13 @@ function createAppController() {
 
     const errCodeUpper = String(meta?.code || "").toUpperCase();
     const errReasonLower = String(meta?.reason || "").trim().toLowerCase();
+    const curSlot = appStore.getState().slotStatus || {};
+    const curSlotPolicy = String(curSlot.taskModePolicy || "").trim().toLowerCase();
     if (
       errCodeUpper === "TASK_TOGGLE_UNVERIFIED" &&
-      (errReasonLower === "zero_state_no_task_toggle" || errReasonLower === "task_toggle_chat_only")
+      errReasonLower === "task_toggle_chat_only" &&
+      curSlotPolicy !== "enabled"
     ) {
-      const curSlot = appStore.getState().slotStatus || {};
       appStore.setSlotStatus({
         ...curSlot,
         taskModeAvailable: false,
@@ -4821,6 +4823,12 @@ function createAppController() {
             appStore.setSlotStatus({
               ...(st.slotStatus || {}),
               ...(accountTier ? { accountTier } : {}),
+              ...(typeof res?.taskModePolicy === "string" && res.taskModePolicy
+                ? { taskModePolicy: res.taskModePolicy }
+                : {}),
+              ...(typeof res?.taskTakeoverPolicy === "string" && res.taskTakeoverPolicy
+                ? { taskTakeoverPolicy: res.taskTakeoverPolicy }
+                : {}),
               ...(typeof res?.taskModeAvailable === "boolean"
                 ? { taskModeAvailable: res.taskModeAvailable }
                 : {}),

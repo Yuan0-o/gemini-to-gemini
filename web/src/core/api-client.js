@@ -266,7 +266,6 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         const nonRetriableTask =
           code === "TASK_TOGGLE_UNVERIFIED" &&
           (error?.showRetry === false ||
-            reason === "zero_state_no_task_toggle" ||
             reason === "task_toggle_chat_only" ||
             reason === "task_toggle_disabled");
         showRetry = code !== "QUOTA_EXHAUSTED" && !nonRetriableTask;
