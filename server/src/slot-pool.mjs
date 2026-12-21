@@ -1018,7 +1018,15 @@ export class GeminiSlotRuntime {
           return rt.page.evaluate(readQuotaInPage);
         }, { timeoutMs: 30000 });
         const q = quotaFromSnapshot(snap, this.pool.nowFn());
-        if (q) { this._quota = q; this._quotaAt = this.pool.nowFn(); }
+        if (q) {
+          this._quota = q; this._quotaAt = this.pool.nowFn();
+          // Usage page only renders quota for a signed-in account: repair
+          // any stale signed-out health (probe ran while page was /usage).
+          if (this.lastHealth && !this.lastHealth.googleSignedIn) {
+            this.lastHealth = { ...this.lastHealth, online: true, googleSignedIn: true, error: null };
+            this.lastError = "";
+          }
+        }
       } catch {}
       return this._quota || { supported: null, fiveHour: null, weekly: null, fetchedAt: null, stale: true };
     })().finally(() => { this._quotaInFlight = null; });

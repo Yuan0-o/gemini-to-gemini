@@ -11,3 +11,4 @@ test("ZZY all slots dynamic", async () => {
   db.prepare("INSERT INTO gemini_slots VALUES('s1',1,''),('s2',1,'')").run();
   assert.equal(listAllowed(db,"u1").length,2); assert.equal(isAllowed(db,"u1","s2"),true);
 });
+test("quota official reset times",()=>{ const q=parseQuotaText("Current usage 2% used\nResets at 15:18\nWeekly limit 0% used\nResets December 26 at 14:18", Date.parse("2026-12-21T12:00:00")); assert.equal(q.fiveHour.usedPct,2); assert.match(q.fiveHour.resetAt,/T15:18/); assert.match(q.weekly.resetAt,/12-26T14:18/); });

@@ -13,6 +13,7 @@ import {
   hasUserSlotsTable,
   hasSessionActiveSlotColumn,
   touchLastUsed,
+  isAllowed,
 } from "./user-slots.mjs";
 import { waitForProxyReady, testProxyUpstream, normalizeProxyUrl, maskProxyUrl } from "./proxy-net.mjs";
 import {
@@ -344,7 +345,10 @@ export function createServerRuntime({
         let status = "ready";
         if (!enabled) {
           status = "disabled";
-        } else if (rt?.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.googleSignedIn === false) {
+        } else if (rt?.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.googleSignedIn === false && !rt?._quota?.fiveHour) {
+          // A fetched quota proves the Google session is alive; a stale
+          // health probe (e.g. page left on /usage) must not label it
+          // "Google sign-in needed".
           status = "signin";
         }
         const rawTier =
@@ -508,7 +512,17 @@ export function createServerRuntime({
     }
 
     const sessionTarget = String(row.active_slot_target || "").trim();
-    const okTarget = String(row.ok_target || "").trim();
+    // Dynamic allow-list (ZZY primary: all enabled slots incl. future) has
+    // no user_slots row, so the JOIN misses; validate via isAllowed instead
+    // of treating the session as revoked on every request.
+    let okTarget = String(row.ok_target || "").trim();
+    if (!okTarget && sessionTarget && isAllowed(dbInstance, row.id, sessionTarget)) {
+      okTarget = parseTarget(sessionTarget).target;
+      const p = parseTarget(sessionTarget);
+      row.local_slot_id = p.localSlotId || "";
+      row.r_node = p.remoteNodeId || "";
+      row.r_slot = p.remoteSlotId || "";
+    }
     if (okTarget) {
       const rNode = String(row.r_node || "").trim();
       const rSlot = String(row.r_slot || "").trim();

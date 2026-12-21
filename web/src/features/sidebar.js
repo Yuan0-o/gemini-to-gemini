@@ -1740,13 +1740,9 @@ export function createSidebar(options = {}) {
       closeSettingsMenu();
       return;
     }
-    // Sidebar-footer popover (includeTheme: false) has no items for ordinary
-    // users (theme lives only in the chat-page avatar popover): never open
-    // an empty menu for them.
-    if (!includeTheme && !isAdminRole(store.getState().user)) {
-      closeSettingsMenu();
-      return;
-    }
+    // Sidebar-footer popover (includeTheme: false): quota + workspace
+    // switch for every signed-in user. Top-right avatar (includeTheme:
+    // true): theme switching only (+ log out).
     closeConversationMenu();
     closeSettingsMenu();
     settingsMenuOpen = true;
@@ -1782,7 +1778,7 @@ export function createSidebar(options = {}) {
       const currentTheme = currentState.themeMode;
 
       const sections = [];
-      if (includeTheme && currentState.user) {
+      if (!includeTheme && currentState.user) {
         // Platform account header: who is signed in on THIS platform
         // (never the shared Google slot identity).
         const accountHeader = doc.createElement("div");
@@ -1808,17 +1804,57 @@ export function createSidebar(options = {}) {
         }
         const usage = doc.createElement("div");
         usage.className = "gem-ws-popover-usage";
-        usage.textContent = "Usage …";
+        usage.setAttribute("data-quota-rows", "true");
+        const quotaRow = (label, w, weekly) => {
+          const row = doc.createElement("div");
+          row.className = "gem-quota-row";
+          const head = doc.createElement("div");
+          head.className = "gem-quota-head";
+          const name = doc.createElement("span");
+          name.className = "gem-quota-name";
+          name.textContent = label;
+          const pct = doc.createElement("span");
+          pct.className = "gem-quota-pct";
+          pct.textContent = w ? `${w.usedPct}% used` : "—";
+          head.appendChild(name); head.appendChild(pct);
+          row.appendChild(head);
+          if (!weekly && w) {
+            const bar = doc.createElement("div");
+            bar.className = "gem-quota-bar";
+            const fill = doc.createElement("span");
+            fill.className = "gem-quota-bar-fill";
+            fill.style.width = `${Math.max(0, Math.min(100, w.usedPct))}%`;
+            bar.appendChild(fill); row.appendChild(bar);
+          }
+          const reset = doc.createElement("div");
+          reset.className = "gem-quota-reset";
+          if (w?.resetAt) {
+            const d = new Date(w.resetAt);
+            const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+            reset.textContent = weekly
+              ? `Resets ${d.toLocaleDateString([], { month: "long", day: "numeric" })} at ${time}`
+              : `Resets at ${time}`;
+          }
+          row.appendChild(reset);
+          return row;
+        };
+        usage.appendChild(quotaRow("Current usage", null, false));
+        usage.appendChild(quotaRow("Weekly limit", null, true));
         api.getQuota?.().then((r) => {
           const q = r?.quota;
-          const fmt = (w) => w ? `${w.leftPct}% left${w.resetAt ? " · resets " + new Date(w.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : ""}` : "—";
-          usage.textContent = q?.fiveHour ? `5-hour ${fmt(q.fiveHour)} · Weekly ${fmt(q.weekly)}` : "Usage unavailable";
+          usage.textContent = "";
+          if (q?.fiveHour) {
+            usage.appendChild(quotaRow("Current usage", q.fiveHour, false));
+            usage.appendChild(quotaRow("Weekly limit", q.weekly, true));
+          } else {
+            usage.textContent = "Usage unavailable";
+          }
         }).catch(() => { usage.textContent = "Usage unavailable"; });
         sections.push([accountHeader, usage]);
       }
 
-      // Workspace switcher section: shown only when the user has 2+ allowed slots.
-      if (includeTheme && currentState.user) {
+      // Workspace switcher section: sidebar-footer popover, 2+ allowed slots.
+      if (!includeTheme && currentState.user) {
         const allowedSlots = Array.isArray(currentState.allowedSlots) ? currentState.allowedSlots : [];
         if (allowedSlots.length >= 2) {
           const activeTarget = normalizeText(currentState.activeSlotTarget || currentState.user?.slotId);
@@ -1876,13 +1912,11 @@ export function createSidebar(options = {}) {
                 tierBadge.textContent = tierText;
                 btn.appendChild(tierBadge);
               }
-              if (isActive) {
-                const checkSpan = doc.createElement("span");
-                checkSpan.className = "gem-ws-popover-check";
-                checkSpan.setAttribute("aria-hidden", "true");
-                setIconHtml(checkSpan, Icons.check);
-                btn.appendChild(checkSpan);
-              }
+              const checkSpan = doc.createElement("span");
+              checkSpan.className = "gem-ws-popover-check";
+              checkSpan.setAttribute("aria-hidden", "true");
+              if (isActive) setIconHtml(checkSpan, Icons.check);
+              btn.appendChild(checkSpan);
             }
 
             btn.addEventListener("click", (ev) => {
@@ -2695,11 +2729,16 @@ export function createSidebar(options = {}) {
       normalizeText(state.slotStatus?.health?.googleAvatarStreamUrl) ||
       "";
 
-    const profileLeft = doc.createElement("div");
+    const profileLeft = doc.createElement("button");
+    profileLeft.type = "button";
     profileLeft.className = "gem-ws-profile-left";
-    // Display only (avatar + username + tier): completely non-interactive.
-    profileLeft.setAttribute("aria-hidden", "true");
-    try { profileLeft.inert = true; } catch {}
+    profileLeft.setAttribute("data-sidebar-action", "quota-workspace");
+    profileLeft.setAttribute("aria-label", "Usage and workspace");
+    profileLeft.setAttribute("title", "Usage and workspace");
+    profileLeft.addEventListener("click", (ev) => {
+      ev.stopPropagation?.();
+      openSettingsMenu(profileLeft, { includeTheme: false });
+    });
     const avatarEl = doc.createElement("span");
     avatarEl.className = avatarStreamUrl
       ? "gem-ws-profile-avatar has-img"

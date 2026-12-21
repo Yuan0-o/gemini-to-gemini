@@ -4293,9 +4293,12 @@ html.dark .gem-ws-conv-item.is-active {
   flex: 1;
   padding: 4px 6px;
   border-radius: 9999px;
-  /* Display only: no hover/active/click reaction at all. */
-  cursor: default;
-  pointer-events: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
   -webkit-user-select: none;
@@ -5151,3 +5154,15 @@ html.dark .gem-confirm-btn-danger {
 html.dark .gem-confirm-btn-primary {
   color: #1f1f1f;
 }
+
+/* Sidebar-footer quota popover: two official-style usage rows. */
+.gem-ws-popover[data-settings-source="sidebar"] { width: min(300px, calc(100vw - 24px)); }
+.gem-ws-popover-usage { display: flex; flex-direction: column; gap: 6px; padding: 2px 6px 6px; }
+.gem-quota-row { background: var(--surface-container); border-radius: 12px; padding: 10px 12px; }
+.gem-quota-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.gem-quota-name { font-size: 14px; font-weight: 600; color: var(--on-surface); }
+.gem-quota-pct { font-size: 14px; font-weight: 600; color: var(--on-surface); white-space: nowrap; }
+.gem-quota-bar { height: 4px; border-radius: 999px; background: var(--outline-low); margin: 8px 0 6px; overflow: hidden; }
+.gem-quota-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--on-surface); }
+.gem-quota-reset { font-size: 12px; color: var(--on-surface-muted); margin-top: 2px; }
+.gem-quota-reset:empty { display: none; }

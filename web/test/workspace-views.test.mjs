@@ -2253,23 +2253,21 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
       `${role} logout group is the rightmost footer item`,
     );
 
-    // Bottom-left avatar/username/tier footer is display-only: not a
-    // button/link, inert, and clicking it opens nothing.
+    // Bottom-left avatar opens quota + workspace popover for all users.
     const profile = h.container.querySelector(".gem-ws-profile-left");
     assert.ok(profile, `${role} profile footer present`);
-    assert.ok(!["BUTTON", "A"].includes(profile.tagName), `${role} profile footer is not interactive element`);
-    assert.equal(profile.getAttribute("aria-hidden"), "true");
-    assert.equal(profile.inert, true, `${role} profile footer inert`);
+    assert.equal(profile.tagName, "BUTTON");
     profile.click();
-    profile.querySelector(".gem-ws-profile-avatar")?.click();
-    assert.equal(h.doc.body.querySelector(".gem-ws-settings-menu"), null,
-      `${role} clicking avatar/footer must not open any menu`);
+    const quotaMenu = h.doc.body.querySelector(".gem-ws-settings-menu");
+    assert.ok(quotaMenu, `${role} footer avatar opens popover`);
+    assert.equal(quotaMenu.getAttribute("data-settings-source"), "sidebar");
+    assert.equal(quotaMenu.querySelectorAll(".gem-quota-row").length, 2, "two quota rows");
+    assert.ok(quotaMenu.textContent.includes("Current usage"));
+    assert.ok(quotaMenu.textContent.includes("Weekly limit"));
+    assert.equal(quotaMenu.querySelectorAll("[data-theme-mode]").length, 0, "no theme in footer popover");
+    sidebar.closeSettingsMenu();
     const stylesCss = await fs.readFile(new URL("../src/styles.css", import.meta.url), "utf8");
-    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*pointer-events: none;/s);
-    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*cursor: default;/s);
-    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*-webkit-tap-highlight-color: transparent;/s);
-    assert.ok(!stylesCss.includes(".gem-ws-profile-left:hover"), "no hover effect on profile footer");
-    assert.ok(!stylesCss.includes(".gem-ws-profile-left:active"), "no active effect on profile footer");
+    assert.match(stylesCss, /\.gem-ws-profile-left \{[^}]*cursor: pointer;/s);
     // Sidebar avatar carries the same Google Pro rainbow halo as top-right.
     const ring = profile.querySelector(".gem-ws-profile-avatar-ring");
     assert.ok(ring, `${role} sidebar avatar halo ring present`);
@@ -2282,17 +2280,10 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     assert.ok(menu, `${role} avatar popover should open`);
     assert.equal(menu.getAttribute("data-settings-source"), "header");
 
-    // Platform username header at the top (no role/"User" badge).
-    const header = menu.querySelector("[data-account-header]");
-    assert.ok(header, `${role} account header present`);
-    assert.equal(menu.children[0], header, `${role} account header is first`);
-    assert.equal(
-      menu.querySelector("[data-account-username]").textContent,
-      role === "admin" ? "admin_u" : "member_u",
-      `${role} platform username header`,
-    );
-    assert.equal(menu.querySelector("[data-account-role]"), null, `${role} no role badge next to username`);
-    assert.ok(!/(^|\s)(user|admin)(\s|$)/i.test(header.textContent.replace(role === "admin" ? "admin_u" : "member_u", "")), `${role} header is username only`);
+    // Top-right avatar: theme only (+ admin nav/log out); no quota/workspace.
+    assert.equal(menu.querySelector("[data-account-header]"), null);
+    assert.equal(menu.querySelector("[data-quota-rows]"), null);
+    assert.equal(menu.querySelector(".gem-ws-popover-label"), null);
 
     // Theme picker present for everyone; Admin Console stays admin-only.
     assert.equal(menu.querySelectorAll("[data-theme-mode]").length, 5, `${role} theme options`);
@@ -2313,11 +2304,10 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     );
     assert.equal(menuLogouts[0].getAttribute("aria-label"), "Log out of this account");
     const seps = menu.querySelectorAll(".gem-ws-popover-sep");
-    assert.equal(seps.length, role === "admin" ? 3 : 2, `${role} avatar popover separator count`);
+    assert.equal(seps.length, role === "admin" ? 2 : 1, `${role} avatar popover separator count`);
     sidebar.closeSettingsMenu();
 
-    // Sidebar-footer popover carries no theme options; ordinary users get no
-    // menu at all, admin gets Admin console + Log out with one separator.
+    // Sidebar-footer popover: account + quota (+ admin nav), no theme.
     assert.equal(
       h.container.querySelector('[data-sidebar-action="settings-menu"]') === null,
       role !== "admin",
@@ -2325,16 +2315,11 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     );
     sidebar.openSettingsMenu(null, { includeTheme: false });
     const sidebarMenu = h.doc.body.querySelector(".gem-ws-settings-menu");
-    if (role === "admin") {
-      assert.ok(sidebarMenu, "admin sidebar settings menu should open");
-      assert.equal(sidebarMenu.querySelectorAll("[data-theme-mode]").length, 0);
-      assert.equal(sidebarMenu.querySelectorAll('[data-sidebar-action="logout"]').length, 1);
-      assert.equal(sidebarMenu.querySelectorAll(".gem-ws-popover-sep").length, 1);
-      sidebar.closeSettingsMenu();
-    } else {
-      assert.equal(sidebarMenu, null, "ordinary user sidebar popover must not open");
-      assert.equal(h.overlays.has(SIDEBAR_SETTINGS_MENU_OVERLAY_ID), false);
-    }
+    assert.ok(sidebarMenu, `${role} sidebar quota menu should open`);
+    assert.equal(sidebarMenu.querySelectorAll("[data-theme-mode]").length, 0);
+    assert.ok(sidebarMenu.querySelector("[data-account-header]"));
+    assert.equal(sidebarMenu.querySelectorAll(".gem-quota-row").length, 2);
+    sidebar.closeSettingsMenu();
     assert.equal(h.container.querySelector(".gem-ws-theme-segment"), null);
     assert.equal(h.container.querySelectorAll("[data-theme-mode]").length, 0);
     assert.equal(logoutCalls, 0, "opening menus must not log out");
@@ -2552,7 +2537,7 @@ test("M12-19: logout confirm modal gates avatar popover + footer, cancel/Esc/Bac
   h.store.destroy();
 });
 
-test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5, modal at >5)", async () => {
+test("M12-20: sidebar popover workspace switcher (hidden at 1 slot, inline at <=5, modal at >5)", async () => {
   const h = createHarness({ role: "user", userId: "u-multi" });
   h.store.setUser({ id: "u-multi", username: "jessica", role: "user", slotId: "slot-1" });
   const switched = [];
@@ -2578,7 +2563,7 @@ test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5
     activeSlotTarget: "slot-1",
     allowedSlots: [{ target: "slot-1", name: "Solo", isRemote: false, enabled: true, status: "ready", tier: "pro", isActive: true }],
   });
-  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  sidebar.openSettingsMenu(anchor, { includeTheme: false });
   let menu = h.doc.body.querySelector(".gem-ws-settings-menu");
   assert.equal(menu.querySelector(".gem-ws-popover-label"), null, "workspace section hidden for 1 slot");
   sidebar.closeSettingsMenu();
@@ -2592,7 +2577,7 @@ test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5
       { target: "slot-3", name: "Archive", isRemote: false, enabled: false, status: "disabled", tier: "", isActive: false },
     ],
   });
-  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  sidebar.openSettingsMenu(anchor, { includeTheme: false });
   menu = h.doc.body.querySelector(".gem-ws-settings-menu");
   assert.equal(menu.querySelector(".gem-ws-popover-label")?.textContent, "WORKSPACE");
   const slotItems = menu.querySelectorAll("[data-slot-target]");
@@ -2606,7 +2591,7 @@ test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5
   slotItems[0].click();
   assert.deepEqual(switched, []);
   // Re-open and click inactive -> calls onSwitchSlot("slot-2")
-  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  sidebar.openSettingsMenu(anchor, { includeTheme: false });
   menu = h.doc.body.querySelector(".gem-ws-settings-menu");
   menu.querySelector('[data-slot-target="slot-2"]').click();
   assert.deepEqual(switched, ["slot-2"]);
@@ -2622,7 +2607,7 @@ test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5
     isActive: i === 0,
   }));
   h.store.setSlotSelectionState({ activeSlotTarget: "slot-1", allowedSlots: sevenSlots });
-  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  sidebar.openSettingsMenu(anchor, { includeTheme: false });
   menu = h.doc.body.querySelector(".gem-ws-settings-menu");
   assert.equal(menu.querySelectorAll("[data-slot-target]").length, 1, "only active slot inline when >5");
   const moreBtn = menu.querySelector('[data-sidebar-action="open-slot-modal"]');
