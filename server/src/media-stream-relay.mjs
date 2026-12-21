@@ -289,8 +289,10 @@ export function createMediaStreamRelay({
       try {
         const meta = resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid });
         if (meta) {
+          const reqSlotId = String(req.user?.slotId ?? "").trim();
+          const slotMatches = !meta.slotId || !reqSlotId || meta.slotId === reqSlotId;
           const authorized =
-            meta.ownerUserId === reqUserId ||
+            (meta.ownerUserId === reqUserId && (slotMatches || sharedReadAllowed)) ||
             req.user?.role === "admin" ||
             (sharedReadAllowed && String(meta.cid || "").replace(/^c_/, "") === String(payload.c).replace(/^c_/, ""));
           if (authorized) {

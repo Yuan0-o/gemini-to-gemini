@@ -36,6 +36,7 @@ import {
   SIDEBAR_NAV_ITEMS,
   SIDEBAR_RENAME_MODAL_OVERLAY_ID,
   SIDEBAR_SETTINGS_MENU_OVERLAY_ID,
+  SIDEBAR_SLOT_MODAL_OVERLAY_ID,
   SIDEBAR_THEME_OPTIONS,
   createSidebar,
   getVisibleNavItems,
@@ -2545,6 +2546,95 @@ test("M12-19: logout confirm modal gates avatar popover + footer, cancel/Esc/Bac
   assert.equal(h.store.getState().user, null, "confirm clears session");
   assert.equal(h.win.history.state.gemConfirmOverlay, undefined, "confirm clears marker in place");
   assert.equal(h.win.history.state.authEpoch, "epoch-1");
+
+  sidebar.destroy();
+  h.overlays.destroy();
+  h.store.destroy();
+});
+
+test("M12-20: avatar popover workspace switcher (hidden at 1 slot, inline at <=5, modal at >5)", async () => {
+  const h = createHarness({ role: "user", userId: "u-multi" });
+  h.store.setUser({ id: "u-multi", username: "jessica", role: "user", slotId: "slot-1" });
+  const switched = [];
+  const sidebar = createSidebar({
+    container: h.container,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api: h.api,
+    doc: h.doc,
+    win: h.win,
+    autoLoad: false,
+    onSwitchSlot: (target) => switched.push(target),
+  });
+  sidebar.mount();
+
+  const anchor = h.doc.createElement("button");
+  anchor.type = "button";
+  h.doc.body.appendChild(anchor);
+
+  // 1 slot -> workspace section hidden
+  h.store.setSlotSelectionState({
+    activeSlotTarget: "slot-1",
+    allowedSlots: [{ target: "slot-1", name: "Solo", isRemote: false, enabled: true, status: "ready", tier: "pro", isActive: true }],
+  });
+  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  let menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+  assert.equal(menu.querySelector(".gem-ws-popover-label"), null, "workspace section hidden for 1 slot");
+  sidebar.closeSettingsMenu();
+
+  // 3 slots (<=5) -> inline list with active check, tier pill, disabled item skipped, click switches
+  h.store.setSlotSelectionState({
+    activeSlotTarget: "slot-1",
+    allowedSlots: [
+      { target: "slot-1", name: "Work Pro", isRemote: false, enabled: true, status: "ready", tier: "pro", isActive: true },
+      { target: "slot-2", name: "Research", isRemote: true, nodeName: "tokyo-02", enabled: true, status: "ready", tier: "ultra", isActive: false },
+      { target: "slot-3", name: "Archive", isRemote: false, enabled: false, status: "disabled", tier: "", isActive: false },
+    ],
+  });
+  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+  assert.equal(menu.querySelector(".gem-ws-popover-label")?.textContent, "WORKSPACE");
+  const slotItems = menu.querySelectorAll("[data-slot-target]");
+  assert.equal(slotItems.length, 3);
+  assert.equal(slotItems[0].getAttribute("aria-checked"), "true");
+  assert.equal(slotItems[2].getAttribute("aria-disabled"), "true");
+  // Clicking disabled does nothing
+  slotItems[2].click();
+  assert.deepEqual(switched, []);
+  // Clicking active only closes popover without switching
+  slotItems[0].click();
+  assert.deepEqual(switched, []);
+  // Re-open and click inactive -> calls onSwitchSlot("slot-2")
+  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+  menu.querySelector('[data-slot-target="slot-2"]').click();
+  assert.deepEqual(switched, ["slot-2"]);
+
+  // 7 slots (>5) -> active row + "Switch workspace…" modal entry with search + Esc closes
+  const sevenSlots = Array.from({ length: 7 }, (_, i) => ({
+    target: `slot-${i + 1}`,
+    name: `Workspace ${i + 1}`,
+    isRemote: false,
+    enabled: true,
+    status: "ready",
+    tier: i === 0 ? "pro" : "",
+    isActive: i === 0,
+  }));
+  h.store.setSlotSelectionState({ activeSlotTarget: "slot-1", allowedSlots: sevenSlots });
+  sidebar.openSettingsMenu(anchor, { includeTheme: true });
+  menu = h.doc.body.querySelector(".gem-ws-settings-menu");
+  assert.equal(menu.querySelectorAll("[data-slot-target]").length, 1, "only active slot inline when >5");
+  const moreBtn = menu.querySelector('[data-sidebar-action="open-slot-modal"]');
+  assert.ok(moreBtn, "Switch workspace… button rendered for >5 slots");
+  moreBtn.click();
+  assert.equal(h.overlays.has(SIDEBAR_SLOT_MODAL_OVERLAY_ID), true, "slot modal registered with overlayManager");
+  const modal = h.doc.body.querySelector('[data-slot-switch-modal="true"]');
+  assert.ok(modal);
+  assert.equal(modal.querySelector(".gem-slot-search-field")?.hidden, false, "search shown in modal for >=7 slots");
+  // Esc closes modal
+  await h.overlays.handleKeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.overlays.has(SIDEBAR_SLOT_MODAL_OVERLAY_ID), false);
 
   sidebar.destroy();
   h.overlays.destroy();

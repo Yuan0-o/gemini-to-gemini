@@ -1,4 +1,5 @@
 import { ensureIsolationSchema, isConversationTombstoned, normalizePrefixedConversationIds } from "./db.mjs";
+import { getAllowedLocalSlotIds, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
 
 /**
  * Legacy ownership QUARANTINE (Jessica rule, supersedes isolation plan §2.4):
@@ -29,7 +30,10 @@ export function resolveLegacyOwnerUser(db, slotId = "", { targetUsername = "", t
     const rows = db.prepare("SELECT * FROM users WHERE lower(username) = lower(?)").all(name);
     if (!rows.length) return null;
     const sid = String(slotId || "").trim();
-    return rows.find((r) => sid && String(r.slot_id || "") === sid) || rows[0];
+    return (
+      rows.find((r) => sid && (isUserSlotAllowed(db, r.id, sid) || String(r.slot_id || "") === sid)) ||
+      rows[0]
+    );
   } catch { return null; }
 }
 
@@ -313,10 +317,13 @@ export function reconcileTombstonedState(db) {
   // is the owner's current slot, never migrated, no ownership row, no turns).
   if (tableExists(db, "logical_conversations")) {
     try {
-      const userSlot = new Map();
+      const userSlotsMap = new Map();
       try {
         for (const u of db.prepare("SELECT id, slot_id FROM users").all()) {
-          userSlot.set(String(u.id), String(u.slot_id || ""));
+          const uid = String(u.id);
+          const allowed = getAllowedLocalSlotIds(db, uid);
+          if (allowed.size === 0 && u.slot_id) allowed.add(String(u.slot_id));
+          userSlotsMap.set(uid, allowed);
         }
       } catch {}
       const rows = db.prepare("SELECT * FROM logical_conversations").all();
@@ -341,9 +348,10 @@ export function reconcileTombstonedState(db) {
           } catch {}
         }
         let orphan = false;
+        const ownerAllowed = userSlotsMap.get(String(r.owner_user_id));
         if (!dead && Number(r.migration_gen || 0) === 0 && r.owner_user_id &&
-            userSlot.get(String(r.owner_user_id)) &&
-            userSlot.get(String(r.owner_user_id)) === String(r.active_slot_id || "")) {
+            ownerAllowed &&
+            ownerAllowed.has(String(r.active_slot_id || ""))) {
           let hasOwnership = false, hasTurns = false;
           try {
             hasOwnership = Boolean(db.prepare(

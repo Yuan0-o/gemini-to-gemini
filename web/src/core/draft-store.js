@@ -527,10 +527,14 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
     return out;
   }
 
-  /** Remove one account's drafts plus legacy unscoped keys. */
+  /** Remove one account's drafts (including any @slot scopes) plus legacy unscoped keys. */
   function purgeUserDrafts(userId) {
-    const uid = encodeURIComponent(String(userId ?? "").trim() || LOCAL_DRAFT_USER_ID);
-    const keys = listMatchingKeys([`${keyPrefix}${uid}:`, LEGACY_DRAFT_STORAGE_PREFIX]);
+    const raw = String(userId ?? "").trim() || LOCAL_DRAFT_USER_ID;
+    const baseUid = raw.includes("@") ? raw.split("@")[0] : raw;
+    const uid = encodeURIComponent(raw);
+    const baseEnc = encodeURIComponent(baseUid);
+    const prefixes = [`${keyPrefix}${uid}:`, `${keyPrefix}${baseEnc}:`, `${keyPrefix}${baseEnc}%40`, LEGACY_DRAFT_STORAGE_PREFIX];
+    const keys = listMatchingKeys(prefixes);
     for (const k of keys) safeRemoveItem(k);
     return keys.length;
   }

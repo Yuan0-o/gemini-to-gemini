@@ -11,6 +11,7 @@ import {
   normalizeAccountTier,
   normalizeModelId,
 } from "./model-tier.js";
+import { clientScopeId } from "./auth-session.js";
 
 export const THEME_MODES = Object.freeze(["system", "light", "rose", "dark", "jade"]);
 // Each mode resolves to a light/dark family base (drives html.dark and every
@@ -358,10 +359,12 @@ export function createAppStore(options = {}) {
     return detectSystemDark() ? "dark" : "light";
   }
 
-  let activeComposerUserId = normalizeId(
-    (options.initialState && typeof options.initialState === "object"
-      ? options.initialState.user
-      : null)?.id,
+  const initialAllowedSlots = Array.isArray(initial.allowedSlots) ? [...initial.allowedSlots] : [];
+  const initialActiveSlotTarget = String(initial.activeSlotTarget ?? "").trim();
+  let activeComposerUserId = clientScopeId(
+    initial.user ?? null,
+    initialActiveSlotTarget,
+    initialAllowedSlots.length ? initialAllowedSlots : null,
   );
 
   function deleteLegacyComposerPrefs() {
@@ -427,12 +430,23 @@ export function createAppStore(options = {}) {
     } catch {}
   }
 
-  /** Remove one account's owned-cid list + composer prefs (theme is kept). */
+  /** Remove one account's owned-cid list + composer prefs (including any @slot scopes; theme is kept). */
   function purgeUserLocalStorage(userId = activeComposerUserId) {
     const uid = normalizeId(userId);
     if (uid) {
+      const baseUid = uid.includes("@") ? uid.split("@")[0] : uid;
       removeThemeStorageKey(`${OWNED_CIDS_STORAGE_PREFIX}${uid}`);
       removeThemeStorageKey(composerPrefsStorageKeyForUser(uid));
+      removeThemeStorageKey(`${OWNED_CIDS_STORAGE_PREFIX}${baseUid}`);
+      removeThemeStorageKey(composerPrefsStorageKeyForUser(baseUid));
+      for (const key of listThemeStorageKeys()) {
+        if (
+          key.startsWith(`${OWNED_CIDS_STORAGE_PREFIX}${baseUid}@`) ||
+          key.startsWith(`${COMPOSER_PREFS_STORAGE_PREFIX}${baseUid}@`)
+        ) {
+          removeThemeStorageKey(key);
+        }
+      }
     }
     deleteLegacyComposerPrefs();
   }
@@ -491,12 +505,16 @@ export function createAppStore(options = {}) {
   const persistedPrefs = readComposerPrefs();
 
   const initialUser = initial.user ?? null;
-  const initialOwnedCids = initialUser?.id
-    ? safeReadOwnedCidsStorage(themeStorage, initialUser.id)
+  const initialOwnedCids = activeComposerUserId
+    ? safeReadOwnedCidsStorage(themeStorage, activeComposerUserId)
     : sanitizeOwnedCidList(initial.ownedCids);
   let state = {
     user: initialUser,
     role: normalizeRole(initialUser),
+    allowedSlots: initialAllowedSlots,
+    activeSlotTarget: initialActiveSlotTarget,
+    slotSelectionRequired: Boolean(initial.slotSelectionRequired),
+    slotRevoked: Boolean(initial.slotRevoked),
     updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
     slotStatus: initial.slotStatus ?? null,
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
@@ -602,7 +620,7 @@ export function createAppStore(options = {}) {
     const clean = cleanDeletedCid(cid);
     if (!clean) return false;
     if (markDeleted) markRecentlyDeleted(clean);
-    const uid = normalizeId(state.user?.id);
+    const uid = activeComposerUserId || normalizeId(state.user?.id);
     const nextOwned = (state.ownedCids || []).filter((item) => cleanDeletedCid(item) !== clean);
     if (uid && nextOwned.length !== (state.ownedCids || []).length) {
       safeWriteOwnedCidsStorage(themeStorage, uid, nextOwned);
@@ -718,17 +736,55 @@ export function createAppStore(options = {}) {
     };
   }
 
-  function setUser(user) {
+  function getClientScopeId() {
+    return activeComposerUserId;
+  }
+
+  function setSlotSelectionState({ allowedSlots, activeSlotTarget, slotSelectionRequired, slotRevoked } = {}) {
+    const patch = {};
+    if (Array.isArray(allowedSlots)) patch.allowedSlots = allowedSlots.map((s) => ({ ...s }));
+    if (activeSlotTarget !== undefined) patch.activeSlotTarget = String(activeSlotTarget || "").trim();
+    if (slotSelectionRequired !== undefined) patch.slotSelectionRequired = Boolean(slotSelectionRequired);
+    if (slotRevoked !== undefined) patch.slotRevoked = Boolean(slotRevoked);
+    if (Object.keys(patch).length > 0) commit(patch);
+  }
+
+  function setUser(user, slotMeta = null) {
     const nextUser = user && typeof user === "object" ? { ...user } : null;
     const nextRole = normalizeRole(nextUser);
-    const prevUserId = normalizeId(state.user?.id);
-    const nextUserId = normalizeId(nextUser?.id);
-    const accountChanged = prevUserId !== nextUserId;
-    activeComposerUserId = nextUserId;
+    const nextAllowedSlots = Array.isArray(slotMeta?.allowedSlots)
+      ? slotMeta.allowedSlots.map((s) => ({ ...s }))
+      : Array.isArray(nextUser?.allowedSlots)
+        ? nextUser.allowedSlots.map((s) => ({ ...s }))
+        : state.allowedSlots;
+    const nextActiveSlotTarget =
+      slotMeta && slotMeta.activeSlotTarget !== undefined
+        ? String(slotMeta.activeSlotTarget || "").trim()
+        : nextUser?.activeSlotTarget !== undefined
+          ? String(nextUser.activeSlotTarget || "").trim()
+          : (nextUser?.id === state.user?.id ? state.activeSlotTarget : "");
+    const prevScopeId = activeComposerUserId;
+    const nextScopeId = clientScopeId(
+      nextUser,
+      nextActiveSlotTarget,
+      nextAllowedSlots.length ? nextAllowedSlots : null,
+    );
+    const accountChanged = prevScopeId !== nextScopeId;
+    activeComposerUserId = nextScopeId;
     const patch = {
       user: nextUser,
       role: nextRole,
-      ownedCids: nextUserId ? safeReadOwnedCidsStorage(themeStorage, nextUserId) : [],
+      allowedSlots: nextUser ? nextAllowedSlots : [],
+      activeSlotTarget: nextUser ? nextActiveSlotTarget : "",
+      slotSelectionRequired:
+        slotMeta && slotMeta.slotSelectionRequired !== undefined
+          ? Boolean(slotMeta.slotSelectionRequired)
+          : (nextUser ? state.slotSelectionRequired : false),
+      slotRevoked:
+        slotMeta && slotMeta.slotRevoked !== undefined
+          ? Boolean(slotMeta.slotRevoked)
+          : (nextUser ? state.slotRevoked : false),
+      ownedCids: nextScopeId ? safeReadOwnedCidsStorage(themeStorage, nextScopeId) : [],
       ownedCidsSynced: false,
     };
     if (accountChanged) {
@@ -784,7 +840,7 @@ export function createAppStore(options = {}) {
     const clean = String(cid ?? "").replace(/^c_/, "").trim();
     if (!clean || /^temp[:_-]/i.test(clean) || !VALID_OWNED_CID_RE.test(clean)) return false;
     if (isRecentlyDeleted(clean)) return false;
-    const uid = normalizeId(state.user?.id);
+    const uid = activeComposerUserId || normalizeId(state.user?.id);
     const next = sanitizeOwnedCidList([clean, ...(state.ownedCids || [])]);
     if (uid) {
       safeWriteOwnedCidsStorage(themeStorage, uid, next);
@@ -795,7 +851,7 @@ export function createAppStore(options = {}) {
 
   function syncOwnedCids(serverOwnedCids) {
     if (!Array.isArray(serverOwnedCids)) return false;
-    const uid = normalizeId(state.user?.id);
+    const uid = activeComposerUserId || normalizeId(state.user?.id);
     const next = sanitizeOwnedCidList(serverOwnedCids).filter((c) => !isRecentlyDeleted(c));
     if (uid) {
       safeWriteOwnedCidsStorage(themeStorage, uid, next);
@@ -810,7 +866,7 @@ export function createAppStore(options = {}) {
   function removeOwnedCid(cid) {
     const clean = String(cid ?? "").replace(/^c_/, "").trim();
     if (!clean) return false;
-    const uid = normalizeId(state.user?.id);
+    const uid = activeComposerUserId || normalizeId(state.user?.id);
     const next = (state.ownedCids || []).filter((item) => item !== clean);
     if (uid) {
       safeWriteOwnedCidsStorage(themeStorage, uid, next);
@@ -897,6 +953,10 @@ export function createAppStore(options = {}) {
     commit({
       user: null,
       role: "guest",
+      allowedSlots: [],
+      activeSlotTarget: "",
+      slotSelectionRequired: false,
+      slotRevoked: false,
       updateInfo: null,
       slotStatus: null,
       view: "chat",
@@ -1422,6 +1482,8 @@ export function createAppStore(options = {}) {
     getState,
     subscribe,
     setUser,
+    setSlotSelectionState,
+    getClientScopeId,
     getOwnedCids,
     hasOwnedCid,
     recordOwnedCid,

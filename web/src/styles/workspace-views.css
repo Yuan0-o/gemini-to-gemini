@@ -713,6 +713,84 @@ html.dark .gem-ws-temp-banner {
   color: var(--on-surface-variant, var(--on-surface));
 }
 
+.gem-ws-popover-tier-badge[data-account-tier="free"] {
+  color: var(--on-surface-muted);
+}
+
+.gem-ws-popover-tier-badge[data-account-tier="plus"] {
+  color: var(--on-surface-variant);
+  border-color: var(--outline-variant);
+}
+
+.gem-ws-popover-tier-badge[data-account-tier="pro"] {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+.gem-ws-popover-tier-badge[data-account-tier="ultra"] {
+  color: var(--on-surface-strong);
+  border-color: var(--accent);
+}
+
+.gem-ws-popover-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--on-surface-low);
+  padding: 6px 12px 2px;
+}
+
+.gem-ws-slot-icon {
+  position: relative;
+  width: 20px;
+  height: 20px;
+}
+
+.gem-ws-slot-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--on-surface-low);
+  box-shadow: 0 0 0 1.5px var(--surface-bright);
+}
+
+.gem-ws-slot-dot.is-ready { background: var(--green); }
+.gem-ws-slot-dot.is-signin { background: var(--amber); }
+.gem-ws-slot-dot.is-offline,
+.gem-ws-slot-dot.is-disabled { background: var(--on-surface-low); }
+
+.gem-ws-popover-slot-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-ws-popover-slot-status {
+  flex: none;
+  font-size: 11px;
+  color: var(--on-surface-low);
+}
+
+.gem-ws-popover-item.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.gem-ws-popover-item.is-disabled:hover {
+  background: transparent;
+}
+
+.gem-ws-slot-modal .gem-slot-list {
+  margin-bottom: 12px;
+}
+
 .gem-ws-popover-account-name {
   min-width: 0;
   font-size: 13.5px;

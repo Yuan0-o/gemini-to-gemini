@@ -9,6 +9,7 @@
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import { accountTierLabel } from "../core/model-tier.js";
+import { createSlotPicker, slotStatusMeta } from "./slot-picker.js";
 import { THEME_OPTIONS } from "../core/theme-options.js";
 import {
   THEME_MODES,
@@ -32,6 +33,7 @@ export const SIDEBAR_DRAWER_OVERLAY_ID = "gem-sidebar-mobile-drawer";
 export const SIDEBAR_ITEM_MENU_OVERLAY_ID = "gem-sidebar-conv-menu";
 export const SIDEBAR_SETTINGS_MENU_OVERLAY_ID = "gem-sidebar-settings-menu";
 export const SIDEBAR_RENAME_MODAL_OVERLAY_ID = "gem-sidebar-rename-modal";
+export const SIDEBAR_SLOT_MODAL_OVERLAY_ID = "gem-sidebar-slot-modal";
 export const SIDEBAR_DEFAULT_PAGE_LIMIT = 40;
 export const SIDEBAR_SEARCH_DEBOUNCE_MS = 220;
 
@@ -221,6 +223,7 @@ export function createSidebar(options = {}) {
     onTempChatDisposed = null,
     onPendingCidResolved = null,
     onConversationDeleted = null,
+    onSwitchSlot = null,
     onLogout = null,
     onStateChange = null,
   } = options || {};
@@ -318,6 +321,8 @@ export function createSidebar(options = {}) {
   let activePopoverEl = null;
   let activeSettingsPopoverEl = null;
   let activeRenameBackdropEl = null;
+  let activeSlotModalBackdropEl = null;
+  let activeSlotModalPicker = null;
   let unsubscribeStore = null;
   let lastSidebarStoreSig = "";
   let lastSidebarStructureSig = "";
@@ -534,6 +539,20 @@ export function createSidebar(options = {}) {
     }
     if (overlays?.has?.(SIDEBAR_RENAME_MODAL_OVERLAY_ID)) {
       overlays.unregister(SIDEBAR_RENAME_MODAL_OVERLAY_ID);
+    }
+  }
+
+  function closeSlotSwitchModal() {
+    if (activeSlotModalPicker) {
+      activeSlotModalPicker.destroy?.();
+      activeSlotModalPicker = null;
+    }
+    if (activeSlotModalBackdropEl) {
+      activeSlotModalBackdropEl.remove?.();
+      activeSlotModalBackdropEl = null;
+    }
+    if (overlays?.has?.(SIDEBAR_SLOT_MODAL_OVERLAY_ID)) {
+      overlays.unregister(SIDEBAR_SLOT_MODAL_OVERLAY_ID);
     }
   }
 
@@ -940,6 +959,7 @@ export function createSidebar(options = {}) {
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
+    closeSlotSwitchModal();
     notifyBeforeLeave("new_chat");
 
     const state = store.getState();
@@ -963,6 +983,7 @@ export function createSidebar(options = {}) {
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
+    closeSlotSwitchModal();
     notifyBeforeLeave("enter_temp_chat");
 
     const state = store.getState();
@@ -1015,6 +1036,7 @@ export function createSidebar(options = {}) {
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
+    closeSlotSwitchModal();
     notifyBeforeLeave("select_conversation");
 
     const state = store.getState();
@@ -1079,6 +1101,7 @@ export function createSidebar(options = {}) {
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
+    closeSlotSwitchModal();
     notifyBeforeLeave("navigate_view");
 
     if (state.isTemporary || activeTempId) {
@@ -1581,6 +1604,129 @@ export function createSidebar(options = {}) {
     return resolved;
   }
 
+  function openSlotSwitchModal() {
+    const currentState = store.getState();
+    const allowedSlots = Array.isArray(currentState.allowedSlots) ? currentState.allowedSlots : [];
+    if (allowedSlots.length < 2) return;
+    const activeTarget = normalizeText(currentState.activeSlotTarget || currentState.user?.slotId);
+
+    closeSlotSwitchModal();
+
+    let backdropEl = null;
+    if (doc && typeof doc.createElement === "function") {
+      const backdrop = doc.createElement("div");
+      backdrop.className = "gem-ws-modal-backdrop";
+      backdrop.setAttribute("data-overlay-backdrop", SIDEBAR_SLOT_MODAL_OVERLAY_ID);
+      backdrop.setAttribute("data-slot-switch-modal", "true");
+
+      const card = doc.createElement("div");
+      card.className = "gem-ws-modal-card gem-ws-modal-card--sm gem-ws-slot-modal";
+      card.setAttribute("role", "dialog");
+      card.setAttribute("aria-modal", "true");
+      card.setAttribute("aria-label", "Switch workspace");
+
+      const header = doc.createElement("div");
+      header.className = "gem-ws-modal-header";
+      const titleEl = doc.createElement("h3");
+      titleEl.className = "gem-ws-modal-title";
+      titleEl.textContent = "Switch workspace";
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "gem-ws-icon-btn";
+      closeBtn.setAttribute("aria-label", UI_COPY.workspace.close);
+      setIconHtml(closeBtn, Icons.close);
+      closeBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeSlotSwitchModal();
+      });
+      header.appendChild(titleEl);
+      header.appendChild(closeBtn);
+
+      const footer = doc.createElement("div");
+      footer.className = "gem-ws-modal-footer";
+
+      const cancelBtn = doc.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "gem-ws-btn gem-ws-btn--ghost";
+      cancelBtn.textContent = UI_COPY.confirmToast.cancel;
+      cancelBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        closeSlotSwitchModal();
+      });
+
+      const switchBtn = doc.createElement("button");
+      switchBtn.type = "button";
+      switchBtn.className = "gem-ws-btn gem-ws-btn--primary";
+      switchBtn.textContent = UI_COPY.confirmToast.switchWorkspaceConfirm;
+
+      const confirmTarget = (chosen) => {
+        const nextTarget = normalizeText(chosen);
+        if (!nextTarget || nextTarget === activeTarget) {
+          closeSlotSwitchModal();
+          return;
+        }
+        closeSlotSwitchModal();
+        void onSwitchSlot?.(nextTarget);
+      };
+
+      const picker = createSlotPicker({
+        doc,
+        slots: allowedSlots,
+        selectedTarget: activeTarget,
+        search: "auto",
+        ariaLabel: "Switch workspace",
+        onSelect: (chosen) => {
+          switchBtn.disabled = !chosen || chosen === activeTarget;
+        },
+        onConfirm: (chosen) => confirmTarget(chosen),
+      });
+      activeSlotModalPicker = picker;
+      switchBtn.disabled = !picker.getSelectedTarget() || picker.getSelectedTarget() === activeTarget;
+      switchBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        confirmTarget(picker.getSelectedTarget());
+      });
+
+      footer.appendChild(cancelBtn);
+      footer.appendChild(switchBtn);
+
+      card.appendChild(header);
+      card.appendChild(picker.element);
+      card.appendChild(footer);
+      backdrop.appendChild(card);
+
+      backdrop.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) {
+          closeSlotSwitchModal();
+        }
+      });
+
+      const host = doc.body || containerEl;
+      host?.appendChild?.(backdrop);
+      activeSlotModalBackdropEl = backdrop;
+      backdropEl = backdrop;
+      picker.focusSelected();
+    }
+
+    overlays?.register?.({
+      id: SIDEBAR_SLOT_MODAL_OVERLAY_ID,
+      type: OVERLAY_TYPES.MODAL,
+      closeOnEsc: true,
+      closeOnBackdrop: true,
+      backdropEl,
+      onClose: () => {
+        if (activeSlotModalPicker) {
+          activeSlotModalPicker.destroy?.();
+          activeSlotModalPicker = null;
+        }
+        if (activeSlotModalBackdropEl) {
+          activeSlotModalBackdropEl.remove?.();
+          activeSlotModalBackdropEl = null;
+        }
+      },
+    });
+  }
+
   function openSettingsMenu(anchorEl = null, { includeTheme = true } = {}) {
     if (anchorEl) lastSettingsAnchorEl = anchorEl;
     if (settingsMenuOpen && overlays?.has?.(SIDEBAR_SETTINGS_MENU_OVERLAY_ID)) {
@@ -1654,6 +1800,122 @@ export function createSidebar(options = {}) {
           accountHeader.appendChild(tierBadge);
         }
         sections.push([accountHeader]);
+      }
+
+      // Workspace switcher section: shown only when the user has 2+ allowed slots.
+      if (includeTheme && currentState.user) {
+        const allowedSlots = Array.isArray(currentState.allowedSlots) ? currentState.allowedSlots : [];
+        if (allowedSlots.length >= 2) {
+          const activeTarget = normalizeText(currentState.activeSlotTarget || currentState.user?.slotId);
+          const workspaceSection = [];
+          const wsLabel = doc.createElement("div");
+          wsLabel.className = "gem-ws-popover-label";
+          wsLabel.textContent = "WORKSPACE";
+          workspaceSection.push(wsLabel);
+
+          const buildSlotRow = (slot) => {
+            const target = normalizeText(slot.target);
+            const meta = slotStatusMeta(slot);
+            const isActive = Boolean(activeTarget && target === activeTarget) || Boolean(slot.isActive);
+            const isDisabled = !meta.selectable;
+
+            const btn = doc.createElement("button");
+            btn.type = "button";
+            btn.className = isActive
+              ? "gem-ws-popover-item is-active"
+              : isDisabled
+                ? "gem-ws-popover-item is-disabled"
+                : "gem-ws-popover-item";
+            btn.setAttribute("role", "menuitemradio");
+            btn.setAttribute("aria-checked", isActive ? "true" : "false");
+            btn.setAttribute("data-slot-target", target);
+            if (isDisabled) btn.setAttribute("aria-disabled", "true");
+
+            const iconSpan = doc.createElement("span");
+            iconSpan.className = "gem-ws-icon gem-ws-slot-icon";
+            setIconHtml(iconSpan, slot.isRemote ? Icons.hubNodes : Icons.sparkleOutline);
+            const dot = doc.createElement("span");
+            dot.className = `gem-ws-slot-dot is-${meta.status}`;
+            dot.setAttribute("data-slot-status", meta.status);
+            dot.setAttribute("aria-hidden", "true");
+            iconSpan.appendChild(dot);
+
+            const nameSpan = doc.createElement("span");
+            nameSpan.className = "gem-ws-popover-slot-name";
+            nameSpan.textContent = normalizeText(slot.name) || target;
+
+            btn.appendChild(iconSpan);
+            btn.appendChild(nameSpan);
+
+            if (isDisabled) {
+              const statusSpan = doc.createElement("span");
+              statusSpan.className = "gem-ws-popover-slot-status";
+              statusSpan.textContent = meta.label;
+              btn.appendChild(statusSpan);
+            } else {
+              const tierText = accountTierLabel(slot.tier || "");
+              if (tierText) {
+                const tierBadge = doc.createElement("span");
+                tierBadge.className = "gem-ws-popover-tier-badge";
+                tierBadge.setAttribute("data-account-tier", tierText.toLowerCase());
+                tierBadge.textContent = tierText;
+                btn.appendChild(tierBadge);
+              }
+              if (isActive) {
+                const checkSpan = doc.createElement("span");
+                checkSpan.className = "gem-ws-popover-check";
+                checkSpan.setAttribute("aria-hidden", "true");
+                setIconHtml(checkSpan, Icons.check);
+                btn.appendChild(checkSpan);
+              }
+            }
+
+            btn.addEventListener("click", (ev) => {
+              ev.stopPropagation?.();
+              if (isDisabled) return;
+              closeSettingsMenu();
+              if (!isActive) {
+                void onSwitchSlot?.(target, slot);
+              }
+            });
+            return btn;
+          };
+
+          if (allowedSlots.length <= 5) {
+            for (const slot of allowedSlots) {
+              workspaceSection.push(buildSlotRow(slot));
+            }
+          } else {
+            const activeSlot =
+              allowedSlots.find((s) => normalizeText(s.target) === activeTarget || s.isActive) ||
+              allowedSlots[0];
+            if (activeSlot) {
+              workspaceSection.push(buildSlotRow(activeSlot));
+            }
+            const moreBtn = doc.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "gem-ws-popover-item";
+            moreBtn.setAttribute("role", "menuitem");
+            moreBtn.setAttribute("data-sidebar-action", "open-slot-modal");
+            const moreLabel = doc.createElement("span");
+            moreLabel.className = "gem-ws-popover-slot-name";
+            moreLabel.textContent = "Switch workspace…";
+            const moreArrow = doc.createElement("span");
+            moreArrow.className = "gem-ws-popover-check";
+            moreArrow.setAttribute("aria-hidden", "true");
+            setIconHtml(moreArrow, Icons.chevronRight);
+            moreBtn.appendChild(moreLabel);
+            moreBtn.appendChild(moreArrow);
+            moreBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation?.();
+              closeSettingsMenu();
+              openSlotSwitchModal();
+            });
+            workspaceSection.push(moreBtn);
+          }
+
+          sections.push(workspaceSection);
+        }
       }
       const navSection = [];
       const quickNavSpecs = [
@@ -2656,6 +2918,7 @@ export function createSidebar(options = {}) {
     closeConversationMenu();
     closeSettingsMenu();
     closeRenameModal();
+    closeSlotSwitchModal();
     if (overlays?.has?.(SIDEBAR_DRAWER_OVERLAY_ID)) {
       overlays.unregister(SIDEBAR_DRAWER_OVERLAY_ID);
     }
@@ -2699,6 +2962,8 @@ export function createSidebar(options = {}) {
     closeConversationMenu,
     openRenameModal,
     closeRenameModal,
+    openSlotSwitchModal,
+    closeSlotSwitchModal,
     renameConversation,
     togglePinConversation,
     deleteConversation,

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   buildAuthEpochUrl,
+  clientScopeId,
   decideBootAuthEpoch,
   decideRemoteAuthTransition,
   decideStaleEntryNavigation,
@@ -475,4 +476,108 @@ test("logout login-page back loop: fallback must not cancel cross-document Back"
   assert.ok(main.includes("window.navigation?.canGoBack"));
   assert.ok(main.includes('window.addEventListener("pagehide", clearStaleSkipFallback, { once: true })'));
   assert.ok(!main.includes("}, 350);"), "350ms fallback caused the login back loop");
+});
+
+test("multi-slot frontend core: 'slot' sync type, clientScopeId isolation, single-slot preservation, logout purge, 409 hook", async () => {
+  // 1. 'slot' sync type accepted and routed like login
+  const parsed = parseAuthSyncMessage(JSON.stringify({ type: "slot", epoch: "epochS", userId: "u1" }));
+  assert.deepEqual(parsed, { type: "slot", epoch: "epochS", userId: "u1", at: 0 });
+  assert.deepEqual(
+    decideRemoteAuthTransition({ type: "slot", epoch: "epochS", userId: "u1" }, { activeEpoch: "epochA" }),
+    { action: "replace", epoch: "epochS", hash: "#/chat", type: "slot", userId: "u1" },
+  );
+
+  // 2. clientScopeId: single-slot preserves plain userId; multi-slot scopes to userId@slotTarget
+  assert.equal(
+    clientScopeId({ id: "u1" }, "slot-a", [{ target: "slot-a" }]),
+    "u1",
+    "single-slot user must keep legacy plain userId key",
+  );
+  assert.equal(
+    clientScopeId({ id: "u1" }, "slot-b", [{ target: "slot-a" }, { target: "slot-b" }]),
+    "u1@slot-b",
+  );
+
+  // 3. Per-(user, slot) isolation across drafts, composer prefs, owned cids, and media cache
+  const local = memoryStorage();
+  const session = memoryStorage();
+  const cachesImpl = fakeCaches();
+  const twoSlots = [
+    { target: "slot-a", name: "Work", enabled: true, status: "ready" },
+    { target: "slot-b", name: "Research", enabled: true, status: "ready" },
+  ];
+  const store = createAppStore({ doc: null, win: null, themeStorage: local });
+  const drafts = createDraftStore({ storage: session });
+  const mediaCache = createMediaCache({ cachesImpl, storage: local });
+
+  store.setUser({ id: "u1", username: "jessica", role: "user" }, { allowedSlots: twoSlots, activeSlotTarget: "slot-a" });
+  const scopeA = store.getClientScopeId();
+  assert.equal(scopeA, "u1@slot-a");
+  drafts.setActiveUser(scopeA);
+  await mediaCache.setActiveUser(scopeA);
+
+  store.recordOwnedCid("cid_slot_a");
+  store.recordConversationPrefs("cid_slot_a", { mode: "chat", model: "pro" });
+  drafts.saveInputText("cid_slot_a", "Draft on Slot A");
+  await mediaCache.putBlob(
+    mediaCacheKey({ cid: "cid_slot_a", mediaId: "m1" }),
+    new Blob(["slot-a-img"], { type: "image/png" }),
+  );
+
+  // Switch to Slot B -> isolated!
+  store.setUser({ id: "u1", username: "jessica", role: "user" }, { allowedSlots: twoSlots, activeSlotTarget: "slot-b" });
+  const scopeB = store.getClientScopeId();
+  assert.equal(scopeB, "u1@slot-b");
+  drafts.setActiveUser(scopeB);
+  await mediaCache.setActiveUser(scopeB);
+
+  assert.deepEqual(store.getOwnedCids(), []);
+  assert.equal(store.getConversationPrefs("cid_slot_a"), null);
+  assert.equal(drafts.loadDraft("cid_slot_a").text, "");
+  assert.equal(await mediaCache.getBlob(mediaCacheKey({ cid: "cid_slot_a", mediaId: "m1" })), null);
+
+  // Write Slot B data too
+  store.recordOwnedCid("cid_slot_b");
+  drafts.saveInputText("cid_slot_b", "Draft on Slot B");
+  await mediaCache.putBlob(
+    mediaCacheKey({ cid: "cid_slot_b", mediaId: "m2" }),
+    new Blob(["slot-b-img"], { type: "image/png" }),
+  );
+
+  // Single-user prefix purge wipes BOTH @slot-a and @slot-b scopes!
+  drafts.purgeUserDrafts("u1");
+  store.purgeUserLocalStorage("u1");
+  await mediaCache.purgeUser("u1");
+  assert.deepEqual(Array.from(session.mem.keys()), []);
+  assert.equal(local.getItem(composerPrefsStorageKeyForUser("u1@slot-a")), null);
+  assert.equal(local.getItem("gem_owned_cids_v1:u1@slot-a"), null);
+  assert.equal(local.getItem("gem_owned_cids_v1:u1@slot-b"), null);
+  assert.deepEqual(Array.from(cachesImpl.buckets.keys()), []);
+
+  // 4. api.selectSlot + 409 SLOT_SELECTION_REQUIRED global hook
+  const slotRequiredEvents = [];
+  const api = createApiClient({
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/api/auth/slot")) {
+        const parsedBody = JSON.parse(String(init?.body || "{}"));
+        return new Response(JSON.stringify({ ok: true, activeSlotTarget: parsedBody.slotTarget, allowedSlots: twoSlots }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ ok: false, code: "SLOT_SELECTION_REQUIRED", reason: "revoked", error: "Revoked" }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    },
+    onSlotSelectionRequired: (info) => slotRequiredEvents.push(info),
+  });
+
+  const sel = await api.selectSlot("slot-b");
+  assert.equal(sel.activeSlotTarget, "slot-b");
+  await assert.rejects(() => api.listConversations(), (err) => err.status === 409 && err.code === "SLOT_SELECTION_REQUIRED");
+  assert.equal(slotRequiredEvents.length, 1);
+  assert.equal(slotRequiredEvents[0].revoked, true);
+
+  store.destroy();
 });

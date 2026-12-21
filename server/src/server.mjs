@@ -5,7 +5,15 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import express from "express";
-import { db, NODE_TYPE, getConfig, setConfig, verifyPassword } from "./db.mjs";
+import { db, NODE_TYPE, getConfig, setConfig, verifyPassword, ensureMultiSlotSchema } from "./db.mjs";
+import {
+  listAllowed,
+  parseTarget,
+  formatTarget,
+  hasUserSlotsTable,
+  hasSessionActiveSlotColumn,
+  touchLastUsed,
+} from "./user-slots.mjs";
 import { waitForProxyReady, testProxyUpstream, normalizeProxyUrl, maskProxyUrl } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
@@ -45,6 +53,14 @@ const HEALTH_PROBE_TTL_MS = 30_000;
 const SESSION_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 12;
+const SLOT_SWITCH_WINDOW_MS = 60 * 1000;
+const SLOT_SWITCH_MAX_PER_MIN = 20;
+const VALID_TIERS = new Set(["free", "plus", "pro", "ultra"]);
+
+function normalizeSafeTier(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return VALID_TIERS.has(s) ? s : "";
+}
 
 export async function probeNativeX11Readiness({
   env = process.env,
@@ -173,12 +189,16 @@ export function createServerRuntime({
   loginManagerInstance = null,
   workspaceRouterOverrides = null,
   startClusterSync = true,
+  skipMultiSlotMigration = false,
   testProxyUpstreamFn = testProxyUpstream,
   x11ReadinessProbeFn = probeNativeX11Readiness,
 } = {}) {
   const resolvedNodeType = normalizeNodeType(nodeType);
   if (dbInstance === db) {
     migrateRelayConfigToLocal10808();
+  }
+  if (!skipMultiSlotMigration) {
+    ensureMultiSlotSchema(dbInstance);
   }
 
   const getCfg = (key, fallback = "") => {
@@ -188,6 +208,7 @@ export function createServerRuntime({
   };
 
   const loginFailures = new Map(); // key -> { count, resetAt }
+  const slotSwitchHits = new Map(); // token -> { count, resetAt }
 
   let proxyReachable = false;
   let lastProxyCheckAt = 0;
@@ -237,6 +258,9 @@ export function createServerRuntime({
     for (const [k, rec] of loginFailures.entries()) {
       if (!rec || rec.resetAt <= now) loginFailures.delete(k);
     }
+    for (const [k, rec] of slotSwitchHits.entries()) {
+      if (!rec || rec.resetAt <= now) slotSwitchHits.delete(k);
+    }
   }, SESSION_CLEANUP_INTERVAL_MS);
   cleanupTimer.unref?.();
 
@@ -256,6 +280,152 @@ export function createServerRuntime({
     console.warn("[legacy-migration] startup migration failed:", e?.message || e);
   }
 
+  // --- Multi-Slot Helpers ---
+  function getLocalSlotRuntimeWithoutCreate(slotId) {
+    if (!slotId) return null;
+    try {
+      if (typeof slotPoolInstance?.getSlotRuntime === "function") {
+        return slotPoolInstance.getSlotRuntime(slotId, { createIfMissing: false }) || null;
+      }
+      if (slotPoolInstance?.runtimes instanceof Map) {
+        return slotPoolInstance.runtimes.get(slotId) || null;
+      }
+    } catch {}
+    return null;
+  }
+
+  function buildAllowedSlotsForUser(userId, activeTarget = "") {
+    const entries = listAllowed(dbInstance, userId);
+    if (!entries.length) return [];
+    const activeClean = String(activeTarget || "").trim();
+    const out = [];
+    for (const entry of entries) {
+      if (entry.isRemote) {
+        const node = clusterManager.getNodeById(entry.remoteNodeId);
+        const remoteSlot = Array.isArray(node?.remoteSlots)
+          ? node.remoteSlots.find((s) => s.slotId === entry.remoteSlotId) || null
+          : null;
+        const enabled = Boolean(
+          resolvedNodeType === "master" &&
+          node &&
+          node.enabled &&
+          (remoteSlot ? remoteSlot.enabled !== false : true)
+        );
+        let status = "ready";
+        if (!enabled) {
+          status = "disabled";
+        } else if (String(node.status || "").toLowerCase() === "offline") {
+          status = "offline";
+        } else if (remoteSlot && remoteSlot.online && remoteSlot.googleSignedIn === false) {
+          status = "signin";
+        }
+        out.push({
+          target: entry.target,
+          name: String(remoteSlot?.name || entry.remoteSlotId),
+          description: String(remoteSlot?.description || ""),
+          isRemote: true,
+          nodeName: String(node?.name || entry.remoteNodeId),
+          enabled,
+          status,
+          tier: normalizeSafeTier(remoteSlot?.tier || ""),
+          isDefault: Boolean(entry.isDefault),
+          isActive: Boolean(activeClean && activeClean === entry.target),
+          lastUsedAt: Number(entry.lastUsedAt || 0),
+        });
+      } else {
+        let slotRow = null;
+        try {
+          slotRow = dbInstance
+            .prepare("SELECT id, name, description, enabled FROM gemini_slots WHERE id = ?")
+            .get(entry.localSlotId);
+        } catch {}
+        const enabled = Boolean(slotRow?.enabled);
+        const rt = getLocalSlotRuntimeWithoutCreate(entry.localSlotId);
+        let status = "ready";
+        if (!enabled) {
+          status = "disabled";
+        } else if (rt?.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.googleSignedIn === false) {
+          status = "signin";
+        }
+        const rawTier =
+          (typeof rt?.getAccountTier === "function" ? rt.getAccountTier() : "") ||
+          rt?.lastHealth?.googleTier ||
+          rt?.cachedGoogleProfile?.tier ||
+          "";
+        out.push({
+          target: entry.target,
+          name: String(slotRow?.name || entry.localSlotId || ""),
+          description: String(slotRow?.description || ""),
+          isRemote: false,
+          nodeName: "",
+          enabled,
+          status,
+          tier: normalizeSafeTier(rawTier),
+          isDefault: Boolean(entry.isDefault),
+          isActive: Boolean(activeClean && activeClean === entry.target),
+          lastUsedAt: Number(entry.lastUsedAt || 0),
+        });
+      }
+    }
+    return out;
+  }
+
+  function createSessionForUser(user, { slotTarget = "", now = Date.now() } = {}) {
+    const token = crypto.randomBytes(32).toString("hex");
+    const expiresAt = now + 7 * 24 * 3600 * 1000;
+    const multiReady = hasUserSlotsTable(dbInstance) && hasSessionActiveSlotColumn(dbInstance);
+    const allowedSlots = buildAllowedSlotsForUser(user.id, "");
+    const enabledSlots = allowedSlots.filter((s) => s.enabled);
+
+    let activeTarget = "";
+    const requested = parseTarget(slotTarget || "").target;
+    if (requested) {
+      const match = allowedSlots.find((s) => s.target === requested);
+      if (match && match.enabled && match.status !== "offline") {
+        activeTarget = match.target;
+      }
+    }
+    if (!activeTarget && enabledSlots.length === 1) {
+      activeTarget = enabledSlots[0].target;
+    }
+
+    if (multiReady) {
+      dbInstance
+        .prepare("INSERT INTO web_sessions(token, user_id, expires_at, active_slot_target) VALUES (?, ?, ?, ?)")
+        .run(token, user.id, expiresAt, activeTarget);
+      if (activeTarget) {
+        touchLastUsed(dbInstance, user.id, activeTarget, now);
+      }
+    } else {
+      dbInstance
+        .prepare("INSERT INTO web_sessions(token, user_id, expires_at) VALUES (?, ?, ?)")
+        .run(token, user.id, expiresAt);
+      if (!activeTarget) {
+        activeTarget = formatTarget({
+          slotId: user.slot_id || null,
+          remoteNodeId: String(user.remote_node_id || "").trim(),
+          remoteSlotId: String(user.remote_slot_id || "").trim(),
+        });
+      }
+    }
+
+    const parsedActive = parseTarget(activeTarget);
+    const slotSelectionRequired = Boolean(multiReady && !activeTarget && allowedSlots.length > 0);
+    const refreshedAllowed = allowedSlots.map((s) => ({
+      ...s,
+      isActive: Boolean(activeTarget && s.target === activeTarget),
+      lastUsedAt: activeTarget && s.target === activeTarget ? now : s.lastUsedAt,
+    }));
+    return {
+      token,
+      expiresAt,
+      activeSlotTarget: activeTarget,
+      slotSelectionRequired,
+      allowedSlots: refreshedAllowed,
+      parsedActive,
+    };
+  }
+
   // --- Auth Middlewares ---
   function requireAuth(req, res, next) {
     if (req.user && req.user._authVerified === true) {
@@ -270,15 +440,27 @@ export function createServerRuntime({
         error: "Not signed in",
       });
     }
+    const multiReady = hasUserSlotsTable(dbInstance) && hasSessionActiveSlotColumn(dbInstance);
     let row = null;
     try {
-      row = dbInstance
-        .prepare(
-          `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, s.expires_at
-           FROM web_sessions s JOIN users u ON u.id = s.user_id
-           WHERE s.token = ?`
-        )
-        .get(token);
+      row = multiReady
+        ? dbInstance
+            .prepare(
+              `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id,
+                      s.expires_at, s.active_slot_target,
+                      us.slot_target AS ok_target, us.local_slot_id, us.remote_node_id AS r_node, us.remote_slot_id AS r_slot
+               FROM web_sessions s JOIN users u ON u.id = s.user_id
+               LEFT JOIN user_slots us ON us.user_id = u.id AND us.slot_target = s.active_slot_target
+               WHERE s.token = ?`
+            )
+            .get(token)
+        : dbInstance
+            .prepare(
+              `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, s.expires_at
+               FROM web_sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token = ?`
+            )
+            .get(token);
     } catch {
       return res.status(503).json({
         ok: false,
@@ -301,13 +483,89 @@ export function createServerRuntime({
         error: "This account has been disabled by an administrator.",
       });
     }
+
+    if (!multiReady) {
+      const legacyTarget = formatTarget({
+        slotId: row.slot_id || null,
+        remoteNodeId: String(row.remote_node_id || "").trim(),
+        remoteSlotId: String(row.remote_slot_id || "").trim(),
+      });
+      req.user = {
+        id: row.id,
+        username: row.username,
+        role: row.role,
+        slotId: row.slot_id || null,
+        remoteNodeId: String(row.remote_node_id || "").trim(),
+        remoteSlotId: String(row.remote_slot_id || "").trim(),
+        activeSlotTarget: legacyTarget,
+        slotSelectionRequired: false,
+        slotRevoked: false,
+        token,
+        _authVerified: true,
+      };
+      return next();
+    }
+
+    const sessionTarget = String(row.active_slot_target || "").trim();
+    const okTarget = String(row.ok_target || "").trim();
+    if (okTarget) {
+      const rNode = String(row.r_node || "").trim();
+      const rSlot = String(row.r_slot || "").trim();
+      const isRemote = Boolean(rNode && rSlot);
+      req.user = {
+        id: row.id,
+        username: row.username,
+        role: row.role,
+        slotId: isRemote ? null : (String(row.local_slot_id || "").trim() || null),
+        remoteNodeId: isRemote ? rNode : "",
+        remoteSlotId: isRemote ? rSlot : "",
+        activeSlotTarget: okTarget,
+        slotSelectionRequired: false,
+        slotRevoked: false,
+        token,
+        _authVerified: true,
+      };
+      return next();
+    }
+
+    // Session target is empty or revoked (missed JOIN).
+    const allowedSlots = buildAllowedSlotsForUser(row.id, "");
+    const enabledSlots = allowedSlots.filter((s) => s.enabled);
+    const wasRevoked = Boolean(sessionTarget);
+
+    if (!wasRevoked && enabledSlots.length === 1) {
+      const autoTarget = enabledSlots[0].target;
+      const parsed = parseTarget(autoTarget);
+      try {
+        dbInstance.prepare("UPDATE web_sessions SET active_slot_target = ? WHERE token = ?").run(autoTarget, token);
+      } catch {}
+      req.user = {
+        id: row.id,
+        username: row.username,
+        role: row.role,
+        slotId: parsed.isRemote ? null : parsed.localSlotId,
+        remoteNodeId: parsed.isRemote ? parsed.remoteNodeId : "",
+        remoteSlotId: parsed.isRemote ? parsed.remoteSlotId : "",
+        activeSlotTarget: autoTarget,
+        slotSelectionRequired: false,
+        slotRevoked: false,
+        token,
+        _authVerified: true,
+      };
+      return next();
+    }
+
+    const slotSelectionRequired = allowedSlots.length > 0;
     req.user = {
       id: row.id,
       username: row.username,
       role: row.role,
-      slotId: row.slot_id || null,
-      remoteNodeId: String(row.remote_node_id || "").trim(),
-      remoteSlotId: String(row.remote_slot_id || "").trim(),
+      slotId: null,
+      remoteNodeId: "",
+      remoteSlotId: "",
+      activeSlotTarget: "",
+      slotSelectionRequired,
+      slotRevoked: Boolean(wasRevoked && slotSelectionRequired),
       token,
       _authVerified: true,
     };
@@ -391,6 +649,16 @@ export function createServerRuntime({
   function masterRemoteSlotProxyMiddleware(req, res, next) {
     if (resolvedNodeType !== "master") return next();
     requireAuth(req, res, () => {
+      if (req.user?.slotSelectionRequired) {
+        return res.status(409).json({
+          ok: false,
+          code: "SLOT_SELECTION_REQUIRED",
+          reason: req.user.slotRevoked ? "revoked" : "required",
+          error: req.user.slotRevoked
+            ? "Your administrator changed your workspace access. Choose a workspace to continue."
+            : "Please choose a workspace to continue.",
+        });
+      }
       const rNodeId = String(req.user?.remoteNodeId || "").trim();
       const rSlotId = String(req.user?.remoteSlotId || "").trim();
       if (!rNodeId || !rSlotId) {
@@ -616,6 +884,13 @@ export function createServerRuntime({
             googleSignedIn && typeof account === "object" && account
               ? String(account.name || account.displayName || "")
               : "";
+          const rtInst = getLocalSlotRuntimeWithoutCreate(row.id);
+          const rawTier =
+            (typeof rtInst?.getAccountTier === "function" ? rtInst.getAccountTier() : "") ||
+            rt.accountTier ||
+            rt.tier ||
+            rt.health?.googleTier ||
+            "";
           return {
             id: row.id,
             slotId: row.id,
@@ -626,6 +901,7 @@ export function createServerRuntime({
             googleSignedIn,
             googleEmail,
             googleDisplayName,
+            tier: normalizeSafeTier(rawTier),
             effectiveProxy: maskProxyUrl(normalizeProxyUrl(row.proxy_override || defaultProxy)),
             busy: Boolean(rt.busy),
             queueDepth: Math.max(0, Number(rt.queueDepth ?? rt.queued ?? 0) || 0),
@@ -682,7 +958,7 @@ export function createServerRuntime({
 
   // 5. Auth Routes (preserving Cookie + Bearer auth, scrypt verification, and rate-limiting)
   app.post("/api/auth/login", (req, res) => {
-    const { username, password } = req.body || {};
+    const { username, password, slotTarget = "" } = req.body || {};
     if (!username || !password) {
       return res.status(400).json({ ok: false, code: "FORBIDDEN", error: "Please enter your username and password." });
     }
@@ -724,34 +1000,29 @@ export function createServerRuntime({
         error: "This server runs in slave (SLAVE) admin mode. Only administrators may sign in.",
       });
     }
-    const token = crypto.randomBytes(32).toString("hex");
-    const expiresAt = now + 7 * 24 * 3600 * 1000;
-    dbInstance.prepare("INSERT INTO web_sessions(token, user_id, expires_at) VALUES (?, ?, ?)").run(
-      token,
-      user.id,
-      expiresAt
-    );
+    const session = createSessionForUser(user, { slotTarget, now });
     const isHttps = isHttpsRequest(req);
     res.setHeader(
       "Set-Cookie",
-      `g_session=${token}; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=${7 * 24 * 3600}`
+      `g_session=${session.token}; Path=/; HttpOnly; SameSite=Lax;${isHttps ? " Secure;" : ""} Max-Age=${7 * 24 * 3600}`
     );
-    const remoteNodeId = String(user.remote_node_id || "").trim();
-    const remoteSlotId = String(user.remote_slot_id || "").trim();
-    const effectiveSlotId =
-      formatCompositeSlotTarget({ slotId: user.slot_id || null, remoteNodeId, remoteSlotId }) || null;
+    const parsedActive = session.parsedActive;
+    const effectiveSlotId = session.activeSlotTarget || null;
     res.json({
       ok: true,
       nodeType: resolvedNodeType,
-      token,
+      token: session.token,
+      slotSelectionRequired: session.slotSelectionRequired,
+      activeSlotTarget: session.activeSlotTarget,
+      allowedSlots: session.allowedSlots,
       user: {
         id: user.id,
         username: user.username,
         role: user.role,
         slotId: effectiveSlotId,
-        localSlotId: user.slot_id || null,
-        remoteNodeId,
-        remoteSlotId,
+        localSlotId: parsedActive.isRemote ? null : parsedActive.localSlotId,
+        remoteNodeId: parsedActive.isRemote ? parsedActive.remoteNodeId : "",
+        remoteSlotId: parsedActive.isRemote ? parsedActive.remoteSlotId : "",
       },
     });
   });
@@ -760,16 +1031,16 @@ export function createServerRuntime({
     if (!secretOk(req.headers["x-gateway-secret"], gateway.cfg.secret)) return res.status(403).json({ok:false,code:"FORBIDDEN",error:"Gateway secret invalid."});
     const x11 = await x11ReadinessProbeFn().catch(()=>({ready:false}));
     if (!x11?.ready) return res.status(503).json({ok:false,code:"NODE_COOLING",error:"旧机冷却中请稍后再登录"});
-    const {username,password}=req.body||{}; const uname=String(username||"").trim();
+    const {username,password,slotTarget=""}=req.body||{}; const uname=String(username||"").trim();
     const clientIp=normalizeIp(req.headers["x-client-ip"]||getClientIp(req)); const rlKey=`${clientIp}|${uname.toLowerCase()}`; const now=Date.now(); const rec=loginFailures.get(rlKey);
     if(rec&&rec.resetAt>now&&rec.count>=LOGIN_MAX_FAILURES) return res.status(429).json({ok:false,code:"UPSTREAM_BUSY",error:"Too many sign-in attempts."});
     const user=dbInstance.prepare("SELECT * FROM users WHERE username = ?").get(uname);
     if(!user||!verifyPassword(password,user.password_hash)){loginFailures.set(rlKey,{count:rec&&rec.resetAt>now?rec.count+1:1,resetAt:now+LOGIN_RATE_WINDOW_MS});gateway.scheduleRegistrySync();return res.status(401).json({ok:false,code:"FORBIDDEN",error:"Incorrect username or password."});}
     if(!user.enabled) return res.status(403).json({ok:false,code:"FORBIDDEN",error:"This account has been disabled."});
     if(resolvedNodeType==="slave"&&user.role!=="admin") return res.status(403).json({ok:false,code:"FORBIDDEN",error:"Only administrators may sign in."});
-    loginFailures.delete(rlKey); const token=crypto.randomBytes(32).toString("hex");
-    dbInstance.prepare("INSERT INTO web_sessions(token,user_id,expires_at) VALUES (?,?,?)").run(token,user.id,now+7*24*3600*1000);
-    try{return res.json({ok:true,ticket:gateway.issueTicket(token,user.role),expiresInMs:HANDOFF_TTL_MS,role:user.role});}catch{return res.status(503).json({ok:false,code:"UPSTREAM_BUSY",error:"Busy"});}
+    loginFailures.delete(rlKey);
+    const session = createSessionForUser(user, { slotTarget, now });
+    try{return res.json({ok:true,ticket:gateway.issueTicket(session.token,user.role),expiresInMs:HANDOFF_TTL_MS,role:user.role,slotSelectionRequired:session.slotSelectionRequired});}catch{return res.status(503).json({ok:false,code:"UPSTREAM_BUSY",error:"Busy"});}
   });
   app.get("/api/auth/handoff", (req,res)=>{
     const v=gateway.consumeTicket(req.query?.t);
@@ -798,6 +1069,111 @@ export function createServerRuntime({
     res.setHeader("Expires", "0");
     if (isHttps) res.setHeader("Clear-Site-Data", '"cache"');
     res.json({ ok: true });
+  });
+
+  app.post("/api/auth/slot", requireAuth, (req, res) => {
+    const token = String(req.user?.token || "").trim();
+    const now = Date.now();
+    const hit = slotSwitchHits.get(token);
+    if (hit && hit.resetAt > now && hit.count >= SLOT_SWITCH_MAX_PER_MIN) {
+      return res.status(429).json({
+        ok: false,
+        code: "UPSTREAM_BUSY",
+        error: "Too many workspace switches. Please try again in a moment.",
+      });
+    }
+    slotSwitchHits.set(token, {
+      count: hit && hit.resetAt > now ? hit.count + 1 : 1,
+      resetAt: hit && hit.resetAt > now ? hit.resetAt : now + SLOT_SWITCH_WINDOW_MS,
+    });
+
+    const rawTarget = String(req.body?.slotTarget ?? "").trim();
+    const parsed = parseTarget(rawTarget);
+    if (!parsed.target) {
+      return res.status(400).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "Please choose a valid workspace.",
+      });
+    }
+
+    const allowedEntries = listAllowed(dbInstance, req.user.id);
+    const entry = allowedEntries.find((a) => a.target === parsed.target);
+    if (!entry) {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN",
+        error: "This account does not have access to the requested workspace.",
+      });
+    }
+
+    if (entry.isRemote) {
+      if (resolvedNodeType !== "master") {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "Remote workspaces are only available through the master node.",
+        });
+      }
+      const node = clusterManager.getNodeById(entry.remoteNodeId);
+      if (!node || !node.enabled) {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "This workspace is currently unavailable.",
+        });
+      }
+      const remoteSlot = Array.isArray(node.remoteSlots)
+        ? node.remoteSlots.find((s) => s.slotId === entry.remoteSlotId) || null
+        : null;
+      if (remoteSlot && remoteSlot.enabled === false) {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "This workspace is currently unavailable.",
+        });
+      }
+      if (String(node.status || "").toLowerCase() === "offline") {
+        return res.status(503).json({
+          ok: false,
+          code: "UPSTREAM_BUSY",
+          error: "The node hosting this workspace is currently offline.",
+        });
+      }
+    } else {
+      const slotRow = dbInstance
+        .prepare("SELECT id, name, enabled FROM gemini_slots WHERE id = ?")
+        .get(entry.localSlotId);
+      if (!slotRow || !slotRow.enabled) {
+        return res.status(403).json({
+          ok: false,
+          code: "FORBIDDEN",
+          error: "This workspace is currently unavailable.",
+        });
+      }
+    }
+
+    if (hasSessionActiveSlotColumn(dbInstance)) {
+      try {
+        dbInstance
+          .prepare("UPDATE web_sessions SET active_slot_target = ? WHERE token = ?")
+          .run(entry.target, token);
+      } catch {
+        return res.status(503).json({
+          ok: false,
+          code: "UPSTREAM_BUSY",
+          error: "Failed to switch workspace. Please try again.",
+        });
+      }
+    }
+    touchLastUsed(dbInstance, req.user.id, entry.target, now);
+
+    const allowedSlots = buildAllowedSlotsForUser(req.user.id, entry.target);
+    res.json({
+      ok: true,
+      activeSlotTarget: entry.target,
+      allowedSlots,
+    });
   });
 
   app.get("/api/auth/me", requireAuth, (req, res) => {
@@ -831,11 +1207,18 @@ export function createServerRuntime({
         remoteSlotId: isRemote ? remoteSlotId : "",
       }) || null;
 
+    const activeSlotTarget = String(req.user.activeSlotTarget || effectiveSlotId || "").trim();
+    const allowedSlots = buildAllowedSlotsForUser(req.user.id, activeSlotTarget);
+
     res.json({
       ok: true,
       nodeType: resolvedNodeType,
       isSlave: resolvedNodeType === "slave",
       isMaster: resolvedNodeType === "master",
+      slotSelectionRequired: Boolean(req.user.slotSelectionRequired),
+      slotRevoked: Boolean(req.user.slotRevoked),
+      activeSlotTarget,
+      allowedSlots,
       user: {
         id: req.user.id,
         username: req.user.username,

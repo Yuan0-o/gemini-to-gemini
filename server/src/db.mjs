@@ -136,8 +136,24 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS web_sessions (
     token TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    active_slot_target TEXT NOT NULL DEFAULT ''
   );
+
+  CREATE TABLE IF NOT EXISTS user_slots (
+    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slot_target    TEXT NOT NULL,
+    local_slot_id  TEXT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
+    remote_node_id TEXT NOT NULL DEFAULT '',
+    remote_slot_id TEXT NOT NULL DEFAULT '',
+    is_default     INTEGER NOT NULL DEFAULT 0,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    last_used_at   INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (user_id, slot_target)
+  );
+  CREATE INDEX IF NOT EXISTS idx_user_slots_local  ON user_slots(local_slot_id);
+  CREATE INDEX IF NOT EXISTS idx_user_slots_remote ON user_slots(remote_node_id);
 
   CREATE TABLE IF NOT EXISTS user_conversations (
     slot_id TEXT NOT NULL REFERENCES gemini_slots(id) ON DELETE CASCADE,
@@ -254,6 +270,91 @@ db.exec(`
 }
 
 
+
+/** Idempotent multi-slot schema & legacy backfill. Safe on injected/test DBs. */
+export function ensureMultiSlotSchema(targetDb) {
+  if (!targetDb?.prepare || typeof targetDb.exec !== "function") return;
+  try {
+    const hasUsers = dbTableExists(targetDb, "users");
+    const hasSlots = dbTableExists(targetDb, "gemini_slots");
+    if (hasUsers) {
+      const localSlotFk = hasSlots ? "REFERENCES gemini_slots(id) ON DELETE CASCADE" : "";
+      targetDb.exec(`
+        CREATE TABLE IF NOT EXISTS user_slots (
+          user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          slot_target    TEXT NOT NULL,
+          local_slot_id  TEXT NULL ${localSlotFk},
+          remote_node_id TEXT NOT NULL DEFAULT '',
+          remote_slot_id TEXT NOT NULL DEFAULT '',
+          is_default     INTEGER NOT NULL DEFAULT 0,
+          sort_order     INTEGER NOT NULL DEFAULT 0,
+          last_used_at   INTEGER NOT NULL DEFAULT 0,
+          created_at     TEXT NOT NULL,
+          PRIMARY KEY (user_id, slot_target)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_slots_local  ON user_slots(local_slot_id);
+        CREATE INDEX IF NOT EXISTS idx_user_slots_remote ON user_slots(remote_node_id);
+      `);
+    }
+    if (dbTableExists(targetDb, "web_sessions")) {
+      const sessCols = new Set(targetDb.prepare("PRAGMA table_info(web_sessions)").all().map((c) => c.name));
+      if (!sessCols.has("active_slot_target")) {
+        targetDb.exec("ALTER TABLE web_sessions ADD COLUMN active_slot_target TEXT NOT NULL DEFAULT '';");
+      }
+    }
+    if (hasUsers && dbTableExists(targetDb, "user_slots")) {
+      const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+      const hasRemoteCols = uCols.has("remote_node_id") && uCols.has("remote_slot_id");
+      const users = targetDb
+        .prepare(
+          hasRemoteCols
+            ? "SELECT id, slot_id, remote_node_id, remote_slot_id, created_at FROM users"
+            : "SELECT id, slot_id, '' AS remote_node_id, '' AS remote_slot_id, created_at FROM users"
+        )
+        .all();
+      const hasAnyRow = targetDb.prepare("SELECT 1 AS x FROM user_slots WHERE user_id = ? LIMIT 1");
+      const insRow = targetDb.prepare(
+        `INSERT OR IGNORE INTO user_slots(
+           user_id, slot_target, local_slot_id, remote_node_id, remote_slot_id,
+           is_default, sort_order, last_used_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?)`
+      );
+      const hasSessions = dbTableExists(targetDb, "web_sessions");
+      const updSessions = hasSessions
+        ? targetDb.prepare(
+            "UPDATE web_sessions SET active_slot_target = ? WHERE user_id = ? AND (active_slot_target IS NULL OR active_slot_target = '')"
+          )
+        : null;
+      const nowIso = new Date().toISOString();
+      for (const u of users) {
+        if (hasAnyRow.get(u.id)) continue;
+        const rn = String(u.remote_node_id || "").trim();
+        const rs = String(u.remote_slot_id || "").trim();
+        const sid = String(u.slot_id || "").trim();
+        let target = "";
+        let localSlotId = null;
+        let remoteNodeId = "";
+        let remoteSlotId = "";
+        if (rn && rs) {
+          target = `node:${rn}:${rs}`;
+          remoteNodeId = rn;
+          remoteSlotId = rs;
+        } else if (sid) {
+          target = sid;
+          localSlotId = sid;
+        }
+        if (!target) continue;
+        try {
+          insRow.run(u.id, target, localSlotId, remoteNodeId, remoteSlotId, String(u.created_at || nowIso));
+          if (updSessions) {
+            updSessions.run(target, u.id);
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+}
+ensureMultiSlotSchema(db);
 
 /** Idempotent Task-mode slot policy columns (safe defaults: Task auto,
  * takeover dedicated-only). Works on injected/test DBs too. */
@@ -615,6 +716,18 @@ function seedDefaults() {
         .run(slotId, "Gemini-Slot-1", "Default Gemini browser session slot #1", profileDir, now, now);
       if (slotInfo.changes > 0) {
         db.prepare("UPDATE users SET slot_id = ? WHERE role = 'admin' AND slot_id IS NULL").run(slotId);
+        try {
+          const admins = db.prepare("SELECT id FROM users WHERE role = 'admin' AND slot_id = ?").all(slotId);
+          const insAdminSlot = db.prepare(
+            `INSERT OR IGNORE INTO user_slots(
+               user_id, slot_target, local_slot_id, remote_node_id, remote_slot_id,
+               is_default, sort_order, last_used_at, created_at
+             ) VALUES (?, ?, ?, '', '', 1, 0, 0, ?)`
+          );
+          for (const a of admins) {
+            insAdminSlot.run(a.id, slotId, slotId, now);
+          }
+        } catch {}
       }
     }
 
@@ -641,5 +754,6 @@ function seedDefaults() {
 }
 
 seedDefaults();
+ensureMultiSlotSchema(db);
 
 export const Paths = { DATA_DIR, DB_PATH, SLOTS_DIR };

@@ -538,6 +538,33 @@ function normalizeUserItem(raw) {
   const effectiveSlotTarget =
     raw.effectiveSlotTarget ||
     (isRemoteSlot ? `node:${remoteNodeId}:${remoteSlotId}` : slotId ? String(slotId) : null);
+  const rawAllowed = Array.isArray(raw.allowedSlots) ? raw.allowedSlots : null;
+  const allowedSlots = rawAllowed
+    ? rawAllowed
+        .filter((a) => a && typeof a === "object" && String(a.target || "").trim())
+        .map((a) => ({
+          target: String(a.target).trim(),
+          name: String(a.name || a.target).trim(),
+          isRemote: Boolean(a.isRemote),
+          nodeName: a.nodeName ? String(a.nodeName) : null,
+          isDefault: Boolean(a.isDefault),
+        }))
+    : effectiveSlotTarget
+      ? [
+          {
+            target: effectiveSlotTarget,
+            name: String(slotName || (isRemoteSlot ? remoteSlotId : slotId) || effectiveSlotTarget),
+            isRemote: isRemoteSlot,
+            nodeName: nodeName ? String(nodeName) : null,
+            isDefault: true,
+          },
+        ]
+      : [];
+  const defaultSlotTarget =
+    String(raw.defaultSlotTarget || "").trim() ||
+    allowedSlots.find((a) => a.isDefault)?.target ||
+    effectiveSlotTarget ||
+    null;
   return {
     id,
     username: String(raw.username ?? ""),
@@ -550,6 +577,8 @@ function normalizeUserItem(raw) {
     nodeName: nodeName ? String(nodeName) : null,
     isRemoteSlot,
     effectiveSlotTarget,
+    defaultSlotTarget,
+    allowedSlots,
     createdAt: String(raw.createdAt ?? raw.created_at ?? ""),
     updatedAt: String(raw.updatedAt ?? raw.updated_at ?? ""),
   };
@@ -1589,7 +1618,26 @@ export function createAdminConsole({
     const role = String(formData.role ?? "user").trim();
     const enabled = formData.enabled === undefined ? true : Boolean(formData.enabled);
     const rawSlotId = String(formData.slotId ?? formData.slot_id ?? "").trim();
-    const slotId = rawSlotId || null;
+    const hasExplicitAllowed = Array.isArray(formData.allowedSlots);
+    const allowedSlots = hasExplicitAllowed
+      ? Array.from(
+          new Set(
+            formData.allowedSlots
+              .map((v) => String(v ?? "").trim())
+              .filter(Boolean),
+          ),
+        )
+      : rawSlotId
+        ? [rawSlotId]
+        : [];
+    const requestedDefault = String(formData.defaultSlotTarget ?? formData.default_slot_target ?? "").trim();
+    const defaultSlotTarget =
+      allowedSlots.length === 0
+        ? ""
+        : requestedDefault && allowedSlots.includes(requestedDefault)
+          ? requestedDefault
+          : allowedSlots[0];
+    const slotId = defaultSlotTarget || rawSlotId || null;
 
     if (!username || username.length > 100) {
       userModalError = "Username must not be empty and must be at most 100 characters";
@@ -1628,7 +1676,14 @@ export function createAdminConsole({
     userModalError = "";
     updateUserModalErrorDom();
 
-    const payload = { username, role, enabled, slotId };
+    const payload = {
+      username,
+      role,
+      enabled,
+      slotId,
+      allowedSlots,
+      defaultSlotTarget: defaultSlotTarget || null,
+    };
     if (password) {
       payload.password = password;
     }
@@ -2762,56 +2817,141 @@ export function createAdminConsole({
     roleField.appendChild(roleSelect);
     form.appendChild(roleField);
 
-    const slotField = createEl("label", { className: "gem-admin-field" });
-    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "Bound account slot (local and slave slots supported)" }));
-    const slotSelect = createEl("select", {
-      className: "gem-admin-select",
-      attrs: { name: "slotId" },
+    const slotField = createEl("div", { className: "gem-admin-field" });
+    slotField.appendChild(createEl("span", { className: "gem-admin-label", text: "Allowed workspaces (local and slave slots)" }));
+
+    const initialTargets = new Set(
+      Array.isArray(editingUser?.allowedSlots) && editingUser.allowedSlots.length > 0
+        ? editingUser.allowedSlots.map((a) => String(a.target || "").trim()).filter(Boolean)
+        : editingUser?.effectiveSlotTarget || editingUser?.slotId
+          ? [String(editingUser.effectiveSlotTarget || editingUser.slotId).trim()]
+          : [],
+    );
+    let selectedDefaultTarget =
+      String(editingUser?.defaultSlotTarget || editingUser?.effectiveSlotTarget || editingUser?.slotId || "").trim();
+    if (selectedDefaultTarget && !initialTargets.has(selectedDefaultTarget)) {
+      selectedDefaultTarget = "";
+    }
+    if (!selectedDefaultTarget && initialTargets.size > 0) {
+      selectedDefaultTarget = Array.from(initialTargets)[0];
+    }
+
+    const checklist = createEl("div", {
+      className: "gem-admin-slot-checklist",
+      attrs: { "data-slot-checklist": "true" },
     });
-    slotSelect.appendChild(createEl("option", { text: "No slot bound", attrs: { value: "" } }));
+    const rowEntries = [];
+
+    const syncDefaultPills = () => {
+      const checkedTargets = rowEntries.filter((e) => e.checkbox.checked).map((e) => e.target);
+      if (checkedTargets.length === 0) {
+        selectedDefaultTarget = "";
+      } else if (!checkedTargets.includes(selectedDefaultTarget)) {
+        selectedDefaultTarget = checkedTargets[0];
+      }
+      for (const entry of rowEntries) {
+        const isChecked = Boolean(entry.checkbox.checked);
+        const isDef = isChecked && entry.target === selectedDefaultTarget;
+        entry.rowEl.className = isChecked
+          ? "gem-admin-slot-check-row is-checked"
+          : "gem-admin-slot-check-row";
+        entry.defaultBtn.disabled = !isChecked;
+        entry.defaultBtn.className = isDef
+          ? "gem-admin-default-pill is-active"
+          : "gem-admin-default-pill";
+        entry.defaultBtn.setAttribute("aria-checked", isDef ? "true" : "false");
+      }
+    };
+
+    const appendSlotCheckRow = ({ target, name, status }) => {
+      const rowEl = createEl("div", {
+        className: "gem-admin-slot-check-row",
+        attrs: { "data-slot-target": target },
+      });
+      const labelEl = createEl("label", { className: "gem-admin-slot-check-label" });
+      const checkbox = createEl("input", {
+        attrs: { type: "checkbox", name: "allowedSlots", value: target },
+      });
+      checkbox.checked = initialTargets.has(target);
+      const dot = createEl("span", {
+        className: `gem-admin-slot-dot is-${status}`,
+        attrs: { "data-slot-status": status, "aria-hidden": "true" },
+      });
+      const nameSpan = createEl("span", {
+        className: "gem-admin-slot-name",
+        text: name,
+      });
+      labelEl.appendChild(checkbox);
+      labelEl.appendChild(dot);
+      labelEl.appendChild(nameSpan);
+
+      const defaultBtn = createEl("button", {
+        className: "gem-admin-default-pill",
+        text: "Default",
+        attrs: {
+          type: "button",
+          role: "radio",
+          "aria-checked": "false",
+          "data-default-slot-btn": target,
+        },
+      });
+      defaultBtn.addEventListener("click", (ev) => {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        if (!checkbox.checked) return;
+        selectedDefaultTarget = target;
+        syncDefaultPills();
+      });
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked && !selectedDefaultTarget) {
+          selectedDefaultTarget = target;
+        }
+        syncDefaultPills();
+      });
+
+      rowEl.appendChild(labelEl);
+      rowEl.appendChild(defaultBtn);
+      checklist.appendChild(rowEl);
+      rowEntries.push({ target, rowEl, checkbox, defaultBtn });
+    };
+
     const enabledClusterNodes =
       currentNodeType === "master"
         ? clusterNodes.filter((n) => n.enabled && Array.isArray(n.remoteSlots) && n.remoteSlots.length > 0)
         : [];
-    if (enabledClusterNodes.length > 0) {
-      if (slots.length > 0) {
-        const localGroup = createEl("optgroup", { attrs: { label: "Local slots (Master)" } });
-        for (const s of slots) {
-          localGroup.appendChild(
-            createEl("option", {
-              text: `${s.name} (${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
-              attrs: { value: s.id },
-            }),
-          );
-        }
-        slotSelect.appendChild(localGroup);
-      }
-      for (const node of enabledClusterNodes) {
-        const remoteGroup = createEl("optgroup", {
-          attrs: { label: `Slave node: ${node.name} (${node.host}:${node.port})` },
-        });
-        for (const rs of node.remoteSlots) {
-          remoteGroup.appendChild(
-            createEl("option", {
-              text: `[${node.name}] ${rs.name} (${rs.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
-              attrs: { value: `node:${node.id}:${rs.slotId}` },
-            }),
-          );
-        }
-        slotSelect.appendChild(remoteGroup);
-      }
-    } else {
+
+    if (slots.length > 0) {
+      checklist.appendChild(createEl("div", { className: "gem-admin-slot-group-label", text: "Local" }));
       for (const s of slots) {
-        slotSelect.appendChild(
-          createEl("option", {
-            text: `${s.name} (${s.googleSignedIn ? UI_COPY.admin.loggedIn : UI_COPY.admin.notLoggedIn})`,
-            attrs: { value: s.id },
-          }),
-        );
+        const st = !s.enabled ? "disabled" : s.googleSignedIn ? "ready" : "signin";
+        appendSlotCheckRow({ target: s.id, name: s.name || s.id, status: st });
       }
     }
-    slotSelect.value = editingUser?.effectiveSlotTarget || editingUser?.slotId || "";
-    slotField.appendChild(slotSelect);
+    for (const node of enabledClusterNodes) {
+      checklist.appendChild(
+        createEl("div", { className: "gem-admin-slot-group-label", text: `Node · ${node.name}` }),
+      );
+      for (const rs of node.remoteSlots) {
+        const st =
+          !node.enabled || rs.enabled === false
+            ? "disabled"
+            : String(node.status || "").toLowerCase() === "offline"
+              ? "offline"
+              : rs.googleSignedIn
+                ? "ready"
+                : "signin";
+        appendSlotCheckRow({
+          target: `node:${node.id}:${rs.slotId}`,
+          name: rs.name || rs.slotId,
+          status: st,
+        });
+      }
+    }
+    if (rowEntries.length === 0) {
+      checklist.appendChild(createEl("div", { className: "gem-admin-slot-empty", text: "No slots available" }));
+    }
+    syncDefaultPills();
+    slotField.appendChild(checklist);
     form.appendChild(slotField);
 
     const checkWrap = createEl("label", { className: "gem-admin-checkbox-row" });
@@ -2853,12 +2993,18 @@ export function createAdminConsole({
       ev.preventDefault?.();
       const rawPw = pwInput.value;
       pwInput.value = "";
+      const checkedTargets = rowEntries.filter((e) => e.checkbox.checked).map((e) => e.target);
+      const defTarget = checkedTargets.includes(selectedDefaultTarget)
+        ? selectedDefaultTarget
+        : (checkedTargets[0] || "");
       void submitUserForm(
         {
           username: nameInput.value,
           password: rawPw,
           role: roleSelect.value,
-          slotId: slotSelect.value,
+          slotId: defTarget || null,
+          allowedSlots: checkedTargets,
+          defaultSlotTarget: defTarget || null,
           enabled: Boolean(enabledCheck.checked),
         },
         { userId: editingUser?.id || null },
@@ -3391,6 +3537,11 @@ export function createAdminConsole({
       const tdSlot = createEl("td", {
         attrs: { "data-label": "Bound slot" },
       });
+      const userAllowed = Array.isArray(user.allowedSlots) ? user.allowedSlots : [];
+      const defaultAllowed = userAllowed.find((a) => a.isDefault) || userAllowed[0] || null;
+      const extraAllowed = defaultAllowed
+        ? userAllowed.filter((a) => a.target !== defaultAllowed.target)
+        : [];
       if (user.isRemoteSlot) {
         tdSlot.appendChild(
           createEl("span", {
@@ -3405,7 +3556,23 @@ export function createAdminConsole({
           }),
         );
       } else {
-        tdSlot.textContent = user.slotName || user.slotId || "Not bound";
+        tdSlot.appendChild(
+          createEl("span", {
+            text: defaultAllowed?.name || user.slotName || user.slotId || "Not bound",
+          }),
+        );
+      }
+      if (extraAllowed.length > 0) {
+        const tooltip = extraAllowed
+          .map((a) => (a.isRemote && a.nodeName ? `${a.name} (${a.nodeName})` : a.name))
+          .join(", ");
+        tdSlot.appendChild(
+          createEl("span", {
+            className: "gem-admin-badge is-neutral gem-admin-slot-more-pill",
+            text: `+${extraAllowed.length}`,
+            attrs: { title: tooltip, "data-extra-slots": String(extraAllowed.length) },
+          }),
+        );
       }
       tr.appendChild(tdSlot);
 

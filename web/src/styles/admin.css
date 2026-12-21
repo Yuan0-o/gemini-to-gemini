@@ -1199,6 +1199,111 @@ html.dark .gem-admin-select:focus {
   flex: 1 1 260px;
 }
 
+/* ===== Multi-slot user allow-list checklist ===== */
+.gem-admin-slot-checklist {
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--outline-low);
+  border-radius: 12px;
+  padding: 6px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gem-admin-slot-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--on-surface-low);
+  padding: 6px 8px 2px;
+}
+
+.gem-admin-slot-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface-bright);
+  border: 1px solid transparent;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.gem-admin-slot-check-row.is-checked {
+  border-color: var(--outline-variant);
+}
+
+.gem-admin-slot-check-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  font-size: 13.5px;
+  color: var(--on-surface);
+}
+
+.gem-admin-slot-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--on-surface-low);
+}
+
+.gem-admin-slot-dot.is-ready { background: var(--green); }
+.gem-admin-slot-dot.is-signin { background: var(--amber); }
+.gem-admin-slot-dot.is-offline,
+.gem-admin-slot-dot.is-disabled { background: var(--on-surface-low); }
+
+.gem-admin-slot-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gem-admin-default-pill {
+  flex: none;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--outline-variant);
+  background: transparent;
+  color: var(--on-surface-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.gem-admin-default-pill:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.gem-admin-default-pill.is-active {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+.gem-admin-slot-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--on-surface-muted);
+}
+
+.gem-admin-slot-more-pill {
+  margin-left: 6px;
+}
+
 .gem-admin-inline-grid-3 {
   display: grid;
   grid-template-columns: 110px 1fr 110px;

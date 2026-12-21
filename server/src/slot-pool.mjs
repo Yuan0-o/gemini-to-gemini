@@ -96,6 +96,7 @@ import {
   modelsForTier,
   resolveAccountTier,
 } from "./model-tier.mjs";
+import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
 /**
  * M06B Modular Slot Pool Orchestration Foundation:
  * - Decoupled from admin/login modules via dependency injection and the locked SlotPool operational
@@ -213,7 +214,7 @@ export function createExtendableDeadline(timeoutMs, onTimeout) {
   };
 }
 
-const KNOWN_ERROR_CODES = new Set(SLOT_ERROR_CODES);
+const KNOWN_ERROR_CODES = new Set([...SLOT_ERROR_CODES, "SLOT_SELECTION_REQUIRED"]);
 
 // Fallback menu before the upstream scrape lands. Unknown tier never
 // grants Carbon, so this is Auto/Helium/Neon; getModels() narrows or
@@ -252,6 +253,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   FORBIDDEN: 403,
   NOT_FOUND: 404,
   SHARED_SLOT_ADMIN_ONLY: 403,
+  SLOT_SELECTION_REQUIRED: 409,
 });
 
 const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -264,6 +266,7 @@ const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   FORBIDDEN: "This account does not have permission to perform this action.",
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
+  SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
 });
 
 const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -276,6 +279,7 @@ const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   FORBIDDEN: "This account does not have permission to perform this action.",
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
+  SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
 });
 
 function createAbortError(reason = "REQUEST_ABORTED") {
@@ -663,6 +667,9 @@ export function formatSafeErrorResponse(err, { isAdmin = false, fallbackStatus, 
   };
   if (isAdmin && mapped.adminMessage && mapped.adminMessage !== mapped.message) {
     body.detail = mapped.adminMessage;
+  }
+  if (err && typeof err.reason === "string" && err.reason) {
+    body.reason = err.reason;
   }
   if (err && (err.retryMode === "fetch" || err.retryMode === "generate")) {
     body.retryMode = err.retryMode;
@@ -4342,7 +4349,7 @@ export class SlotPoolManager extends EventEmitter {
         role = role || String(userRow.role || "").toLowerCase();
         // Admin sees all on the slot; ownership is never mutated by a read.
         if (role === "admin") return true;
-        if (!internalSharedAllowed && String(userRow.slot_id || "").trim() !== sid) {
+        if (!internalSharedAllowed && !isUserSlotAllowed(this.db, uid, sid)) {
           return false;
         }
       } else if (role === "admin") {
@@ -4591,15 +4598,35 @@ export class SlotPoolManager extends EventEmitter {
     const sid = String(slotId ?? "").trim();
     if (!sid || !this.db || typeof this.db.prepare !== "function") return false;
     try {
-      const row = this.db
-        .prepare("SELECT COUNT(*) AS cnt FROM users WHERE slot_id = ? AND enabled = 1")
-        .get(sid);
-      if (Number(row?.cnt || 0) > 1) return true;
-      // On Slave nodes, Master users are not stored in local `users`; check distinct owners in `user_conversations` too
-      const ownerRow = this.db
-        .prepare("SELECT COUNT(DISTINCT user_id) AS cnt FROM user_conversations uc WHERE uc.slot_id = ? AND uc.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE (d.slot_id = uc.slot_id AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.cid,1,2)='c_' THEN substr(uc.cid,3) ELSE uc.cid END)) OR (uc.local_conv_id <> '' AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.local_conv_id,1,2)='c_' THEN substr(uc.local_conv_id,3) ELSE uc.local_conv_id END)))")
-        .get(sid);
-      return Number(ownerRow?.cnt || 0) > 1;
+      const distinctUsers = new Set();
+      if (hasUserSlotsTable(this.db)) {
+        const rows = this.db
+          .prepare(
+            `SELECT DISTINCT us.user_id AS uid
+             FROM user_slots us JOIN users u ON u.id = us.user_id
+             WHERE us.local_slot_id = ? AND u.enabled = 1`
+          )
+          .all(sid);
+        for (const r of rows) {
+          if (r?.uid) distinctUsers.add(String(r.uid));
+        }
+      } else {
+        const rows = this.db
+          .prepare("SELECT id AS uid FROM users WHERE slot_id = ? AND enabled = 1")
+          .all(sid);
+        for (const r of rows) {
+          if (r?.uid) distinctUsers.add(String(r.uid));
+        }
+      }
+      if (distinctUsers.size > 1) return true;
+      // On Slave nodes, Master users are not stored in local `users`; union distinct owners in `user_conversations` too
+      const ownerRows = this.db
+        .prepare("SELECT DISTINCT user_id AS uid FROM user_conversations uc WHERE uc.slot_id = ? AND uc.deleted_at IS NULL AND uc.user_id <> '' AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE (d.slot_id = uc.slot_id AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.cid,1,2)='c_' THEN substr(uc.cid,3) ELSE uc.cid END)) OR (uc.local_conv_id <> '' AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.local_conv_id,1,2)='c_' THEN substr(uc.local_conv_id,3) ELSE uc.local_conv_id END)))")
+        .all(sid);
+      for (const r of ownerRows) {
+        if (r?.uid) distinctUsers.add(String(r.uid));
+      }
+      return distinctUsers.size > 1;
     } catch {
       return false;
     }

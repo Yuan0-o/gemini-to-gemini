@@ -9,9 +9,10 @@ import "./styles/admin.css";
 import "./styles/beautify.css";
 
 import { Icons, geminiSparkleSvg } from "./icons.js";
-import { UI_COPY } from "./core/ui-copy.js";
+import { UI_COPY, formatCopy } from "./core/ui-copy.js";
 import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync, themeColorFor, THEME_STORAGE_KEY } from "./core/app-store.js";
 import { createLoginThemePicker } from "./features/login-theme-picker.js";
+import { createSlotPicker } from "./features/slot-picker.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
@@ -22,6 +23,7 @@ import {
   AUTH_EPOCH_SYNC_KEY,
   LOGIN_NOTICE_KEY,
   buildAuthEpochUrl,
+  clientScopeId,
   decideBootAuthEpoch,
   decideRemoteAuthTransition,
   decideStaleEntryNavigation,
@@ -344,6 +346,9 @@ function createAppController() {
         health: { ...(st.slotStatus?.health || {}), googleSignedIn: false },
       });
     },
+    onSlotSelectionRequired: ({ revoked = false } = {}) => {
+      void requireSlotSelection({ revoked: Boolean(revoked) });
+    },
     onMediaRefreshing: ({ message }) => {
       if (message) {
         overlayManager.toast(message, { type: "info", durationMs: 2000 });
@@ -435,16 +440,137 @@ function createAppController() {
     return message;
   }
 
-  // Bind per-account browser stores (drafts + media cache) to the signed-in
-  // platform user. Scoping isolates accounts; logout additionally purges.
-  function syncDraftOwnerUser(user) {
+  // Bind per-account (and per-slot when multi-slot) browser stores (drafts + media cache).
+  // Scoping isolates accounts & workspaces; logout additionally purges.
+  function syncDraftOwnerUser(user, slotMeta = null) {
     const nextUid = String(user?.id || "").trim();
     lastKnownUserId = nextUid;
-    draftStore.setActiveUser?.(nextUid);
-    void setActiveMediaCacheUser(nextUid).catch(() => {});
+    const st = appStore.getState();
+    const activeTarget =
+      slotMeta && slotMeta.activeSlotTarget !== undefined
+        ? slotMeta.activeSlotTarget
+        : st.activeSlotTarget;
+    const allowedList = Array.isArray(slotMeta?.allowedSlots)
+      ? slotMeta.allowedSlots
+      : st.allowedSlots;
+    const scopeId = nextUid
+      ? clientScopeId(user, activeTarget, allowedList && allowedList.length ? allowedList : null)
+      : "";
+    draftStore.setActiveUser?.(scopeId);
+    void setActiveMediaCacheUser(scopeId).catch(() => {});
     try {
       window.sessionStorage?.removeItem?.(DRAFT_OWNER_STORAGE_KEY);
     } catch {}
+  }
+
+  let slotSelectionInFlight = false;
+  async function requireSlotSelection({ revoked = false } = {}) {
+    if (authTransitionInFlight || slotSelectionInFlight || currentMode === "slot-picker") return;
+    slotSelectionInFlight = true;
+    try {
+      abortActiveChatStreamOnly();
+      abortConvLoad();
+      closeSharedLightbox();
+      taskPanelCtrl?.close?.({ reason: "slot_selection" });
+      destroyRemoteLoginMode({ stopRemote: false });
+      destroyWorkspaceShell();
+
+      let me = null;
+      try {
+        me = await api.getMe();
+      } catch {
+        me = null;
+      }
+      if (!me?.user) {
+        renderLoginScreen({ notice: revoked ? UI_COPY.feedback.slotSelectionRevoked : "" });
+        return;
+      }
+      const slots = Array.isArray(me.allowedSlots) ? me.allowedSlots : [];
+      const slotMeta = {
+        allowedSlots: slots,
+        activeSlotTarget: String(me.activeSlotTarget || "").trim(),
+        slotSelectionRequired: true,
+        slotRevoked: Boolean(revoked || me.slotRevoked),
+      };
+      syncDraftOwnerUser(me.user, slotMeta);
+      appStore.setUser(me.user, slotMeta);
+      renderSlotPickerScreen({
+        user: me.user,
+        allowedSlots: slots,
+        revoked: Boolean(revoked || me.slotRevoked),
+      });
+    } finally {
+      slotSelectionInFlight = false;
+    }
+  }
+
+  let slotSwitchInFlight = false;
+  async function switchWorkspaceSlot(targetSlot) {
+    if (authTransitionInFlight || slotSwitchInFlight) return { ok: false };
+    const cleanTarget = String(targetSlot || "").trim();
+    if (!cleanTarget) return { ok: false };
+    const st = appStore.getState();
+    const currentTarget = String(st.activeSlotTarget || st.user?.slotId || "").trim();
+    if (cleanTarget === currentTarget) return { ok: true, unchanged: true };
+
+    const slots = Array.isArray(st.allowedSlots) ? st.allowedSlots : [];
+    const targetObj = slots.find((s) => String(s.target || "") === cleanTarget);
+    if (targetObj && (!targetObj.enabled || targetObj.status === "disabled" || targetObj.status === "offline")) {
+      overlayManager.toast(
+        targetObj.status === "offline"
+          ? "The node hosting this workspace is currently offline."
+          : "This workspace is currently unavailable.",
+        { type: "error", durationMs: 3200 },
+      );
+      return { ok: false };
+    }
+
+    const isStreaming = Boolean(activeChatStream || st.activeStream?.active);
+    if (isStreaming) {
+      const currentObj = slots.find((s) => String(s.target || "") === currentTarget);
+      const currentName = String(currentObj?.name || st.user?.slotName || "your current workspace");
+      const confirmed = await overlayManager.confirm({
+        title: UI_COPY.confirmToast.switchWorkspaceTitle,
+        message: formatCopy(UI_COPY.confirmToast.switchWorkspaceMessageTemplate, { current: currentName }),
+        confirmText: UI_COPY.confirmToast.switchWorkspaceConfirm,
+        cancelText: UI_COPY.confirmToast.cancel,
+      });
+      if (!confirmed) return { ok: false, cancelled: true };
+    }
+
+    slotSwitchInFlight = true;
+    try {
+      await api.selectSlot(cleanTarget);
+    } catch (err) {
+      slotSwitchInFlight = false;
+      const translated = translateError(err, { role: st.role, context: "auth_slot" });
+      overlayManager.toast(translated.message || UI_COPY.feedback.serviceUnavailable, {
+        type: "error",
+        durationMs: 3600,
+      });
+      return { ok: false, error: err };
+    }
+
+    // Server accepted the switch: detach client SSE only (do NOT call /chat/stop;
+    // server generation keeps running in the previous slot), rotate epoch, and hard-replace.
+    authTransitionInFlight = true;
+    try {
+      abortActiveChatStreamOnly();
+      abortConvLoad();
+      closeSharedLightbox();
+      taskPanelCtrl?.close?.({ reason: "slot_switch" });
+      api.resetSessionState?.("SLOT_SWITCH");
+      const nextEpoch = generateAuthEpoch();
+      activeAuthEpoch = nextEpoch;
+      writeSessionAuthEpoch(safeSessionStorage(), nextEpoch);
+      broadcastAuthTransition("slot", nextEpoch, st.user?.id || "");
+      window.location.replace(buildAuthEpochUrl(nextEpoch, "#/chat"));
+      return { ok: true, epoch: nextEpoch };
+    } catch {
+      authTransitionInFlight = false;
+      slotSwitchInFlight = false;
+      return { ok: false };
+    }
   }
 
   function closeSharedLightbox() {
@@ -1157,7 +1283,243 @@ function createAppController() {
   }
 
   // ==================== LOGIN SCREEN ====================
-  function renderLoginScreen({ notice = "" } = {}) {
+  function renderSlotPickerScreen({
+    user,
+    allowedSlots = [],
+    revoked = false,
+    notice = "",
+    existingCard = null,
+    existingThemePicker = null,
+    prefillUsername = "",
+  } = {}) {
+    let card = existingCard;
+    let themePicker = existingThemePicker;
+
+    if (!card) {
+      destroyLoginScreen();
+      rootEl.innerHTML = "";
+      const shell = document.createElement("div");
+      shell.className = "login-shell";
+      const glow = document.createElement("div");
+      glow.className = "lm-glow";
+      shell.appendChild(glow);
+
+      card = document.createElement("div");
+      card.className = "login-card is-slot-step";
+      themePicker = createLoginThemePicker({ doc: document, store: appStore });
+      card.appendChild(themePicker.element);
+      shell.appendChild(card);
+      rootEl.appendChild(shell);
+    } else {
+      card.classList.add("is-slot-step");
+    }
+
+    currentMode = "slot-picker";
+
+    const mountStep2 = () => {
+      // Preserve the theme picker node in-place inside .login-card
+      for (const child of Array.from(card.childNodes)) {
+        if (themePicker?.element && child === themePicker.element) continue;
+        child.remove?.();
+      }
+
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "gem-slot-back";
+      backBtn.setAttribute("aria-label", "Use a different account");
+      backBtn.setAttribute("title", "Use a different account");
+      const backIcon = document.createElement("span");
+      backIcon.className = "gem-slot-back-icon";
+      backIcon.setAttribute("aria-hidden", "true");
+      backIcon.innerHTML = Icons.chevronRight || "";
+      backBtn.appendChild(backIcon);
+      card.appendChild(backBtn);
+
+      const stepWrap = document.createElement("div");
+      stepWrap.className = "gem-slot-step-body gem-login-step-in";
+
+      const brand = document.createElement("div");
+      brand.className = "login-brand gem-slot-brand";
+
+      const sparkleWrap = document.createElement("div");
+      sparkleWrap.innerHTML = geminiSparkleSvg(32);
+      brand.appendChild(sparkleWrap);
+
+      const h1 = document.createElement("h1");
+      h1.id = "gem-slot-picker-title";
+      h1.setAttribute("aria-live", "polite");
+      h1.textContent = "Choose a workspace";
+      brand.appendChild(h1);
+
+      const sub = document.createElement("p");
+      sub.className = "gem-slot-account-line";
+      const subPrefix = document.createTextNode("Signed in as ");
+      const subName = document.createElement("strong");
+      subName.textContent = String(user?.username || prefillUsername || "Account");
+      sub.appendChild(subPrefix);
+      sub.appendChild(subName);
+      brand.appendChild(sub);
+
+      stepWrap.appendChild(brand);
+
+      const errBanner = document.createElement("div");
+      errBanner.className = "err-banner";
+      errBanner.setAttribute("role", "alert");
+      const initialNotice = revoked
+        ? UI_COPY.feedback.slotSelectionRevoked
+        : String(notice || "").trim();
+      if (initialNotice) {
+        errBanner.textContent = initialNotice;
+        errBanner.hidden = false;
+      } else {
+        errBanner.hidden = true;
+      }
+      stepWrap.appendChild(errBanner);
+
+      let submitting = false;
+      const continueBtn = document.createElement("button");
+      continueBtn.type = "button";
+      continueBtn.className = "btn-primary gem-login-submit";
+      continueBtn.textContent = "Continue";
+
+      const handleConfirm = async (target) => {
+        const chosen = String(target || picker.getSelectedTarget() || "").trim();
+        if (submitting || !chosen) return;
+        submitting = true;
+        picker.setBusy(true);
+        continueBtn.disabled = true;
+        continueBtn.textContent = "Opening workspace…";
+        errBanner.hidden = true;
+
+        try {
+          const res = await api.selectSlot(chosen);
+          const freshMe = await api.getMe().catch(() => null);
+          const nextUser = freshMe?.user || user;
+          const nextSlots = Array.isArray(freshMe?.allowedSlots)
+            ? freshMe.allowedSlots
+            : (Array.isArray(res?.allowedSlots) ? res.allowedSlots : allowedSlots);
+          const nextTarget = String(res?.activeSlotTarget || freshMe?.activeSlotTarget || chosen).trim();
+          const slotMeta = {
+            allowedSlots: nextSlots,
+            activeSlotTarget: nextTarget,
+            slotSelectionRequired: false,
+            slotRevoked: false,
+          };
+          syncDraftOwnerUser(nextUser, slotMeta);
+          appStore.setUser(nextUser, slotMeta);
+          if (freshMe?.relay) appStore.setRelayMeta(freshMe.relay);
+
+          const targetHash = resolvePostLoginHash(pendingPostLoginHash, {
+            nodeType: serverNodeType,
+          });
+          pendingPostLoginHash = "";
+          const loginEpoch = generateAuthEpoch();
+          activeAuthEpoch = loginEpoch;
+          writeSessionAuthEpoch(safeSessionStorage(), loginEpoch);
+          broadcastAuthTransition("login", loginEpoch, nextUser?.id || "");
+          try {
+            window.GeminiAndroidBridge?.onLogout?.();
+          } catch {}
+          window.location.replace(buildAuthEpochUrl(loginEpoch, targetHash));
+          return;
+        } catch (err) {
+          const translated = translateError(err, { role: user?.role || "user", context: "auth_slot" });
+          errBanner.textContent = translated.message || UI_COPY.feedback.serviceUnavailable;
+          errBanner.hidden = false;
+          try {
+            const refreshed = await api.getMe();
+            if (Array.isArray(refreshed?.allowedSlots)) {
+              picker.setSlots(refreshed.allowedSlots);
+            }
+          } catch {}
+          submitting = false;
+          picker.setBusy(false);
+          continueBtn.textContent = "Continue";
+          continueBtn.disabled = !picker.getSelectedTarget();
+          picker.focusSelected();
+        }
+      };
+
+      const picker = createSlotPicker({
+        doc: document,
+        slots: allowedSlots,
+        onSelect: (selTarget) => {
+          if (!submitting) continueBtn.disabled = !selTarget;
+        },
+        onConfirm: (selTarget) => {
+          void handleConfirm(selTarget);
+        },
+      });
+      stepWrap.appendChild(picker.element);
+
+      continueBtn.disabled = !picker.getSelectedTarget();
+      continueBtn.addEventListener("click", () => {
+        void handleConfirm(picker.getSelectedTarget());
+      });
+      stepWrap.appendChild(continueBtn);
+
+      const switchAccBtn = document.createElement("button");
+      switchAccBtn.type = "button";
+      switchAccBtn.className = "gem-slot-different-account";
+      switchAccBtn.textContent = "Use a different account";
+      stepWrap.appendChild(switchAccBtn);
+
+      const handleDifferentAccount = async () => {
+        if (submitting) return;
+        submitting = true;
+        picker.setBusy(true);
+        backBtn.disabled = true;
+        switchAccBtn.disabled = true;
+        try {
+          await api.logout();
+        } catch {}
+        appStore.clearSession();
+        syncDraftOwnerUser(null);
+        renderLoginScreen({
+          prefillUsername: String(user?.username || prefillUsername || ""),
+        });
+      };
+
+      backBtn.addEventListener("click", () => {
+        void handleDifferentAccount();
+      });
+      switchAccBtn.addEventListener("click", () => {
+        void handleDifferentAccount();
+      });
+
+      card.appendChild(stepWrap);
+      cleanupLoginScreen = () => {
+        picker.destroy();
+        themePicker?.destroy?.();
+      };
+      requestAnimationFrame(() => {
+        picker.updateScrollableState();
+        picker.focusSelected();
+      });
+    };
+
+    if (existingCard) {
+      const reducedMotion =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reducedMotion) {
+        mountStep2();
+      } else {
+        for (const child of Array.from(card.childNodes)) {
+          if (themePicker?.element && child === themePicker.element) continue;
+          child.classList?.add?.("gem-login-step-out");
+        }
+        setTimeout(() => {
+          if (currentMode !== "slot-picker") return;
+          mountStep2();
+        }, 150);
+      }
+    } else {
+      mountStep2();
+    }
+  }
+
+  function renderLoginScreen({ notice = "", prefillUsername = "" } = {}) {
     destroyLoginScreen();
     currentMode = "login";
     rootEl.innerHTML = "";
@@ -1226,6 +1588,7 @@ function createAppController() {
     userInput.type = "text";
     userInput.autocomplete = "username";
     userInput.required = true;
+    if (prefillUsername) userInput.value = String(prefillUsername);
     userField.appendChild(userLabel);
     userField.appendChild(userInput);
 
@@ -1255,7 +1618,8 @@ function createAppController() {
     shell.appendChild(card);
     rootEl.appendChild(shell);
 
-    userInput.focus();
+    if (prefillUsername) passInput.focus();
+    else userInput.focus();
 
     let submitting = false;
     form.addEventListener("submit", async (ev) => {
@@ -1286,10 +1650,29 @@ function createAppController() {
         if (!me?.user) {
           throw new Error(AUTH_COPY.invalidCredentials);
         }
-        syncDraftOwnerUser(me.user);
-        appStore.setUser(me.user);
+        const slotMeta = {
+          allowedSlots: Array.isArray(me.allowedSlots)
+            ? me.allowedSlots
+            : (Array.isArray(loginRes?.allowedSlots) ? loginRes.allowedSlots : []),
+          activeSlotTarget: String(me.activeSlotTarget ?? loginRes?.activeSlotTarget ?? "").trim(),
+          slotSelectionRequired: Boolean(me.slotSelectionRequired ?? loginRes?.slotSelectionRequired),
+          slotRevoked: Boolean(me.slotRevoked),
+        };
+        syncDraftOwnerUser(me.user, slotMeta);
+        appStore.setUser(me.user, slotMeta);
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
+        }
+        if (slotMeta.slotSelectionRequired && serverNodeType !== "slave") {
+          renderSlotPickerScreen({
+            user: me.user,
+            allowedSlots: slotMeta.allowedSlots,
+            revoked: slotMeta.slotRevoked,
+            existingCard: card,
+            existingThemePicker: themePicker,
+            prefillUsername: username,
+          });
+          return;
         }
         // Always land clean: a pending hash may belong to a previous
         // account and is never honored. Rotating the epoch + replacing
@@ -4131,6 +4514,7 @@ function createAppController() {
           }
           secondaryViewsCtrl?.invalidateCaches?.({ images: true });
         },
+        onSwitchSlot: (targetSlot) => switchWorkspaceSlot(targetSlot),
         onLogout: (opts) => {
           handleLogoutComplete(opts);
         },
@@ -4797,10 +5181,24 @@ function createAppController() {
         serverNodeType = String(me.nodeType).toLowerCase() === "slave" ? "slave" : "master";
       }
       if (me?.user) {
-        syncDraftOwnerUser(me.user);
-        appStore.setUser(me.user);
+        const slotMeta = {
+          allowedSlots: Array.isArray(me.allowedSlots) ? me.allowedSlots : [],
+          activeSlotTarget: String(me.activeSlotTarget || "").trim(),
+          slotSelectionRequired: Boolean(me.slotSelectionRequired),
+          slotRevoked: Boolean(me.slotRevoked),
+        };
+        syncDraftOwnerUser(me.user, slotMeta);
+        appStore.setUser(me.user, slotMeta);
         if (me.relay) {
           appStore.setRelayMeta(me.relay);
+        }
+        if (slotMeta.slotSelectionRequired && serverNodeType !== "slave") {
+          renderSlotPickerScreen({
+            user: me.user,
+            allowedSlots: slotMeta.allowedSlots,
+            revoked: slotMeta.slotRevoked,
+          });
+          return;
         }
         const bootHash = String(window.location.hash || "");
         if (/^#\/?login\b/i.test(bootHash)) {

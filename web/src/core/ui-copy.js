@@ -29,6 +29,7 @@ export const ERROR_CODES = Object.freeze([
   "CAPTCHA_REQUIRED",
   "QUOTA_EXHAUSTED",
   "NODE_COOLING",
+  "SLOT_SELECTION_REQUIRED",
 ]);
 
 export const HIGH_RISK_ACTION_KEYS = Object.freeze([
@@ -191,6 +192,8 @@ export const UI_COPY = deepFreeze({
     responseTimeout: "This response timed out. Click to retry.",
     upstreamBusy: "The upstream service is busy right now. Please try again later.",
     slotAuthExpired: "The linked account sign-in has expired. Please ask an administrator to verify it again.",
+    slotSelectionRequired: "Please choose a workspace to continue.",
+    slotSelectionRevoked: "Your administrator changed your workspace access. Choose a workspace to continue.",
     serviceUnavailable: "The service is temporarily unavailable. Please try again later.",
     mediaRefreshing: "This media link has expired. Fetching it again...",
     mediaLoadFailed: "Failed to load. Click to retry.",
@@ -207,6 +210,9 @@ export const UI_COPY = deepFreeze({
     logoutTitle: "Log out?",
     confirmLogout: "Are you sure you want to log out? You'll need to sign in again to continue.",
     confirmLogoutTempChat: "Are you sure you want to log out? Your current temporary chat will be cleared, and you'll need to sign in again.",
+    switchWorkspaceTitle: "Switch workspace?",
+    switchWorkspaceMessageTemplate: "The reply in progress keeps generating in {current}. You'll find it there when you switch back.",
+    switchWorkspaceConfirm: "Switch",
     confirmDeleteConversation: "Delete this chat? This cannot be undone.",
     confirmDeleteGem: "Delete this Gem?",
     confirmDeleteUser: "Delete this user? Their session will be disconnected immediately.",

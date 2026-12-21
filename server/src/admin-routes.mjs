@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import express from "express";
-import { ensureTaskPolicyColumns, hashPassword as defaultHashPassword, Paths } from "./db.mjs";
+import { ensureMultiSlotSchema, ensureTaskPolicyColumns, hashPassword as defaultHashPassword, Paths } from "./db.mjs";
+import {
+  hasUserSlotsTable,
+  listAllowed as listUserAllowedSlots,
+  parseTarget as parseUserSlotTarget,
+  replaceAllowed as replaceUserAllowedSlots,
+} from "./user-slots.mjs";
 import {
   isValidTaskPolicy,
   normalizeTaskPolicy,
@@ -167,7 +173,7 @@ function isUniqueConstraintError(err) {
   return /UNIQUE constraint failed/i.test(msg);
 }
 
-function formatUserRow(row, { remoteNodeMap = null } = {}) {
+function formatUserRow(row, { remoteNodeMap = null, allowedSlots = null } = {}) {
   const remoteNodeId = String(row.remote_node_id || "").trim();
   const remoteSlotId = String(row.remote_slot_id || "").trim();
   const isRemote = Boolean(remoteNodeId && remoteSlotId);
@@ -183,6 +189,10 @@ function formatUserRow(row, { remoteNodeMap = null } = {}) {
     remoteNodeId,
     remoteSlotId,
   });
+
+  const normalizedAllowed = Array.isArray(allowedSlots) ? allowedSlots : [];
+  const defaultEntry = normalizedAllowed.find((a) => a.isDefault) || normalizedAllowed[0] || null;
+  const defaultSlotTarget = defaultEntry?.target || effectiveSlotTarget || null;
 
   return {
     id: row.id,
@@ -201,6 +211,8 @@ function formatUserRow(row, { remoteNodeMap = null } = {}) {
     nodeName,
     isRemoteSlot: isRemote,
     effectiveSlotTarget: effectiveSlotTarget || null,
+    defaultSlotTarget,
+    allowedSlots: normalizedAllowed,
     created_at: row.created_at,
     createdAt: row.created_at,
     updated_at: row.updated_at,
@@ -366,6 +378,7 @@ export function createAdminRouter({
       }
     }
   } catch {}
+  try { ensureMultiSlotSchema(dbHandle); } catch {}
 
   // Group3-#13: Track residual slot disk cleanup tasks reliably so failed rmSync is NEVER silently swallowed!
   try {
@@ -534,9 +547,13 @@ export function createAdminRouter({
 
   const buildMergedSlots = async (poolStatusesInput = null) => {
     const dbRows = dbHandle.prepare("SELECT * FROM gemini_slots ORDER BY created_at ASC").all();
-    const bindRows = dbHandle
-      .prepare("SELECT slot_id, COUNT(*) AS cnt FROM users WHERE slot_id IS NOT NULL GROUP BY slot_id")
-      .all();
+    const bindRows = hasUserSlotsTable(dbHandle)
+      ? dbHandle
+          .prepare("SELECT local_slot_id AS slot_id, COUNT(DISTINCT user_id) AS cnt FROM user_slots WHERE local_slot_id IS NOT NULL GROUP BY local_slot_id")
+          .all()
+      : dbHandle
+          .prepare("SELECT slot_id, COUNT(*) AS cnt FROM users WHERE slot_id IS NOT NULL GROUP BY slot_id")
+          .all();
     const boundCountMap = new Map(bindRows.map((r) => [r.slot_id, Number(r.cnt || 0)]));
 
     let rawStatuses = poolStatusesInput;
@@ -1077,28 +1094,45 @@ export function createAdminRouter({
 
   // ================= USERS CRUD =================
 
-  const resolveAndValidateUserSlotBinding = (body, existingRow = null) => {
-    const hasSlotPatch =
-      body.slot_id !== undefined ||
-      body.slotId !== undefined ||
-      body.remote_node_id !== undefined ||
-      body.remoteNodeId !== undefined ||
-      body.remote_slot_id !== undefined ||
-      body.remoteSlotId !== undefined;
+  const buildLocalSlotNameMap = () => {
+    const map = new Map();
+    try {
+      const rows = dbHandle.prepare("SELECT id, name FROM gemini_slots").all();
+      for (const r of rows) {
+        if (r?.id) map.set(String(r.id), String(r.name || r.id));
+      }
+    } catch {}
+    return map;
+  };
 
-    if (!hasSlotPatch && existingRow) {
+  const buildAdminAllowedSlotsForUser = (userId, { remoteNodeMap, localSlotMap }) => {
+    const entries = listUserAllowedSlots(dbHandle, userId);
+    return entries.map((e) => {
+      if (e.isRemote) {
+        const node = remoteNodeMap?.get(e.remoteNodeId) || null;
+        const remoteSlot = Array.isArray(node?.remoteSlots)
+          ? node.remoteSlots.find((s) => s.slotId === e.remoteSlotId) || null
+          : null;
+        return {
+          target: e.target,
+          name: String(remoteSlot?.name || e.remoteSlotId),
+          isRemote: true,
+          nodeName: String(node?.name || e.remoteNodeId),
+          isDefault: Boolean(e.isDefault),
+        };
+      }
       return {
-        slotId: existingRow.slot_id || null,
-        remoteNodeId: String(existingRow.remote_node_id || ""),
-        remoteSlotId: String(existingRow.remote_slot_id || ""),
+        target: e.target,
+        name: String(localSlotMap?.get(e.localSlotId) || e.localSlotId || ""),
+        isRemote: false,
+        nodeName: null,
+        isDefault: Boolean(e.isDefault),
       };
-    }
+    });
+  };
 
-    const rawSlotId = body.slot_id !== undefined ? body.slot_id : body.slotId;
-    const rawRemoteNodeId = body.remote_node_id !== undefined ? body.remote_node_id : body.remoteNodeId;
-    const rawRemoteSlotId = body.remote_slot_id !== undefined ? body.remote_slot_id : body.remoteSlotId;
-
-    const parsed = parseCompositeSlotTarget(rawSlotId, rawRemoteNodeId, rawRemoteSlotId);
+  const validateSingleSlotTarget = (parsed) => {
+    if (!parsed || !parsed.target) return null;
     if (parsed.isRemote) {
       if (resolvedNodeType !== "master") {
         throw createRouteError(400, "FORBIDDEN", "Only the master node can link users to slave node slots");
@@ -1111,34 +1145,103 @@ export function createAdminRouter({
         throw createRouteError(400, "FORBIDDEN", "The specified slave node slot identifier is invalid");
       }
       return {
+        target: parsed.target,
         slotId: null,
         remoteNodeId: parsed.remoteNodeId,
         remoteSlotId: parsed.remoteSlotId,
       };
     }
+    const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(parsed.localSlotId);
+    if (!slotExists) {
+      throw createRouteError(400, "NOT_FOUND", "The specified Gemini slot does not exist");
+    }
+    return {
+      target: parsed.target,
+      slotId: parsed.localSlotId,
+      remoteNodeId: "",
+      remoteSlotId: "",
+    };
+  };
 
-    if (parsed.localSlotId) {
-      const slotExists = dbHandle.prepare("SELECT id FROM gemini_slots WHERE id = ?").get(parsed.localSlotId);
-      if (!slotExists) {
-        throw createRouteError(400, "NOT_FOUND", "The specified Gemini slot does not exist");
-      }
+  const resolveAndValidateUserSlotBinding = (body, existingRow = null) => {
+    const hasAllowedPatch = body.allowedSlots !== undefined || body.allowed_slots !== undefined;
+    const hasDefaultPatch = body.defaultSlotTarget !== undefined || body.default_slot_target !== undefined;
+    const hasLegacySlotPatch =
+      body.slot_id !== undefined ||
+      body.slotId !== undefined ||
+      body.remote_node_id !== undefined ||
+      body.remoteNodeId !== undefined ||
+      body.remote_slot_id !== undefined ||
+      body.remoteSlotId !== undefined;
+
+    if (!hasAllowedPatch && !hasDefaultPatch && !hasLegacySlotPatch && existingRow) {
       return {
-        slotId: parsed.localSlotId,
-        remoteNodeId: "",
-        remoteSlotId: "",
+        changed: false,
+        slotId: existingRow.slot_id || null,
+        remoteNodeId: String(existingRow.remote_node_id || ""),
+        remoteSlotId: String(existingRow.remote_slot_id || ""),
+        targets: null,
+        defaultTarget: "",
       };
     }
 
+    let rawTargets = [];
+    let requestedDefault = String(
+      body.defaultSlotTarget !== undefined ? body.defaultSlotTarget : (body.default_slot_target ?? "")
+    ).trim();
+
+    if (hasAllowedPatch) {
+      const inputList = body.allowedSlots !== undefined ? body.allowedSlots : body.allowed_slots;
+      if (!Array.isArray(inputList)) {
+        throw createRouteError(400, "FORBIDDEN", "allowedSlots must be an array of slot targets");
+      }
+      rawTargets = inputList;
+    } else if (hasLegacySlotPatch) {
+      const rawSlotId = body.slot_id !== undefined ? body.slot_id : body.slotId;
+      const rawRemoteNodeId = body.remote_node_id !== undefined ? body.remote_node_id : body.remoteNodeId;
+      const rawRemoteSlotId = body.remote_slot_id !== undefined ? body.remote_slot_id : body.remoteSlotId;
+      const parsed = parseUserSlotTarget(rawSlotId, rawRemoteNodeId, rawRemoteSlotId);
+      rawTargets = parsed.target ? [parsed.target] : [];
+      if (!requestedDefault && parsed.target) requestedDefault = parsed.target;
+    } else if (hasDefaultPatch && existingRow) {
+      rawTargets = listUserAllowedSlots(dbHandle, existingRow.id).map((e) => e.target);
+    }
+
+    const validated = [];
+    const seen = new Set();
+    for (const item of rawTargets) {
+      const parsed =
+        item && typeof item === "object"
+          ? parseUserSlotTarget(item.target ?? item.slotTarget ?? item.slotId ?? "", item.remoteNodeId ?? "", item.remoteSlotId ?? "")
+          : parseUserSlotTarget(item);
+      if (!parsed.target || seen.has(parsed.target)) continue;
+      const okItem = validateSingleSlotTarget(parsed);
+      if (okItem) {
+        seen.add(okItem.target);
+        validated.push(okItem);
+      }
+    }
+
+    const parsedDef = parseUserSlotTarget(requestedDefault).target;
+    const defaultEntry =
+      validated.length === 0
+        ? null
+        : (parsedDef && validated.find((v) => v.target === parsedDef)) || validated[0];
+
     return {
-      slotId: null,
-      remoteNodeId: "",
-      remoteSlotId: "",
+      changed: true,
+      slotId: defaultEntry ? defaultEntry.slotId : null,
+      remoteNodeId: defaultEntry ? defaultEntry.remoteNodeId : "",
+      remoteSlotId: defaultEntry ? defaultEntry.remoteSlotId : "",
+      targets: validated.map((v) => v.target),
+      defaultTarget: defaultEntry ? defaultEntry.target : "",
     };
   };
 
   adminSubRouter.get("/users", (req, res) => {
     try {
       const remoteNodeMap = buildRemoteNodeMap();
+      const localSlotMap = buildLocalSlotNameMap();
       const rows = dbHandle
         .prepare(
           `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
@@ -1148,7 +1251,12 @@ export function createAdminRouter({
         .all();
       res.json({
         ok: true,
-        users: rows.map((row) => formatUserRow(row, { remoteNodeMap })),
+        users: rows.map((row) =>
+          formatUserRow(row, {
+            remoteNodeMap,
+            allowedSlots: buildAdminAllowedSlotsForUser(row.id, { remoteNodeMap, localSlotMap }),
+          })
+        ),
       });
     } catch (err) {
       sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to load the user list");
@@ -1201,7 +1309,12 @@ export function createAdminRouter({
         throw err;
       }
 
+      if (binding.targets !== null) {
+        replaceUserAllowedSlots(dbHandle, id, binding.targets, binding.defaultTarget);
+      }
+
       const remoteNodeMap = buildRemoteNodeMap();
+      const localSlotMap = buildLocalSlotNameMap();
       const created = dbHandle
         .prepare(
           `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
@@ -1214,7 +1327,10 @@ export function createAdminRouter({
       res.status(201).json({
         ok: true,
         id,
-        user: formatUserRow(created, { remoteNodeMap }),
+        user: formatUserRow(created, {
+          remoteNodeMap,
+          allowedSlots: buildAdminAllowedSlotsForUser(id, { remoteNodeMap, localSlotMap }),
+        }),
       });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "Failed to create user");
@@ -1281,10 +1397,15 @@ export function createAdminRouter({
         throw err;
       }
 
+      if (binding.changed && binding.targets !== null) {
+        replaceUserAllowedSlots(dbHandle, id, binding.targets, binding.defaultTarget);
+      }
+
       if (!enabled || hasPasswordPatch) {
         dbHandle.prepare("DELETE FROM web_sessions WHERE user_id = ?").run(id);
       }
       const remoteNodeMap = buildRemoteNodeMap();
+      const localSlotMap = buildLocalSlotNameMap();
       const updated = dbHandle
         .prepare(
           `SELECT u.id, u.username, u.role, u.enabled, u.slot_id, u.remote_node_id, u.remote_slot_id, u.created_at, u.updated_at, s.name AS slot_name
@@ -1296,7 +1417,10 @@ export function createAdminRouter({
       try{onUsersChanged?.();}catch{}
       res.json({
         ok: true,
-        user: formatUserRow(updated, { remoteNodeMap }),
+        user: formatUserRow(updated, {
+          remoteNodeMap,
+          allowedSlots: buildAdminAllowedSlotsForUser(id, { remoteNodeMap, localSlotMap }),
+        }),
       });
     } catch (err) {
       sendError(res, err, 400, "FORBIDDEN", "Failed to update user");

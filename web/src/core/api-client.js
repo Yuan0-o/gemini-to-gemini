@@ -45,6 +45,7 @@ export class ApiError extends Error {
     adminDetail = "",
     rawMessage = "",
     authScope = "",
+    reason = "",
     retriable = true,
     cancelled = false,
     cause = null,
@@ -57,6 +58,7 @@ export class ApiError extends Error {
     this.adminDetail = adminDetail || "";
     this.rawMessage = rawMessage || message || "";
     this.authScope = String(authScope || "");
+    this.reason = String(reason || "");
     this.retriable = Boolean(retriable);
     this.cancelled = Boolean(cancelled);
     if (cause !== null && cause !== undefined) {
@@ -188,8 +190,37 @@ export function translateError(error, { role = "user", context = "" } = {}) {
       message = UI_COPY.feedback.serviceUnavailable;
       showRetry = true;
     }
+  } else if (context === "auth_slot") {
+    const cleanSlotMsg = redactDiagnosticText(rawMessage);
+    if (
+      (status === 400 || status === 403 || status === 429 || status === 503) &&
+      cleanSlotMsg &&
+      cleanSlotMsg.length <= 160 &&
+      !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(cleanSlotMsg)
+    ) {
+      message = cleanSlotMsg;
+      showRetry = status === 503;
+    } else if (status === 403) {
+      message = "This workspace is currently unavailable.";
+      showRetry = false;
+    } else if (status === 503) {
+      message = "The node hosting this workspace is currently offline.";
+      showRetry = true;
+    } else {
+      message = UI_COPY.feedback.serviceUnavailable;
+      showRetry = true;
+    }
   } else {
     switch (code) {
+      case "SLOT_SELECTION_REQUIRED": {
+        const reason = String(error?.reason ?? "").trim().toLowerCase();
+        message =
+          reason === "revoked"
+            ? UI_COPY.feedback.slotSelectionRevoked
+            : UI_COPY.feedback.slotSelectionRequired;
+        showRetry = false;
+        break;
+      }
       case "PROXY_10808_ERROR":
         message = isAdmin
           ? UI_COPY.admin.proxy10808Abnormal
@@ -604,6 +635,7 @@ export function createApiClient({
   getRole = () => "user",
   onUnauthorized = null,
   onUpstreamSlotExpired = null,
+  onSlotSelectionRequired = null,
   onMediaRefreshing = null,
   onNodeCooling = null,
   sleepImpl = null,
@@ -700,13 +732,14 @@ export function createApiClient({
 
   function buildApiErrorFromPayload({ status = 0, payload = null, rawText = "", role = "user", context = "", path = "" }) {
     const rawCode = payload && typeof payload === "object" ? String(payload.code ?? "") : "";
+    const rawReason = payload && typeof payload === "object" ? String(payload.reason ?? "") : "";
     const rawMsg =
       payload && typeof payload === "object"
         ? String(payload.error ?? payload.message ?? rawText ?? "")
         : String(rawText ?? "");
     const authScope = resolveAuthScope({ status, payload, rawText, path });
     const translated = translateError(
-      { status, code: rawCode, message: rawMsg },
+      { status, code: rawCode, reason: rawReason, message: rawMsg },
       { role, context },
     );
     return new ApiError(translated.message, {
@@ -716,6 +749,7 @@ export function createApiClient({
       adminDetail: redactDiagnosticText(rawMsg),
       rawMessage: rawMsg,
       authScope,
+      reason: rawReason,
       retriable: translated.showRetry,
     });
   }
@@ -826,6 +860,16 @@ export function createApiClient({
             onUpstreamSlotExpired(err);
           } catch {
             // Ignore slot-expired callback errors
+          }
+        } else if (
+          response.status === 409 &&
+          err.code === "SLOT_SELECTION_REQUIRED" &&
+          typeof onSlotSelectionRequired === "function"
+        ) {
+          try {
+            onSlotSelectionRequired({ revoked: err.reason === "revoked", error: err });
+          } catch {
+            // Ignore slot-selection callback errors
           }
         }
         throw err;
@@ -1019,9 +1063,19 @@ export function createApiClient({
                 } catch {
                   // Ignore
                 }
+              } else if (
+                response.status === 409 &&
+                err.code === "SLOT_SELECTION_REQUIRED" &&
+                typeof onSlotSelectionRequired === "function"
+              ) {
+                try {
+                  onSlotSelectionRequired({ revoked: err.reason === "revoked", error: err });
+                } catch {
+                  // Ignore
+                }
               }
               const nonRetryableHttp =
-                response.status === 401 || response.status === 403 || response.status === 404;
+                response.status === 401 || response.status === 403 || response.status === 404 || response.status === 409;
               if (!canAutoReconnect || nonRetryableHttp) {
                 const translated = translateError(err, { role });
                 onError?.(err, translated);
@@ -1875,8 +1929,18 @@ export function createApiClient({
 
   // ===== Health check and auth =====
   const getHealth = () => requestJson("/api/health");
-  const login = ({ username, password }) =>
-    requestJson("/api/auth/login", { method: "POST", body: { username, password }, context: "auth_login" });
+  const login = ({ username, password, slotTarget = "" }) =>
+    requestJson("/api/auth/login", {
+      method: "POST",
+      body: slotTarget ? { username, password, slotTarget } : { username, password },
+      context: "auth_login",
+    });
+  const selectSlot = (slotTarget) =>
+    requestJson("/api/auth/slot", {
+      method: "POST",
+      body: { slotTarget: String(slotTarget ?? "").trim() },
+      context: "auth_slot",
+    });
   const logout = () => requestJson("/api/auth/logout", { method: "POST" });
   const getMe = () => requestJson("/api/auth/me");
   const getGeminiStatus = () => requestJson("/api/gemini/status");
@@ -2479,6 +2543,7 @@ export function createApiClient({
     resolveUrl,
     getHealth,
     login,
+    selectSlot,
     logout,
     getMe,
     getGeminiStatus,

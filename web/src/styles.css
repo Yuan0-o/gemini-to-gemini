@@ -395,6 +395,10 @@ html.dark .lm-glow::after {
   border-radius: 28px;
   padding: 36px 32px 32px;
   box-shadow: var(--menu-shadow);
+  transition: max-width 180ms ease;
+}
+.login-card.is-slot-step {
+  max-width: 440px;
 }
 .login-brand {
   display: flex;
@@ -498,6 +502,282 @@ html.dark .lm-glow::after {
 }
 @media (prefers-reduced-motion: reduce) {
   .gem-login-theme-menu { animation: none; }
+}
+
+/* Login step 2: workspace slot picker */
+.gem-login-step-out {
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+.gem-login-step-in {
+  animation: gemLoginStepIn 150ms ease;
+}
+@keyframes gemLoginStepIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.gem-slot-back {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--on-surface-variant);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.gem-slot-back:hover { background: var(--surface-hover); color: var(--on-surface); }
+.gem-slot-back:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+.gem-slot-back-icon { display: inline-flex; align-items: center; }
+.gem-slot-back-icon svg { width: 17px; height: 17px; transform: rotate(180deg); }
+.gem-slot-brand {
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.gem-slot-account-line strong {
+  font-weight: 500;
+  color: var(--on-surface);
+}
+.gem-slot-picker {
+  display: flex;
+  flex-direction: column;
+}
+.gem-slot-picker.is-busy .gem-slot-list {
+  pointer-events: none;
+  opacity: 0.72;
+}
+.gem-slot-search-field {
+  position: relative;
+  margin-bottom: 10px;
+}
+.gem-slot-search-field[hidden] { display: none; }
+.gem-slot-search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  color: var(--on-surface-low);
+  pointer-events: none;
+}
+.gem-slot-search-icon svg { width: 16px; height: 16px; }
+.gem-slot-search-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px 0 36px;
+  font-size: 14px;
+}
+.gem-slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(320px, calc(var(--vvh) - 340px));
+  overflow: auto;
+  padding: 3px;
+  margin: 4px -3px 16px;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.gem-slot-list.is-scrollable {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+}
+.gem-slot-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--on-surface-muted);
+  margin-bottom: 12px;
+}
+.gem-slot-empty[hidden] { display: none; }
+.gem-slot-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 64px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-low);
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+.gem-slot-card:hover:not(.is-disabled):not(.is-selected) {
+  background: var(--surface-hover);
+}
+.gem-slot-card.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 var(--inner-top-highlight);
+}
+.gem-slot-card.is-selected .gem-slot-title {
+  color: var(--on-surface-strong);
+}
+.gem-slot-card:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.gem-slot-card.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.gem-slot-tile {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gem-slot-tile-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.gem-slot-tile-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.gem-slot-status-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--on-surface-low);
+  box-shadow: 0 0 0 2px var(--surface-bright);
+}
+.gem-slot-status-dot.is-ready { background: var(--green); }
+.gem-slot-status-dot.is-signin { background: var(--amber); }
+.gem-slot-status-dot.is-offline,
+.gem-slot-status-dot.is-disabled { background: var(--on-surface-low); }
+.gem-slot-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gem-slot-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gem-slot-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-slot-trailing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.gem-slot-meta-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--on-surface-low);
+  white-space: nowrap;
+}
+.gem-slot-sub {
+  font-size: 12.5px;
+  color: var(--on-surface-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gem-slot-radio {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--outline-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+.gem-slot-radio-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--surface-bright);
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+.gem-slot-radio-check svg { width: 12px; height: 12px; }
+.gem-slot-card.is-selected .gem-slot-radio {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.gem-slot-card.is-selected .gem-slot-radio-check {
+  opacity: 1;
+  transform: scale(1);
+}
+.gem-slot-different-account {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--on-surface-muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  border-radius: 8px;
+  transition: color 150ms ease, background-color 150ms ease;
+}
+.gem-slot-different-account:hover {
+  color: var(--on-surface);
+  background: var(--surface-hover);
+}
+.gem-slot-different-account:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+@media (hover: none) {
+  .gem-slot-back { width: 38px; height: 38px; }
+  .gem-slot-card { min-height: 68px; }
+}
+@media (max-width: 480px) {
+  .login-card { padding: 28px 20px 24px; }
+  .gem-slot-list { max-height: min(380px, calc(var(--vvh) - 290px)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .login-card,
+  .gem-login-step-out,
+  .gem-slot-card,
+  .gem-slot-radio,
+  .gem-slot-radio-check { transition: none; }
+  .gem-login-step-in { animation: none; }
 }
 
 /* ========= App Shell (Desktop + Mobile) ========= */

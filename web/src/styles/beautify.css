@@ -130,6 +130,13 @@ html.dark #app .gem-composer-pill {
 .gem-login-theme-menu {
   box-shadow: var(--menu-shadow), inset 0 1px 0 var(--inner-top-highlight);
 }
+.gem-slot-card.is-selected {
+  box-shadow: inset 0 1px 0 var(--inner-top-highlight);
+}
+.gem-ws-popover-tier-badge[data-account-tier="ultra"] {
+  border-color: transparent;
+  background: linear-gradient(var(--surface-bright), var(--surface-bright)) padding-box, var(--gem-aurora) border-box;
+}
 
 /* Rose/Jade login glow harmonizes with the card (color vars only) */
 html[data-skin="rose"] .lm-glow {

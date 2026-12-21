@@ -180,13 +180,33 @@ export function createMediaCache({
     return activeUserId;
   }
 
-  /** Delete one account's bucket + index (and the legacy global pair). */
+  /** Delete one account's bucket + index (including any @slot scopes) and the legacy global pair. */
   async function purgeUser(targetUserId) {
     const uid = cleanUserId(targetUserId);
     if (uid) {
+      const baseUid = uid.includes("@") ? uid.split("@")[0] : uid;
       removeIndexKey(mediaCacheIndexKeyForUser(uid));
       await deleteBucket(mediaCacheNameForUser(uid));
-      if (uid === activeUserId) activeUserId = "";
+      const idxBasePrefix = `${MEDIA_CACHE_INDEX_KEY_PREFIX}${baseUid}@`;
+      const idxExact = mediaCacheIndexKeyForUser(baseUid);
+      for (const key of listStorageKeys(storage)) {
+        if (key === idxExact || key.startsWith(idxBasePrefix)) removeIndexKey(key);
+      }
+      if (cachesImpl && typeof cachesImpl.keys === "function") {
+        try {
+          const names = await cachesImpl.keys();
+          const bucketBasePrefix = `${MEDIA_CACHE_NAME_PREFIX}${baseUid}@`;
+          const bucketExact = mediaCacheNameForUser(baseUid);
+          await Promise.all(
+            (Array.isArray(names) ? names : [])
+              .filter((name) => String(name) === bucketExact || String(name).startsWith(bucketBasePrefix))
+              .map((name) => deleteBucket(name)),
+          );
+        } catch {}
+      }
+      if (uid === activeUserId || activeUserId.startsWith(`${baseUid}@`) || activeUserId === baseUid) {
+        activeUserId = "";
+      }
     }
     legacyPurged = true;
     removeIndexKey(LEGACY_MEDIA_CACHE_INDEX_KEY);

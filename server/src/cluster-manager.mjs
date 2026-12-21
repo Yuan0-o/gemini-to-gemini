@@ -421,6 +421,7 @@ export function createClusterManager({
     }
     try {
       db.prepare("UPDATE users SET remote_node_id = '', remote_slot_id = '' WHERE remote_node_id = ?").run(cleanId);
+      db.prepare("DELETE FROM user_slots WHERE remote_node_id = ?").run(cleanId);
     } catch {}
     db.prepare("DELETE FROM cluster_nodes WHERE id = ?").run(cleanId);
     return { ok: true, id: cleanId };
@@ -545,6 +546,7 @@ export function createClusterManager({
         googleSignedIn: Boolean(s?.googleSignedIn),
         googleEmail: String(s?.googleEmail || ""),
         googleDisplayName: String(s?.googleDisplayName || ""),
+        tier: String(s?.tier || ""),
         effectiveProxy: String(s?.effectiveProxy || probe.proxy || "direct"),
         busy: Boolean(s?.busy),
         queueDepth: Number(s?.queueDepth || 0),

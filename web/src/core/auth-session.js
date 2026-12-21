@@ -95,13 +95,30 @@ export function parseAuthSyncMessage(raw) {
   if (!data || typeof data !== "object") return null;
   const epoch = cleanEpoch(data.epoch);
   const type = String(data.type ?? "").trim().toLowerCase();
-  if (!epoch || (type !== "login" && type !== "logout")) return null;
+  if (!epoch || (type !== "login" && type !== "logout" && type !== "slot")) return null;
   return {
     type,
     epoch,
     userId: String(data.userId ?? "").trim(),
     at: Number(data.at) || 0,
   };
+}
+
+/**
+ * Per-(user, slot) storage scope identifier. Single-slot accounts keep their
+ * plain `userId` key so existing browser-local drafts/prefs/media stay intact;
+ * multi-slot accounts are scoped as `${userId}@${activeSlotTarget}`.
+ */
+export function clientScopeId(user, activeSlotTarget = "", allowedSlots = null) {
+  const uid = String(typeof user === "string" ? user : (user?.id ?? "")).trim();
+  if (!uid) return "";
+  const target = String(activeSlotTarget || user?.activeSlotTarget || "").trim();
+  if (!target) return uid;
+  const slots = Array.isArray(allowedSlots)
+    ? allowedSlots
+    : (Array.isArray(user?.allowedSlots) ? user.allowedSlots : null);
+  if (slots && slots.length <= 1) return uid;
+  return `${uid}@${target}`;
 }
 
 export function readAuthSync(storage) {

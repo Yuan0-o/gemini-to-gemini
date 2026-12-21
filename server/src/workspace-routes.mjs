@@ -15,6 +15,13 @@ import {
   formatSafeErrorResponse,
 } from "./slot-pool.mjs";
 import {
+  getAllowedLocalSlotIds,
+  getDefaultLocalSlotId,
+  hasUserSlotsTable,
+  isAllowed as isUserSlotAllowed,
+  listAllowed as listUserAllowedSlots,
+} from "./user-slots.mjs";
+import {
   healGeneratedFileMetadata,
   healGeneratedFiles,
   stripFileExecutionSource,
@@ -1136,6 +1143,30 @@ export function createWorkspaceRouter({
   /**
    * Authoritative user-to-slot binding & cross-slot / cross-user isolation check.
    */
+  const createSlotSelectionError = (revoked = false) => {
+    const err = createSlotError(
+      409,
+      "SLOT_SELECTION_REQUIRED",
+      revoked
+        ? "Your administrator changed your workspace access. Choose a workspace to continue."
+        : "Please choose a workspace to continue."
+    );
+    err.reason = revoked ? "revoked" : "required";
+    return err;
+  };
+
+  const isLogicalVisibleOnSlot = (lc, ownerUid, currentSlotId, { fromCluster = false } = {}) => {
+    if (!lc) return false;
+    const lcSlot = String(lc.activeSlotId || "").trim();
+    const curSlot = String(currentSlotId || "").trim();
+    if (!lcSlot || lcSlot === curSlot) return true;
+    if (fromCluster || !dbHandle) return true;
+    const allowedLocal = getAllowedLocalSlotIds(dbHandle, ownerUid);
+    if (allowedLocal.has(lcSlot)) return false;
+    const defaultLocal = getDefaultLocalSlotId(dbHandle, ownerUid);
+    return Boolean(defaultLocal && curSlot === defaultLocal);
+  };
+
   function resolveIsolatedSlotContext(
     req,
     { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false, allowTombstoned = false } = {}
@@ -1148,6 +1179,10 @@ export function createWorkspaceRouter({
     }
 
     const fromCluster = Boolean(req.user?.fromCluster);
+    if (!fromCluster && req.user?.slotSelectionRequired) {
+      throw createSlotSelectionError(Boolean(req.user?.slotRevoked));
+    }
+
     let boundSlotId = String(req.user?.slotId ?? "").trim();
     if (dbHandle && !fromCluster) {
       try {
@@ -1156,15 +1191,29 @@ export function createWorkspaceRouter({
           if (!userRow.enabled) {
             throw createSlotError(403, "FORBIDDEN", "This account has been disabled by an administrator");
           }
-          const dbSlotId = String(userRow.slot_id ?? "").trim();
-          if (boundSlotId && dbSlotId && boundSlotId !== dbSlotId) {
-            throw createSlotError(403, "FORBIDDEN", "This account's slot binding does not match; cross-slot access denied");
+          if (hasUserSlotsTable(dbHandle)) {
+            if (boundSlotId) {
+              if (!isUserSlotAllowed(dbHandle, userId, boundSlotId)) {
+                throw createSlotError(403, "FORBIDDEN", "This account's slot binding does not match; cross-slot access denied");
+              }
+            } else {
+              const allowed = listUserAllowedSlots(dbHandle, userId).filter((a) => !a.isRemote && a.localSlotId);
+              if (allowed.length === 1) {
+                boundSlotId = allowed[0].localSlotId;
+                req.user.slotId = boundSlotId;
+              }
+            }
+          } else {
+            const dbSlotId = String(userRow.slot_id ?? "").trim();
+            if (boundSlotId && dbSlotId && boundSlotId !== dbSlotId) {
+              throw createSlotError(403, "FORBIDDEN", "This account's slot binding does not match; cross-slot access denied");
+            }
+            boundSlotId = dbSlotId || boundSlotId;
+            req.user.slotId = boundSlotId;
           }
-          boundSlotId = dbSlotId || boundSlotId;
-          req.user.slotId = boundSlotId;
         }
       } catch (err) {
-        if (err?.code === "FORBIDDEN") throw err;
+        if (err?.code === "FORBIDDEN" || err?.code === "SLOT_SELECTION_REQUIRED") throw err;
       }
     }
 
@@ -1290,6 +1339,11 @@ export function createWorkspaceRouter({
     }
     if (logicalConv && logicalConv.ownerUserId && logicalConv.ownerUserId !== userId && !isAdmin && !isSharedRead) {
       throw createSlotError(403, "FORBIDDEN", "This account does not have permission to access this chat");
+    }
+    if (logicalConv && !isSharedRead && !(tombstone && allowTombstoned)) {
+      if (!isLogicalVisibleOnSlot(logicalConv, logicalConv.ownerUserId || userId, effectiveSlotId, { fromCluster })) {
+        throw createSlotError(404, "NOT_FOUND", "The requested content was not found. It may have been deleted.");
+      }
     }
 
     if (cleanCid && !(tombstone && allowTombstoned) && typeof slotPool.assertConversationAccess === "function") {
@@ -1437,7 +1491,11 @@ export function createWorkspaceRouter({
     );
 
   const isPendingLazyMigration = (ctx) =>
-    Boolean(ctx?.logicalConv?.activeSlotId && ctx.logicalConv.activeSlotId !== ctx.slotId);
+    Boolean(
+      ctx?.logicalConv?.activeSlotId &&
+        ctx.logicalConv.activeSlotId !== ctx.slotId &&
+        isLogicalVisibleOnSlot(ctx.logicalConv, ctx.logicalConv.ownerUserId || ctx.userId, ctx.slotId)
+    );
 
   const buildTurnAttachmentsMeta = (uploads = [], stagedFiles = [], ownerUserId = "") => {
     const out = [];
@@ -1763,6 +1821,10 @@ export function createWorkspaceRouter({
         return;
       }
       const fromCluster = Boolean(req.user?.fromCluster);
+      if (!fromCluster && req.user?.slotSelectionRequired) {
+        sendWorkspaceError(req, res, createSlotSelectionError(Boolean(req.user?.slotRevoked)));
+        return;
+      }
       if (dbHandle && !fromCluster) {
         const userRow = dbHandle.prepare("SELECT enabled, slot_id FROM users WHERE id = ?").get(userId);
         if (userRow) {
@@ -1770,7 +1832,20 @@ export function createWorkspaceRouter({
             sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "This account has been disabled by an administrator"));
             return;
           }
-          if (userRow.slot_id !== undefined && userRow.slot_id !== null) {
+          if (hasUserSlotsTable(dbHandle)) {
+            const sessionSlot = String(req.user?.slotId ?? "").trim();
+            if (sessionSlot) {
+              if (!isUserSlotAllowed(dbHandle, userId, sessionSlot)) {
+                sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "This account's slot binding does not match"));
+                return;
+              }
+            } else {
+              const allowed = listUserAllowedSlots(dbHandle, userId).filter((a) => !a.isRemote && a.localSlotId);
+              if (allowed.length === 1) {
+                req.user.slotId = allowed[0].localSlotId;
+              }
+            }
+          } else if (userRow.slot_id !== undefined && userRow.slot_id !== null) {
             const dbSlotId = String(userRow.slot_id).trim();
             if (req.user.slotId && dbSlotId && String(req.user.slotId).trim() !== dbSlotId) {
               sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "This account's slot binding does not match"));
@@ -1859,8 +1934,10 @@ export function createWorkspaceRouter({
         return;
       }
       const isOwner = meta.ownerUserId === userId;
+      const activeSlotId = String(req.user?.slotId ?? "").trim();
+      const sameSlot = !meta.slotId || !activeSlotId || meta.slotId === activeSlotId;
       let shareAllowed = false;
-      if (!isOwner && !isAdminUser(req.user) && meta.cid) {
+      if (((!isOwner && !isAdminUser(req.user)) || !sameSlot) && meta.cid) {
         const shareToken = String(req.query?.shareToken || req.headers?.["x-share-token"] || "").trim();
         if (shareToken && typeof slotPool.isInternallyShared === "function") {
           shareAllowed = Boolean(
@@ -1870,6 +1947,10 @@ export function createWorkspaceRouter({
       }
       if (!isOwner && !isAdminUser(req.user) && !shareAllowed) {
         sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Cross-user media access is not allowed"));
+        return;
+      }
+      if (!sameSlot && !shareAllowed) {
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Cross-slot media access is not allowed"));
         return;
       }
       if (meta.cid && isDeletedAnySlot(meta.cid)) {
@@ -2453,9 +2534,13 @@ export function createWorkspaceRouter({
         }
       }
 
-      // Merge logical conversations across slots (Session ID Plan A + lazy migration visibility)
+      // Merge logical conversations (only current slot, plus orphans not in user's allow-list on default slot)
       if (migrationManager && (dbBacked || !cursor)) {
-        const logicalList = migrationManager.listLogicalConversationsForUser(userId);
+        const fromCluster = Boolean(req.user?.fromCluster);
+        const allLogical = migrationManager.listLogicalConversationsForUser(userId);
+        const logicalList = allLogical.filter((lc) =>
+          isLogicalVisibleOnSlot(lc, userId, slotId, { fromCluster })
+        );
         const byLocalId = new Map();
         const byUpstreamOnActiveSlot = new Map();
         for (const lc of logicalList) {
@@ -3688,12 +3773,6 @@ export function createWorkspaceRouter({
             ? ctx.runtime
             : slotPool.getSlotRuntime(activeSlotIdAfterSend, { createIfMissing: true });
         activeUpstreamCid = normalizeCid(migOutcome.upstreamConvId || result?.cid || "");
-        // If failover landed on a different healthy slot, persist user binding so the next turn doesn't ping-pong migrate!
-        if (activeSlotIdAfterSend && activeSlotIdAfterSend !== ctx.slotId && dbHandle) {
-          try {
-            dbHandle.prepare("UPDATE users SET slot_id = ? WHERE id = ?").run(activeSlotIdAfterSend, ctx.userId);
-          } catch {}
-        }
       } else {
         const executeDirectSend = async () => {
           const sendUpstreamCid = !isTemporary && logicalConv?.upstreamConvId ? logicalConv.upstreamConvId : ctx.cid;
