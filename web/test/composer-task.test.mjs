@@ -36,6 +36,7 @@ import {
   flattenCodeFolderFiles,
   formatFileSize,
   resolveAvailableModels,
+  taskModeAvailableFromState,
   toPersistableAttachments,
 } from "../src/features/composer.js";
 
@@ -1216,4 +1217,13 @@ test("10. composer single-line centering: phone 36px / desktop 38px shared CSS v
 test("11. composer textarea focus has no inner outline box (global focus-visible override)", async () => {
   const css = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
   assert.match(css, /\.gem-composer-ta:focus,\s*\n\.gem-composer-ta:focus-visible \{\s*\n\s*outline: none !important;\s*\n\s*outline-offset: 0 !important;\s*\n\s*border-radius: 0;\s*\n\}/);
+});
+
+test("Task pill: Pro/Ultra tier shows pill even when capability flag stale-false", () => {
+  assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"pro", taskModeAvailable:false } }), true);
+  assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ googleTier:"Ultra", taskModeAvailable:false } }), true);
+  assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"free", taskModeAvailable:false } }), false);
+  assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"pro", taskModePolicy:"disabled", taskModeAvailable:true } }), false);
+  assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"pro", taskModePolicy:"admin_only" } }), false);
+  assert.equal(taskModeAvailableFromState({ role:"admin", slotStatus:{ accountTier:"pro", taskModePolicy:"admin_only" } }), true);
 });

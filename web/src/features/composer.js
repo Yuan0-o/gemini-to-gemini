@@ -137,6 +137,19 @@ export function tierFromComposerState(state) {
   );
 }
 
+// Pill visibility must not depend on a single status flag: after a
+// restart / slot switch the capability flag can read false until the
+// upstream scrape lands, while tier (Pro/Ultra) is already known.
+// Explicit policy off still hides it; send strict-verifies upstream.
+export function taskModeAvailableFromState(state) {
+  const policy = String(state?.slotStatus?.taskModePolicy || "").toLowerCase();
+  if (policy === "disabled") return false;
+  if (policy === "admin_only" && state?.role !== "admin") return false;
+  if (state?.slotStatus?.taskModeAvailable ?? state?.slotStatus?.health?.taskModeAvailable) return true;
+  const tier = tierFromComposerState(state);
+  return tier === "pro" || tier === "ultra";
+}
+
 export const IMAGE_ASPECT_RATIOS = Object.freeze(["1:1", "9:16", "3:4", "4:3", "16:9"]);
 
 export const IMAGE_OUTPUT_FORMATS = Object.freeze([
@@ -718,7 +731,7 @@ export function createComposer(options = {}) {
     return Object.freeze({
       text,
       mode: st.mode,
-      taskModeAvailable: Boolean(st.slotStatus?.taskModeAvailable ?? st.slotStatus?.health?.taskModeAvailable),
+      taskModeAvailable: taskModeAvailableFromState(st),
       model: effectiveModel?.id || st.model || "",
       modelMeta: effectiveModel ? { ...effectiveModel } : null,
       thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
@@ -2804,8 +2817,7 @@ export function createComposer(options = {}) {
       nextState.activeStream !== prevState.activeStream ||
       nextState.queueState !== prevState.queueState ||
       nextState.role !== prevState.role ||
-      Boolean(nextState.slotStatus?.taskModeAvailable ?? nextState.slotStatus?.health?.taskModeAvailable) !==
-        Boolean(prevState.slotStatus?.taskModeAvailable ?? prevState.slotStatus?.health?.taskModeAvailable) ||
+      taskModeAvailableFromState(nextState) !== taskModeAvailableFromState(prevState) ||
       tierFromComposerState(nextState) !== tierFromComposerState(prevState);
 
     if (modeOnlyChanged) {

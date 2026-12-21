@@ -4700,9 +4700,18 @@ function createAppController() {
           if (fetchedModels.length > 0) {
             appStore.setModels(fetchedModels, accountTier);
           }
-          if (accountTier) {
+          {
             const st = appStore.getState();
-            appStore.setSlotStatus({ ...(st.slotStatus || {}), accountTier });
+            appStore.setSlotStatus({
+              ...(st.slotStatus || {}),
+              ...(accountTier ? { accountTier } : {}),
+              ...(typeof res?.taskModeAvailable === "boolean"
+                ? { taskModeAvailable: res.taskModeAvailable }
+                : {}),
+              ...(typeof res?.taskTakeoverAvailable === "boolean"
+                ? { taskTakeoverAvailable: res.taskTakeoverAvailable }
+                : {}),
+            });
           }
           const stNow = appStore.getState();
           const currentModel = String(stNow.model || "").trim();
