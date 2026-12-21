@@ -335,3 +335,22 @@ test("db: task policy columns added idempotently with safe defaults", () => {
   assert.equal(row.task_takeover_policy, "dedicated_only");
   db.close();
 });
+
+test("task send chain: X11/model/thinking never flip Task back to Chat (upstream author sequence)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const x11 = readFileSync(new URL("../src/x11-native-input.mjs", import.meta.url), "utf8");
+  const chat = readFileSync(new URL("../src/slot-chat-actions.mjs", import.meta.url), "utf8");
+  // X11 model selection is Chat-only; Task model goes through DOM.
+  assert.match(x11, /if \(mode !== "task" && cleanModel\)/);
+  assert.match(x11, /if \(mode !== "task" && imageAspectRatio\)/);
+  assert.match(x11, /if \(mode !== "task" && imageFormat\)/);
+  // Final gate before Enter on new task conversations.
+  assert.match(x11, /expectTaskToggle/);
+  assert.match(x11, /task_toggle_not_active_before_enter/);
+  assert.match(chat, /expectTaskToggle: mode === "task" && !initialCid/);
+  // Thinking menu never opens in Task; DOM model switch not skipped in Task.
+  assert.match(chat, /const cleanThinking = mode === "task" \? ""/);
+  assert.match(chat, /skipModelSwitch: Boolean\(nativeX11Display && mode !== "task"\)/);
+  // Task gets slow-channel foreground hold.
+  assert.match(x11, /mode === "task" \|\|/);
+});

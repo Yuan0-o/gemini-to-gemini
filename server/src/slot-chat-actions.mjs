@@ -3290,7 +3290,9 @@ export async function configurePageComposer(
 
   // 3. Model & Thinking level (idempotent: skip clicking if already selected; always close overlays)
   const cleanModel = skipModelSwitch ? "" : String(model || "").trim();
-  const cleanThinking = normalizeThinkingLevel(thinkingLevel);
+  // Upstream author: NEVER open thinking-level menu in Task mode (it
+  // flips composer back to Chat).
+  const cleanThinking = mode === "task" ? "" : normalizeThinkingLevel(thinkingLevel);
   if (cleanModel || cleanThinking) {
     const switchRes = await page
       .evaluate(
@@ -4798,7 +4800,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           // back to balanced (previously balanced was skipped, so a prior
           // fast/deep selection stuck upstream forever).
           const needsComposerDomConfig =
-            !nativeX11Display || isTemporary || Boolean(thinkingLevel);
+            !nativeX11Display || isTemporary || mode === "task" || (Boolean(thinkingLevel) && mode !== "task");
 
           // Always reconcile the composer: in X11 mode tools are enabled and
           // verified with real clicks inside x11SubmitPromptOnPage (after
@@ -4819,7 +4821,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               temporary: isTemporary,
               imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
               imageFormat: nativeX11Display ? "" : imageFormat,
-              skipModelSwitch: Boolean(nativeX11Display),
+              // Task: DOM model switch (upstream author), X11 must not touch model menu.
+              skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
             });
           await configureComposerForSend();
 
@@ -4878,7 +4881,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   temporary: false,
                   imageAspectRatio,
                   imageFormat,
-                  skipModelSwitch: true,
+                  skipModelSwitch: mode !== "task",
                 });
               }
             }
@@ -5022,6 +5025,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             });
 
             const streamStartedAt = Date.now();
+            // Re-verify Task toggle right before submit (attach/model
+            // flows can flip it); strict, never silent Chat.
+            if (mode === "task" && !initialCid && !nativeX11Display) {
+              await configureComposerForSend();
+            }
             let x11Submitted = null;
             let x11PromptStillInComposer = false;
             if (nativeX11Display) {
@@ -5037,6 +5045,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 withLock: (fn, opts) => activeRt.withX11InputLock(fn, opts),
                 signal: controller.signal,
                 attachmentCount: validStagedFiles.length,
+                expectTaskToggle: mode === "task" && !initialCid,
               };
               try {
                 const submitRes = await x11SubmitPromptOnPage(page, x11SubmitArgs);
@@ -5061,7 +5070,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   temporary: false,
                   imageAspectRatio,
                   imageFormat,
-                  skipModelSwitch: true,
+                  skipModelSwitch: mode !== "task",
                 });
                 const retrySubmitRes = await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
                 x11Submitted = retrySubmitRes?.submitted !== false;

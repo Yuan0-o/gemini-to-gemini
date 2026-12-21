@@ -1131,6 +1131,7 @@ export async function x11SubmitPromptOnPage(
     signal = null,
     onBeforePressEnter = null,
     attachmentCount = 0,
+    expectTaskToggle = false,
   } = {}
 ) {
   const textStr = String(promptText ?? "");
@@ -1154,7 +1155,11 @@ export async function x11SubmitPromptOnPage(
     // Model already tier-coerced by the slot layer; Carbon reaches here
     // only on Ultra slots, where the upstream menu offers it.
     const cleanModel = String(model || "").trim();
-    if (cleanModel) {
+    // Upstream author guard: NEVER select model via X11 in Task mode.
+    // The model menu is a Chat-mode control; opening/clicking it flips
+    // the upstream composer back to Chat, silently degrading the send.
+    // Task model is applied via DOM in configurePageComposer instead.
+    if (mode !== "task" && cleanModel) {
       const selRes = await x11SelectModelOnPage(page, { display, model: cleanModel, cursor, signal });
       if (selRes?.cursor) cursor = selRes.cursor;
       if (!selRes?.ok) {
@@ -1206,7 +1211,7 @@ export async function x11SubmitPromptOnPage(
     }
 
     // 1.6 Apply Aspect ratio & Format dropdown options via genuine X11 clicks (Images studio or Chat + Images)
-    if (imageAspectRatio) {
+    if (mode !== "task" && imageAspectRatio) {
       const ratioRes = await x11SelectImageOptionOnPage(page, {
         display,
         buttonRegex: "aspect\\s+ratio|画幅比例|画幅|^(?:1:1|9:16|3:4|4:3|16:9)$",
@@ -1222,7 +1227,7 @@ export async function x11SubmitPromptOnPage(
         });
       }
     }
-    if (imageFormat) {
+    if (mode !== "task" && imageFormat) {
       const fmtRes = await x11SelectImageOptionOnPage(page, {
         display,
         buttonRegex: "^format$|^image$|^gif$|输出格式|^格式$|静态图片|^图片$|^动图$",
@@ -1312,6 +1317,62 @@ export async function x11SubmitPromptOnPage(
       });
     }
 
+    // Final Task gate: on a new conversation the upstream Task toggle
+    // must still be active immediately before Enter. Anything that
+    // flipped it back to Chat (model/thinking menus, attach flow)
+    // aborts here instead of silently sending a normal chat.
+    if (mode === "task" && expectTaskToggle) {
+      const taskActive = await page.evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const isActiveEl = (el) => {
+          if (!el) return false;
+          if (el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-checked") === "true" ||
+              el.getAttribute("aria-pressed") === "true" || el.getAttribute("data-active") === "true") return true;
+          const cls = String(el.className || "").toLowerCase();
+          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
+          const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
+          if (parent && parent !== el) {
+            const pCls = String(parent.className || "").toLowerCase();
+            if (parent.getAttribute("aria-selected") === "true" || parent.getAttribute("aria-checked") === "true" ||
+                /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)) return true;
+          }
+          return false;
+        };
+        const norm = (raw) => String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
+          .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental"].includes(t)).join(" ").trim();
+        const labels = ["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"];
+        const found = [];
+        const walk = (root, depth) => {
+          if (!root || depth > 6 || found.length > 400) return;
+          try { found.push(...root.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button[data-mode], button, [role="button"]')); } catch {}
+          try { for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1); } catch {}
+        };
+        walk(document, 0);
+        const tab = found.filter((el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el))
+          .find((el) => {
+            const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+            if (dm === "task" || dm === "agent") return true;
+            const clone = (() => { try { const c = el.cloneNode(true); c.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove()); return c.textContent || ""; } catch { return el.textContent || ""; } })();
+            return [clone, el.getAttribute("aria-label"), el.getAttribute("title")].some((raw) => labels.includes(norm(raw)));
+          });
+        return Boolean(tab && isActiveEl(tab));
+      }).catch(() => false);
+      if (!taskActive) {
+        const err = new Error("Task mode was not active upstream before sending, so the message was not sent as a chat. Please retry.");
+        err.code = "TOOL_ACTIVATION_FAILED";
+        err.toolId = "task";
+        err.reason = "task_toggle_not_active_before_enter";
+        throw err;
+      }
+      try { console.info("[task] toggle_verified_before_enter", {}); } catch {}
+    }
+
     if (typeof onBeforePressEnter === "function") {
       await onBeforePressEnter();
     }
@@ -1345,6 +1406,7 @@ export async function x11SubmitPromptOnPage(
     // Auto rides the same slow preview channel as Neon/Carbon; a 600ms
     // hold let the other slot's window steal foreground mid-handshake.
     const isPreviewWebChannel =
+      mode === "task" ||
       (mode === "chat" || mode === "images") &&
       (lowModel === "auto" || lowModel === "neon" || lowModel === "carbon" || !lowModel);
     // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s)
