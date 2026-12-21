@@ -1329,7 +1329,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["POST", "/api/gemini/scheduled", { title: "x", prompt: "y" }],
       ["GET", "/api/gemini/notebooks"],
       ["POST", "/api/gemini/notebooks", { title: "x" }],
-      ["POST", "/api/gemini/conversations/cid_stream_1/watch", {}],
     ]) {
       const res = await fetch(`${srv.baseUrl}${urlPath}`, {
         method,
@@ -1339,6 +1338,15 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       assert.equal(res.status, 404, `${method} ${urlPath} must return 404 after removal, got ${res.status}`);
       await res.text();
     }
+    const watchRes = await fetch(`${srv.baseUrl}/api/gemini/conversations/cid_stream_1/watch`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    assert.equal(watchRes.status, 200, `POST /conversations/:cid/watch is restored for Task handback, got ${watchRes.status}`);
+    const watchJson = await watchRes.json();
+    assert.equal(watchJson.ok, true);
+    assert.equal(watchJson.watchRequestId, "");
     for (const [method, urlPath, body] of [
       ["GET", "/api/gemini/task/stream?cid=cid_stream_1"],
       ["POST", "/api/gemini/task/takeover", { cid: "cid_stream_1" }],

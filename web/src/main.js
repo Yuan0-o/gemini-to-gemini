@@ -53,7 +53,7 @@ import {
 } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels, tierFromComposerState } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
-import { coerceModelForTier, normalizeAccountTier } from "./core/model-tier.js";
+import { coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
 import { RENDER_VENDORS_READY_EVENT } from "./render/render-vendors.js";
 
@@ -2442,9 +2442,42 @@ function createAppController() {
         store: appStore,
         api,
         overlays: overlayManager,
-        onClose: () => {
+        onRelease: ({ cid: targetCid, reason, response } = {}) => {
+          const clean = String(targetCid || "").trim();
+          if (
+            reason !== "conversation_switch" &&
+            reason !== "conversation_changed" &&
+            clean &&
+            clean === appStore.getState().cid &&
+            response?.watchRequestId
+          ) {
+            attachToWatchStream(clean, response.watchRequestId);
+          }
+        },
+        onClose: ({ cid: targetCid, reason, wasGenerating } = {}) => {
           syncPanelHostVisibility();
           syncViewVisibility(appStore.getState());
+          const clean = String(targetCid || "").trim();
+          if (
+            reason !== "conversation_switch" &&
+            reason !== "conversation_changed" &&
+            reason !== "destroy" &&
+            wasGenerating &&
+            clean &&
+            clean === appStore.getState().cid &&
+            !activeChatStream &&
+            !activeWatchStream &&
+            typeof api.watchConversation === "function"
+          ) {
+            void api
+              .watchConversation(clean)
+              .then((r) => {
+                if (r?.watchRequestId && appStore.getState().cid === clean && !activeChatStream) {
+                  attachToWatchStream(clean, r.watchRequestId);
+                }
+              })
+              .catch(() => {});
+          }
         },
       });
       if (dom?.taskHostEl) taskPanelCtrl.mount(dom.taskHostEl);
@@ -2858,7 +2891,19 @@ function createAppController() {
             appStore.startNewConversation({ temporary: false });
             const rawTargetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
             const targetMode = rawTargetMode === "task" ? "task" : rawTargetMode === "chat" ? "chat" : "";
-            const targetModel = sanitizeModelId(statusRes.model || detachedMeta?.model || "", tierFromComposerState(appStore.getState()));
+            const resumeTier = tierFromComposerState(appStore.getState());
+            const rawTargetModel = statusRes.model || detachedMeta?.model || "";
+            const targetModel =
+              targetMode === "task"
+                ? coerceTaskModel(rawTargetModel, resumeTier) || sanitizeModelId(rawTargetModel, resumeTier)
+                : sanitizeModelId(rawTargetModel, resumeTier);
+            if (targetMode === "task") {
+              activeConvTaskMeta = {
+                ...(activeConvTaskMeta || {}),
+                hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
+                planStatusText: activeConvTaskMeta?.planStatusText || "Getting started",
+              };
+            }
             if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
             if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
             updateHashSilently("#/chat", { push: !fromHistory });
@@ -3715,11 +3760,19 @@ function createAppController() {
 
   async function handleChatSubmit(payload) {
     if (!payload || !turnRenderer) return false;
+    const submitTier = tierFromComposerState(appStore.getState());
+    const resolvedMode = payload.useStudioImageEndpoint ? "chat" : (payload.mode === "task" ? "task" : "chat");
+    const resolvedModel = payload.model
+      ? resolvedMode === "task"
+        ? coerceTaskModel(payload.model, submitTier) || sanitizeModelId(payload.model, submitTier)
+        : sanitizeModelId(payload.model, submitTier)
+      : undefined;
     payload = {
       ...payload,
-      mode: "chat",
-      ...(payload.model ? { model: sanitizeModelId(payload.model, tierFromComposerState(appStore.getState())) } : {}),
+      mode: resolvedMode,
+      ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
     };
+    const isTaskSubmit = resolvedMode === "task";
     const st = appStore.getState();
     if (st.activeStream?.active) return false;
 
@@ -3782,13 +3835,23 @@ function createAppController() {
       turnActions: { canEdit: !isTemporary },
     };
 
+    if (isTaskSubmit) {
+      activeConvTaskMeta = {
+        ...(activeConvTaskMeta || {}),
+        hasComputerUse: Boolean(activeConvTaskMeta?.hasComputerUse),
+        planStatusText: activeConvTaskMeta?.planStatusText || "Getting started",
+      };
+    }
+
     const optimisticModelTurn = {
       turnIndex: modelTurnIndex,
       role: "model",
       markdown: "",
       isStreaming: true,
       stopped: false,
-      thinking: { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
+      thinking: isTaskSubmit
+        ? { title: "Thinking it through...", text: "", steps: [], durationSec: 0, isThinking: true }
+        : { title: "", text: "", steps: [], durationSec: 0, isThinking: false },
       citations: [],
       richCards: [],
       media: [],
@@ -4667,7 +4730,12 @@ function createAppController() {
 
       // Lazy-load canvasDrawer / personalizationViewsCtrl / adminConsoleCtrl on demand for faster first paint
       if (!appStore.getState().model) {
-        appStore.setModel("auto");
+        const stBoot = appStore.getState();
+        appStore.setModel(
+          stBoot.mode === "task"
+            ? coerceTaskModel("auto", tierFromComposerState(stBoot)) || "neon"
+            : "auto",
+        );
       }
 
       // Explicitly mount all core workspace controllers into their real DOM hosts
@@ -4729,7 +4797,18 @@ function createAppController() {
           const upstreamValid =
             upstreamActive &&
             (!fetchedModels.length || fetchedModels.some((m) => String(m?.id || "").toLowerCase() === upstreamActive));
-          if (!currentModel || !currentInFetched) {
+          if (stNow.mode === "task") {
+            const taskValid =
+              currentModel &&
+              currentModel.toLowerCase() !== "auto" &&
+              currentInFetched;
+            if (!taskValid) {
+              const coerced = coerceTaskModel(currentModel || upstreamActive || "auto", accountTier);
+              if (coerced) {
+                appStore.setModel(coerced);
+              }
+            }
+          } else if (!currentModel || !currentInFetched) {
             appStore.setModel(
               upstreamValid
                 ? upstreamActive

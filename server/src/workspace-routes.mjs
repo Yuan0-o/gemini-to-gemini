@@ -81,7 +81,7 @@ import {
   toggleExtension,
 } from "./slot-workspace-features.mjs";
 import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
-import { coerceModelForTier } from "./model-tier.mjs";
+import { coerceModelForTier, normalizeAccountTier } from "./model-tier.mjs";
 import { getGeneratedFileCache } from "./generated-file-cache.mjs";
 import {
   coerceTaskModel,
@@ -1508,11 +1508,15 @@ export function createWorkspaceRouter({
     }
     modePolicy = normalizeTaskPolicy(modePolicy, TASK_MODE_DEFAULT_POLICY);
     takeoverPolicy = normalizeTaskPolicy(takeoverPolicy, TASK_TAKEOVER_DEFAULT_POLICY);
+    const slotTier = normalizeAccountTier(slotPool.getSlotTier?.(slotId) || runtime?.getAccountTier?.() || "");
+    const explicitNeg = Boolean(runtime?.cachedGoogleProfile?.taskModeNegative);
+    const tierPresumed = !explicitNeg && (slotTier === "pro" || slotTier === "ultra");
     const capability = Boolean(
-      rawCapability ??
-        runtime?.lastHealth?.taskModeAvailable ??
-        runtime?.cachedGoogleProfile?.taskModeAvailable ??
-        false,
+      rawCapability ||
+        runtime?.effectiveTaskModeAvailable?.() ||
+        runtime?.lastHealth?.taskModeAvailable ||
+        runtime?.cachedGoogleProfile?.taskModeAvailable ||
+        tierPresumed,
     );
     const shared = isSharedSlotFor(slotId);
     const user = req?.user || {};
@@ -1522,10 +1526,8 @@ export function createWorkspaceRouter({
     const taskTakeoverAvailable = taskModeAvailable && takeoverPolicyAllowed;
     return {
       capability,
-      // Detected-only capability (real upstream toggle seen). Tier-presumed
-      // capability may show the pill / start a send (strict-verified
-      // upstream), but must not open task-computer routes by itself.
       detectedCapability: Boolean(runtime?.cachedGoogleProfile?.taskModeAvailable),
+      tierPresumed,
       policyAllowed,
       takeoverPolicyAllowed,
       isSharedSlot: shared,
@@ -1535,11 +1537,24 @@ export function createWorkspaceRouter({
       taskTakeoverAvailable,
     };
   };
-  // An existing conversation already known to be a task (logical record or
-  // local cache) may continue / open its computer even when the upstream
-  // toggle is not visible on the current page (capability reads false).
+  // An existing conversation already known to be a task (logical record,
+  // active task stream job, or local cache) may continue / open its computer
+  // even when the upstream toggle is not visible on the current page.
   const isKnownTaskConversation = (ctx, cid) => {
     if (normalizeChatMode(ctx?.logicalConv?.mode) === "task") return true;
+    const cleanCid = normalizeCid(cid);
+    if (cleanCid) {
+      for (const job of streamJobs.values()) {
+        if (
+          !job.deleted &&
+          job.slotId === ctx?.slotId &&
+          normalizeCid(job.cid) === cleanCid &&
+          normalizeChatMode(job.mode) === "task"
+        ) {
+          return true;
+        }
+      }
+    }
     try {
       const cached = slotPool?.localTextCache?.enabled
         ? slotPool.localTextCache.getConversationForUser(ctx.slotId, cid, {
@@ -2336,29 +2351,88 @@ export function createWorkspaceRouter({
   geminiSubRouter.post("/task/release", async (req, res) => {
     try {
       const body = parseTaskBody(req);
+      const reason = String(body.reason || "released").slice(0, 64);
       const { ctx, cid } = resolveTaskContext(req, body.cid);
       const out = await taskBrowserController.release(ctx.runtime, {
         userId: ctx.userId,
         cid,
-        reason: String(body.reason || "released").slice(0, 64),
+        reason,
         force: isAdminUser(req.user) && body.force === true,
       });
-      // After hand-back, tell the client whether upstream is still
-      // generating so it can resume watching the conversation stream.
+      // After hand-back, resume watching the conversation stream when
+      // upstream is still generating or the task plan is not yet complete.
       let watch = null;
-      try {
-        const page = ctx.runtime?.findOpenPageForCid?.(cid) || ctx.runtime?.page || null;
-        if (page && typeof inspectActiveGenerationOnPage === "function") {
-          const info = await inspectActiveGenerationOnPage(page).catch(() => null);
-          if (info) {
-            watch = {
-              isUpstreamGenerating: Boolean(info.isUpstreamGenerating),
-              planStatusText: info.planStatusText || "",
-            };
+      let watchRequestId = "";
+      if (reason !== "conversation_switch" && reason !== "conversation_changed" && reason !== "slot_suspended") {
+        try {
+          const page = ctx.runtime?.findOpenPageForCid?.(cid) || ctx.runtime?.page || null;
+          if (page && typeof inspectActiveGenerationOnPage === "function") {
+            const info = await inspectActiveGenerationOnPage(page).catch(() => null);
+            if (info) {
+              const planRunning = Boolean(
+                info.planStatusText && !/^(?:complete|已完成|完成)$/i.test(String(info.planStatusText).trim()),
+              );
+              if (info.isUpstreamGenerating || planRunning) {
+                watchRequestId = startResumedWatchJob(
+                  { ...ctx, cid },
+                  { initialSurface: info, mode: "task" },
+                );
+              }
+              watch = {
+                isUpstreamGenerating: Boolean(info.isUpstreamGenerating || planRunning),
+                planStatusText: info.planStatusText || "",
+                ...(watchRequestId ? { watchRequestId } : {}),
+              };
+            }
           }
-        }
-      } catch {}
-      res.json({ ok: true, cid, ...out, ...(watch ? { watch } : {}) });
+        } catch {}
+      }
+      res.json({
+        ok: true,
+        cid,
+        ...out,
+        ...(watchRequestId ? { watchRequestId } : {}),
+        ...(watch ? { watch } : {}),
+      });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/conversations/:cid/watch", async (req, res) => {
+    try {
+      const ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
+      const upstreamCid = resolveUpstreamCid(ctx) || ctx.cid;
+      const page =
+        (typeof ctx.runtime?.findOpenPageForCid === "function" ? ctx.runtime.findOpenPageForCid(upstreamCid) : null) ||
+        (typeof ctx.runtime?.getPageForCid === "function" ? ctx.runtime.getPageForCid(upstreamCid) : null) ||
+        ctx.runtime?.page ||
+        null;
+      const info =
+        page && typeof inspectActiveGenerationOnPage === "function"
+          ? await inspectActiveGenerationOnPage(page).catch(() => null)
+          : null;
+      const planRunning = Boolean(
+        info?.planStatusText && !/^(?:complete|已完成|完成)$/i.test(String(info.planStatusText).trim()),
+      );
+      if (!info?.activitySig || (!info.isUpstreamGenerating && !planRunning)) {
+        res.json({ ok: true, cid: ctx.cid, watchRequestId: "", isUpstreamGenerating: false });
+        return;
+      }
+      const watchRequestId = startResumedWatchJob(
+        { ...ctx, cid: upstreamCid },
+        {
+          initialSurface: info,
+          mode: isKnownTaskConversation(ctx, upstreamCid) || planRunning ? "task" : "chat",
+        },
+      );
+      res.json({
+        ok: true,
+        cid: ctx.cid,
+        watchRequestId,
+        isUpstreamGenerating: Boolean(info.isUpstreamGenerating || planRunning),
+        planStatusText: info.planStatusText || "",
+      });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     }
@@ -4872,24 +4946,104 @@ export function createWorkspaceRouter({
       slotPool.registerRequestOwner(requestId, { slotId: ctx.slotId, userId: ctx.userId, cid: ctx.cid });
     }
 
-    const sse = createSseSession(req, res, {
-      userId: ctx.userId,
-      cid: ctx.cid,
-      pinCid: hasMigratedAlias(ctx),
-      requestId,
-      heartbeatIntervalMs: sseHeartbeatIntervalMs,
-      onCidResolved: (resolvedCid) => {
-        if (resolvedCid && typeof slotPool.registerConversationOwner === "function") {
-          slotPool.registerConversationOwner(resolvedCid, {
-            slotId: ctx.slotId,
-            userId: ctx.effectiveOwnerUserId || ctx.userId,
-            isTemp: Boolean(ctx.runtime?.isTempSession?.(resolvedCid)),
-          });
-        }
-      },
-    });
-
+    // Use CDN-resilient streamJobs + GET /chat/stream/:requestId?afterSeq=N
+    // resumption identically to interactive-action so proxy/mobile socket
+    // drops never abort or kill a resumed multi-step Task.
+    pruneStreamJobs();
+    const jobController = new AbortController();
     const upstreamCid = resolveUpstreamCid(ctx);
+    const jobMode =
+      normalizeChatMode(body.mode) === "task" || isKnownTaskConversation(ctx, upstreamCid || ctx.cid)
+        ? "task"
+        : "chat";
+    const job = {
+      requestId,
+      userId: ctx.userId,
+      slotId: ctx.slotId,
+      cid: normalizeCid(ctx.cid),
+      prompt: `confirm_${decision}`,
+      provisionalTitle: "",
+      mode: jobMode,
+      model: "",
+      isTemporary: false,
+      startedAt: Date.now(),
+      seq: 0,
+      events: [],
+      done: false,
+      stopping: false,
+      doneAt: 0,
+      terminalEmitted: false,
+      subscribers: new Set(),
+      controller: jobController,
+    };
+    streamJobs.set(requestId, job);
+    ctx.runtime?.registerAbort?.(requestId, jobController);
+    if (!job.isTemporary) {
+      emitUserWorkspaceEvent(ctx.userId, {
+        reason: "job_started",
+        cid: job.cid || `__pending__${requestId}`,
+        requestId,
+        active: true,
+      });
+    }
+
+    const pinLocalCid = hasMigratedAlias(ctx) ? normalizeCid(ctx.cid) : "";
+    const broadcastEvent = (eventName, data = {}) => {
+      const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
+      if (safeEvent === "heartbeat") {
+        for (const sub of Array.from(job.subscribers)) {
+          sub.sendComment(": keep-alive\n\n");
+        }
+        return true;
+      }
+      if (job.deleted) return false;
+      const payloadObj = data && typeof data === "object" ? { ...data } : { value: data };
+      const rawPayloadCid = normalizeCid(payloadObj.cid);
+      const nextCid = pinLocalCid || normalizeCid(payloadObj.cid || job.cid);
+      if (nextCid) {
+        job.cid = nextCid;
+      }
+      const ownerCid = rawPayloadCid || upstreamCid || nextCid;
+      if (ownerCid && typeof slotPool.registerConversationOwner === "function") {
+        slotPool.registerConversationOwner(ownerCid, {
+          slotId: ctx.slotId,
+          userId: ctx.effectiveOwnerUserId || ctx.userId,
+          isTemp: Boolean(ctx.runtime?.isTempSession?.(ownerCid)),
+        });
+      }
+      job.seq += 1;
+      const enriched = {
+        ...payloadObj,
+        seq: job.seq,
+        userId: ctx.userId,
+        cid: nextCid,
+        requestId,
+      };
+      updateJobSnapshot(job, safeEvent, enriched);
+      const frame = { seq: job.seq, event: safeEvent, data: enriched };
+      job.events.push(frame);
+      if (job.events.length > MAX_JOB_EVENTS) {
+        job.events.splice(0, job.events.length - MAX_JOB_EVENTS);
+      }
+      if (safeEvent === "done" || safeEvent === "error") {
+        job.terminalEmitted = true;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.send(frame);
+      }
+      return true;
+    };
+    broadcastEvent.emit = broadcastEvent;
+    broadcastEvent.writeComment = (comment = ": keep-alive\n\n") => {
+      for (const sub of Array.from(job.subscribers)) {
+        sub.sendComment(comment);
+      }
+    };
+    broadcastEvent.heartbeat = broadcastEvent.writeComment;
+    broadcastEvent.write = broadcastEvent.writeComment;
+
+    attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
+
     try {
       await chatApi.confirmTurnAction(
         ctx.runtime,
@@ -4901,20 +5055,45 @@ export function createWorkspaceRouter({
           decision,
           isSharedSlot: isSharedSlotFor(ctx.slotId),
           userRole: req.user?.role || "",
-          signal: sse.signal,
+          signal: jobController.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
-        sse.emit
+        broadcastEvent
       );
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
-      sse.emitErrorOnce(err);
+      if (!job.terminalEmitted) {
+        const mapped = classifySlotError(err);
+        broadcastEvent("error", {
+          code: mapped.code,
+          status: mapped.status,
+          message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+          error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+        });
+      }
     } finally {
+      job.done = true;
+      job.doneAt = Date.now();
+      if (!job.isTemporary && !job.deleted) {
+        emitUserWorkspaceEvent(ctx.userId, {
+          reason: "job_done",
+          cid: job.cid || "",
+          requestId,
+          active: false,
+        });
+      }
+      if (job.orphanTimer) {
+        clearTimeout(job.orphanTimer);
+        job.orphanTimer = null;
+      }
+      for (const sub of Array.from(job.subscribers)) {
+        sub.close();
+      }
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
-      sse.close();
+      ctx.runtime?.clearAbort?.(requestId);
     }
   });
 
@@ -5841,7 +6020,7 @@ export function createWorkspaceRouter({
 
   function startResumedWatchJob(
     ctx,
-    { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 60 * 60_000 } = {}
+    { initialSurface = null, maxIdleMs = 20_000, maxTotalMs = 60 * 60_000, mode = "chat" } = {}
   ) {
     const cleanCid = normalizeCid(ctx?.cid);
     if (!cleanCid || !ctx?.userId || !ctx?.runtime) return "";
@@ -5862,12 +6041,13 @@ export function createWorkspaceRouter({
     const requestId = `watch_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
     const jobController = new AbortController();
     const startedAt = Date.now();
+    const watchMode = normalizeChatMode(mode);
     const job = {
       requestId,
       userId: ctx.userId,
       slotId: ctx.slotId,
       cid: cleanCid,
-      mode: "chat",
+      mode: watchMode,
       model: "",
       provisionalTitle: "",
       startedAt,
@@ -5960,8 +6140,12 @@ export function createWorkspaceRouter({
             break;
           }
 
+          const planRunning = Boolean(
+            surface.planStatusText && !/^(?:complete|已完成|完成)$/i.test(String(surface.planStatusText).trim())
+          );
+          const isActiveNow = Boolean(surface.isUpstreamGenerating || (watchMode === "task" && planRunning));
           const changed = surface.activitySig !== lastSig;
-          if (surface.isUpstreamGenerating || changed) {
+          if (isActiveNow || changed) {
             sawActivity = true;
             idleAfterActivityChecks = 0;
           } else if (sawActivity) {
@@ -5984,7 +6168,7 @@ export function createWorkspaceRouter({
           if (!sawActivity && Date.now() >= idleStartDeadline) {
             break;
           }
-          if (sawActivity && !surface.isUpstreamGenerating && idleAfterActivityChecks >= 2) {
+          if (sawActivity && !isActiveNow && idleAfterActivityChecks >= 2) {
             // One final settled snapshot before finishing cleanly
             const finalSnap = await syncLiveConversationSnapshot(ctx.runtime, page, {
               slotId: ctx.slotId,

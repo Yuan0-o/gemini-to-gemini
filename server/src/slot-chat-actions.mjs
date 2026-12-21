@@ -256,7 +256,7 @@ export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model
   const modelKey = String(model || "").trim();
   const isSlowReasoningModel = !modelKey || /^(?:auto|neon|carbon|ultra|pro|thinking|deep)/i.test(modelKey);
   const stallTimeoutMs = isTask
-    ? 120_000
+    ? 0
     : longRunning
       ? 120_000
     : list.includes("image_gen")
@@ -462,13 +462,15 @@ export function assessUpstreamFinished({
   expectMediaKinds = [],
   deepResearchRunning = false,
   awaitingConfirmation = false,
+  taskRunning = false,
+  remoteBrowserOpen = false,
 } = {}) {
   const evidence = Boolean(
     hasObservedOutput && hasActionBar && !hasStopButton && hasSubstantiveBody &&
       (hasSuggestionChips || !(Number(activeSpinnerCount) > 0))
   );
   if (!evidence) return { evidence: false, finished: false, reason: "no_evidence" };
-  if (awaitingConfirmation || deepResearchRunning) {
+  if (awaitingConfirmation || deepResearchRunning || taskRunning || remoteBrowserOpen) {
     return { evidence: true, finished: false, reason: "blocking_state" };
   }
   const explicitMedia = Array.isArray(expectMediaKinds) && expectMediaKinds.length > 0;
@@ -1813,6 +1815,7 @@ export async function runPageStreamingLoop({
   previousFingerprint = null,
   expectChange = false,
   stableTicksRequired = 2,
+  isTaskMode = false,
   onSnapshot = null,
   // Media-tool completion contract: when expectMediaKinds is non-empty the
   // loop holds settlement (bounded by mediaGraceMs / the loop deadline)
@@ -1883,7 +1886,9 @@ export async function runPageStreamingLoop({
     }
 
     const snap = await readSnapshot();
-    if (snap?.hasStopButton) hasObservedAlive = true;
+    if (snap?.hasStopButton || snap?.taskProgressBadge || snap?.hasComputer || snap?.remoteBrowserOpen) {
+      hasObservedAlive = true;
+    }
     if (snap?.signInGate) {
       throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
@@ -2231,6 +2236,8 @@ export async function runPageStreamingLoop({
                 (c) => c?.kind === "follow_up" && c?.nonBlocking && (c.actions || []).length > 0
               ))
         );
+        const taskBadgeComplete = /^(?:complete|已完成|完成)$/i.test(String(snap.taskProgressBadge || "").trim());
+        const taskRunning = Boolean(isTaskMode && !taskBadgeComplete);
         const finishedProbe = assessUpstreamFinished({
           hasObservedOutput,
           hasActionBar: Boolean(snap.hasActionBar),
@@ -2243,6 +2250,8 @@ export async function runPageStreamingLoop({
           expectMediaKinds,
           deepResearchRunning: snap.rawTurn.deepResearchPlan?.status === "running",
           awaitingConfirmation: Boolean(snap.awaitingConfirmation),
+          taskRunning,
+          remoteBrowserOpen: Boolean(snap.remoteBrowserOpen),
         });
         if (finishedProbe.evidence) {
           if (!finishedEvidenceSince) finishedEvidenceSince = Date.now();
@@ -2626,7 +2635,7 @@ function createActiveStreamRecord({
   };
 }
 
-async function readModelTurnSnapshotFromPage(
+export async function readModelTurnSnapshotFromPage(
   page,
   { targetMode = "latest", beforeModelCount = 0, turnIndex = -1, isTaskMode = false, elapsedMs = 0 } = {}
 ) {
@@ -2713,7 +2722,7 @@ async function readModelTurnSnapshotFromPage(
 
       const stopBtn = Array.from(
         document.querySelectorAll(
-          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
+          'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button[aria-label*="Cancel task" i], button[aria-label*="取消任务"], button.stop-button, button.stop-task-button'
         )
       ).find((b) => {
         if (!b || b.disabled || !isVis(b)) return false;
@@ -2926,10 +2935,12 @@ async function readModelTurnSnapshotFromPage(
           'button[data-test-id="remy-combined-metadata-button"], button[data-test-id="remy-computer-use-button"], button[data-test-id="remy-vm-command-execution-button"], computer-use-action-menu button, computer-use-panel, vnc-viewer'
         )
       ).some(isVis);
+      const PLAN_BADGE_RE = /(\b(?:getting started|complete|\d+\s*\/\s*\d+\s*steps?)\b|正在开始|准备中|已完成|完成|第?\s*\d+\s*[/／]\s*\d+\s*步)/i;
+      const PLAN_COMPLETE_RE = /^(?:complete|已完成|完成)$/i;
       const exactPlanPill = document.querySelector("remy-plan-pill button, remy-plan-pill, .remy-plan-pill");
       if (exactPlanPill && isVis(exactPlanPill)) {
         const pt = cleanTopLabel(exactPlanPill);
-        const bm = pt.match(/\b(getting started|complete|\d+\s*\/\s*\d+\s*steps?)\b/i);
+        const bm = pt.match(PLAN_BADGE_RE);
         if (bm) taskProgressBadge = bm[1];
       }
       if (!taskProgressBadge || !hasComputer) {
@@ -2944,7 +2955,7 @@ async function readModelTurnSnapshotFromPage(
           if (!hasComputer && (/^computer$/i.test(txt) || (/\bcomputer\b/i.test(txt) && txt.length <= 24))) {
             hasComputer = true;
           } else if (!taskProgressBadge) {
-            const bm = txt.match(/\b(getting started|complete|\d+\s*\/\s*\d+\s*steps?)\b/i);
+            const bm = txt.match(PLAN_BADGE_RE);
             if (bm) {
               taskProgressBadge = bm[1];
             }
@@ -2979,9 +2990,8 @@ async function readModelTurnSnapshotFromPage(
       // Keep Task Mode alive across multi-step transitions (e.g. Getting started -> 1/3 steps -> Remote browser -> Complete)
       // NEVER let an empty turn with premature action bar or "Finished thinking" terminate Task Mode before real output or "Complete" badge!
       const isRealGemini = /gemini\.google\.com/i.test(String(location.hostname || ""));
-      const taskBadgeInProgress = Boolean(
-        taskProgressBadge && !/^complete$/i.test(taskProgressBadge)
-      );
+      const taskBadgeComplete = Boolean(taskProgressBadge && PLAN_COMPLETE_RE.test(taskProgressBadge));
+      const taskBadgeInProgress = Boolean(taskProgressBadge && !taskBadgeComplete);
       const thinkingStillActive = Boolean(
         rawTurn?.thinking?.isThinking &&
           !hasActionBar &&
@@ -2989,9 +2999,11 @@ async function readModelTurnSnapshotFromPage(
       );
       const taskActionBarReady = Boolean(
         hasActionBar &&
+          !taskBadgeInProgress &&
+          !remoteBrowserOpen &&
           (hasSubstantiveBody ||
-            /^complete$/i.test(taskProgressBadge) ||
-            (Number(opts.elapsedMs) >= 22_000 && !taskBadgeInProgress && !remoteBrowserOpen))
+            taskBadgeComplete ||
+            Number(opts.elapsedMs) >= 22_000)
       );
       const taskModeAwaitingFinish = Boolean(
         isRealGemini &&
@@ -2999,7 +3011,7 @@ async function readModelTurnSnapshotFromPage(
           !awaitingConfirmation &&
           !hasErrorNotice &&
           !taskActionBarReady &&
-          !/^complete$/i.test(taskProgressBadge)
+          !taskBadgeComplete
       );
       const chatModeAwaitingBody = Boolean(
         isRealGemini &&
@@ -3190,12 +3202,15 @@ export async function configurePageComposer(
               if (
                 parent.getAttribute("aria-selected") === "true" ||
                 parent.getAttribute("aria-checked") === "true" ||
+                parent.getAttribute("aria-pressed") === "true" ||
                 /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
               ) return true;
             }
+            const child = el.querySelector?.("button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true']");
+            if (child) return true;
             return false;
           };
-          const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button[data-mode], button, [role="button"]';
+          const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]';
           const found = [];
           const walk = (root, depth) => {
             if (!root || depth > 6 || found.length > 400) return;
@@ -3236,13 +3251,23 @@ export async function configurePageComposer(
             return false;
           });
           if (!tab) return { found: false, active: false };
-          if (isActiveEl(tab)) return { found: true, active: true };
-          if (doClick) tab.click();
+          const clickTarget = tab.tagName?.toLowerCase() === "mat-button-toggle"
+            ? tab.querySelector("button") || tab
+            : tab;
+          if (isActiveEl(clickTarget) || isActiveEl(tab)) return { found: true, active: true };
+          if (doClick) clickTarget.click();
           return { found: true, active: false, clicked: Boolean(doClick) };
         }, { tm: target, labels, click })
         .catch(() => ({ found: false, active: false }));
 
     let state = await readAndClick(true);
+    // Poll up to ~2.5s when the Chat | Task pill has not hydrated yet on /app.
+    if (!state?.found) {
+      for (let w = 0; w < 10 && !state?.found; w += 1) {
+        await page.waitForTimeout?.(250).catch(() => {});
+        state = await readAndClick(true);
+      }
+    }
     if (state?.active) return;
     if (state?.clicked) {
       for (let i = 0; i < 12; i += 1) {
@@ -3255,7 +3280,7 @@ export async function configurePageComposer(
       // Locator fallback for late-hydrated/shadow toggles, then re-verify.
       if (typeof page.locator === "function") {
         try {
-          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s+)?(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体)(\s+(New|Beta))?\s*$/i }).first();
+          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i }).first();
           if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
             await btnLoc.click({ timeout: 2500 });
             for (let i = 0; i < 12; i += 1) {
@@ -3276,7 +3301,7 @@ export async function configurePageComposer(
     // Chat fallback locator (legacy best-effort).
     if (typeof page.locator === "function") {
       try {
-        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s+)?(Chat|Chat mode|对话|对话模式|聊天)(\s+(New|Beta))?\s*$/i }).first();
+        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s*)*(Chat|Chat mode|对话|对话模式|聊天)(?:\s*(?:New|Beta|Preview))?\s*$/i }).first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
           await btnLoc.click({ timeout: 2500 });
           await page.waitForTimeout?.(200).catch(() => {});
@@ -5106,11 +5131,14 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 // window — it may be generating behind a slow handshake.
                 stallTimeoutMs: isGeminiPage
                   ? x11Submitted === false && x11PromptStillInComposer
-                    ? Math.min(toolTiming.stallTimeoutMs, 12_000)
+                    ? toolTiming.stallTimeoutMs > 0
+                      ? Math.min(toolTiming.stallTimeoutMs, 12_000)
+                      : 12_000
                     : toolTiming.stallTimeoutMs
                   : 0,
                 expectChange: false,
-                stableTicksRequired: 2,
+                isTaskMode: mode === "task",
+                stableTicksRequired: mode === "task" ? 4 : 2,
                 expectMediaKinds: toolTiming.mediaKinds,
                 mediaGraceMs: toolTiming.mediaGraceMs,
                 requestedTools: normalizedTools,
@@ -6610,7 +6638,7 @@ export async function submitFeedback(runtime, { userId = "", cid = "", turnIndex
 // 8. createShareLink (Explicit Visibility Boundary: internal_link vs upstream_public)
 // ============================================================================
 
-function isTrustedPublicShareUrl(rawUrl) {
+export function isTrustedPublicShareUrl(rawUrl) {
   const trimmed = String(rawUrl || "").trim();
   if (!trimmed || /[\r\n\t\x00-\x1f\x7f]/.test(trimmed)) return false;
   let u;
@@ -6620,13 +6648,36 @@ function isTrustedPublicShareUrl(rawUrl) {
     return false;
   }
   if (u.protocol !== "https:" || u.username || u.password) return false;
-  if (u.hostname.toLowerCase() === "g.co" && u.pathname.startsWith("/gemini/share/")) {
+  const host = u.hostname.toLowerCase();
+  if (host === "g.co" && /^\/gemini\/share\/[A-Za-z0-9_-]+/.test(u.pathname)) {
+    return true;
+  }
+  if (host === "gemini.google.com" && /^\/share\/[A-Za-z0-9_-]+/.test(u.pathname)) {
     return true;
   }
   return isAllowedGoogleUrl(trimmed);
 }
 
-export async function createShareLink(runtime, { userId = "", cid = "", mode = "", baseUrl = "", signal = null } = {}) {
+function logShareStage(event, fields = {}) {
+  // Stage & structural flags only — never conversation content, URLs, or secrets.
+  try {
+    console.info(`[share] ${event}`, fields);
+  } catch {}
+}
+
+export async function createShareLink(
+  runtime,
+  {
+    userId = "",
+    cid = "",
+    mode = "",
+    baseUrl = "",
+    signal = null,
+    triggerTimeoutMs = 3500,
+    dialogTimeoutMs = 3500,
+    generateTimeoutMs = 15000,
+  } = {}
+) {
   const validMode = validateShareMode(mode);
   const cleanCid = assertNonEmptyCid(cid);
 
@@ -6664,128 +6715,652 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
         throw createRelayError(504, "UPSTREAM_TIMEOUT", "The upstream chat page is not ready yet.");
       }
 
-      await navigatePageIfNeeded(page, runtime, {
+      await navigatePageIfNeeded(page, activeRt, {
         cid: cleanCid,
-        waitSelector: "model-response, [data-test-id='share'], button[aria-label*='Share' i], button[aria-label*='分享']",
+        waitSelector: "model-response, [data-test-id='share-conversation'], [data-test-id='share-button'], [data-test-id='share'], button[aria-label*='Share' i], button[aria-label*='分享']",
         signal,
       });
 
-      try {
-        const extracted = await page.evaluate(async () => {
-          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-          const visible = (el) => {
-            if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
-            const r = el.getBoundingClientRect?.();
-            return !r || (r.width > 0 && r.height > 0);
-          };
-          const labelOf = (el) =>
-            `${el.getAttribute?.("aria-label") || ""} ${el.textContent || ""}`.replace(/\s+/g, " ").trim();
-          const findShareTrigger = () => {
-            const preferred = document.querySelector(
-              '[data-test-id="share-conversation"], [data-test-id="share-button"], [data-test-id="share"]'
-            );
-            if (visible(preferred)) return preferred;
-            const buttons = Array.from(document.querySelectorAll("button")).filter(
-              (b) => visible(b) && !b.closest("message-actions, .response-footer, model-response")
-            );
-            return (
-              buttons.find((b) => /^(share conversation|share chat|分享对话|分享聊天)$/i.test(labelOf(b))) ||
-              buttons.find((b) => /\bshare\b|分享/i.test(labelOf(b))) ||
-              null
-            );
-          };
-          let shareTrigger = findShareTrigger();
-          if (!shareTrigger) {
-            // Share may live in the conversation overflow menu.
-            const moreBtn = Array.from(document.querySelectorAll("button")).find(
-              (b) => visible(b) && /more options|more actions|更多选项|更多操作/i.test(labelOf(b)) &&
-                !b.closest("message-actions, .response-footer, model-response")
-            );
-            if (moreBtn) {
-              moreBtn.click();
-              const menuDeadline = Date.now() + 3000;
-              while (Date.now() < menuDeadline && !shareTrigger) {
-                await wait(80);
-                shareTrigger =
-                  Array.from(document.querySelectorAll('[role="menuitem"], [role="menu"] button, .mat-mdc-menu-panel button')).find(
-                    (b) => visible(b) && /\bshare\b|分享/i.test(labelOf(b))
-                  ) || findShareTrigger();
-              }
-            }
-          }
-          if (!shareTrigger) {
-            return { ok: false, status: 404, code: "NOT_FOUND", message: "Could not find the upstream share entry" };
-          }
-          shareTrigger.click();
-
-          const findDialog = () =>
-            document.querySelector(
-              'share-dialog, share-conversation-dialog, [data-test-id="share-dialog"], mat-dialog-container, [role="dialog"], .share-dialog'
-            );
-          const readUrlFromDialog = (dlg) => {
-            if (!dlg) return null;
-            const errNode = dlg.querySelector('[data-test-id="share-error"], [data-share-error]');
-            if (errNode && String(errNode.textContent || "").trim()) {
-              return { error: String(errNode.textContent || errNode.getAttribute("data-share-error")).trim() };
-            }
-            const input =
-              dlg.querySelector('input[data-test-id="share-url"]') ||
-              dlg.querySelector('input[readonly][value^="https://"]') ||
-              Array.from(dlg.querySelectorAll("input")).find(
-                (i) => typeof i.value === "string" && /^https:\/\/(?:g\.co\/gemini\/share\/|gemini\.google\.com\/share\/)/.test(i.value.trim())
-              );
-            if (input && typeof input.value === "string" && input.value.trim().startsWith("https://")) {
-              return { url: input.value.trim() };
-            }
-            const link = dlg.querySelector(
-              'a[href^="https://g.co/gemini/share/"], a[href^="https://gemini.google.com/share/"], [data-share-url]'
-            );
-            if (link) {
-              const u = String(link.getAttribute("href") || link.getAttribute("data-share-url") || "").trim();
-              if (u.startsWith("https://")) return { url: u };
-            }
-            const textHit = String(dlg.textContent || "").match(
-              /https:\/\/(?:g\.co\/gemini\/share\/[A-Za-z0-9_-]+|gemini\.google\.com\/share\/[A-Za-z0-9_-]+)/
-            );
-            return textHit ? { url: textHit[0] } : null;
-          };
-
-          // The dialog and its create button mount asynchronously; checking
-          // once after a fixed 150ms missed slow mounts and timed out with
-          // no link. Poll, clicking create whenever it appears.
-          let createClicked = false;
-          const deadline = Date.now() + 15000;
-          while (Date.now() < deadline) {
-            const dlg = findDialog();
-            const hit = readUrlFromDialog(dlg);
-            if (hit?.error) return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: hit.error };
-            if (hit?.url) return { ok: true, url: hit.url };
-            if (dlg && !createClicked) {
-              const createBtn =
-                dlg.querySelector('button[data-test-id="create-public-link"], button[data-action="create-public-link"]') ||
-                Array.from(dlg.querySelectorAll("button")).find((b) =>
-                  visible(b) && /create public link|create link|generate link|创建公开链接|生成公开链接|创建链接/i.test(labelOf(b))
-                );
-              if (createBtn) {
-                createClicked = true;
-                createBtn.click();
-              }
-            }
-            await wait(80);
-          }
-          return { ok: false, status: 502, code: "PROXY_10808_ERROR", message: "Timed out waiting for the upstream to generate a public share link" };
+      const shareTag = `gem-share-${crypto.randomBytes(5).toString("hex")}`;
+      const nativeX11Display = activeRt.nativeX11Display || "";
+      const lockFn =
+        activeRt.pool?.withX11InputLock?.bind(activeRt.pool) ||
+        activeRt.withX11InputLock?.bind(activeRt) ||
+        null;
+      const startedAt = Date.now();
+      const sleepMs = (ms) =>
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, ms);
+          t.unref?.();
         });
 
-        if (!extracted?.ok) {
+      const tryTrustedClick = async (attrName, attrVal) => {
+        const sel = `[${attrName}="${attrVal}"]`;
+        if (nativeX11Display && !signal?.aborted) {
+          const ok = await x11ClickElementOnPage(page, {
+            display: nativeX11Display,
+            selector: sel,
+            withLock: lockFn,
+            signal,
+            verifyDelivery: true,
+          }).catch(() => false);
+          if (ok) return true;
+        }
+        // Fallback for shadow-DOM targets where top-level querySelector cannot reach them:
+        // find viewport coordinates via deep shadow walk and issue a trusted pointer click.
+        const pt = await page
+          .evaluate(({ a, v }) => {
+            const stack = [document];
+            const seen = new Set();
+            while (stack.length) {
+              const root = stack.pop();
+              if (!root || seen.has(root)) continue;
+              seen.add(root);
+              let hit = null;
+              try { hit = root.querySelector?.(`[${a}="${v}"]`); } catch {}
+              if (hit) {
+                hit.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+                const r = hit.getBoundingClientRect?.();
+                if (r && r.width > 0 && r.height > 0) {
+                  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                }
+                return null;
+              }
+              try {
+                for (const el of root.querySelectorAll?.("*") || []) {
+                  if (el.shadowRoot) stack.push(el.shadowRoot);
+                }
+              } catch {}
+            }
+            return null;
+          }, { a: attrName, v: attrVal })
+          .catch(() => null);
+        if (pt && typeof page.mouse?.click === "function") {
+          await page.mouse.click(pt.x, pt.y).catch(() => {});
+          return true;
+        }
+        return false;
+      };
+
+      const checkDialogState = async () =>
+        page
+          .evaluate(() => {
+            const deepQueryAll = (root, sel) => {
+              const out = [];
+              const seen = new Set();
+              const stack = [root];
+              while (stack.length && out.length < 400) {
+                const cur = stack.pop();
+                if (!cur || seen.has(cur)) continue;
+                seen.add(cur);
+                try {
+                  for (const el of cur.querySelectorAll?.(sel) || []) {
+                    if (!out.includes(el)) out.push(el);
+                  }
+                } catch {}
+                try {
+                  for (const el of cur.querySelectorAll?.("*") || []) {
+                    if (el.shadowRoot) stack.push(el.shadowRoot);
+                  }
+                } catch {}
+              }
+              return out;
+            };
+            const visible = (el) => {
+              if (!el) return false;
+              const st = window.getComputedStyle?.(el);
+              if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+              const r = el.getBoundingClientRect?.();
+              return !r || (r.width > 0 && r.height > 0);
+            };
+            const dlgSel =
+              'share-dialog, share-conversation-dialog, public-share-dialog, [data-test-id="share-dialog"], mat-dialog-container, [role="dialog"], [role="alertdialog"], .share-dialog';
+            const dlg = deepQueryAll(document, dlgSel).find(visible) || null;
+            return { open: Boolean(dlg), tag: dlg ? String(dlg.tagName || "").toLowerCase() : "" };
+          })
+          .catch(() => ({ open: false, tag: "" }));
+
+      try {
+        // ==================== STAGE 1: SHARE TRIGGER DISCOVERY ====================
+        const locateAndClickTrigger = async ({ allowTurnLevel = false } = {}) =>
+          page.evaluate(
+            async ({ tag, allowTurn }) => {
+              const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+              const deepQueryAll = (root, sel) => {
+                const out = [];
+                const seen = new Set();
+                const stack = [root];
+                while (stack.length && out.length < 600) {
+                  const cur = stack.pop();
+                  if (!cur || seen.has(cur)) continue;
+                  seen.add(cur);
+                  try {
+                    for (const el of cur.querySelectorAll?.(sel) || []) {
+                      if (!out.includes(el)) out.push(el);
+                    }
+                  } catch {}
+                  try {
+                    for (const el of cur.querySelectorAll?.("*") || []) {
+                      if (el.shadowRoot) stack.push(el.shadowRoot);
+                    }
+                  } catch {}
+                }
+                return out;
+              };
+              const visible = (el) => {
+                if (!el || el.disabled || el.getAttribute?.("aria-disabled") === "true") return false;
+                const st = window.getComputedStyle?.(el);
+                if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+                const r = el.getBoundingClientRect?.();
+                return !r || (r.width > 0 && r.height > 0);
+              };
+              const stripIconsText = (el) => {
+                try {
+                  const clone = el.cloneNode(true);
+                  clone.querySelectorAll?.(
+                    "mat-icon, gem-icon, svg, i, .material-icons, .material-symbols-outlined, .google-symbols, .google-material-symbols, [class*='icon']"
+                  ).forEach((n) => n.remove());
+                  return String(clone.textContent || "");
+                } catch {
+                  return String(el.textContent || "");
+                }
+              };
+              const stripLigature = (raw) =>
+                String(raw || "")
+                  .replace(/\b(?:ios_share|share_windows|add_link|content_copy|more_vert|more_horiz|open_in_new)\b/gi, " ")
+                  .replace(/(?:ios_share|share_windows|add_link|content_copy|more_vert|more_horiz)(?=[A-Za-z\u4e00-\u9fff])/gi, "")
+                  .replace(/^(?:share|link|public)(?=[A-Z\u4e00-\u9fff])/, "")
+                  .replace(/\s+/g, " ")
+                  .trim();
+              const rawLabelOf = (el) =>
+                `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${el.textContent || ""}`
+                  .replace(/\s+/g, " ")
+                  .trim();
+              const labelOf = (el) =>
+                `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${stripLigature(stripIconsText(el))} ${stripLigature(el.textContent || "")}`
+                  .replace(/\s+/g, " ")
+                  .trim();
+              const isExcludedScope = (el) =>
+                Boolean(
+                  el.closest?.(
+                    "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, nav, user-query"
+                  )
+                );
+              const isInTurnFooter = (el) =>
+                Boolean(el.closest?.("message-actions, .response-footer, model-response"));
+              const isShareCandidate = (el) => {
+                const tid = String(el.getAttribute?.("data-test-id") || el.getAttribute?.("data-testid") || "").toLowerCase();
+                if (tid === "share-conversation" || tid === "share-button" || tid === "share") return true;
+                const lbl = labelOf(el);
+                const raw = rawLabelOf(el);
+                if (/drive|docs|sheets|gmail|screen\s*share|shared\s+with|google\s+docs/i.test(lbl)) return false;
+                if (/\bshare\b|分享/i.test(lbl)) return true;
+                if (/(?:^|\s)(?:shareShare|ios_share|share_windows)(?:\s|$)/i.test(raw)) return true;
+                return false;
+              };
+              const isPreferredShare = (el) => {
+                const tid = String(el.getAttribute?.("data-test-id") || el.getAttribute?.("data-testid") || "").toLowerCase();
+                if (tid === "share-conversation" || tid === "share-button" || tid === "share") return true;
+                const aria = String(el.getAttribute?.("aria-label") || "").trim();
+                const cleaned = stripLigature(stripIconsText(el)) || stripLigature(el.textContent || "");
+                return /^(?:share conversation|share chat|share & export|share and export|share|分享对话|分享聊天|分享和导出|分享与导出|分享)$/i.test(
+                  aria || cleaned
+                );
+              };
+
+              const findTopBarShare = () => {
+                const preferred = deepQueryAll(
+                  document,
+                  '[data-test-id="share-conversation"], [data-test-id="share-button"], [data-test-id="share"], share-button button'
+                ).find((el) => visible(el) && !isExcludedScope(el) && !isInTurnFooter(el));
+                if (preferred) return { el: preferred, kind: "direct_testid" };
+                const buttons = deepQueryAll(document, 'button, [role="button"]').filter(
+                  (b) => visible(b) && !isExcludedScope(b) && !isInTurnFooter(b)
+                );
+                const exact = buttons.find(isPreferredShare);
+                if (exact) return { el: exact, kind: "direct_label" };
+                const broad = buttons.find(isShareCandidate);
+                if (broad) return { el: broad, kind: "direct_broad" };
+                return null;
+              };
+
+              const clickAndTag = (el, kind) => {
+                try {
+                  for (const old of deepQueryAll(document, `[data-gem-share-target="${tag}"]`)) {
+                    old.removeAttribute("data-gem-share-target");
+                  }
+                } catch {}
+                el.setAttribute("data-gem-share-target", tag);
+                el.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
+                el.click();
+                return { found: true, kind };
+              };
+
+              const direct = findTopBarShare();
+              if (direct) return clickAndTag(direct.el, direct.kind);
+
+              // Check conversation overflow menu ("More options" / "更多" / more_vert)
+              const moreBtns = deepQueryAll(document, 'button, [role="button"]').filter((b) => {
+                if (!visible(b) || isExcludedScope(b) || isInTurnFooter(b)) return false;
+                const tid = String(b.getAttribute?.("data-test-id") || b.getAttribute?.("data-testid") || "").toLowerCase();
+                if (/more[-_]?options|more[-_]?actions|conversation[-_]?actions|actions[-_]?menu/.test(tid)) return true;
+                const lbl = labelOf(b);
+                const raw = rawLabelOf(b);
+                if (/more options|more actions|conversation actions|更多选项|更多操作|^更多$/i.test(lbl)) return true;
+                if (/\b(?:more_vert|more_horiz)\b/i.test(raw) && Boolean(b.closest?.("header, top-bar-actions, .top-bar, .conversation-actions-container, [class*='header'], [class*='toolbar']"))) {
+                  return true;
+                }
+                return false;
+              });
+              for (const moreBtn of moreBtns.slice(0, 3)) {
+                moreBtn.click();
+                const menuDeadline = Date.now() + 1800;
+                while (Date.now() < menuDeadline) {
+                  await wait(70);
+                  const menuItems = deepQueryAll(
+                    document,
+                    '[role="menuitem"], [role="menu"] button, .mat-mdc-menu-panel button, .cdk-overlay-pane button, .cdk-overlay-pane [role="menuitem"]'
+                  ).filter((b) => visible(b) && isShareCandidate(b));
+                  if (menuItems.length > 0) {
+                    const picked = menuItems.find(isPreferredShare) || menuItems[0];
+                    return clickAndTag(picked, "overflow_menu");
+                  }
+                  const lateDirect = findTopBarShare();
+                  if (lateDirect) return clickAndTag(lateDirect.el, lateDirect.kind);
+                }
+              }
+
+              // Fallback: turn-level "Share & export" / "Share" button on latest model response
+              if (allowTurn) {
+                const turnBtns = deepQueryAll(
+                  document,
+                  'message-actions button, .response-footer button, model-response button[aria-label*="Share" i], model-response button[aria-label*="分享"]'
+                )
+                  .filter((b) => visible(b) && isShareCandidate(b))
+                  .reverse();
+                if (turnBtns.length > 0) {
+                  const picked = turnBtns[0];
+                  picked.click();
+                  // Turn "Share & export" may open a submenu with a "Share" item, or open dialog directly
+                  const subDeadline = Date.now() + 1200;
+                  while (Date.now() < subDeadline) {
+                    await wait(70);
+                    const subItem = deepQueryAll(
+                      document,
+                      '[role="menuitem"], [role="menu"] button, .mat-mdc-menu-panel button, .cdk-overlay-pane button'
+                    ).find((b) => visible(b) && isShareCandidate(b));
+                    if (subItem) return clickAndTag(subItem, "turn_submenu");
+                    const dlgOpen = deepQueryAll(
+                      document,
+                      'share-dialog, share-conversation-dialog, public-share-dialog, [data-test-id="share-dialog"], mat-dialog-container, [role="dialog"], .share-dialog'
+                    ).some(visible);
+                    if (dlgOpen) {
+                      picked.setAttribute("data-gem-share-target", tag);
+                      return { found: true, kind: "turn_direct" };
+                    }
+                  }
+                  picked.setAttribute("data-gem-share-target", tag);
+                  return { found: true, kind: "turn_direct" };
+                }
+              }
+
+              return { found: false, kind: "" };
+            },
+            { tag: shareTag, allowTurn: allowTurnLevel }
+          );
+
+        let triggerRes = { found: false, kind: "" };
+        const triggerDeadline = Date.now() + Math.max(400, Number(triggerTimeoutMs) || 3500);
+        let triggerPolls = 0;
+        while (Date.now() < triggerDeadline && !signal?.aborted) {
+          triggerPolls += 1;
+          const allowTurn = Date.now() - startedAt >= Math.min(1200, Math.floor((Number(triggerTimeoutMs) || 3500) / 2));
+          triggerRes = await locateAndClickTrigger({ allowTurnLevel: allowTurn }).catch(() => ({ found: false, kind: "" }));
+          if (triggerRes?.found) break;
+          await sleepMs(120);
+        }
+
+        if (!triggerRes?.found) {
+          logShareStage("stage_failed", {
+            stage: "trigger",
+            polls: triggerPolls,
+            elapsedMs: Date.now() - startedAt,
+          });
           throw createRelayError(
-            extracted?.status || 502,
-            extracted?.code || "PROXY_10808_ERROR",
-            extracted?.message || "Could not obtain the upstream public share link"
+            404,
+            "NOT_FOUND",
+            "Could not find the upstream Share button on this conversation page"
+          );
+        }
+        logShareStage("stage_reached", {
+          stage: "trigger",
+          triggerKind: triggerRes.kind,
+          elapsedMs: Date.now() - startedAt,
+        });
+
+        // ==================== STAGE 2: WAIT FOR DIALOG (+ X11 FALLBACK CLICK) ====================
+        let dialogState = await checkDialogState();
+        let retriedTriggerX11 = false;
+        const dialogDeadline = Date.now() + Math.max(500, Number(dialogTimeoutMs) || 3500);
+        const retryTriggerAfter = Date.now() + Math.min(1000, Math.floor((Number(dialogTimeoutMs) || 3500) / 2));
+        while (!dialogState.open && Date.now() < dialogDeadline && !signal?.aborted) {
+          if (!retriedTriggerX11 && Date.now() >= retryTriggerAfter) {
+            retriedTriggerX11 = true;
+            await tryTrustedClick("data-gem-share-target", shareTag);
+          }
+          await sleepMs(80);
+          dialogState = await checkDialogState();
+        }
+        if (!dialogState.open) {
+          logShareStage("stage_failed", {
+            stage: "dialog",
+            triggerKind: triggerRes.kind,
+            retriedTrustedClick: retriedTriggerX11,
+            elapsedMs: Date.now() - startedAt,
+          });
+          throw createRelayError(
+            502,
+            "PROXY_10808_ERROR",
+            "Clicked Share upstream, but the share dialog did not open"
+          );
+        }
+        logShareStage("stage_reached", {
+          stage: "dialog",
+          dialogTag: dialogState.tag,
+          elapsedMs: Date.now() - startedAt,
+        });
+
+        // ==================== STAGES 3 & 4: CREATE LINK + EXTRACT URL ====================
+        const createTag = `${shareTag}-create`;
+        const genDeadline = Date.now() + Math.max(1000, Number(generateTimeoutMs) || 15000);
+        let createClicks = 0;
+        let lastCreateClickAt = 0;
+        let copyTried = false;
+        let lastStage = "dialog";
+        let extractedUrl = "";
+        let upstreamErrorMsg = "";
+
+        while (Date.now() < genDeadline && !signal?.aborted) {
+          const step = await page
+            .evaluate(
+              async ({ cTag, allowCreateClick, allowCopySpy }) => {
+                const deepQueryAll = (root, sel) => {
+                  const out = [];
+                  const seen = new Set();
+                  const stack = [root];
+                  while (stack.length && out.length < 600) {
+                    const cur = stack.pop();
+                    if (!cur || seen.has(cur)) continue;
+                    seen.add(cur);
+                    try {
+                      for (const el of cur.querySelectorAll?.(sel) || []) {
+                        if (!out.includes(el)) out.push(el);
+                      }
+                    } catch {}
+                    try {
+                      for (const el of cur.querySelectorAll?.("*") || []) {
+                        if (el.shadowRoot) stack.push(el.shadowRoot);
+                      }
+                    } catch {}
+                  }
+                  return out;
+                };
+                const visible = (el) => {
+                  if (!el || el.disabled || el.getAttribute?.("aria-disabled") === "true") return false;
+                  const st = window.getComputedStyle?.(el);
+                  if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+                  const r = el.getBoundingClientRect?.();
+                  return !r || (r.width > 0 && r.height > 0);
+                };
+                const stripIconsText = (el) => {
+                  try {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll?.(
+                      "mat-icon, gem-icon, svg, i, .material-icons, .material-symbols-outlined, .google-symbols, .google-material-symbols, [class*='icon']"
+                    ).forEach((n) => n.remove());
+                    return String(clone.textContent || "");
+                  } catch {
+                    return String(el.textContent || "");
+                  }
+                };
+                const stripLigature = (raw) =>
+                  String(raw || "")
+                    .replace(/\b(?:ios_share|share_windows|add_link|content_copy|more_vert|more_horiz|open_in_new)\b/gi, " ")
+                    .replace(/(?:ios_share|share_windows|add_link|content_copy|more_vert|more_horiz)(?=[A-Za-z\u4e00-\u9fff])/gi, "")
+                    .replace(/^(?:share|link|public)(?=[A-Z\u4e00-\u9fff])/, "")
+                    .replace(/\s+/g, " ")
+                    .trim();
+                const labelOf = (el) =>
+                  `${el.getAttribute?.("aria-label") || ""} ${el.getAttribute?.("title") || ""} ${stripLigature(stripIconsText(el))} ${stripLigature(el.textContent || "")}`
+                    .replace(/\s+/g, " ")
+                    .trim();
+
+                const SHARE_URL_RE =
+                  /https:\/\/(?:g\.co\/gemini\/share\/[A-Za-z0-9_-]+|gemini\.google\.com\/share\/[A-Za-z0-9_-]+)/i;
+                const dlgSel =
+                  'share-dialog, share-conversation-dialog, public-share-dialog, [data-test-id="share-dialog"], mat-dialog-container, [role="dialog"], [role="alertdialog"], .share-dialog';
+                const dialogs = deepQueryAll(document, dlgSel).filter((d) => {
+                  const st = window.getComputedStyle?.(d);
+                  if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) return false;
+                  const r = d.getBoundingClientRect?.();
+                  return !r || (r.width > 0 && r.height > 0);
+                });
+                const dlg = dialogs[dialogs.length - 1] || null;
+                if (!dlg) return { dialogOpen: false };
+
+                const readUrl = (root) => {
+                  const errNode = deepQueryAll(root, '[data-test-id="share-error"], [data-share-error]').find(
+                    (n) => String(n.textContent || n.getAttribute?.("data-share-error") || "").trim()
+                  );
+                  if (errNode) {
+                    return {
+                      error: String(errNode.textContent || errNode.getAttribute?.("data-share-error") || "").trim(),
+                    };
+                  }
+                  const explicitInput = deepQueryAll(root, 'input[data-test-id="share-url"], input[readonly][value^="https://"]').find(
+                    (i) => typeof i.value === "string" && i.value.trim().startsWith("https://")
+                  );
+                  if (explicitInput) return { url: explicitInput.value.trim(), source: "input_explicit" };
+
+                  for (const inp of deepQueryAll(root, "input, textarea")) {
+                    const val = String(inp.value || inp.getAttribute?.("value") || "").trim();
+                    const m = val.match(SHARE_URL_RE);
+                    if (m) return { url: m[0], source: "input" };
+                  }
+                  for (const a of deepQueryAll(root, "a[href], [data-share-url], [data-url], [data-clipboard-text], [data-copy-text], [data-link]")) {
+                    const explicitShareAttr = String(a.getAttribute?.("data-share-url") || "").trim();
+                    if (explicitShareAttr.startsWith("https://")) {
+                      return { url: explicitShareAttr, source: "data_share_url" };
+                    }
+                    for (const attr of ["href", "data-url", "data-clipboard-text", "data-copy-text", "data-link", "aria-label", "title"]) {
+                      const v = String(a.getAttribute?.(attr) || "").trim();
+                      const m = v.match(SHARE_URL_RE);
+                      if (m) return { url: m[0], source: `attr_${attr}` };
+                    }
+                  }
+                  // Check textContent across dialog and any nested shadow roots
+                  const textParts = [String(root.textContent || "")];
+                  for (const el of deepQueryAll(root, "*")) {
+                    if (el.shadowRoot) textParts.push(String(el.shadowRoot.textContent || ""));
+                  }
+                  const textHit = textParts.join(" ").match(SHARE_URL_RE);
+                  if (textHit) return { url: textHit[0], source: "dialog_text" };
+                  return null;
+                };
+
+                const hit = readUrl(dlg);
+                if (hit?.error) return { dialogOpen: true, error: hit.error };
+                if (hit?.url) return { dialogOpen: true, url: hit.url, source: hit.source };
+
+                const CREATE_RE =
+                  /create\s+public\s+link|create\s+link|generate\s+public\s+link|generate\s+link|create\s+share\s+link|创建公开链接|生成公开链接|生成链接|创建链接|创建分享链接/i;
+                const btns = deepQueryAll(dlg, 'button, [role="button"]').filter(visible);
+                const createBtn =
+                  deepQueryAll(
+                    dlg,
+                    'button[data-test-id="create-public-link"], button[data-action="create-public-link"], button[data-test-id*="create-link" i]'
+                  ).find(visible) || btns.find((b) => CREATE_RE.test(labelOf(b)));
+
+                if (createBtn) {
+                  createBtn.setAttribute("data-gem-share-create", cTag);
+                  if (allowCreateClick) {
+                    createBtn.click();
+                    return { dialogOpen: true, clickedCreate: true, hasCreateBtn: true };
+                  }
+                  return { dialogOpen: true, clickedCreate: false, hasCreateBtn: true };
+                }
+
+                // Handle copy-link button flow if dialog shows Copy link without exposing URL in an input
+                const COPY_RE = /copy\s+public\s+link|copy\s+link|复制公开链接|复制链接/i;
+                const copyBtn = btns.find((b) => COPY_RE.test(labelOf(b)));
+                if (copyBtn && allowCopySpy) {
+                  for (const attr of ["data-share-url", "data-url", "data-clipboard-text", "data-copy-text", "data-link", "aria-label", "title"]) {
+                    const v = String(copyBtn.getAttribute?.(attr) || "").trim();
+                    const m = v.match(SHARE_URL_RE);
+                    if (m) return { dialogOpen: true, url: m[0], source: "copy_btn_attr" };
+                  }
+                  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+                  // Intercept navigator.clipboard.writeText + copy selection briefly during copyBtn.click()
+                  let captured = "";
+                  const onCopyEv = (ev) => {
+                    try {
+                      const selTxt = String(window.getSelection?.()?.toString?.() || "");
+                      const m = selTxt.match(SHARE_URL_RE);
+                      if (m && !captured) captured = m[0];
+                      const clipTxt = String(ev?.clipboardData?.getData?.("text/plain") || "");
+                      const cm = clipTxt.match(SHARE_URL_RE);
+                      if (cm && !captured) captured = cm[0];
+                    } catch {}
+                  };
+                  document.addEventListener("copy", onCopyEv, true);
+                  const clip = navigator?.clipboard;
+                  const origWrite = clip && typeof clip.writeText === "function" ? clip.writeText.bind(clip) : null;
+                  let patchedClip = false;
+                  try {
+                    if (clip) {
+                      const spyWrite = async (txt) => {
+                        const m = String(txt || "").match(SHARE_URL_RE);
+                        if (m) captured = m[0];
+                        return origWrite ? origWrite(txt).catch(() => {}) : undefined;
+                      };
+                      try {
+                        Object.defineProperty(clip, "writeText", {
+                          value: spyWrite,
+                          configurable: true,
+                          writable: true,
+                        });
+                        patchedClip = true;
+                      } catch {
+                        try {
+                          clip.writeText = spyWrite;
+                          patchedClip = true;
+                        } catch {}
+                      }
+                    }
+                    copyBtn.click();
+                    await wait(150);
+                  } catch {
+                  } finally {
+                    document.removeEventListener("copy", onCopyEv, true);
+                    if (clip && patchedClip) {
+                      try {
+                        if (origWrite) {
+                          Object.defineProperty(clip, "writeText", {
+                            value: origWrite,
+                            configurable: true,
+                            writable: true,
+                          });
+                        } else {
+                          delete clip.writeText;
+                        }
+                      } catch {}
+                    }
+                  }
+                  if (captured) return { dialogOpen: true, url: captured, source: "copy_clipboard_spy" };
+                  const postHit = readUrl(dlg);
+                  if (postHit?.url) return { dialogOpen: true, url: postHit.url, source: `post_copy_${postHit.source}` };
+                  return { dialogOpen: true, triedCopy: true };
+                }
+
+                return { dialogOpen: true, hasCreateBtn: false };
+              },
+              {
+                cTag: createTag,
+                allowCreateClick: createClicks === 0 || (createClicks < 4 && Date.now() - lastCreateClickAt >= 1100),
+                allowCopySpy: !copyTried,
+              }
+            )
+            .catch(() => ({ dialogOpen: false }));
+
+          if (step?.error) {
+            upstreamErrorMsg = step.error;
+            break;
+          }
+          if (step?.url) {
+            extractedUrl = step.url;
+            lastStage = "url";
+            logShareStage("stage_reached", {
+              stage: "url",
+              source: step.source || "unknown",
+              createClicks,
+              elapsedMs: Date.now() - startedAt,
+            });
+            break;
+          }
+          if (step?.clickedCreate) {
+            createClicks += 1;
+            lastCreateClickAt = Date.now();
+            lastStage = "create";
+            if (createClicks === 1) {
+              logShareStage("stage_reached", {
+                stage: "create",
+                elapsedMs: Date.now() - startedAt,
+              });
+            } else if (createClicks === 2 && nativeX11Display) {
+              // If synthetic click didn't trigger link generation on native X11,
+              // issue a genuine trusted pointer click on the create button.
+              await tryTrustedClick("data-gem-share-create", createTag);
+            }
+          }
+          if (step?.triedCopy) {
+            copyTried = true;
+          }
+          await sleepMs(80);
+        }
+
+        if (upstreamErrorMsg) {
+          logShareStage("stage_failed", {
+            stage: lastStage,
+            reason: "upstream_error_node",
+            elapsedMs: Date.now() - startedAt,
+          });
+          throw createRelayError(502, "PROXY_10808_ERROR", upstreamErrorMsg);
+        }
+
+        if (!extractedUrl) {
+          const failStage = createClicks > 0 ? "url" : "create";
+          logShareStage("stage_failed", {
+            stage: failStage,
+            createClicks,
+            copyTried,
+            elapsedMs: Date.now() - startedAt,
+          });
+          throw createRelayError(
+            502,
+            "PROXY_10808_ERROR",
+            failStage === "url"
+              ? "Public link creation was triggered, but no share URL appeared in the upstream dialog"
+              : "Share dialog opened, but the public link could not be generated upstream"
           );
         }
 
-        const shareUrl = String(extracted.url || "").trim();
+        const shareUrl = String(extractedUrl || "").trim();
         if (!isTrustedPublicShareUrl(shareUrl)) {
+          logShareStage("stage_failed", {
+            stage: "url",
+            reason: "untrusted_domain",
+            elapsedMs: Date.now() - startedAt,
+          });
           throw createRelayError(403, "FORBIDDEN", "The public share link returned by the upstream failed the safe-domain check");
         }
 
@@ -6802,12 +7377,28 @@ export async function createShareLink(runtime, { userId = "", cid = "", mode = "
       } finally {
         if (!isPageClosed(page)) {
           await page
-            .evaluate(() => {
-              const closeBtn = document.querySelector(
-                '[role="dialog"] button[aria-label*="Close" i], [role="dialog"] button[aria-label*="关闭"], .share-dialog button.close'
-              );
-              if (closeBtn) closeBtn.click();
-            })
+            .evaluate(({ tTag, cTag }) => {
+              const stack = [document];
+              const seen = new Set();
+              while (stack.length) {
+                const root = stack.pop();
+                if (!root || seen.has(root)) continue;
+                seen.add(root);
+                try {
+                  root.querySelectorAll?.(`[data-gem-share-target="${tTag}"]`).forEach((n) => n.removeAttribute("data-gem-share-target"));
+                  root.querySelectorAll?.(`[data-gem-share-create="${cTag}"]`).forEach((n) => n.removeAttribute("data-gem-share-create"));
+                  const closeBtn = root.querySelector?.(
+                    '[role="dialog"] button[aria-label*="Close" i], [role="dialog"] button[aria-label*="关闭"], .share-dialog button.close, share-dialog button[aria-label*="Close" i], share-dialog button[aria-label*="关闭"]'
+                  );
+                  if (closeBtn) closeBtn.click();
+                } catch {}
+                try {
+                  for (const el of root.querySelectorAll?.("*") || []) {
+                    if (el.shadowRoot) stack.push(el.shadowRoot);
+                  }
+                } catch {}
+              }
+            }, { tTag: shareTag, cTag: `${shareTag}-create` })
             .catch(() => {});
           await page.keyboard?.press?.("Escape").catch(() => {});
         }
@@ -8313,7 +8904,7 @@ export async function confirmTurnAction(
   try {
     const result = await runInRuntimeQueue(
       runtime,
-      async (execRuntime = runtime) => {
+      async (execRuntime = runtime, taskControls = null) => {
         const activeRt = execRuntime || runtime;
         if (controller.signal.aborted) throw createAbortError("USER_STOP");
         assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
@@ -8325,6 +8916,7 @@ export async function confirmTurnAction(
 
         activeRecord.startedOnPage = true;
         activeRecord.page = page;
+        const confirmClickTag = `gem-confirm-${crypto.randomBytes(6).toString("hex")}`;
         try {
           await navigatePageIfNeeded(page, runtime, {
             cid: cleanCid,
@@ -8338,8 +8930,11 @@ export async function confirmTurnAction(
             decision: validDecision,
           });
 
+          const nativeX11Display = activeRt.nativeX11Display || "";
           wakeup = createWakeupChannel();
-          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+          observerHandle = nativeX11Display
+            ? { hasRealBridge: false, disconnect: async () => {} }
+            : await attachPageMutationObserver(page, () => wakeup.trigger());
 
           const clickRes = await evaluateWithExtractor(
             page,
@@ -8421,7 +9016,12 @@ export async function confirmTurnAction(
               }
 
               const beforeRawTurn = targetTurnEl ? extractor.extractModelTurnElement(targetTurnEl) : null;
-              btn.click();
+              if (opts.deferClick) {
+                btn.setAttribute("data-gem-confirm-target", opts.clickTag);
+                btn.scrollIntoView?.({ block: "center", behavior: "instant" });
+              } else {
+                btn.click();
+              }
 
               return {
                 ok: true,
@@ -8436,11 +9036,59 @@ export async function confirmTurnAction(
               negReSrc: CONFIRM_NEG_RE.source,
               onceReSrc: CONFIRM_ALLOW_ONCE_RE.source,
               alwaysReSrc: CONFIRM_ALLOW_ALWAYS_RE.source,
+              deferClick: Boolean(nativeX11Display),
+              clickTag: confirmClickTag,
             }
           );
 
           if (!clickRes?.ok) {
             throw createRelayError(404, "NOT_FOUND", clickRes?.message || "Could not find the action card awaiting confirmation");
+          }
+
+          if (nativeX11Display) {
+            let clicked = false;
+            try {
+              const lockFn =
+                activeRt.pool?.withX11InputLock?.bind(activeRt.pool) ||
+                activeRt.withX11InputLock?.bind(activeRt) ||
+                null;
+              clicked = await x11ClickElementOnPage(page, {
+                display: nativeX11Display,
+                selector: `[data-gem-confirm-target="${confirmClickTag}"]`,
+                withLock: lockFn,
+                signal: controller.signal,
+                verifyDelivery: true,
+              }).catch(() => false);
+              if (!clicked && !controller.signal.aborted && typeof page.locator === "function") {
+                clicked = await page
+                  .locator(`[data-gem-confirm-target="${confirmClickTag}"]`)
+                  .first()
+                  .click({ timeout: 5000 })
+                  .then(() => true)
+                  .catch(() => false);
+              }
+              if (!clicked && !controller.signal.aborted) {
+                clicked = await page
+                  .evaluate((tag) => {
+                    const el = document.querySelector(`[data-gem-confirm-target="${tag}"]`);
+                    if (!el) return false;
+                    el.click();
+                    return true;
+                  }, confirmClickTag)
+                  .catch(() => false);
+              }
+            } finally {
+              await page
+                .evaluate((tag) => {
+                  document.querySelectorAll(`[data-gem-confirm-target="${tag}"]`).forEach((el) => {
+                    el.removeAttribute("data-gem-confirm-target");
+                  });
+                }, confirmClickTag)
+                .catch(() => {});
+            }
+            if (!clicked) {
+              throw createRelayError(502, "UPSTREAM_BUSY", "Failed to trigger the action confirmation click. Please try again.");
+            }
           }
 
           const beforeModelCount = Number(clickRes.beforeModelCount) || 0;
@@ -8450,6 +9098,8 @@ export async function confirmTurnAction(
           const isTaskPage = await page
             .evaluate(() => Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill")))
             .catch(() => false);
+          const isTaskConfirm = Boolean(isTaskPage && validDecision === "allow");
+          const effectiveConfirmTimeoutMs = isTaskConfirm ? Math.max(timeoutMs, DEFAULT_TASK_TIMEOUT_MS) : timeoutMs;
           const loopStartMs = Date.now();
 
           tripletEmitter.emitEvent("status", {
@@ -8457,6 +9107,7 @@ export async function confirmTurnAction(
             message: validDecision === "allow" ? "Allowed. Syncing task output…" : "Action denied. Syncing state…",
           });
 
+          taskControls?.extendTimeout?.(effectiveConfirmTimeoutMs + 30_000);
           const loopRes = await runPageStreamingLoop({
             runtime,
             page,
@@ -8465,9 +9116,12 @@ export async function confirmTurnAction(
             tracker,
             activeRecord,
             wakeup,
-            pollIntervalMs,
-            timeoutMs,
-            stallTimeoutMs: 45_000,
+            pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
+            timeoutMs: effectiveConfirmTimeoutMs,
+            onDeadlineExtended: (remainingMs) => taskControls?.extendTimeout?.(remainingMs),
+            stallTimeoutMs: isTaskConfirm ? 0 : 45_000,
+            isTaskMode: isTaskConfirm,
+            stableTicksRequired: isTaskConfirm ? 4 : 2,
             previousFingerprint,
             expectChange: true,
             readSnapshot: async () => {
@@ -8475,14 +9129,14 @@ export async function confirmTurnAction(
               const latestSnap = await readModelTurnSnapshotFromPage(page, {
                 targetMode: "latest",
                 beforeModelCount,
-                isTaskMode: isTaskPage && validDecision === "allow",
+                isTaskMode: isTaskConfirm,
                 elapsedMs,
               });
               if (latestSnap?.found) return latestSnap;
               return readModelTurnSnapshotFromPage(page, {
                 targetMode: "byTurnIndex",
                 turnIndex: baseTurnIndex,
-                isTaskMode: isTaskPage && validDecision === "allow",
+                isTaskMode: isTaskConfirm,
                 elapsedMs,
               });
             },
@@ -8519,6 +9173,7 @@ export async function confirmTurnAction(
         cid: cleanCid,
         requestId,
         timeoutMs,
+        allowExtendedTimeout: true,
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
     );
@@ -8684,7 +9339,7 @@ export async function triggerInteractiveCardAction(
   try {
     const result = await runInRuntimeQueue(
       runtime,
-      async (execRuntime = runtime) => {
+      async (execRuntime = runtime, taskControls = null) => {
         const activeRt = execRuntime || runtime;
         if (controller.signal.aborted) throw createAbortError("USER_STOP");
         assertRuntimeAvailable(activeRt, { cid: cleanCid, userId, requiresPageNavigation: true });
@@ -8697,6 +9352,7 @@ export async function triggerInteractiveCardAction(
         activeRecord.startedOnPage = true;
         activeRecord.page = page;
         const clickTag = `gem-iact-${crypto.randomBytes(6).toString("hex")}`;
+        const nativeX11Display = activeRt.nativeX11Display || "";
 
         try {
           const isElicitationRequest = Boolean(
@@ -8800,7 +9456,9 @@ export async function triggerInteractiveCardAction(
           });
 
           wakeup = createWakeupChannel();
-          observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());
+          observerHandle = nativeX11Display
+            ? { hasRealBridge: false, disconnect: async () => {} }
+            : await attachPageMutationObserver(page, () => wakeup.trigger());
 
           // =========================================================================
           // DEDICATED UPSTREAM RELAY FOR OFFICIAL <remy-elicitation-card>
@@ -9281,6 +9939,8 @@ export async function triggerInteractiveCardAction(
               message: `Submitted selection "${summaryLabel}". Continuing the task…`,
             });
 
+            const effectiveElicitTimeoutMs = Math.max(timeoutMs, DEFAULT_TASK_TIMEOUT_MS);
+            taskControls?.extendTimeout?.(effectiveElicitTimeoutMs + 30_000);
             const loopRes = await runPageStreamingLoop({
               runtime,
               page,
@@ -9289,8 +9949,12 @@ export async function triggerInteractiveCardAction(
               tracker,
               activeRecord,
               wakeup,
-              pollIntervalMs,
-              timeoutMs,
+              pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
+              timeoutMs: effectiveElicitTimeoutMs,
+              onDeadlineExtended: (remainingMs) => taskControls?.extendTimeout?.(remainingMs),
+              stallTimeoutMs: 0,
+              isTaskMode: true,
+              stableTicksRequired: 4,
               previousFingerprint,
               expectChange: true,
               readSnapshot: async () => {
@@ -9643,7 +10307,7 @@ export async function triggerInteractiveCardAction(
                           if (document.querySelectorAll("model-response, [data-role='model']").length > prevModels) return true;
                           const stop = Array.from(
                             document.querySelectorAll(
-                              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], button.stop-button'
+                              'button[aria-label*="Stop" i], button[aria-label*="停止"], button[aria-label*="Cancel task" i], button[aria-label*="取消任务"], button[data-test-id="stop-button"], button.stop-button, button.stop-task-button'
                             )
                           ).find((b) => {
                             if (!b || b.disabled) return false;
@@ -9724,6 +10388,10 @@ export async function triggerInteractiveCardAction(
                 : `Confirmed "${effectiveLocated.clickedLabel || reqActionLabel}". Continuing the task…`,
           });
 
+          const effectiveInteractTimeoutMs = isTaskFollowup
+            ? Math.max(timeoutMs, DEFAULT_TASK_TIMEOUT_MS)
+            : timeoutMs;
+          taskControls?.extendTimeout?.(effectiveInteractTimeoutMs + 30_000);
           const loopRes = await runPageStreamingLoop({
             runtime,
             page,
@@ -9732,8 +10400,12 @@ export async function triggerInteractiveCardAction(
             tracker,
             activeRecord,
             wakeup,
-            pollIntervalMs,
-            timeoutMs,
+            pollIntervalMs: nativeX11Display ? Math.min(Number(pollIntervalMs) || 120, 120) : pollIntervalMs,
+            timeoutMs: effectiveInteractTimeoutMs,
+            onDeadlineExtended: (remainingMs) => taskControls?.extendTimeout?.(remainingMs),
+            stallTimeoutMs: 0,
+            isTaskMode: isTaskFollowup,
+            stableTicksRequired: isTaskFollowup ? 4 : 2,
             previousFingerprint,
             expectChange: !isFollowUpClick,
             readSnapshot: async () => {
@@ -9802,6 +10474,7 @@ export async function triggerInteractiveCardAction(
         cid: cleanCid,
         requestId,
         timeoutMs,
+        allowExtendedTimeout: true,
         onQueuePosition: createQueuePositionHandler(tripletEmitter),
       }
     );

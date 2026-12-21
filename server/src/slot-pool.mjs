@@ -1023,7 +1023,13 @@ export class GeminiSlotRuntime {
           // Usage page only renders quota for a signed-in account: repair
           // any stale signed-out health (probe ran while page was /usage).
           if (this.lastHealth && !this.lastHealth.googleSignedIn) {
-            this.lastHealth = { ...this.lastHealth, online: true, googleSignedIn: true, error: null };
+            this.lastHealth = {
+              ...this.lastHealth,
+              online: true,
+              googleSignedIn: true,
+              taskModeAvailable: this.effectiveTaskModeAvailable(true),
+              error: null,
+            };
             this.lastError = "";
           }
         }

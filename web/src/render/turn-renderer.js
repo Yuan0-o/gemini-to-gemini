@@ -3226,15 +3226,68 @@ export function createTurnRenderer(options = {}) {
 
   function renderShareModalBody() {
     if (!shareModalState?.resultEl) return;
-    if (shareModalState.lastUrl) {
-      shareModalState.resultEl.hidden = false;
-      shareModalState.resultEl.textContent = shareModalState.lastUrl;
+    const resEl = shareModalState.resultEl;
+    if (shareInFlight) {
+      resEl.hidden = false;
+      resEl.className = "gem-share-result is-loading";
+      resEl.textContent =
+        shareModalState.pendingMode === "upstream_public"
+          ? "Generating public share link…"
+          : "Creating share link…";
+    } else if (shareModalState.lastUrl) {
+      resEl.hidden = false;
+      resEl.className = "gem-share-result is-ready";
+      if (doc && typeof doc.createElement === "function") {
+        resEl.textContent = "";
+        const row = doc.createElement("div");
+        row.className = "gem-share-result-row";
+
+        const urlSpan = doc.createElement("span");
+        urlSpan.className = "gem-share-result-url";
+        urlSpan.textContent = shareModalState.lastUrl;
+        row.appendChild(urlSpan);
+
+        const copyBtn = doc.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "gem-share-copy-btn";
+        copyBtn.setAttribute("data-share-copy", "1");
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", async () => {
+          const currentUrl = shareModalState?.lastUrl || "";
+          if (!currentUrl) return;
+          try {
+            await copyFn(currentUrl);
+            overlays?.toast?.(UI_COPY.streaming.linkCopied, { type: "success" });
+          } catch {
+            overlays?.toast?.("Copy failed. Please select and copy the link manually.", { type: "warning" });
+          }
+        });
+        row.appendChild(copyBtn);
+        resEl.appendChild(row);
+      } else {
+        resEl.textContent = shareModalState.lastUrl;
+      }
+    } else if (shareModalState.lastError) {
+      resEl.hidden = false;
+      resEl.className = "gem-share-result is-error";
+      resEl.textContent = shareModalState.lastError;
     } else {
-      shareModalState.resultEl.hidden = true;
-      shareModalState.resultEl.textContent = "";
+      resEl.hidden = true;
+      resEl.className = "gem-share-result";
+      resEl.textContent = "";
     }
     for (const btn of shareModalState.buttons || []) {
+      const btnMode = btn.getAttribute?.("data-share-action") || "";
       btn.disabled = shareInFlight || isTemporary;
+      btn.classList?.toggle?.("is-loading", Boolean(shareInFlight && btnMode === shareModalState.pendingMode));
+      const labelNode = btn._labelEl || null;
+      if (labelNode) {
+        if (shareInFlight && btnMode === shareModalState.pendingMode) {
+          labelNode.textContent = btnMode === "upstream_public" ? "Creating…" : "Creating…";
+        } else if (btn._defaultLabel) {
+          labelNode.textContent = btn._defaultLabel;
+        }
+      }
     }
   }
 
@@ -3323,6 +3376,8 @@ export function createTurnRenderer(options = {}) {
         const btnText = doc.createElement("span");
         btnText.textContent = opt.actionLabel;
         actionBtn.appendChild(btnText);
+        actionBtn._labelEl = btnText;
+        actionBtn._defaultLabel = opt.actionLabel;
 
         actionBtn.addEventListener("click", () => {
           executeShare(opt.mode);
@@ -3352,6 +3407,8 @@ export function createTurnRenderer(options = {}) {
       buttons,
       lastUrl: "",
       lastMode: "",
+      lastError: "",
+      pendingMode: "",
     };
 
     overlays?.register?.({
@@ -3955,15 +4012,24 @@ export function createTurnRenderer(options = {}) {
 
     const epochAtStart = conversationEpoch;
     const prevModalSnapshot = shareModalState
-      ? { lastUrl: shareModalState.lastUrl, lastMode: shareModalState.lastMode }
+      ? {
+          lastUrl: shareModalState.lastUrl,
+          lastMode: shareModalState.lastMode,
+          lastError: shareModalState.lastError || "",
+        }
       : null;
 
     shareInFlight = true;
+    if (shareModalState) {
+      shareModalState.pendingMode = normalizedMode;
+      shareModalState.lastError = "";
+    }
     renderShareModalBody();
 
     try {
       const res = await api.shareConversation(currentCid, { mode: normalizedMode });
       shareInFlight = false;
+      if (shareModalState) shareModalState.pendingMode = "";
       if (epochAtStart !== conversationEpoch || destroyed) {
         return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: false };
       }
@@ -3985,6 +4051,7 @@ export function createTurnRenderer(options = {}) {
       if (shareModalState) {
         shareModalState.lastUrl = url;
         shareModalState.lastMode = normalizedMode;
+        shareModalState.lastError = "";
         renderShareModalBody();
       }
       if (copied) {
@@ -3995,15 +4062,22 @@ export function createTurnRenderer(options = {}) {
       return { ok: true, url, mode: normalizedMode, copied, rolledBack: false };
     } catch (err) {
       shareInFlight = false;
+      if (shareModalState) shareModalState.pendingMode = "";
       if (epochAtStart !== conversationEpoch || destroyed) {
         return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: false, error: err };
       }
+      const serverMsg = String(err?.userMessage || err?.message || "").trim();
+      const errMsg =
+        serverMsg && serverMsg !== "INVALID_SHARE_URL"
+          ? serverMsg
+          : UI_COPY.feedback.actionRollback;
       if (shareModalState && prevModalSnapshot) {
         shareModalState.lastUrl = prevModalSnapshot.lastUrl;
         shareModalState.lastMode = prevModalSnapshot.lastMode;
+        shareModalState.lastError = errMsg;
         renderShareModalBody();
       }
-      overlays?.toast?.(UI_COPY.feedback.actionRollback, { type: "error" });
+      overlays?.toast?.(errMsg, { type: "error" });
       return { ok: false, url: "", mode: normalizedMode, copied: false, rolledBack: true, error: err };
     }
   }

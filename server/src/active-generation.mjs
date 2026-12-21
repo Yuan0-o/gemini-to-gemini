@@ -43,7 +43,7 @@ export async function inspectActiveGenerationOnPage(page) {
       const lastModelText = lastModel ? String(lastModel.innerText || lastModel.textContent || "") : "";
       const stopCandidates = Array.from(
         document.querySelectorAll(
-          'input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], .send-button-container button[aria-label*="Stop" i], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button'
+          'input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], input-area-v2 button[aria-label*="Cancel task" i], input-area-v2 button[aria-label*="取消任务"], .send-button-container button[aria-label*="Stop" i], button[aria-label*="Cancel task" i], button[aria-label*="取消任务"], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button'
         )
       );
       const isUpstreamGenerating = stopCandidates.some((b) => isVisible(b, 8, 8));

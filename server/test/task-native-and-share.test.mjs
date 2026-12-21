@@ -1,0 +1,575 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import express from "express";
+import { chromium } from "playwright";
+
+import {
+  assessUpstreamFinished,
+  configurePageComposer,
+  createShareLink,
+  isTrustedPublicShareUrl,
+  readModelTurnSnapshotFromPage,
+  resolveChatToolTiming,
+} from "../src/slot-chat-actions.mjs";
+import { x11EnsureChatModeOnPage } from "../src/x11-native-input.mjs";
+import { inspectActiveGenerationOnPage } from "../src/active-generation.mjs";
+import { createWorkspaceRouter } from "../src/workspace-routes.mjs";
+
+let sharedBrowser = null;
+test.before(async () => {
+  sharedBrowser = await chromium.launch({ headless: true });
+});
+test.after(async () => {
+  if (sharedBrowser) await sharedBrowser.close().catch(() => {});
+});
+
+function makeRuntime(page, extra = {}) {
+  const rt = {
+    slotId: "slot-test-1",
+    page,
+    isTempSession: () => false,
+    ensureReady: async () => {},
+    getAccountTier: () => "pro",
+    effectiveTaskModeAvailable: () => true,
+    ...extra,
+  };
+  rt.enqueue = async (fn) => fn(rt);
+  return rt;
+}
+
+// ============================================================================
+// PART A: assessUpstreamFinished task blocking & timing
+// ============================================================================
+
+test("assessUpstreamFinished blocks settlement while taskRunning or remoteBrowserOpen is true", () => {
+  const base = {
+    hasObservedOutput: true,
+    hasActionBar: true,
+    hasStopButton: false,
+    activeSpinnerCount: 0,
+    hasSubstantiveBody: true,
+    hasSuggestionChips: false,
+    sustainedMs: 5000,
+    tickHasChanges: false,
+  };
+  // Normal chat settles
+  assert.equal(assessUpstreamFinished(base).finished, true);
+  // Task running blocks
+  const r1 = assessUpstreamFinished({ ...base, taskRunning: true });
+  assert.equal(r1.evidence, true);
+  assert.equal(r1.finished, false);
+  assert.equal(r1.reason, "blocking_state");
+  // Remote browser open blocks even if taskRunning is false
+  const r2 = assessUpstreamFinished({ ...base, remoteBrowserOpen: true });
+  assert.equal(r2.evidence, true);
+  assert.equal(r2.finished, false);
+  assert.equal(r2.reason, "blocking_state");
+  // Once neither is running, settles
+  assert.equal(assessUpstreamFinished({ ...base, taskRunning: false, remoteBrowserOpen: false }).finished, true);
+
+  // Task timing has stallTimeoutMs === 0 and no stall retry
+  const t = resolveChatToolTiming({ mode: "task", model: "neon" });
+  assert.equal(t.stallTimeoutMs, 0);
+  assert.equal(t.allowStallRetry, false);
+});
+
+// ============================================================================
+// PART A: mat-button-toggle unwrap, descendant active check, late hydration, ligature regex
+// ============================================================================
+
+test("ensureComposerMode unwraps mat-button-toggle to inner button, catches late hydration, matches ligature regex", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // Inner <button> holds the click listener & aria-pressed; clicking outer <mat-button-toggle> is a no-op!
+    // Also mounts lazily after 350ms to verify hydration polling.
+    await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <div id="mount"></div>
+  <script>
+    window.__hostClicks = 0;
+    window.__btnClicks = 0;
+    setTimeout(() => {
+      const mount = document.getElementById("mount");
+      mount.innerHTML = \`
+        <mat-button-toggle-group>
+          <mat-button-toggle id="chat-host" class="mat-button-toggle-checked">
+            <button id="chat-btn" aria-pressed="true"><mat-icon>forum</mat-icon><span>Chat</span></button>
+          </mat-button-toggle>
+          <mat-button-toggle id="task-host">
+            <button id="task-btn" aria-pressed="false"><mat-icon>task_alt</mat-icon><span>Task</span></button>
+          </mat-button-toggle>
+        </mat-button-toggle-group>
+      \`;
+      document.getElementById("task-host").addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) window.__hostClicks += 1;
+      });
+      document.getElementById("task-btn").addEventListener("click", () => {
+        window.__btnClicks += 1;
+        document.getElementById("task-btn").setAttribute("aria-pressed", "true");
+        document.getElementById("chat-btn").setAttribute("aria-pressed", "false");
+        document.getElementById("chat-host").classList.remove("mat-button-toggle-checked");
+      });
+    }, 350);
+  </script>
+</body></html>`);
+
+    await configurePageComposer(page, {
+      cid: "",
+      mode: "task",
+      model: "",
+      skipModelSwitch: true,
+    });
+
+    const stats = await page.evaluate(() => ({
+      hostClicks: window.__hostClicks,
+      btnClicks: window.__btnClicks,
+      pressed: document.getElementById("task-btn").getAttribute("aria-pressed"),
+    }));
+    assert.equal(stats.btnClicks, 1, "inner button should receive the click");
+    assert.equal(stats.hostClicks, 0, "outer mat-button-toggle host should not be clicked directly");
+    assert.equal(stats.pressed, "true");
+
+    // Verify x11EnsureChatModeOnPage detects already-active inner button without needing X11 display
+    const x11Res = await x11EnsureChatModeOnPage(page, { display: "", mode: "task", waitMs: 500 });
+    assert.equal(x11Res.ok, true);
+    assert.equal(x11Res.active, true);
+
+    // Verify ligature fallback regex matches without space ("task_altTask", "task_altTask Beta", "task_alt任务模式")
+    const re = /^\s*(?:[a-z_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i;
+    for (const s of ["task_altTask", "task_altTask Beta", "task_alt Task New", "smart_toyAgent mode", "task_alt任务模式", "任务"]) {
+      assert.match(s, re, `Fallback regex must match ${JSON.stringify(s)}`);
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+// ============================================================================
+// PART A: Chinese remy-plan-pill, Cancel task stop button, taskActionBarReady guard
+// ============================================================================
+
+test("readModelTurnSnapshotFromPage & inspectActiveGenerationOnPage recognize Chinese plan pills, Cancel task, and guard taskActionBarReady", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <header>
+    <remy-plan-pill><button>正在开始</button></remy-plan-pill>
+  </header>
+  <main>
+    <model-response>
+      <div class="markdown"><p>Step 1 intermediate output</p></div>
+      <message-actions><button aria-label="Copy">Copy</button></message-actions>
+    </model-response>
+  </main>
+  <input-area-v2>
+    <button aria-label="Cancel task" class="stop-task-button">Cancel</button>
+  </input-area-v2>
+</body></html>`);
+
+    const snap1 = await readModelTurnSnapshotFromPage(page, {
+      targetMode: "latest",
+      beforeModelCount: 0,
+      isTaskMode: true,
+      elapsedMs: 5000,
+    });
+    assert.equal(snap1.hasStopButton, true, "Cancel task / stop-task-button recognized");
+    assert.equal(snap1.taskProgressBadge, "正在开始", "Chinese getting started badge extracted");
+    assert.equal(snap1.isGenerating, true);
+
+    const activeInfo = await inspectActiveGenerationOnPage(page);
+    assert.equal(activeInfo.isUpstreamGenerating, true);
+    assert.equal(activeInfo.planStatusText, "正在开始");
+
+    // Step 2: remove stop button, switch badge to "1/5 步" — intermediate body + action bar must STILL keep isGenerating true!
+    await page.evaluate(() => {
+      document.querySelector(".stop-task-button")?.remove();
+      document.querySelector("remy-plan-pill button").textContent = "1/5 步";
+    });
+    const snap2 = await readModelTurnSnapshotFromPage(page, {
+      targetMode: "latest",
+      beforeModelCount: 0,
+      isTaskMode: true,
+      elapsedMs: 30_000,
+    });
+    assert.equal(snap2.hasStopButton, false);
+    assert.equal(snap2.taskProgressBadge, "1/5 步");
+    assert.equal(snap2.isGenerating, true, "in-progress Chinese step badge must keep isGenerating true");
+
+    // Step 3: badge hits "已完成" -> task settles!
+    await page.evaluate(() => {
+      document.querySelector("remy-plan-pill button").textContent = "已完成";
+    });
+    const snap3 = await readModelTurnSnapshotFromPage(page, {
+      targetMode: "latest",
+      beforeModelCount: 0,
+      isTaskMode: true,
+      elapsedMs: 35_000,
+    });
+    assert.equal(snap3.taskProgressBadge, "已完成");
+    assert.equal(snap3.isGenerating, false, "completed Chinese badge should allow settlement");
+  } finally {
+    await context.close();
+  }
+});
+
+// ============================================================================
+// PART A: workspace-routes tier-presumed taskAccess, /task/release watch, /watch, confirm-action streamJobs
+// ============================================================================
+
+test("workspace-routes: tier-presumed taskAccess, task/release watchRequestId, /conversations/:cid/watch, resumable confirm-action", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <header><remy-plan-pill><button>2 / 5 steps</button></remy-plan-pill></header>
+  <input-area-v2><button aria-label="取消任务" class="stop-task-button">取消</button></input-area-v2>
+  <main><user-query>run task</user-query><model-response><div class="markdown">working</div></model-response></main>
+</body></html>`);
+
+  let taskModeNegative = false;
+  let slotTier = "pro";
+  const runtime = {
+    slotId: "slot-pro-1",
+    page,
+    lastHealth: { online: true, googleSignedIn: true, taskModeAvailable: false },
+    cachedGoogleProfile: {
+      taskModeAvailable: false,
+      get taskModeNegative() {
+        return taskModeNegative;
+      },
+    },
+    getAccountTier: () => slotTier,
+    effectiveTaskModeAvailable: () => !taskModeNegative && (slotTier === "pro" || slotTier === "ultra"),
+    findOpenPageForCid: () => page,
+    getPageForCid: () => page,
+    registerAbort: () => {},
+    clearAbort: () => {},
+    isTempSession: () => false,
+  };
+  const slotPool = {
+    getSlotTier: () => slotTier,
+    isSharedSlot: () => false,
+    getSlotRuntime: () => runtime,
+    localTextCache: {
+      enabled: true,
+      getConversationForUser: (_slotId, cid) =>
+        cid === "cid-task-live" ? { cid, mode: "task", taskMeta: { hasComputerUse: true } } : null,
+      invalidateConversationText: () => {},
+    },
+    getSlotStatus: async () => ({
+      online: true,
+      googleSignedIn: true,
+      accountTier: slotTier,
+      taskModeAvailable: false, // stale false!
+    }),
+    getSlotModels: async () => ({
+      accountTier: slotTier,
+      models: [{ id: "auto" }, { id: "helium" }, { id: "neon" }],
+      taskModeAvailable: false, // stale false!
+    }),
+    resolveUserSlotId: () => "slot-pro-1",
+    getSlotIdForUser: () => "slot-pro-1",
+    canUserAccessConversation: () => true,
+    registerRequestOwner: () => {},
+    clearRequestOwner: () => {},
+    registerConversationOwner: () => {},
+    strictCidIsolation: false,
+  };
+  const confirmCalls = [];
+  const chatActionsMod = {
+    confirmTurnAction: async (_rt, opts, emit) => {
+      confirmCalls.push(opts);
+      emit("status", { stage: "executing_action", message: "Allowed" });
+      emit("done", { stopped: false, turn: { turnIndex: 1, role: "model", markdown: "continued" } });
+    },
+  };
+  const taskBrowserController = {
+    release: async () => ({ released: true, takeoverActive: false }),
+    attachStream: async () => {},
+    takeover: async () => ({ takeoverActive: true }),
+    forwardInput: async () => ({ ok: true }),
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.user = { id: "u1", username: "alice", role: "user", slotId: "slot-pro-1" };
+    next();
+  });
+  app.use(
+    createWorkspaceRouter({
+      requireAuth: (_req, _res, next) => next(),
+      slotPool,
+      chatActionsMod,
+      taskBrowserController,
+      sseHeartbeatIntervalMs: 5000,
+    }),
+  );
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const reqJson = async (method, urlPath, body = null) => {
+    const res = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, json, text };
+  };
+
+  try {
+    // 1. Pro slot with stale taskModeAvailable:false -> tier-presumed true on /status & /models
+    const stRes = await reqJson("GET", "/api/gemini/status");
+    assert.equal(stRes.status, 200);
+    assert.equal(stRes.json.taskModeAvailable, true, "Pro tier-presumed should repair stale false on /status");
+
+    const modRes = await reqJson("GET", "/api/gemini/models");
+    assert.equal(modRes.status, 200);
+    assert.equal(modRes.json.taskModeAvailable, true, "Pro tier-presumed should repair stale false on /models");
+
+    // 2. Explicit negative flag -> taskModeAvailable becomes false
+    taskModeNegative = true;
+    const negRes = await reqJson("GET", "/api/gemini/status");
+    assert.equal(negRes.json.taskModeAvailable, false, "explicit negative disables tier presumption");
+    taskModeNegative = false;
+
+    // 2b. Non-task conversation on a slot with no detected toggle is gated 403 on /task/release,
+    // while a known task conversation (cid-task-live) is allowed even before /app toggle scrape.
+    const gatedRes = await reqJson("POST", "/api/gemini/task/release", { cid: "cid-plain-chat", reason: "user" });
+    assert.equal(gatedRes.status, 403);
+
+    // 3. POST /task/release starts watch job and returns watchRequestId when generating / plan running
+    const relRes = await reqJson("POST", "/api/gemini/task/release", { cid: "cid-task-live", reason: "user" });
+    assert.equal(relRes.status, 200);
+    assert.ok(relRes.json.watchRequestId, `Expected watchRequestId, got ${JSON.stringify(relRes.json)}`);
+    assert.equal(relRes.json.watch.isUpstreamGenerating, true);
+
+    // 4. POST /conversations/:cid/watch returns watchRequestId (reusing active watch job)
+    const watchRes = await reqJson("POST", "/api/gemini/conversations/cid-task-live/watch", {});
+    assert.equal(watchRes.status, 200);
+    assert.equal(watchRes.json.watchRequestId, relRes.json.watchRequestId);
+    assert.equal(watchRes.json.isUpstreamGenerating, true);
+
+    // 5. POST /confirm-action runs via resumable streamJobs and emits SSE + status endpoint sees it
+    const confRes = await reqJson("POST", "/api/gemini/conversations/cid-task-live/turns/1/confirm-action", {
+      requestId: "confirm_req_test_1",
+      decision: "allow",
+    });
+    assert.equal(confRes.status, 200);
+    assert.match(confRes.text, /event: done/);
+    assert.equal(confirmCalls.length, 1);
+    const jobStatus = await reqJson("GET", "/api/gemini/chat/stream/confirm_req_test_1/status");
+    assert.equal(jobStatus.status, 200);
+    assert.equal(jobStatus.json.done, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await context.close();
+  }
+});
+
+// ============================================================================
+// PART B: Public share link hardening (shadow DOM, ligatures, overflow, copy-link, re-render, stage errors)
+// ============================================================================
+
+test("Part B share: shadow DOM trigger + shadow dialog + ligature-prefixed buttons", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <div id="top-host"></div>
+  <div id="dlg-host"></div>
+  <script>
+    const topShadow = document.getElementById("top-host").attachShadow({ mode: "open" });
+    topShadow.innerHTML = '<button id="sh"><mat-icon>share</mat-icon><span>Share</span></button>';
+    topShadow.getElementById("sh").addEventListener("click", () => {
+      const dlgShadow = document.getElementById("dlg-host").attachShadow({ mode: "open" });
+      dlgShadow.innerHTML = \`
+        <share-dialog role="dialog">
+          <button id="mk">add_linkCreate public link</button>
+          <div id="out"></div>
+        </share-dialog>
+      \`;
+      dlgShadow.getElementById("mk").addEventListener("click", () => {
+        setTimeout(() => {
+          dlgShadow.getElementById("out").innerHTML =
+            '<a href="https://gemini.google.com/share/shadow_lig_01">Open link</a>';
+        }, 60);
+      });
+    });
+  </script>
+</body></html>`);
+
+    const res = await createShareLink(makeRuntime(page), {
+      userId: "u1",
+      cid: "cid-shadow",
+      mode: "upstream_public",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.url, "https://gemini.google.com/share/shadow_lig_01");
+    assert.equal(isTrustedPublicShareUrl("https://gemini.google.com/share/shadow_lig_01"), true);
+    assert.equal(isTrustedPublicShareUrl("https://g.co/gemini/share/abc_123"), true);
+    assert.equal(isTrustedPublicShareUrl("https://evil.example/share/abc"), false);
+  } finally {
+    await context.close();
+  }
+});
+
+test("Part B share: overflow menu (更多) -> 分享 -> re-rendering dialog requiring repeated create click", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <header>
+    <button id="more" aria-label="更多选项">more_vert</button>
+  </header>
+  <div id="menu-root"></div>
+  <div id="dlg-root"></div>
+  <script>
+    let createAttempts = 0;
+    document.getElementById("more").addEventListener("click", () => {
+      setTimeout(() => {
+        document.getElementById("menu-root").innerHTML =
+          '<div role="menu"><button role="menuitem" id="m-share">ios_share分享</button></div>';
+        document.getElementById("m-share").addEventListener("click", () => {
+          document.getElementById("menu-root").innerHTML = "";
+          const renderDlg = () => {
+            document.getElementById("dlg-root").innerHTML =
+              '<mat-dialog-container role="dialog"><button id="cbtn">生成链接</button></mat-dialog-container>';
+            document.getElementById("cbtn").addEventListener("click", () => {
+              createAttempts += 1;
+              if (createAttempts === 1) {
+                // Simulate Angular dialog re-rendering before link is created
+                renderDlg();
+                return;
+              }
+              document.getElementById("dlg-root").innerHTML =
+                '<mat-dialog-container role="dialog"><p>您的链接：https://g.co/gemini/share/zh_retry_2</p></mat-dialog-container>';
+            });
+          };
+          renderDlg();
+        });
+      }, 120);
+    });
+  </script>
+</body></html>`);
+
+    const res = await createShareLink(makeRuntime(page), {
+      userId: "u1",
+      cid: "cid-zh-overflow",
+      mode: "upstream_public",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.url, "https://g.co/gemini/share/zh_retry_2");
+  } finally {
+    await context.close();
+  }
+});
+
+test("Part B share: direct-link dialog & copy-link button clipboard-spy flow", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // Variant 1: dialog directly shows data-clipboard-text on Copy link button (no Create button)
+    await page.setContent(`<!DOCTYPE html>
+<html><body>
+  <button id="sh">shareShare</button>
+  <div id="dlg-root"></div>
+  <script>
+    if (!navigator.clipboard) {
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText: async () => {} },
+        configurable: true,
+      });
+    }
+    document.getElementById("sh").addEventListener("click", () => {
+      document.getElementById("dlg-root").innerHTML = \`
+        <div role="dialog">
+          <button id="copy-btn">content_copyCopy public link</button>
+        </div>
+      \`;
+      document.getElementById("copy-btn").addEventListener("click", () => {
+        navigator.clipboard.writeText("https://g.co/gemini/share/clip_only_77").catch(() => {});
+      });
+    });
+  </script>
+</body></html>`);
+
+    const res = await createShareLink(makeRuntime(page), {
+      userId: "u1",
+      cid: "cid-clip",
+      mode: "upstream_public",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.url, "https://g.co/gemini/share/clip_only_77");
+  } finally {
+    await context.close();
+  }
+});
+
+test("Part B share: clear per-stage errors for missing trigger vs unopened dialog vs missing URL", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // 1. No share trigger on page -> stage trigger 404
+    await page.setContent(`<!DOCTYPE html><html><body><main><p>Empty</p></main></body></html>`);
+    await assert.rejects(
+      () =>
+        createShareLink(makeRuntime(page), {
+          userId: "u1",
+          cid: "cid-err-1",
+          mode: "upstream_public",
+          triggerTimeoutMs: 450,
+        }),
+      (err) => err.status === 404 && /Share button/i.test(err.message),
+    );
+
+    // 2. Trigger exists but never opens dialog -> stage dialog 502
+    await page.setContent(`<!DOCTYPE html><html><body><button aria-label="Share">Share</button></body></html>`);
+    await assert.rejects(
+      () =>
+        createShareLink(makeRuntime(page), {
+          userId: "u1",
+          cid: "cid-err-2",
+          mode: "upstream_public",
+          triggerTimeoutMs: 500,
+          dialogTimeoutMs: 550,
+        }),
+      (err) => err.status === 502 && /dialog did not open/i.test(err.message),
+    );
+
+    // 3. Dialog opens and Create is clicked, but URL never appears -> stage url 502
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <button id="sh" aria-label="Share">Share</button>
+      <div id="root"></div>
+      <script>
+        document.getElementById("sh").addEventListener("click", () => {
+          document.getElementById("root").innerHTML = '<div role="dialog"><button>Create public link</button></div>';
+        });
+      </script>
+    </body></html>`);
+    await assert.rejects(
+      () =>
+        createShareLink(makeRuntime(page), {
+          userId: "u1",
+          cid: "cid-err-3",
+          mode: "upstream_public",
+          triggerTimeoutMs: 500,
+          dialogTimeoutMs: 500,
+          generateTimeoutMs: 1000,
+        }),
+      (err) => err.status === 502 && /no share URL appeared/i.test(err.message),
+    );
+  } finally {
+    await context.close();
+  }
+});

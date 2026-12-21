@@ -1104,6 +1104,149 @@ export async function x11ClickElementOnPage(
   return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
 }
 
+const MODE_TOGGLE_LABELS = Object.freeze({
+  task: Object.freeze(["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"]),
+  chat: Object.freeze(["chat", "chat mode", "对话", "对话模式", "聊天"]),
+});
+
+/**
+ * Queries the Chat | Task segmented toggle on `/app` (piercing shadow roots,
+ * unwrapping `<mat-button-toggle>` hosts to their clickable inner `<button>`,
+ * and inspecting descendant active attributes) and activates the requested
+ * mode with a genuine X11 pointer click (`isTrusted === true`) under the
+ * caller's X11 lock.
+ */
+export async function x11EnsureChatModeOnPage(
+  page,
+  { display, mode = "task", cursor = { x: 240, y: 260 }, signal = null, waitMs = 2500 } = {}
+) {
+  const target = String(mode || "").trim().toLowerCase() === "task" ? "task" : "chat";
+  const wanted = MODE_TOGGLE_LABELS[target] || MODE_TOGGLE_LABELS.chat;
+  let cur = { x: Number(cursor?.x) || 240, y: Number(cursor?.y) || 260 };
+
+  const inspectToggle = async () =>
+    page
+      .evaluate(({ tm, labels }) => {
+        const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return r && r.width > 0 && r.height > 0;
+        };
+        const isActiveEl = (el) => {
+          if (!el) return false;
+          if (
+            el.getAttribute("aria-selected") === "true" ||
+            el.getAttribute("aria-checked") === "true" ||
+            el.getAttribute("aria-pressed") === "true" ||
+            el.getAttribute("data-active") === "true"
+          ) return true;
+          const cls = String(el.className || "").toLowerCase();
+          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
+          const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
+          if (parent && parent !== el) {
+            const pCls = String(parent.className || "").toLowerCase();
+            if (
+              parent.getAttribute("aria-selected") === "true" ||
+              parent.getAttribute("aria-checked") === "true" ||
+              parent.getAttribute("aria-pressed") === "true" ||
+              /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
+            ) return true;
+          }
+          const child = el.querySelector?.("button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true']");
+          if (child) return true;
+          return false;
+        };
+        const norm = (raw) =>
+          String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
+            .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental", "forum", "sparkles", "bolt", "psychology", "smart"].includes(t))
+            .join(" ").trim();
+        const cleanText = (el) => {
+          try {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove());
+            return clone.textContent || "";
+          } catch { return el.textContent || ""; }
+        };
+        const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]';
+        const found = [];
+        const walk = (root, depth) => {
+          if (!root || depth > 6 || found.length > 400) return;
+          try { found.push(...root.querySelectorAll(SEL)); } catch {}
+          try {
+            for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+          } catch {}
+        };
+        walk(document, 0);
+        const candidates = found.filter(
+          (el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el)
+        );
+        const matched = candidates.find((el) => {
+          if (el.disabled === true || el.getAttribute("aria-disabled") === "true") return false;
+          const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+          if (dm === tm || (tm === "task" && dm === "agent")) return true;
+          for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
+            const t = norm(raw);
+            if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) continue;
+            if (labels.includes(t)) return true;
+          }
+          const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
+          if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
+            if (tm === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
+            if (tm === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
+          }
+          return false;
+        });
+        if (!matched) return { found: false, active: false, point: null };
+        const clickTarget = matched.tagName?.toLowerCase() === "mat-button-toggle"
+          ? matched.querySelector("button") || matched
+          : matched;
+        const active = isActiveEl(clickTarget) || isActiveEl(matched);
+        const r = clickTarget.getBoundingClientRect();
+        const point = r && r.width >= 2 && r.height >= 2
+          ? {
+              x: Math.round((window.screenX || 0) + r.left + r.width / 2),
+              y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+            }
+          : null;
+        return { found: true, active, point };
+      }, { tm: target, labels: [...wanted] })
+      .catch(() => ({ found: false, active: false, point: null }));
+
+  let state = await inspectToggle();
+  if (!state.found && waitMs > 0) {
+    const deadline = Date.now() + waitMs;
+    while (!state.found && Date.now() < deadline) {
+      await sleep(200, signal);
+      state = await inspectToggle();
+    }
+  }
+  if (state.active) return { ok: true, found: true, active: true, cursor: cur };
+  if (!state.found || !state.point || !display) {
+    return { ok: false, found: Boolean(state.found), active: false, cursor: cur };
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      state = await inspectToggle();
+      if (state.active) return { ok: true, found: true, active: true, cursor: cur };
+      if (!state.point) break;
+    }
+    await smoothMouseMove(display, cur.x, cur.y, state.point.x, state.point.y, { steps: 6, signal });
+    cur = { x: state.point.x, y: state.point.y };
+    await sleep(90, signal);
+    await xdo(display, ["click", "1"], signal);
+    for (let i = 0; i < 12; i += 1) {
+      await sleep(150, signal);
+      state = await inspectToggle();
+      if (state.active) return { ok: true, found: true, active: true, cursor: cur };
+    }
+  }
+  return { ok: false, found: Boolean(state.found), active: Boolean(state.active), cursor: cur };
+}
+
 /**
  * Submits a Gemini prompt on a live desktop Chrome tab using genuine OS X11 pointer/clipboard/Return events,
  * bypassing Google BotGuard CDP synthetic-input checks on 4 Neon while keeping full multi-tab concurrency.
@@ -1149,6 +1292,14 @@ export async function x11SubmitPromptOnPage(
 
     // Dismiss any stray CDK overlay before interacting
     await dismissOverlayIfOpen(page, display, signal);
+
+    // 0. In Task mode on a new conversation, ensure the Task toggle is
+    // activated with a genuine X11 pointer click (`isTrusted: true`) under
+    // the X11 lock before typing.
+    if (mode === "task" && expectTaskToggle) {
+      const modeRes = await x11EnsureChatModeOnPage(page, { display, mode: "task", cursor, signal });
+      if (modeRes?.cursor) cursor = modeRes.cursor;
+    }
 
     const warnings = [];
     // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes)
@@ -1318,52 +1469,20 @@ export async function x11SubmitPromptOnPage(
     }
 
     // Final Task gate: on a new conversation the upstream Task toggle
-    // must still be active immediately before Enter. Anything that
-    // flipped it back to Chat (model/thinking menus, attach flow)
-    // aborts here instead of silently sending a normal chat.
+    // must still be active immediately before Enter. If anything flipped
+    // it back to Chat (attach/overlay/hydration), re-activate via genuine
+    // X11 click under lock and verify; abort if still not active instead
+    // of silently sending a normal chat.
     if (mode === "task" && expectTaskToggle) {
-      const taskActive = await page.evaluate(() => {
-        const isVis = (el) => {
-          if (!el) return false;
-          const st = window.getComputedStyle(el);
-          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        const isActiveEl = (el) => {
-          if (!el) return false;
-          if (el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-checked") === "true" ||
-              el.getAttribute("aria-pressed") === "true" || el.getAttribute("data-active") === "true") return true;
-          const cls = String(el.className || "").toLowerCase();
-          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
-          const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
-          if (parent && parent !== el) {
-            const pCls = String(parent.className || "").toLowerCase();
-            if (parent.getAttribute("aria-selected") === "true" || parent.getAttribute("aria-checked") === "true" ||
-                /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)) return true;
-          }
-          return false;
-        };
-        const norm = (raw) => String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
-          .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental"].includes(t)).join(" ").trim();
-        const labels = ["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"];
-        const found = [];
-        const walk = (root, depth) => {
-          if (!root || depth > 6 || found.length > 400) return;
-          try { found.push(...root.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button[data-mode], button, [role="button"]')); } catch {}
-          try { for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1); } catch {}
-        };
-        walk(document, 0);
-        const tab = found.filter((el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el))
-          .find((el) => {
-            const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-            if (dm === "task" || dm === "agent") return true;
-            const clone = (() => { try { const c = el.cloneNode(true); c.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove()); return c.textContent || ""; } catch { return el.textContent || ""; } })();
-            return [clone, el.getAttribute("aria-label"), el.getAttribute("title")].some((raw) => labels.includes(norm(raw)));
-          });
-        return Boolean(tab && isActiveEl(tab));
-      }).catch(() => false);
-      if (!taskActive) {
+      const preEnterMode = await x11EnsureChatModeOnPage(page, {
+        display,
+        mode: "task",
+        cursor,
+        signal,
+        waitMs: 1200,
+      });
+      if (preEnterMode?.cursor) cursor = preEnterMode.cursor;
+      if (!preEnterMode?.active) {
         const err = new Error("Task mode was not active upstream before sending, so the message was not sent as a chat. Please retry.");
         err.code = "TOOL_ACTIVATION_FAILED";
         err.toolId = "task";
@@ -1424,7 +1543,7 @@ export async function x11SubmitPromptOnPage(
           ({ beforeCount, beforeUrl, sel }) => {
             const stop = Array.from(
               document.querySelectorAll(
-                'button[aria-label*="Stop" i], button[aria-label*="停止"], button[data-test-id="stop-button"], button.stop-button'
+                'button[aria-label*="Stop" i], button[aria-label*="停止"], button[aria-label*="Cancel task" i], button[aria-label*="取消任务"], button[data-test-id="stop-button"], button.stop-button, button.stop-task-button'
               )
             ).find((b) => {
               if (!b || b.disabled) return false;

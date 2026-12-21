@@ -2162,14 +2162,17 @@ export function createApiClient({
     streamOpts = {},
   ) => {
     const validDecision = assertEnumValue(decision, VALID_ACTION_DECISIONS, "confirmAction.decision");
+    const resolvedReqId = String(requestId || generateRequestId());
     return openSseStream(
       `/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/turns/${encodeURIComponent(String(turnIndex))}/confirm-action`,
       {
         ...streamOpts,
         method: "POST",
         allowReconnect: false,
+        resumeGetUrlBuilder: (afterSeq) =>
+          `/api/gemini/chat/stream/${encodeURIComponent(resolvedReqId)}?afterSeq=${Math.max(0, Number(afterSeq) || 0)}`,
         body: {
-          requestId: String(requestId || generateRequestId()),
+          requestId: resolvedReqId,
           decision: validDecision,
         },
       },
@@ -2255,6 +2258,13 @@ export function createApiClient({
     requestJson("/api/gemini/task/input", {
       method: "POST",
       body: { cid: String(cid ?? ""), input: input && typeof input === "object" ? input : {} },
+      context: "mutation",
+      timeoutMs: 15000,
+    });
+  const watchConversation = (cid) =>
+    requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/watch`, {
+      method: "POST",
+      body: {},
       context: "mutation",
       timeoutMs: 15000,
     });
@@ -2574,6 +2584,7 @@ export function createApiClient({
     takeoverTask,
     releaseTask,
     sendTaskInput,
+    watchConversation,
     openCanvas,
     syncCanvas,
     exportCanvas,

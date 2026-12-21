@@ -33,6 +33,7 @@ export function createTaskPanel(options = {}) {
   const doc = options.doc !== undefined ? options.doc : (globalThis.document ?? null);
   const win = options.win !== undefined ? options.win : (globalThis.window ?? null);
   const onClose = typeof options.onClose === "function" ? options.onClose : null;
+  const onRelease = typeof options.onRelease === "function" ? options.onRelease : null;
 
   let containerEl = null;
   let rootEl = null;
@@ -53,6 +54,7 @@ export function createTaskPanel(options = {}) {
   let connectionState = "idle";
   let statusText = "";
   let planStatusText = "";
+  let lastObservedGenerating = false;
   let destroyed = false;
   let inputSeq = 0;
 
@@ -259,6 +261,9 @@ export function createTaskPanel(options = {}) {
     const data = frame?.data && typeof frame.data === "object" ? frame.data : {};
     if (data.cid && cid && String(data.cid) !== cid) return;
     if (typeof data.canTakeover === "boolean") canTakeover = data.canTakeover;
+    if (typeof data.isUpstreamGenerating === "boolean") {
+      lastObservedGenerating = data.isUpstreamGenerating;
+    }
     if (typeof data.takeoverMine === "boolean") takeoverActive = data.takeoverMine;
     else if (ev === "lease") takeoverActive = Boolean(data.takeoverActive && data.takeoverMine);
     readOnly = !takeoverActive;
@@ -325,16 +330,24 @@ export function createTaskPanel(options = {}) {
   }
 
   async function releaseControl(reason = "released", { useBeacon = false } = {}) {
-    if (!cid) return;
+    if (!cid) return null;
+    const releaseCid = cid;
     const wasActive = takeoverActive;
     takeoverActive = false;
     readOnly = true;
     renderControls();
     syncStore();
-    if (!wasActive && !useBeacon) return;
+    if (!wasActive && !useBeacon) return null;
+    let response = null;
     try {
-      await api.releaseTask(cid, { reason, useBeacon });
+      response = await api.releaseTask(releaseCid, { reason, useBeacon });
     } catch {}
+    if (!useBeacon && response) {
+      try {
+        onRelease?.({ cid: releaseCid, reason, response });
+      } catch {}
+    }
+    return response;
   }
 
   function onPageHide() {
@@ -362,6 +375,7 @@ export function createTaskPanel(options = {}) {
     open = true;
     paused = false;
     takeoverActive = false;
+    lastObservedGenerating = false;
     if (typeof can === "boolean") canTakeover = can;
     if (containerEl && !rootEl) buildDom();
     if (rootEl) rootEl.hidden = false;
@@ -384,6 +398,8 @@ export function createTaskPanel(options = {}) {
 
   function close({ reason = "user", fromOverlay = false } = {}) {
     if (!open) return;
+    const wasGenerating = lastObservedGenerating;
+    const closingCid = cid;
     open = false;
     void releaseControl(reason, { useBeacon: reason === "pagehide" || reason === "logout" });
     stopStream();
@@ -393,7 +409,7 @@ export function createTaskPanel(options = {}) {
     }
     if (rootEl) rootEl.hidden = true;
     syncStore();
-    try { onClose?.({ reason, cid }); } catch {}
+    try { onClose?.({ reason, cid: closingCid, wasGenerating }); } catch {}
   }
 
   function destroy() {

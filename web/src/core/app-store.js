@@ -888,13 +888,20 @@ export function createAppStore(options = {}) {
         : {}),
     };
     if (state.mode === "task") {
-      const taskModel = coerceTaskModel(patch.model || state.model, tier);
+      const effectiveTier = tier || tierFromSlotStatus(state.slotStatus);
+      const taskModel = coerceTaskModel(patch.model || state.model, effectiveTier);
       if (taskModel) patch.model = taskModel;
-      // A new (not yet sent) task selection the slot cannot serve falls
-      // back to Chat instead of failing on send; existing conversations
-      // keep their mode (upstream owns it).
+      // Align with taskModeAvailableFromState: a stale taskModeAvailable:false
+      // on a Pro/Ultra slot must NOT silently flip Task back to Chat. Only
+      // reset on a new conversation when policy explicitly disables Task or
+      // tier is conclusively Free/Plus with available === false.
+      const policy = String(next?.taskModePolicy ?? state.slotStatus?.taskModePolicy ?? "").toLowerCase();
+      const policyBlocks =
+        policy === "disabled" || (policy === "admin_only" && state.role !== "admin");
       const available = next?.taskModeAvailable ?? next?.health?.taskModeAvailable;
-      if (available === false && !state.cid && (state.activeTurns || []).length === 0) {
+      const conclusiveNonProTier = effectiveTier === "free" || effectiveTier === "plus";
+      const shouldResetToChat = policyBlocks || (available === false && conclusiveNonProTier);
+      if (shouldResetToChat && !state.cid && (state.activeTurns || []).length === 0) {
         patch.mode = "chat";
       }
     }

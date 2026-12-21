@@ -250,7 +250,7 @@ export async function inspectRemoteBrowserSurface(page) {
       const planEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
       const stopBtn = Array.from(
         document.querySelectorAll(
-          'input-area-v2 button[aria-label*="Stop" i], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button',
+          'input-area-v2 button[aria-label*="Stop" i], input-area-v2 button[aria-label*="停止"], input-area-v2 button[aria-label*="Cancel task" i], input-area-v2 button[aria-label*="取消任务"], button[aria-label*="Cancel task" i], button[aria-label*="取消任务"], button.stop-button, button[data-test-id="stop-button"], button.stop-task-button',
         ),
       ).some((b) => Boolean(visibleRect(b, 8, 8)));
       return {
