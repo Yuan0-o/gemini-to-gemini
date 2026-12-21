@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   classifyConsentCard,
   classifyTaskToggleCandidates,
+  classifyTaskToggleEvidence,
+  mergeTaskCapability,
   coerceTaskModel,
   isSharedSlotConsentBlocked,
   isTaskAllowedForUser,
@@ -106,6 +108,34 @@ test("capability classifier: real toggle only, upsell/disabled rejected", () => 
   assert.equal(classifyTaskToggleCandidates([{ label: "Upgrade to Task", visible: true }]), false);
   assert.equal(classifyTaskToggleCandidates([{ label: "Task — Ultra only", visible: true }]), false);
   assert.equal(classifyTaskToggleCandidates([]), false);
+  // Official pill variants: icon ligature, badge, aria-label, Task mode.
+  assert.equal(classifyTaskToggleCandidates([{ label: "task_alt Task", visible: true }]), true);
+  assert.equal(classifyTaskToggleCandidates([{ label: "Task New", visible: true }]), true);
+  assert.equal(classifyTaskToggleCandidates([{ label: "", ariaLabel: "Task mode", visible: true }]), true);
+  assert.equal(classifyTaskToggleCandidates([{ label: "任务模式", visible: true }]), true);
+  assert.equal(classifyTaskToggleCandidates([{ label: "", testId: "task-mode-toggle", visible: true }]), true);
+  assert.equal(classifyTaskToggleCandidates([{ label: "", testId: "scheduled-task-button", visible: true }]), false);
+  assert.equal(classifyTaskToggleCandidates([{ label: "Scheduled tasks", visible: true }]), false);
+});
+
+test("capability evidence tri-state: conversation page inconclusive, chat-only conclusive", () => {
+  assert.deepEqual(classifyTaskToggleEvidence([]), {
+    available: false, conclusive: false, hasChat: false, hasTask: false,
+  });
+  const chatOnly = classifyTaskToggleEvidence([{ label: "forum Chat", visible: true }]);
+  assert.equal(chatOnly.available, false);
+  assert.equal(chatOnly.conclusive, true);
+  const both = classifyTaskToggleEvidence([
+    { label: "Chat", visible: true },
+    { label: "task_alt Task Beta", visible: true },
+  ]);
+  assert.equal(both.available, true);
+  assert.equal(both.conclusive, true);
+  // Sticky merge: inconclusive never clears, conclusive negative does.
+  assert.equal(mergeTaskCapability(true, classifyTaskToggleEvidence([])), true);
+  assert.equal(mergeTaskCapability(true, chatOnly), false);
+  assert.equal(mergeTaskCapability(false, both), true);
+  assert.equal(mergeTaskCapability(true, null), true);
 });
 
 test("task input allowlist", () => {

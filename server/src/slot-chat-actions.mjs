@@ -3162,8 +3162,8 @@ export async function configurePageComposer(
     const target = normalizeChatMode(targetMode);
     if (cid) return; // existing conversation keeps its upstream mode
     const labels = target === "task"
-      ? ["task", "agent", "任务", "智能体"]
-      : ["chat", "对话", "对话模式"];
+      ? ["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"]
+      : ["chat", "chat mode", "对话", "对话模式", "聊天"];
     const readAndClick = (click) =>
       page
         .evaluate(({ tm, labels: wanted, click: doClick }) => {
@@ -3195,15 +3195,45 @@ export async function configurePageComposer(
             }
             return false;
           };
-          const candidates = Array.from(
-            document.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]')
-          ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query") && isVis(el));
+          const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button[data-mode], button, [role="button"]';
+          const found = [];
+          const walk = (root, depth) => {
+            if (!root || depth > 6 || found.length > 400) return;
+            try { found.push(...root.querySelectorAll(SEL)); } catch {}
+            try {
+              for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+            } catch {}
+          };
+          walk(document, 0);
+          const norm = (raw) =>
+            String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
+              .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental", "forum", "sparkles", "bolt", "psychology", "smart"].includes(t))
+              .join(" ").trim();
+          const cleanText = (el) => {
+            try {
+              const clone = el.cloneNode(true);
+              clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove());
+              return clone.textContent || "";
+            } catch { return el.textContent || ""; }
+          };
+          const candidates = found.filter(
+            (el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el),
+          );
           const tab = candidates.find((el) => {
             const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-            const t = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
             if (el.disabled === true || el.getAttribute("aria-disabled") === "true") return false;
-            if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) return false;
-            return dm === tm || (tm === "task" && dm === "agent") || wanted.includes(t);
+            if (dm === tm || (tm === "task" && dm === "agent")) return true;
+            for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
+              const t = norm(raw);
+              if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) continue;
+              if (wanted.includes(t)) return true;
+            }
+            const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
+            if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
+              if (tm === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
+              if (tm === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
+            }
+            return false;
           });
           if (!tab) return { found: false, active: false };
           if (isActiveEl(tab)) return { found: true, active: true };
@@ -3225,7 +3255,7 @@ export async function configurePageComposer(
       // Locator fallback for late-hydrated/shadow toggles, then re-verify.
       if (typeof page.locator === "function") {
         try {
-          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(Task|Agent|任务|智能体)\s*$/i }).first();
+          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s+)?(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体)(\s+(New|Beta))?\s*$/i }).first();
           if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
             await btnLoc.click({ timeout: 2500 });
             for (let i = 0; i < 12; i += 1) {
@@ -3246,7 +3276,7 @@ export async function configurePageComposer(
     // Chat fallback locator (legacy best-effort).
     if (typeof page.locator === "function") {
       try {
-        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(Chat|对话|对话模式)\s*$/i }).first();
+        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s+)?(Chat|Chat mode|对话|对话模式|聊天)(\s+(New|Beta))?\s*$/i }).first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
           await btnLoc.click({ timeout: 2500 });
           await page.waitForTimeout?.(200).catch(() => {});

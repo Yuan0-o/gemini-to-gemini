@@ -1372,6 +1372,10 @@ export function createWorkspaceRouter({
     const taskTakeoverAvailable = taskModeAvailable && takeoverPolicyAllowed;
     return {
       capability,
+      // Detected-only capability (real upstream toggle seen). Tier-presumed
+      // capability may show the pill / start a send (strict-verified
+      // upstream), but must not open task-computer routes by itself.
+      detectedCapability: Boolean(runtime?.cachedGoogleProfile?.taskModeAvailable),
       policyAllowed,
       takeoverPolicyAllowed,
       isSharedSlot: shared,
@@ -2091,7 +2095,7 @@ export function createWorkspaceRouter({
     }
     const access = taskAccessFor(req, ctx.slotId, ctx.runtime);
     const upstreamCid = resolveUpstreamCid(ctx) || cid;
-    if (!access.policyAllowed || (!access.capability && !isKnownTaskConversation(ctx, upstreamCid))) {
+    if (!access.policyAllowed || (!access.detectedCapability && !isKnownTaskConversation(ctx, upstreamCid))) {
       throw createSlotError(403, "FORBIDDEN", "Task mode is not available for your account on this slot.");
     }
     if (requireTakeover && !access.takeoverPolicyAllowed) {

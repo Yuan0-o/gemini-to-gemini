@@ -83,6 +83,7 @@ import {
 } from "./slot-workspace-features.mjs";
 import {
   detectTaskToggleInPage,
+  mergeTaskCapability,
   normalizeTaskPolicy,
   DEFAULT_TASK_MODE_POLICY,
   DEFAULT_TASK_TAKEOVER_POLICY,
@@ -964,6 +965,31 @@ export class GeminiSlotRuntime {
 
   // Detected Google AI plan for this slot ("free"|"plus"|"pro"|"ultra"|"").
   // Label scrape wins; the upstream model menu is the fallback signal.
+  _applyTaskEvidence(evidence) {
+    this.cachedGoogleProfile.taskModeAvailable = mergeTaskCapability(
+      this.cachedGoogleProfile.taskModeAvailable,
+      evidence,
+    );
+    if (evidence && typeof evidence === "object") {
+      if (evidence.available === true) this.cachedGoogleProfile.taskModeNegative = false;
+      else if (evidence.conclusive === true) this.cachedGoogleProfile.taskModeNegative = true;
+    }
+  }
+
+  // Effective capability for status/UI/send gating. Detected toggle wins;
+  // otherwise Pro/Ultra accounts are presumed Task-capable unless a
+  // conclusive chat-only pill was seen. Send still strict-verifies the
+  // upstream toggle and fails fast, so a wrong presumption never silently
+  // degrades to Chat.
+  effectiveTaskModeAvailable(signedInOverride = null) {
+    const signedIn = signedInOverride ?? this.lastHealth?.googleSignedIn;
+    if (!signedIn) return false;
+    if (this.cachedGoogleProfile?.taskModeAvailable) return true;
+    if (this.cachedGoogleProfile?.taskModeNegative) return false;
+    const tier = this.getAccountTier();
+    return tier === "pro" || tier === "ultra";
+  }
+
   getAccountTier() {
     return resolveAccountTier(
       this.cachedGoogleProfile?.tier || this.lastHealth?.googleTier || "",
@@ -3052,26 +3078,7 @@ export class GeminiSlotRuntime {
           '[data-test-id="bard-mode-menu-button"], button[aria-label*="model"], button[aria-label*="模型"]'
         );
         const currentModel = modelBtn ? (modelBtn.textContent || "").trim().replace(/\s+/g, " ") : "";
-        // Real upstream Task/Agent capability: visible, enabled, exact-label
-        // toggle only (never inferred from sign-in state or plan tier).
-        const taskModeAvailable = (() => {
-          const cands = Array.from(
-            document.querySelectorAll('button[data-mode], [role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button')
-          ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query") && isVis(el));
-          for (const el of cands) {
-            const disabled = el.disabled === true || el.getAttribute("aria-disabled") === "true" ||
-              el.hasAttribute("disabled") || /\b(disabled|locked)\b/.test(String(el.className || "").toLowerCase());
-            if (disabled) continue;
-            const dm = String(el.getAttribute("data-mode") || "").trim().toLowerCase();
-            const label = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
-            if (/\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b/.test(label)) continue;
-            if (dm === "task" || dm === "agent") return true;
-            if (label === "task" || label === "agent" || label === "任务" || label === "智能体") return true;
-          }
-          return false;
-        })();
         return {
-          taskModeAvailable,
           url,
           title,
           isSorry,
@@ -3110,7 +3117,10 @@ export class GeminiSlotRuntime {
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
       }
-      this.cachedGoogleProfile.taskModeAvailable = Boolean(domInfo.taskModeAvailable);
+      // Tri-state: pill only exists on new-chat zero state; inconclusive
+      // (conversation page) keeps prior capability instead of clearing it.
+      const taskEvidence = await this.page.evaluate(detectTaskToggleInPage).catch(() => null);
+      this._applyTaskEvidence(taskEvidence);
     } else {
       this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
       this.invalidateConvCache(null);
@@ -3138,7 +3148,7 @@ export class GeminiSlotRuntime {
       googleTier: signedIn ? accountTierLabel(this.getAccountTier()) : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
-      taskModeAvailable: Boolean(signedIn && this.cachedGoogleProfile.taskModeAvailable),
+      taskModeAvailable: this.effectiveTaskModeAvailable(signedIn),
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
       availableModels: filterModelsForTier(this.lastModels?.models, this.getAccountTier()),
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
@@ -3192,13 +3202,9 @@ export class GeminiSlotRuntime {
             activeThinkingLevel: "balanced",
           };
         }
-        const taskDetected = await this.page.evaluate(detectTaskToggleInPage).catch(() => false);
-        if (typeof taskDetected === "boolean") {
-          this.cachedGoogleProfile.taskModeAvailable = taskDetected;
-          this.lastHealth.taskModeAvailable = Boolean(
-            this.lastHealth.googleSignedIn && taskDetected,
-          );
-        }
+        const taskEvidence = await this.page.evaluate(detectTaskToggleInPage).catch(() => null);
+        this._applyTaskEvidence(taskEvidence);
+        this.lastHealth.taskModeAvailable = this.effectiveTaskModeAvailable();
         const scraped = await this.page
           .evaluate(async () => {
             const trigger =
@@ -3362,9 +3368,7 @@ export class GeminiSlotRuntime {
       googleDisplayName: this.lastHealth.googleDisplayName || "",
       googleTier: this.lastHealth.googleTier || accountTierLabel(this.getAccountTier()),
       accountTier: this.getAccountTier(),
-      taskModeAvailable: Boolean(
-        this.lastHealth.googleSignedIn && this.cachedGoogleProfile?.taskModeAvailable,
-      ),
+      taskModeAvailable: this.effectiveTaskModeAvailable(),
       taskModePolicy: this.taskModePolicy,
       taskTakeoverPolicy: this.taskTakeoverPolicy,
       loginLocked: this.isLoginLocked(),
