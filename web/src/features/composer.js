@@ -2364,30 +2364,6 @@ export function createComposer(options = {}) {
       dock.appendChild(queueBanner);
     }
 
-    // Chat|Task segmented toggle: new, non-temporary conversations only,
-    // and only when the slot really offers Task upstream + policy allows.
-    if (!hasMessages && !snap.isTemporary && snap.taskModeAvailable) {
-      const seg = doc.createElement("div");
-      seg.className = "gem-mode-segmented";
-      seg.setAttribute("role", "tablist");
-      seg.setAttribute("aria-label", "Conversation mode");
-      for (const m of [
-        { id: "chat", label: "Chat" },
-        { id: "task", label: "Task" },
-      ]) {
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.className = `gem-mode-seg-btn mode-${m.id}${snap.mode === m.id ? " is-active" : ""}`;
-        btn.setAttribute("role", "tab");
-        btn.setAttribute("data-composer-mode", m.id);
-        btn.setAttribute("aria-selected", String(snap.mode === m.id));
-        btn.textContent = m.label;
-        btn.addEventListener("click", () => setMode(m.id));
-        seg.appendChild(btn);
-      }
-      dock.appendChild(seg);
-    }
-
     // 2. Main input pill (standard mode / task mode / three-row image creation mode)
     const pill = doc.createElement("div");
     pill.className = [
@@ -2715,6 +2691,37 @@ export function createComposer(options = {}) {
     }
 
     dock.appendChild(pill);
+
+    // Upstream author's Chat|Task segmented pill (exact DOM/design),
+    // below the composer; only visibility is gated on capability/policy.
+    if (!hasMessages && !snap.isTemporary && snap.taskModeAvailable) {
+      const segWrap = doc.createElement("div");
+      segWrap.className = "gem-mode-seg mode-seg-wrap";
+      segWrap.setAttribute("data-mode", snap.mode);
+      segWrap.setAttribute("role", "tablist");
+      segWrap.style?.setProperty?.("--gem-active-index", snap.mode === "task" ? "1" : "0");
+
+      const slider = doc.createElement("span");
+      slider.className = "gem-mode-seg-slider mode-seg-slider";
+      slider.setAttribute("aria-hidden", "true");
+      segWrap.appendChild(slider);
+
+      for (const m of [
+        { id: "chat", label: "Chat" },
+        { id: "task", label: "Task" },
+      ]) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = `gem-mode-seg-btn mode-seg-btn${snap.mode === m.id ? " active" : ""}`;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", String(snap.mode === m.id));
+        btn.setAttribute("data-mode-btn", m.id);
+        btn.textContent = m.label;
+        btn.addEventListener("click", () => setMode(m.id));
+        segWrap.appendChild(btn);
+      }
+      dock.appendChild(segWrap);
+    }
 
     dock.appendChild(fileInputEl);
     dock.appendChild(imageInputEl);

@@ -1010,7 +1010,7 @@ test("8. M11 源码静态合规扫描（零 TODO/FIXME、零原生弹窗/离开�
   // 确认样式表保留 @property 氛围光效定义与加载态样式
   const cssContent = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
   assert.ok(cssContent.includes("@property --lm-glow-base"));
-  assert.ok(cssContent.includes(".gem-mode-segmented"), "Chat|Task segmented styles present");
+  assert.ok(cssContent.includes(".gem-mode-seg"), "upstream Chat|Task segmented styles present");
   assert.ok(cssContent.includes(".gem-task-panel"), "Task panel styles present");
 });
 

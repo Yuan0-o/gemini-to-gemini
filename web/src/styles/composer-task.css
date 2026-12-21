@@ -993,32 +993,71 @@ html.dark .gem-popover-thinking-btn.is-active {
   }
 }
 
-/* ===== Chat|Task segmented toggle + Computer panel (Task mode re-add) ===== */
-.gem-mode-segmented {
-  display: inline-flex;
-  align-self: center;
-  gap: 2px;
-  padding: 3px;
-  margin: 0 auto 10px;
-  border-radius: 999px;
-  background: var(--surface-container, #f0f0f0);
-  border: 1px solid var(--outline-low, rgba(0, 0, 0, 0.08));
+/* ===== Chat|Task segmented pill: upstream author's design, exact ===== */
+.gem-mode-seg {
+  --gem-segment-count: 2;
+  --gem-active-index: 0;
+  --gem-segment-gap: 1px;
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gem-segment-gap);
+  align-items: center;
+  height: 40px;
+  padding: 2px;
+  border-radius: 9999px;
+  margin-top: 16px;
+  background: transparent !important;
+  isolation: isolate;
+}
+.gem-mode-seg-slider {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc(50% - 2px);
+  border-radius: 9999px;
+  background: var(--seg-active-bg, #ffffff);
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.06);
+  transform: translate3d(0%, 0, 0);
+  transition: transform 300ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 300ms ease;
+  will-change: transform;
+  pointer-events: none;
+  z-index: 0;
+}
+html.dark .gem-mode-seg-slider {
+  background: #333537;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+.gem-mode-seg[data-mode="task"] .gem-mode-seg-slider {
+  transform: translate3d(100%, 0, 0);
 }
 .gem-mode-seg-btn {
-  border: 0;
-  background: transparent;
-  color: var(--on-surface-muted, #5f6368);
-  font: inherit;
-  font-size: 13.5px;
+  position: relative;
+  z-index: 1;
+  height: 36px;
+  min-width: 72px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  font-family: var(--font-display);
+  font-size: 14px;
   font-weight: 500;
-  padding: 5px 18px;
-  border-radius: 999px;
+  color: var(--on-surface, #1f1f1f);
+  background: transparent !important;
+  box-shadow: none !important;
+  transition: color 220ms ease;
   cursor: pointer;
 }
-.gem-mode-seg-btn.is-active {
-  background: var(--seg-active-bg, #fff);
-  color: var(--on-surface, #1f1f1f);
-  box-shadow: var(--seg-active-shadow, 0 1px 6px rgba(0, 0, 0, 0.08));
+.gem-mode-seg-btn.active {
+  color: var(--on-surface-strong, #000000);
+  font-weight: 600;
+}
+@media (max-width: 768px) {
+  .gem-mode-seg {
+    order: -1;
+    margin: 0 auto 14px !important;
+    background: transparent !important;
+  }
 }
 .gem-composer-dock[data-mode="task"] .gem-composer-pill {
   border-color: rgba(138, 132, 255, 0.45);
