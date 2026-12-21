@@ -205,6 +205,7 @@ export const UI_COPY = deepFreeze({
     mediaRefreshing: "This media link has expired. Fetching it again...",
     mediaLoadFailed: "Failed to load. Click to retry.",
     mediaExpired: "This media could not be loaded and its link may have expired. Click to try again, or reopen the chat to refresh it.",
+    attachmentExpired: "This uploaded document's 30-day server cache expired and official Gemini does not retain downloadable document copies.",
     mediaNotGeneratedTemplate: "No {kind} was generated for that request. The tool may not have run upstream — please try again.",
     referenceExpired: "A reference image link has expired and could not be refreshed. Please remove it and add it again.",
     referenceNotSent: "Reference failed · Retry",

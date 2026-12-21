@@ -20,6 +20,8 @@ import { ensureHljs, ensurePdfjs } from "../render/render-vendors.js";
 import { Icons } from "../icons.js";
 import { overlayManager as defaultOverlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
 import { apiClient as defaultApiClient, buildMediaDescriptor } from "../core/api-client.js";
+import { resolveMediaBlob } from "../core/media-cache.js";
+import { UI_COPY } from "../core/ui-copy.js";
 import { renderMarkdownPipeline } from "../render/markdown-katex.js";
 import { isSafeMediaStreamUrl, buildMediaDirectDownloadUrl, formatByteSize } from "./media-gallery.js";
 import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
@@ -328,10 +330,11 @@ export async function downloadPreviewAttachment({
     blob = await fetchBlobOverride();
   } else if (localBlob) {
     blob = localBlob;
-  } else if (streamUrl && typeof fetchStreamBlob === "function") {
-    // Always fetch through the recovery chain (Android bridge AND
-    // desktop): a raw ?download=1 href saves a JSON 410 body when the
-    // token/upstream expired.
+  } else if ((streamUrl || !localUrl) && typeof fetchStreamBlob === "function") {
+    // Always fetch through the recovery / browser-cache chain (Android bridge
+    // AND desktop): a raw ?download=1 href saves a JSON 410 body when the
+    // token/upstream expired, and a browser-cached blob can still download
+    // offline even after the 30-day server cache expired.
     blob = await fetchStreamBlob();
   } else if (streamUrl) {
     href = buildMediaDirectDownloadUrl(streamUrl) || streamUrl;
@@ -382,6 +385,7 @@ export function openAttachmentPreview({
   cid = "",
   apiClient = defaultApiClient,
   overlayManager = defaultOverlayManager,
+  mediaCache = null,
   doc = globalThis.document ?? null,
   win = globalThis.window ?? null,
 } = {}) {
@@ -392,6 +396,9 @@ export function openAttachmentPreview({
   const mimeType = String(attachment.mimeType || "").trim();
   const size = Number(attachment.size) > 0 ? Number(attachment.size) : 0;
   const mediaId = String(attachment.mediaId || attachment.fileId || "").trim();
+  const assetId = String(attachment.assetId || "").trim();
+  const cacheMediaKey = mediaId || assetId;
+  const assetExpired = Boolean(attachment.assetExpired);
   const descriptor = buildMediaDescriptor({ ...attachment, mediaId });
   let streamUrl = isSafeMediaStreamUrl(attachment.streamUrl) ? attachment.streamUrl : "";
   const localBlob = attachment.blob instanceof Blob ? attachment.blob : null;
@@ -506,7 +513,18 @@ export function openAttachmentPreview({
     return el;
   }
 
-  function infoState(message) {
+  function isAttachmentExpiredError(err) {
+    return String(err?.code || "").trim().toUpperCase() === "ATTACHMENT_EXPIRED";
+  }
+
+  function expiredCopyFor(err) {
+    return (
+      String(err?.userMessage || err?.message || "").trim() ||
+      UI_COPY.feedback.attachmentExpired
+    );
+  }
+
+  function infoState(message, { disableDownload = false } = {}) {
     bodyEl.replaceChildren();
     const wrap = doc.createElement("div");
     wrap.className = "gem-att-preview-info";
@@ -519,9 +537,9 @@ export function openAttachmentPreview({
     dl.type = "button";
     dl.className = "gem-att-preview-download-btn";
     dl.textContent = "Download file";
-    const canDownload = Boolean(localBlob || streamUrl || localUrl || fetchBlobOverride);
+    const canDownload = !disableDownload && Boolean(localBlob || streamUrl || localUrl || fetchBlobOverride || cacheMediaKey);
     dl.disabled = !canDownload;
-    if (!canDownload) dl.title = "Download is not available for this attachment.";
+    if (!canDownload) dl.title = disableDownload ? message : "Download is not available for this attachment.";
     dl.addEventListener("click", () => { void download(); });
     wrap.append(icon, msg, dl);
     bodyEl.appendChild(wrap);
@@ -529,24 +547,41 @@ export function openAttachmentPreview({
 
   async function fetchBlob() {
     if (localBlob) return localBlob;
-    if (fetchBlobOverride) return await fetchBlobOverride();
-    if (!streamUrl) throw new Error("This attachment is no longer available to preview.");
-    const { response, url } = await apiClient.fetchMediaWithRecovery({
-      url: streamUrl, cid, mediaId, descriptor, signal: abort?.signal,
-    });
-    if (url) streamUrl = url;
-    return await response.blob();
+    const fetchNetwork = async () => {
+      if (fetchBlobOverride) return await fetchBlobOverride();
+      if (!streamUrl) {
+        const err = new Error(
+          assetExpired
+            ? UI_COPY.feedback.attachmentExpired
+            : "This attachment is no longer available to preview."
+        );
+        if (assetExpired) {
+          err.code = "ATTACHMENT_EXPIRED";
+          err.status = 410;
+          err.userMessage = UI_COPY.feedback.attachmentExpired;
+        }
+        throw err;
+      }
+      const { response, url } = await apiClient.fetchMediaWithRecovery({
+        url: streamUrl, cid, mediaId, descriptor, signal: abort?.signal,
+      });
+      if (url) streamUrl = url;
+      return await response.blob();
+    };
+    if (cacheMediaKey || streamUrl) {
+      const { blob } = await resolveMediaBlob({
+        cid,
+        mediaId: cacheMediaKey,
+        streamUrl,
+        fetchBlob: fetchNetwork,
+        ...(mediaCache ? { cache: mediaCache } : {}),
+      });
+      if (blob) return blob;
+    }
+    return await fetchNetwork();
   }
 
   async function fetchText() {
-    if (fetchBlobOverride && !localBlob) {
-      const blob = await fetchBlobOverride();
-      const buf = await blob.slice(0, PREVIEW_TEXT_MAX_BYTES).arrayBuffer();
-      return {
-        text: new TextDecoder("utf-8", { fatal: false }).decode(buf),
-        truncated: blob.size > PREVIEW_TEXT_MAX_BYTES,
-      };
-    }
     if (localBlob) {
       const buf = await localBlob.slice(0, PREVIEW_TEXT_MAX_BYTES).arrayBuffer();
       return {
@@ -554,12 +589,15 @@ export function openAttachmentPreview({
         truncated: localBlob.size > PREVIEW_TEXT_MAX_BYTES,
       };
     }
-    if (!streamUrl) throw new Error("This attachment is no longer available to preview.");
-    const { response, url } = await apiClient.fetchMediaWithRecovery({
-      url: streamUrl, cid, mediaId, descriptor, signal: abort?.signal,
-    });
-    if (url) streamUrl = url;
-    return readResponseTextCapped(response);
+    if (fetchBlobOverride || cacheMediaKey || streamUrl) {
+      const blob = await fetchBlob();
+      const buf = await blob.slice(0, PREVIEW_TEXT_MAX_BYTES).arrayBuffer();
+      return {
+        text: new TextDecoder("utf-8", { fatal: false }).decode(buf),
+        truncated: blob.size > PREVIEW_TEXT_MAX_BYTES,
+      };
+    }
+    throw new Error("This attachment is no longer available to preview.");
   }
 
   async function download() {
@@ -570,22 +608,32 @@ export function openAttachmentPreview({
         localBlob,
         streamUrl,
         localUrl,
-        fetchBlobOverride,
-        fetchStreamBlob: () => fetchBlob(),
+        fetchBlobOverride: fetchBlobOverride ? () => fetchBlob() : null,
+        fetchStreamBlob: streamUrl || cacheMediaKey ? () => fetchBlob() : null,
         win,
         doc,
         onObjectUrl: (u) => objectUrls.push(u),
       });
       if (!ok) setStatus("Download is not available for this attachment.", { error: true });
-    } catch {
-      setStatus("Download failed. Please try again.", { error: true });
+    } catch (err) {
+      if (isAttachmentExpiredError(err)) {
+        downloadBtn.disabled = true;
+        setStatus(expiredCopyFor(err), { error: true });
+      } else {
+        setStatus("Download failed. Please try again.", { error: true });
+      }
     }
   }
 
   async function render() {
     try {
-      if (!localBlob && !streamUrl && !localUrl && !fetchBlobOverride) {
-        infoState("This attachment is no longer available. It may have expired upstream.");
+      if (!localBlob && !streamUrl && !localUrl && !fetchBlobOverride && !cacheMediaKey) {
+        infoState(
+          assetExpired
+            ? UI_COPY.feedback.attachmentExpired
+            : "This attachment is no longer available. It may have expired upstream.",
+          { disableDownload: true },
+        );
         downloadBtn.disabled = true;
         return;
       }
@@ -606,7 +654,12 @@ export function openAttachmentPreview({
           blob = await fetchBlob();
         } catch (err) {
           if (destroyed || err?.name === "AbortError") return;
-          infoState("Could not load this document. It may have expired upstream — try downloading instead.");
+          if (isAttachmentExpiredError(err)) {
+            downloadBtn.disabled = true;
+            infoState(expiredCopyFor(err), { disableDownload: true });
+          } else {
+            infoState("Could not load this document. It may have expired upstream — try downloading instead.");
+          }
           return;
         }
         if (destroyed) return;
@@ -815,7 +868,12 @@ export function openAttachmentPreview({
       }
     } catch (err) {
       if (destroyed || err?.name === "AbortError") return;
-      setStatus("Could not load this attachment preview. It may have expired upstream — try downloading instead.", { error: true });
+      if (isAttachmentExpiredError(err)) {
+        downloadBtn.disabled = true;
+        setStatus(expiredCopyFor(err), { error: true });
+      } else {
+        setStatus("Could not load this attachment preview. It may have expired upstream — try downloading instead.", { error: true });
+      }
     }
   }
 

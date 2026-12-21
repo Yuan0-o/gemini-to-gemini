@@ -10,18 +10,99 @@ import {
 import { downloadPreviewAttachment } from "../src/features/attachment-preview.js";
 import { fetchGeneratedFileBlob } from "../src/render/turn-renderer.js";
 
-test("buildMediaDescriptor keeps stable coordinates, drops junk", () => {
+test("buildMediaDescriptor keeps stable coordinates including kindOrdinal, drops junk", () => {
   const desc = buildMediaDescriptor({
-    mediaId: "med_1", kind: "image", turnIndex: 2, itemIndex: 1,
+    mediaId: "med_1", kind: "image", turnIndex: 2, itemIndex: 1, kindOrdinal: 0,
     slotKind: "media", filename: "a.png",
   });
   assert.deepEqual(desc, {
-    mediaId: "med_1", kind: "image", turnIndex: 2, itemIndex: 1,
+    mediaId: "med_1", kind: "image", turnIndex: 2, itemIndex: 1, kindOrdinal: 0,
     slotKind: "media", filename: "a.png",
   });
   assert.equal(buildMediaDescriptor({ kind: "image" }), null);
   assert.deepEqual(buildMediaDescriptor({ fileId: "gfile_1", kind: "bogus", turnIndex: -1 }),
     { mediaId: "gfile_1" });
+});
+
+test("fetchMediaWithRecovery recovers 404/410 on /api/gemini/assets/*, but never retries 410 ATTACHMENT_EXPIRED or deleted chat", async () => {
+  let refreshCount = 0;
+  const api404 = createApiClient({
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes("/api/gemini/assets/ast_miss")) {
+        return new Response(JSON.stringify({ ok: false, code: "NOT_FOUND", error: "missing" }), {
+          status: 404, headers: { "content-type": "application/json" },
+        });
+      }
+      if (s.includes("/api/gemini/media/refresh")) {
+        refreshCount += 1;
+        return new Response(JSON.stringify({
+          ok: true,
+          items: [{ mediaId: "med_miss", streamUrl: "/api/gemini/media/fresh_tok" }],
+          refreshed: { med_miss: { mediaId: "med_miss", streamUrl: "/api/gemini/media/fresh_tok" } },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (s.includes("/api/gemini/media/fresh_tok")) {
+        return new Response("recovered-bytes", { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const ok = await api404.fetchMediaWithRecovery({
+    url: "/api/gemini/assets/ast_miss",
+    cid: "cid1",
+    mediaId: "med_miss",
+  });
+  assert.equal(ok.refreshed, true);
+  assert.equal(await ok.response.text(), "recovered-bytes");
+  assert.equal(refreshCount, 1);
+
+  // 410 ATTACHMENT_EXPIRED must NOT call /media/refresh and must preserve ATTACHMENT_EXPIRED code + non-retriable copy.
+  let expiredRefreshCalls = 0;
+  const apiExpired = createApiClient({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/gemini/media/refresh")) expiredRefreshCalls += 1;
+      return new Response(JSON.stringify({
+        ok: false,
+        code: "ATTACHMENT_EXPIRED",
+        error: "This uploaded document's 30-day server cache expired and official Gemini does not retain downloadable document copies.",
+      }), { status: 410, headers: { "content-type": "application/json" } });
+    },
+  });
+  await assert.rejects(
+    apiExpired.fetchMediaWithRecovery({
+      url: "/api/gemini/assets/ast_doc_expired",
+      cid: "cid1",
+      mediaId: "upl_doc_1",
+    }),
+    (err) =>
+      err.code === "ATTACHMENT_EXPIRED" &&
+      err.status === 410 &&
+      /30-day server cache expired/i.test(err.userMessage)
+  );
+  assert.equal(expiredRefreshCalls, 0);
+
+  // 404 deleted chat must NOT call /media/refresh.
+  let deletedRefreshCalls = 0;
+  const apiDeleted = createApiClient({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/api/gemini/media/refresh")) deletedRefreshCalls += 1;
+      return new Response(JSON.stringify({
+        ok: false,
+        code: "NOT_FOUND",
+        error: "This chat has been deleted",
+      }), { status: 404, headers: { "content-type": "application/json" } });
+    },
+  });
+  await assert.rejects(
+    apiDeleted.fetchMediaWithRecovery({
+      url: "/api/gemini/assets/ast_del",
+      cid: "cid1",
+      mediaId: "med_del",
+    }),
+    (err) => err.status === 404
+  );
+  assert.equal(deletedRefreshCalls, 0);
 });
 
 test("asset stream URLs are safe; normalizeMediaItem preserves descriptor fields", () => {

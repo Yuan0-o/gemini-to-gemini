@@ -557,6 +557,26 @@ function inferKindFromMimeOrName(kindHint, mimeType, filename) {
   return "file";
 }
 
+/**
+ * Upgrade FIFE thumbnail resize suffixes (=w400-h400, =s512, =s512-rj, etc.)
+ * on non-signed Google `lh*.googleusercontent.com/gg/` user-upload image URLs
+ * to full-resolution `=s0`, returning the raw URL as fallback if `=s0` is ever
+ * rejected. Signed `/rd-gg/`, `/rd-gg-dl/`, `/gg-dl/`, and `/rd-gg-film/` URLs
+ * are left untouched.
+ */
+export function upgradeGoogleFifeUrl(rawUrl) {
+  const url = String(rawUrl || "").trim();
+  if (!url) return { url: "", fallbackUrl: "" };
+  if (!/^https:\/\/lh\d+\.googleusercontent\.com\/gg\//i.test(url)) {
+    return { url, fallbackUrl: "" };
+  }
+  const match = url.match(/^(https:\/\/lh\d+\.googleusercontent\.com\/gg\/[^=?#]+)=((?:[whs]\d+)[^/?#]*)([?#].*)?$/i);
+  if (!match) return { url, fallbackUrl: "" };
+  const [, base, params, suffix = ""] = match;
+  if (/^s0$/i.test(params)) return { url, fallbackUrl: "" };
+  return { url: `${base}=s0${suffix}`, fallbackUrl: url };
+}
+
 function invokeMediaTokenSigner(meta, options) {
   const {
     userId = "",
@@ -593,6 +613,10 @@ function invokeMediaTokenSigner(meta, options) {
   );
 
   let result = null;
+  const fallbackUrl =
+    meta?.fallbackUrl && isAllowedGoogleUrl(String(meta.fallbackUrl).trim()) && String(meta.fallbackUrl).trim() !== upstreamUrl
+      ? String(meta.fallbackUrl).trim()
+      : "";
   try {
     if (typeof customSigner === "function") {
       if (customSigner === relaySignMediaToken || customSigner.length <= 1) {
@@ -603,6 +627,7 @@ function invokeMediaTokenSigner(meta, options) {
           userId: resolvedUserId,
           slotId: resolvedSlotId,
           url: upstreamUrl,
+          ...(fallbackUrl ? { fallbackUrl } : {}),
           kind,
           filename,
           mimeType,
@@ -619,6 +644,7 @@ function invokeMediaTokenSigner(meta, options) {
         result = customSigner(resolvedUserId, {
           slotId: resolvedSlotId,
           url: upstreamUrl,
+          ...(fallbackUrl ? { fallbackUrl } : {}),
           kind,
           filename,
           mimeType,
@@ -636,6 +662,7 @@ function invokeMediaTokenSigner(meta, options) {
       result = runtime.signMediaToken(resolvedUserId, {
         slotId: resolvedSlotId,
         url: upstreamUrl,
+        ...(fallbackUrl ? { fallbackUrl } : {}),
         kind,
         filename,
         mimeType,
@@ -650,6 +677,7 @@ function invokeMediaTokenSigner(meta, options) {
         userId: resolvedUserId,
         slotId: resolvedSlotId,
         url: upstreamUrl,
+        ...(fallbackUrl ? { fallbackUrl } : {}),
         kind,
         filename,
         mimeType,
@@ -5135,6 +5163,7 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
   if (!Array.isArray(rawAttachments)) return [];
   const out = [];
   const seen = new Set();
+  const kindCounts = new Map();
 
   for (let i = 0; i < rawAttachments.length; i++) {
     const raw = rawAttachments[i];
@@ -5151,6 +5180,12 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
       options
     );
     let upstreamUrl = attachmentBlob.url;
+    let fallbackUrl = "";
+    if (kind === "image" && upstreamUrl) {
+      const fife = upgradeGoogleFifeUrl(upstreamUrl);
+      upstreamUrl = fife.url;
+      fallbackUrl = fife.fallbackUrl;
+    }
     const existingStreamUrl =
       typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
 
@@ -5159,7 +5194,10 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
       createStableId("att", `${turnSeed}|att|${kind}|${name}|${i}`);
     let streamUrl = "";
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
-      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind, filename: name, mimeType, mediaId }, options);
+      streamUrl = invokeMediaTokenSigner(
+        { url: upstreamUrl, fallbackUrl, kind, filename: name, mimeType, mediaId },
+        options
+      );
     } else if (existingStreamUrl) {
       streamUrl = existingStreamUrl;
     }
@@ -5168,11 +5206,16 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
+    const kindOrdinal = kindCounts.get(kind) || 0;
+    kindCounts.set(kind, kindOrdinal + 1);
+
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && typeof options?.onMediaRegistered === "function") {
       options.onMediaRegistered({
         mediaId,
         kind,
+        kindOrdinal,
         upstreamUrl,
+        ...(fallbackUrl ? { fallbackUrl } : {}),
         posterUpstreamUrl: "",
         filename: name,
         mimeType,
@@ -5184,6 +5227,7 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
       ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
       turnIndex: Number.isInteger(options?.turnIndex) ? options.turnIndex : -1,
       itemIndex: i,
+      kindOrdinal,
       slotKind: "userAttachment",
       kind,
       name,

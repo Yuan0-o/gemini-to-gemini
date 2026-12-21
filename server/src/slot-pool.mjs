@@ -255,6 +255,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   PROXY_10808_ERROR: 502,
   SLOT_AUTH_EXPIRED: 401,
   MEDIA_TOKEN_EXPIRED: 410,
+  ATTACHMENT_EXPIRED: 410,
   UPSTREAM_TIMEOUT: 504,
   UPSTREAM_BUSY: 503,
   UNSUPPORTED_FILE: 400,
@@ -269,6 +270,8 @@ const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   PROXY_10808_ERROR: "The service channel is temporarily unavailable. Please try again later.",
   SLOT_AUTH_EXPIRED: "The bound account's sign-in has expired. Please ask an administrator to verify it again.",
   MEDIA_TOKEN_EXPIRED: "The media link has expired. Fetching it again…",
+  ATTACHMENT_EXPIRED:
+    "This uploaded document's 30-day server cache expired and official Gemini does not retain downloadable document copies.",
   UPSTREAM_TIMEOUT: "This response timed out. Click to retry.",
   UPSTREAM_BUSY: "The upstream service is busy. Please try again later.",
   UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",
@@ -283,6 +286,8 @@ const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   PROXY_10808_ERROR: "The local 10808 relay channel is not connected. Ask an administrator to check the proxy service.",
   SLOT_AUTH_EXPIRED: "The bound account's sign-in has expired. Please ask an administrator to verify it again.",
   MEDIA_TOKEN_EXPIRED: "The media link has expired. Fetching it again…",
+  ATTACHMENT_EXPIRED:
+    "This uploaded document's 30-day server cache expired and official Gemini does not retain downloadable document copies.",
   UPSTREAM_TIMEOUT: "This response timed out. Click to retry.",
   UPSTREAM_BUSY: "The upstream service is busy. Please try again later.",
   UNSUPPORTED_FILE: "This file format is not supported or exceeds the current limit. Please choose another file and try again.",

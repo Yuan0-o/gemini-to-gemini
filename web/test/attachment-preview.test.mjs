@@ -6,8 +6,11 @@ import {
   truncateTextPreview,
   createPreviewHistory,
   downloadPreviewAttachment,
+  openAttachmentPreview,
   fileExtension,
 } from "../src/features/attachment-preview.js";
+import { createMediaCache } from "../src/core/media-cache.js";
+import { UI_COPY } from "../src/core/ui-copy.js";
 import { partitionUserAttachments } from "../src/render/turn-renderer.js";
 
 test("preview type detection by extension and mime", () => {
@@ -211,4 +214,159 @@ test("preview download: GeminiAndroidBridge legacy bridge + streamUrl-only fetch
   assert.equal(streamFetches, 1);
   assert.deepEqual(saved, [{ filename: "photo.png", mimeType: "image/png", base64: "aW1n" }]);
   assert.equal(anchors.length, 0);
+});
+
+function createFakePreviewDom() {
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      style: {},
+      textContent: "",
+      innerHTML: "",
+      title: "",
+      disabled: false,
+      children: [],
+      attrs: {},
+      listeners: new Map(),
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      appendChild(child) { this.children.push(child); return child; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      querySelector() { return null; },
+      focus() {},
+      remove() {},
+    };
+    return el;
+  };
+  const body = makeEl("body");
+  const doc = { body, createElement: makeEl };
+  const win = fakeWin();
+  return { doc, win, body };
+}
+
+function createFakeCachesApi() {
+  const buckets = new Map();
+  return {
+    async open(name) {
+      if (!buckets.has(name)) buckets.set(name, new Map());
+      const map = buckets.get(name);
+      return {
+        async match(k) { return map.get(k) || undefined; },
+        async put(k, res) { map.set(k, res.clone()); },
+        async delete(k) { return map.delete(k); },
+      };
+    },
+    async delete(name) { return buckets.delete(name); },
+    async keys() { return Array.from(buckets.keys()); },
+  };
+}
+
+test("openAttachmentPreview caches uploaded text/docs in per-user mediaCache (survives >30d offline) and shows ATTACHMENT_EXPIRED on cold device", async () => {
+  const cachesImpl = createFakeCachesApi();
+  const storageMap = new Map();
+  const storage = {
+    get length() { return storageMap.size; },
+    key: (i) => Array.from(storageMap.keys())[i] ?? null,
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  const cache = createMediaCache({ cachesImpl, storage, userId: "alice" });
+
+  let networkCalls = 0;
+  const liveApi = {
+    fetchMediaWithRecovery: async () => {
+      networkCalls += 1;
+      return {
+        url: "/api/gemini/assets/ast_txt1",
+        response: new Response("hello cached doc\nline 2", { status: 200, headers: { "content-type": "text/plain" } }),
+      };
+    },
+  };
+  // 1. First view on Alice's browser populates media-cache.
+  const dom1 = createFakePreviewDom();
+  const ctl1 = openAttachmentPreview({
+    attachment: {
+      mediaId: "upl_txt1",
+      assetId: "ast_txt1",
+      name: "notes.txt",
+      mimeType: "text/plain",
+      streamUrl: "/api/gemini/assets/ast_txt1",
+    },
+    cid: "cid-doc",
+    apiClient: liveApi,
+    overlayManager: { register() {}, unregister() {} },
+    mediaCache: cache,
+    doc: dom1.doc,
+    win: dom1.win,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(networkCalls, 1);
+  ctl1.destroy();
+
+  // 2. After 30d server expiry (server now returns 410 ATTACHMENT_EXPIRED), Alice's SAME browser still previews offline from mediaCache with 0 network calls!
+  let coldCalls = 0;
+  const expiredApi = {
+    fetchMediaWithRecovery: async () => {
+      coldCalls += 1;
+      const err = new Error(UI_COPY.feedback.attachmentExpired);
+      err.code = "ATTACHMENT_EXPIRED";
+      err.status = 410;
+      err.userMessage = UI_COPY.feedback.attachmentExpired;
+      throw err;
+    },
+  };
+  const dom2 = createFakePreviewDom();
+  const ctl2 = openAttachmentPreview({
+    attachment: {
+      mediaId: "upl_txt1",
+      assetId: "ast_txt1",
+      assetExpired: true,
+      name: "notes.txt",
+      mimeType: "text/plain",
+      streamUrl: "/api/gemini/assets/ast_txt1",
+    },
+    cid: "cid-doc",
+    apiClient: expiredApi,
+    overlayManager: { register() {}, unregister() {} },
+    mediaCache: cache,
+    doc: dom2.doc,
+    win: dom2.win,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(coldCalls, 0, "same-browser cache hit must serve offline without hitting expired server");
+  const rendered2 = JSON.stringify(dom2.body.children);
+  assert.match(rendered2, /hello cached doc/);
+  ctl2.destroy();
+
+  // 3. Different user / cold device (cache miss) sees accurate ATTACHMENT_EXPIRED copy and zero cross-user cache leak!
+  await cache.setActiveUser("bob");
+  const dom3 = createFakePreviewDom();
+  const ctl3 = openAttachmentPreview({
+    attachment: {
+      mediaId: "upl_txt1",
+      assetId: "ast_txt1",
+      assetExpired: true,
+      name: "notes.txt",
+      mimeType: "text/plain",
+      streamUrl: "/api/gemini/assets/ast_txt1",
+    },
+    cid: "cid-doc",
+    apiClient: expiredApi,
+    overlayManager: { register() {}, unregister() {} },
+    mediaCache: cache,
+    doc: dom3.doc,
+    win: dom3.win,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(coldCalls, 1, "bob must not read alice's browser cache");
+  const rendered3 = JSON.stringify(dom3.body.children);
+  assert.match(rendered3, /30-day server cache expired/i);
+  ctl3.destroy();
 });

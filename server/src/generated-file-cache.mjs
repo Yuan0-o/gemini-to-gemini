@@ -1,15 +1,15 @@
 /**
- * Server cache for generated/canvas files (default 7 days, env
+ * Server cache for generated/canvas files (default 30 days, env
  * GENERATED_FILE_CACHE_TTL_MS; Google's sandbox artifacts often expire
- * within a day upstream, so a 24h cache made cross-device downloads after
- * a day unrecoverable).
+ * within a day upstream, so a 30-day cache keeps cross-device downloads
+ * instant and reliable, with transparent upstream re-fetch after expiry).
  *
  * Auto-fetched file bytes are cached on disk under DATA_DIR so re-entering
  * a conversation (or clicking preview/download) is instant. Semantics:
  * - Expiry is fixed at FIRST cache time (createdAt + TTL). Access,
  *   re-entry, and re-put of an unexpired entry never reset the countdown.
  * - After expiry the bytes + meta are deleted (cleanup sweep + lazy check
- *   on access); the next access re-fetches upstream and caches another day.
+ *   on access); the next access re-fetches upstream and caches another 30 days.
  * - Keys include owner + slot + conversation + file identity, so one
  *   account can never read another account's cached file; meta is also
  *   verified against the requested identity on every read.
@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 
 const _envTtlMs = Number(process.env.GENERATED_FILE_CACHE_TTL_MS);
 export const GENERATED_FILE_CACHE_TTL_MS =
-  Number.isFinite(_envTtlMs) && _envTtlMs > 0 ? Math.trunc(_envTtlMs) : 7 * 24 * 60 * 60 * 1000;
+  Number.isFinite(_envTtlMs) && _envTtlMs > 0 ? Math.trunc(_envTtlMs) : 30 * 24 * 60 * 60 * 1000;
 export const GENERATED_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

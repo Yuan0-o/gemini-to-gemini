@@ -169,6 +169,10 @@ annotated reference. The most relevant ones:
 | `SLOT_IDLE_HIBERNATE_MS` | `0` (off) | Idle-slot browser hibernation delay in low-memory mode. |
 | `LOCAL_TEXT_CACHE` | `0` (`1` in Docker) | Server-side plain-text conversation cache + background sync for fast history loads. |
 | `LOCAL_TEXT_SYNC_INTERVAL_MS` | `90000` | Background cache sync interval. |
+| `USER_ASSET_TTL_MS` | `2592000000` (30d) | Disk retention TTL for per-user cached uploads and Gemini-returned media. Expired/LRU-evicted `.bin` payloads are deleted from disk while keeping byte-less metadata stubs for transparent upstream re-fetch on access (Gemini media and uploaded images re-cache for another 30d; non-image uploaded docs return `410 ATTACHMENT_EXPIRED` after 30d while preserving timeline chips). |
+| `USER_UPLOAD_FILE_TTL_MS` | `USER_ASSET_TTL_MS` (30d) | Optional TTL override for non-image uploaded documents (`source=upload, kind=file`). Defaults to `USER_ASSET_TTL_MS` (30 days). |
+| `USER_ASSET_MAX_FILE_BYTES` / `USER_ASSET_MAX_BYTES_PER_USER` | `52428800` / `2147483648` | Per-file (50 MiB) and per-user LRU quota (2 GiB) caps for `UserAssetStore`. |
+| `GENERATED_FILE_CACHE_TTL_MS` | `2592000000` (30d) | Disk retention TTL for generated/Canvas files (`GeneratedFileCache`). Expired files are deleted from disk and transparently re-fetched upstream for another 30 days on next access. |
 | `SKIP_SLOT_WARMUP` | `0` | `1` skips pre-warming slot browsers at startup. |
 | `PROXY_WAIT_MAX_MS` | `90000` | Max startup wait for network/proxy readiness. |
 | `SLAVE_INIT_KEY` | unset | Slave nodes only: pre-seed a cluster connection key (>= 8 chars) on first init. |

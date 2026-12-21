@@ -124,13 +124,20 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
     });
 
     const rawAttachments = Array.isArray(t?.userAttachments) ? t.userAttachments : [];
+    const attKindCounts = new Map();
     const userAttachments = rawAttachments.map((a, aIdx) => {
       const mid = String(a?.mediaId || a?.id || "").trim();
       const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
       const candidateUpstream = String(reg?.url || a?._upstreamUrl || "").trim();
       const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
-      const attKind = String(a?.kind || reg?.kind || "file");
+      const attKind = String(a?.kind || reg?.kind || "file").toLowerCase();
       const attMime = String(a?.mimeType || reg?.mimeType || "");
+      const computedKindOrdinal = attKindCounts.get(attKind) || 0;
+      attKindCounts.set(attKind, computedKindOrdinal + 1);
+      const kindOrdinal =
+        Number.isInteger(Number(a?.kindOrdinal)) && Number(a.kindOrdinal) >= 0
+          ? Number(a.kindOrdinal)
+          : computedKindOrdinal;
       // A just-sent user image has no upstream URL yet: flag hasMedia so
       // the next open hydrates it instead of serving a broken pill for 5m.
       if (safeUpstream || attKind === "image" || attMime.startsWith("image/")) hasMedia = true;
@@ -139,6 +146,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
         ...(a?.assetId ? { assetId: String(a.assetId) } : {}),
         turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
         itemIndex: aIdx,
+        kindOrdinal,
         slotKind: "userAttachment",
         kind: attKind,
         name: sanitizeMediaFilename(a?.name || a?.filename || reg?.filename || "attachment"),
@@ -266,14 +274,34 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
   let missingMediaSign = false;
 
   const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
+  const stubResultFor = (publicItem, stub) => {
+    const isExpiredDocUpload =
+      String(stub?.source || "").toLowerCase() === "upload" &&
+      String(stub?.kind || "file").toLowerCase() === "file";
+    return {
+      ...publicItem,
+      assetId: stub.assetId,
+      streamUrl: assetStreamUrl(stub.assetId),
+      ...(isExpiredDocUpload ? { assetExpired: true } : {}),
+    };
+  };
   const signOne = (item) => {
     const upstream = String(item?._upstreamUrl || "").trim();
     const { _upstreamUrl, ...publicItem } = item || {};
     // Server-persisted bytes win over re-signing a possibly-expired
     // upstream URL: assetId directly, or (cid, mediaId) lookup for media
-    // teed into the store after this turn was cached.
-    if (publicItem.assetId && (!resolvedAssetStore || resolvedAssetStore.getMeta(publicItem.assetId))) {
-      return { ...publicItem, streamUrl: assetStreamUrl(publicItem.assetId) };
+    // teed into the store after this turn was cached. Byte-less stubs
+    // (after 30d/LRU eviction) keep their asset URL so the asset route can
+    // transparently re-fetch on demand ("delete as never") or return a
+    // clean 410 ATTACHMENT_EXPIRED for non-refetchable uploaded docs.
+    if (publicItem.assetId) {
+      if (!resolvedAssetStore || resolvedAssetStore.getMeta(publicItem.assetId)) {
+        return { ...publicItem, streamUrl: assetStreamUrl(publicItem.assetId) };
+      }
+      try {
+        const stub = resolvedAssetStore.getStubMeta?.(publicItem.assetId);
+        if (stub) return stubResultFor(publicItem, stub);
+      } catch {}
     }
     if (resolvedAssetStore && cid && publicItem.mediaId) {
       try {
@@ -281,6 +309,8 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
         if (meta) {
           return { ...publicItem, assetId: meta.assetId, streamUrl: assetStreamUrl(meta.assetId) };
         }
+        const stub = resolvedAssetStore.findStubByMedia?.({ cid, mediaId: publicItem.mediaId });
+        if (stub) return stubResultFor(publicItem, stub);
       } catch {}
     }
     if (!upstream || !isAllowedGoogleUrl(upstream)) {

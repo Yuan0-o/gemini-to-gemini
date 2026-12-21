@@ -37,6 +37,8 @@ function envPositiveInt(name, fallback) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : fallback;
 }
 
+export const USER_UPLOAD_FILE_TTL_MS = envPositiveInt("USER_UPLOAD_FILE_TTL_MS", USER_ASSET_TTL_MS);
+
 export function defaultUserAssetDir() {
   if (process.env.USER_ASSET_DIR) return process.env.USER_ASSET_DIR;
   const dataDir = process.env.DATA_DIR || path.resolve(__dirname, "../../data");
@@ -80,16 +82,22 @@ export class UserAssetStore {
   constructor({
     dir = defaultUserAssetDir(),
     ttlMs = envPositiveInt("USER_ASSET_TTL_MS", USER_ASSET_TTL_MS),
+    uploadFileTtlMs = undefined,
     maxFileBytes = envPositiveInt("USER_ASSET_MAX_FILE_BYTES", USER_ASSET_MAX_FILE_BYTES),
     maxBytesPerUser = envPositiveInt("USER_ASSET_MAX_BYTES_PER_USER", USER_ASSET_MAX_BYTES_PER_USER),
     nowFn = () => Date.now(),
   } = {}) {
     this.dir = dir;
     this.ttlMs = ttlMs;
+    this.uploadFileTtlMs =
+      uploadFileTtlMs !== undefined
+        ? Number(uploadFileTtlMs)
+        : envPositiveInt("USER_UPLOAD_FILE_TTL_MS", ttlMs);
     this.maxFileBytes = maxFileBytes;
     this.maxBytesPerUser = maxBytesPerUser;
     this.nowFn = nowFn;
     this.sweepTimer = null;
+    this.inFlight = new Map();
     // In-memory index assetId -> meta, built lazily from disk so lookups by
     // (cid, mediaId) do not scan the tree on every media request.
     this.index = null;
@@ -118,6 +126,9 @@ export class UserAssetStore {
         try {
           const meta = JSON.parse(fs.readFileSync(path.join(ownerPath, name), "utf8"));
           if (meta && ASSET_ID_RE.test(String(meta.assetId || "")) && meta.ownerUserId) {
+            const { bin } = this.pathsFor(meta.ownerUserId, meta.assetId);
+            const hasBin = fs.existsSync(bin);
+            meta.hasBytes = meta.hasBytes === false ? false : hasBin;
             this.index.set(meta.assetId, meta);
           }
         } catch {}
@@ -139,6 +150,25 @@ export class UserAssetStore {
     return !meta || !Number.isFinite(Number(meta.expiresAt)) || now >= Number(meta.expiresAt);
   }
 
+  /**
+   * Evict payload bytes (.bin) from disk while retaining the tiny (~300 B)
+   * metadata stub (.json, hasBytes: false) so post-30d / post-LRU requests
+   * can transparently re-fetch from upstream ("delete as never").
+   */
+  evictBytes(meta, reason = "expired") {
+    if (!meta?.assetId || !meta?.ownerUserId) return false;
+    const { bin } = this.pathsFor(meta.ownerUserId, meta.assetId);
+    let unlinked = false;
+    try { fs.unlinkSync(bin); unlinked = true; } catch {}
+    if (meta.hasBytes === false) return unlinked;
+    meta.hasBytes = false;
+    meta.evictedAt = this.nowFn();
+    meta.evictReason = String(reason || "expired");
+    try { this._writeMeta(meta); } catch {}
+    return true;
+  }
+
+  /** Full permanent removal (conversation delete / tombstone purge). */
   deleteEntry(meta) {
     if (!meta?.assetId || !meta?.ownerUserId) return false;
     const { bin, meta: metaPath } = this.pathsFor(meta.ownerUserId, meta.assetId);
@@ -150,52 +180,112 @@ export class UserAssetStore {
     return removed;
   }
 
-  /** Meta for an asset id, or null (expired entries are deleted). */
+  /** Live meta for an asset id (hasBytes !== false && !expired), or null. */
   getMeta(assetId) {
     const id = norm(assetId);
     if (!ASSET_ID_RE.test(id)) return null;
     const meta = this._ensureIndex().get(id) || null;
     if (!meta) return null;
+    if (meta.hasBytes === false) return null;
     if (this.isExpired(meta)) {
-      this.deleteEntry(meta);
+      this.evictBytes(meta, "expired");
       return null;
     }
     return meta;
   }
 
+  /** Persisted byte-less metadata stub (hasBytes === false) for an asset id, or null. */
+  getStubMeta(assetId) {
+    const id = norm(assetId);
+    if (!ASSET_ID_RE.test(id)) return null;
+    const meta = this._ensureIndex().get(id) || null;
+    if (!meta) return null;
+    if (meta.hasBytes !== false) {
+      if (this.isExpired(meta)) {
+        this.evictBytes(meta, "expired");
+      } else {
+        return null;
+      }
+    }
+    return meta.hasBytes === false ? meta : null;
+  }
+
   /**
-   * Find an asset by conversation + stable media identity. Returns meta or
+   * Find a live asset by conversation + stable media identity. Returns meta or
    * null; the caller MUST authorize (owner/admin/active share) before
    * serving, since this lookup is deliberately owner-agnostic so shared-read
    * viewers can reach the owner's stored bytes.
    */
-  findByMedia({ cid = "", mediaId = "" } = {}) {
+  findByMedia({ cid = "", mediaId = "", slotId = "" } = {}) {
     const cleanCid = normCid(cid);
     const mid = norm(mediaId);
+    const sid = norm(slotId);
     if (!cleanCid || !mid) return null;
     for (const meta of Array.from(this._ensureIndex().values())) {
-      if (normCid(meta.cid) === cleanCid && norm(meta.mediaId) === mid) {
-        if (this.isExpired(meta)) {
-          this.deleteEntry(meta);
-          continue;
-        }
-        return meta;
+      if (normCid(meta.cid) !== cleanCid || norm(meta.mediaId) !== mid) continue;
+      if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (meta.hasBytes === false) continue;
+      if (this.isExpired(meta)) {
+        this.evictBytes(meta, "expired");
+        continue;
       }
+      return meta;
     }
     return null;
   }
 
+  /** Find a persisted byte-less stub by conversation + stable media identity. */
+  findStubByMedia({ cid = "", mediaId = "", slotId = "" } = {}) {
+    const cleanCid = normCid(cid);
+    const mid = norm(mediaId);
+    const sid = norm(slotId);
+    if (!cleanCid || !mid) return null;
+    for (const meta of Array.from(this._ensureIndex().values())) {
+      if (normCid(meta.cid) !== cleanCid || norm(meta.mediaId) !== mid) continue;
+      if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (meta.hasBytes !== false) {
+        if (this.isExpired(meta)) {
+          this.evictBytes(meta, "expired");
+        } else {
+          continue;
+        }
+      }
+      if (meta.hasBytes === false) return meta;
+    }
+    return null;
+  }
+
+  /** List all byte-less stubs for a conversation (lazily evicting expired live entries). */
+  listStubsByConversation({ cid = "", slotId = "", ownerUserId = "" } = {}) {
+    const cleanCid = normCid(cid);
+    const sid = norm(slotId);
+    const owner = norm(ownerUserId);
+    if (!cleanCid) return [];
+    const out = [];
+    for (const meta of Array.from(this._ensureIndex().values())) {
+      if (normCid(meta.cid) !== cleanCid) continue;
+      if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (owner && norm(meta.ownerUserId) !== owner) continue;
+      if (meta.hasBytes !== false) {
+        if (this.isExpired(meta)) this.evictBytes(meta, "expired");
+        else continue;
+      }
+      if (meta.hasBytes === false) out.push(meta);
+    }
+    return out;
+  }
+
   /** Read bytes for a meta previously returned by getMeta/findByMedia. */
   readBuffer(meta) {
-    if (!meta?.assetId || !meta?.ownerUserId) return null;
+    if (!meta?.assetId || !meta?.ownerUserId || meta.hasBytes === false) return null;
     if (this.isExpired(meta)) {
-      this.deleteEntry(meta);
+      this.evictBytes(meta, "expired");
       return null;
     }
     try {
       const buffer = fs.readFileSync(this.pathsFor(meta.ownerUserId, meta.assetId).bin);
       if (!buffer.length) {
-        this.deleteEntry(meta);
+        this.evictBytes(meta, "missing_bytes");
         return null;
       }
       // LRU touch (throttled: only rewrite meta when stale by >1h).
@@ -206,17 +296,42 @@ export class UserAssetStore {
       }
       return buffer;
     } catch {
-      this.deleteEntry(meta);
+      this.evictBytes(meta, "missing_bytes");
       return null;
     }
+  }
+
+  /**
+   * Cache-or-rehydrate with per-assetId in-flight dedupe (matching
+   * GeneratedFileCache.ensure). Returns { meta, buffer, cached } or null.
+   */
+  async ensureBytes(assetId, fetcher) {
+    const id = norm(assetId);
+    if (!ASSET_ID_RE.test(id)) return null;
+    const live = this.getMeta(id);
+    if (live) {
+      const buffer = this.readBuffer(live);
+      if (buffer) return { meta: live, buffer, cached: true };
+    }
+    if (this.inFlight.has(id)) return this.inFlight.get(id);
+    const promise = (async () => {
+      try {
+        return await fetcher();
+      } finally {
+        this.inFlight.delete(id);
+      }
+    })();
+    this.inFlight.set(id, promise);
+    return promise;
   }
 
   /**
    * Persist bytes. Identity seed defaults to slot|cid|mediaId; uploads pass
    * their uploadId so the assetId is known before the cid exists, then bind
    * the conversation afterwards. Re-put of an unexpired asset refreshes
-   * binding metadata but never resets the TTL countdown. Returns meta or
-   * null when the payload is empty/oversized/unowned.
+   * binding metadata but never resets the TTL countdown. Re-put over an
+   * expired/evicted byte-less stub inherits coordinates and grants a fresh
+   * 30-day window. Returns meta or null when empty/oversized/unowned.
    */
   put({
     ownerUserId = "",
@@ -224,12 +339,14 @@ export class UserAssetStore {
     cid = "",
     turnIndex = -1,
     itemIndex = -1,
+    kindOrdinal = -1,
     slotKind = "",
     mediaId = "",
     seed = "",
+    assetId: explicitAssetId = "",
     filename = "",
     mimeType = "",
-    kind = "file",
+    kind = "",
     source = "",
     buffer,
   } = {}) {
@@ -240,7 +357,10 @@ export class UserAssetStore {
     const identitySeed =
       norm(seed) ||
       [norm(slotId), cleanCid, norm(mediaId) || norm(filename)].join("|");
-    const assetId = userAssetIdFor(owner, identitySeed);
+    const assetId =
+      ASSET_ID_RE.test(norm(explicitAssetId))
+        ? norm(explicitAssetId)
+        : userAssetIdFor(owner, identitySeed);
     if (!assetId) return null;
 
     const existing = this.getMeta(assetId);
@@ -259,31 +379,61 @@ export class UserAssetStore {
       heal("slotKind", norm(slotKind));
       if (Number.isInteger(turnIndex) && turnIndex >= 0) heal("turnIndex", turnIndex);
       if (Number.isInteger(itemIndex) && itemIndex >= 0) heal("itemIndex", itemIndex);
+      if (Number.isInteger(kindOrdinal) && kindOrdinal >= 0) heal("kindOrdinal", kindOrdinal);
       if (changed) {
         try { this._writeMeta(existing); } catch {}
       }
       return existing;
     }
 
+    // If re-populating a byte-less stub, inherit any coordinates omitted by caller.
+    const stub = this.getStubMeta(assetId);
+    const pickStr = (val, fallback) => norm(val) || norm(fallback);
+    const pickNonNeg = (val, fallback) =>
+      Number.isInteger(val) && val >= 0
+        ? val
+        : Number.isInteger(fallback) && fallback >= 0
+          ? fallback
+          : -1;
+
+    const resolvedSource = pickStr(source, stub?.source);
+    const resolvedKind = (pickStr(kind, stub?.kind) || "file").toLowerCase();
+    const resolvedFilename = sanitizeMediaFilename(
+      filename || stub?.filename,
+      "asset.bin"
+    );
+    const resolvedMimeType = sanitizeMimeType(
+      mimeType || stub?.mimeType,
+      "application/octet-stream"
+    );
+    const effectiveTtlMs =
+      resolvedSource === "upload" && resolvedKind === "file"
+        ? this.uploadFileTtlMs
+        : this.ttlMs;
+
     const now = this.nowFn();
     const meta = {
       assetId,
       ownerUserId: owner,
-      slotId: norm(slotId),
-      cid: cleanCid,
-      turnIndex: Number.isInteger(turnIndex) ? turnIndex : -1,
-      itemIndex: Number.isInteger(itemIndex) ? itemIndex : -1,
-      slotKind: norm(slotKind),
-      mediaId: norm(mediaId),
-      filename: sanitizeMediaFilename(filename, "asset.bin"),
-      mimeType: sanitizeMimeType(mimeType, "application/octet-stream"),
-      kind: norm(kind).toLowerCase() || "file",
-      source: norm(source),
+      slotId: pickStr(slotId, stub?.slotId),
+      cid: cleanCid || normCid(stub?.cid),
+      turnIndex: pickNonNeg(turnIndex, stub?.turnIndex),
+      itemIndex: pickNonNeg(itemIndex, stub?.itemIndex),
+      kindOrdinal: pickNonNeg(kindOrdinal, stub?.kindOrdinal),
+      slotKind: pickStr(slotKind, stub?.slotKind),
+      mediaId: pickStr(mediaId, stub?.mediaId),
+      filename: resolvedFilename,
+      mimeType: resolvedMimeType,
+      kind: resolvedKind,
+      source: resolvedSource,
       size: buffer.length,
       sha256: sha256Hex(buffer),
+      hasBytes: true,
       createdAt: now,
       lastAccessAt: now,
-      expiresAt: now + this.ttlMs,
+      expiresAt: Number.isFinite(effectiveTtlMs) && effectiveTtlMs > 0
+        ? now + effectiveTtlMs
+        : Number.MAX_SAFE_INTEGER,
     };
     const { bin } = this.pathsFor(owner, assetId);
     fs.mkdirSync(path.dirname(bin), { recursive: true });
@@ -295,15 +445,19 @@ export class UserAssetStore {
     return meta;
   }
 
-  /** Bind an already-stored asset (e.g. an upload) to its conversation. */
-  bindConversation(assetId, { cid = "", slotId = "", turnIndex = -1, itemIndex = -1, mediaId = "" } = {}) {
-    const meta = this.getMeta(assetId);
+  /** Bind an already-stored asset (live or stub) to its conversation. */
+  bindConversation(
+    assetId,
+    { cid = "", slotId = "", turnIndex = -1, itemIndex = -1, kindOrdinal = -1, mediaId = "" } = {}
+  ) {
+    const meta = this.getMeta(assetId) || this.getStubMeta(assetId);
     if (!meta) return null;
     const cleanCid = normCid(cid);
     if (cleanCid) meta.cid = cleanCid;
     if (norm(slotId)) meta.slotId = norm(slotId);
     if (Number.isInteger(turnIndex) && turnIndex >= 0) meta.turnIndex = turnIndex;
     if (Number.isInteger(itemIndex) && itemIndex >= 0) meta.itemIndex = itemIndex;
+    if (Number.isInteger(kindOrdinal) && kindOrdinal >= 0) meta.kindOrdinal = kindOrdinal;
     if (norm(mediaId)) meta.mediaId = norm(mediaId);
     try { this._writeMeta(meta); } catch {}
     return meta;
@@ -312,7 +466,7 @@ export class UserAssetStore {
   _enforceUserQuota(ownerUserId, keepAssetId = "") {
     if (!Number.isFinite(this.maxBytesPerUser) || this.maxBytesPerUser <= 0) return 0;
     const mine = Array.from(this._ensureIndex().values())
-      .filter((m) => m.ownerUserId === ownerUserId)
+      .filter((m) => m.ownerUserId === ownerUserId && m.hasBytes !== false)
       .sort((a, b) => Number(a.lastAccessAt || a.createdAt || 0) - Number(b.lastAccessAt || b.createdAt || 0));
     let total = mine.reduce((sum, m) => sum + (Number(m.size) || 0), 0);
     let evicted = 0;
@@ -320,16 +474,18 @@ export class UserAssetStore {
       if (total <= this.maxBytesPerUser) break;
       if (meta.assetId === keepAssetId) continue;
       total -= Number(meta.size) || 0;
-      if (this.deleteEntry(meta)) evicted += 1;
+      if (this.evictBytes(meta, "lru_quota")) evicted += 1;
     }
     return evicted;
   }
 
-  /** Delete every expired asset. Returns count removed. */
+  /** Evict bytes (.bin) for every expired live asset, keeping stubs. Returns count evicted. */
   sweepExpired(now = this.nowFn()) {
     let removed = 0;
     for (const meta of Array.from(this._ensureIndex().values())) {
-      if (this.isExpired(meta, now) && this.deleteEntry(meta)) removed += 1;
+      if (meta.hasBytes !== false && this.isExpired(meta, now) && this.evictBytes(meta, "expired")) {
+        removed += 1;
+      }
     }
     return removed;
   }

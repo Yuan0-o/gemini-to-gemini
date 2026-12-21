@@ -473,8 +473,9 @@ describe("local rendering", () => {
   });
 });
 
-describe("1-day generated-file cache", () => {
-  it("expiry is fixed at first cache; access/re-put never resets it", () => {
+describe("30-day generated-file cache", () => {
+  it("default TTL is 30 days and expiry is fixed at first cache; access/re-put never resets it", () => {
+    assert.equal(GENERATED_FILE_CACHE_TTL_MS, 30 * 24 * 60 * 60 * 1000);
     let now = 1_000_000;
     const cache = new GeneratedFileCache({ dir: path.join(testRoot, "c1"), nowFn: () => now });
     const id = { ownerUserId: "alice", slotId: "s1", cid: "conv1", turnIndex: 1, fileIndex: 0, filename: "r.pdf", format: "pdf", source: "canvas" };

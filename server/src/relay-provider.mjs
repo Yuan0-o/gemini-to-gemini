@@ -43,6 +43,7 @@ export const RELAY_ERROR_CODES = Object.freeze([
   "PROXY_10808_ERROR",
   "SLOT_AUTH_EXPIRED",
   "MEDIA_TOKEN_EXPIRED",
+  "ATTACHMENT_EXPIRED",
   "UPSTREAM_TIMEOUT",
   "UPSTREAM_BUSY",
   "UNSUPPORTED_FILE",
@@ -224,6 +225,8 @@ export function signMediaToken(params = {}) {
     sh,
     ownerUserId,
     ow,
+    fallbackUrl,
+    fb,
   } = params || {};
 
   const resolvedUserId = String(userId ?? u ?? "").trim();
@@ -281,6 +284,14 @@ export function signMediaToken(params = {}) {
   if (shared === true || sh === 1 || sh === "1") payload.sh = 1;
   const resolvedOwner = String(ownerUserId ?? ow ?? "").trim().slice(0, 160);
   if (resolvedOwner && resolvedOwner !== resolvedUserId) payload.ow = resolvedOwner;
+  const resolvedFallbackUrl = String(fallbackUrl ?? fb ?? "").trim();
+  if (
+    resolvedFallbackUrl &&
+    resolvedFallbackUrl !== resolvedUrl &&
+    isAllowedGoogleUrl(resolvedFallbackUrl)
+  ) {
+    payload.fb = resolvedFallbackUrl;
+  }
 
   const key = resolveSecretKey(secretHex, store);
   const iv = crypto.randomBytes(12);
@@ -296,7 +307,14 @@ export function signMediaToken(params = {}) {
     expiresAt: exp,
     // Normalized view matching verifyMediaToken's defaults; the wire
     // payload stays compact (claims omitted when absent).
-    payload: { ...payload, c: payload.c || "", mid: payload.mid || "", sh: payload.sh || 0, ow: payload.ow || "" },
+    payload: {
+      ...payload,
+      c: payload.c || "",
+      mid: payload.mid || "",
+      sh: payload.sh || 0,
+      ow: payload.ow || "",
+      fb: payload.fb || "",
+    },
   };
 }
 
@@ -370,6 +388,10 @@ export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store =
     mid: typeof parsed.mid === "string" ? parsed.mid.trim().slice(0, 160) : "",
     sh: parsed.sh === 1 ? 1 : 0,
     ow: typeof parsed.ow === "string" ? parsed.ow.trim().slice(0, 160) : "",
+    fb:
+      typeof parsed.fb === "string" && isAllowedGoogleUrl(parsed.fb.trim())
+        ? parsed.fb.trim()
+        : "",
   };
 }
 

@@ -116,7 +116,7 @@ test("asset store: deterministic id, put/read/findByMedia, owner isolation in me
   store.stopSweep?.();
 });
 
-test("asset store: per-file cap, per-user LRU quota, expiry sweep, purgeConversation", async () => {
+test("asset store: per-file cap, per-user LRU quota (byte-less stub), expiry sweep, purgeConversation", async () => {
   const dir = path.join(DATA_ROOT, "assets2");
   let now = 1_000_000;
   const store = new UserAssetStore({
@@ -126,19 +126,58 @@ test("asset store: per-file cap, per-user LRU quota, expiry sweep, purgeConversa
     store.put({ ownerUserId: "alice", seed: "big", buffer: Buffer.alloc(9), cid: "c1" }),
     null, "oversized put rejected"
   );
-  const a = store.put({ ownerUserId: "alice", seed: "a", buffer: Buffer.alloc(8, 1), cid: "c1", mediaId: "ma" });
+  const a = store.put({ ownerUserId: "alice", seed: "a", buffer: Buffer.alloc(8, 1), cid: "c1", mediaId: "ma", turnIndex: 0, itemIndex: 1, kindOrdinal: 0, slotKind: "userAttachment", kind: "image", source: "upload" });
   now += 1000;
   const b = store.put({ ownerUserId: "alice", seed: "b", buffer: Buffer.alloc(8, 2), cid: "c2", mediaId: "mb" });
-  // Quota 12 < 16: oldest (a) evicted, newest kept.
+  // Quota 12 < 16: oldest (a) byte-evicted (.bin deleted), stub retained (.json hasBytes: false), newest kept.
   assert.equal(store.getMeta(a.assetId), null);
+  const aStub = store.getStubMeta(a.assetId);
+  assert.ok(aStub, "LRU eviction retains byte-less stub");
+  assert.equal(aStub.hasBytes, false);
+  assert.equal(aStub.evictReason, "lru_quota");
+  assert.equal(fs.existsSync(store.pathsFor("alice", a.assetId).bin), false, ".bin removed on LRU eviction");
+  assert.equal(fs.existsSync(store.pathsFor("alice", a.assetId).meta), true, ".json stub preserved");
   assert.ok(store.getMeta(b.assetId));
-  // Purge by conversation.
+
+  // Re-put over byte-less stub inherits coordinates and grants fresh TTL.
+  now += 500;
+  const restoredA = store.put({ ownerUserId: "alice", assetId: a.assetId, buffer: Buffer.alloc(4, 9) });
+  assert.equal(restoredA.assetId, a.assetId);
+  assert.equal(restoredA.hasBytes, true);
+  assert.equal(restoredA.turnIndex, 0);
+  assert.equal(restoredA.itemIndex, 1);
+  assert.equal(restoredA.kindOrdinal, 0);
+  assert.equal(restoredA.kind, "image");
+  assert.equal(restoredA.source, "upload");
+  assert.equal(restoredA.expiresAt, now + 10_000);
+  // Quota check: restoredA (4B) + b (8B) = 12B <= 12B, both live.
+  assert.ok(store.getMeta(b.assetId));
+
+  // Purge by conversation deletes BOTH .bin and .json (live and stubs).
   assert.equal(store.purgeConversation({ cid: "c2" }), 1);
   assert.equal(store.getMeta(b.assetId), null);
-  // Expiry.
-  const c = store.put({ ownerUserId: "alice", seed: "c", buffer: Buffer.from("x"), cid: "c3", mediaId: "mc" });
+  assert.equal(store.getStubMeta(b.assetId), null);
+  assert.equal(fs.existsSync(store.pathsFor("alice", b.assetId).meta), false);
+
+  // Expiry: sweepExpired unlinks .bin, retains .json stub (hasBytes: false), excludes stub from quota.
+  const c = store.put({ ownerUserId: "alice", seed: "c", buffer: Buffer.alloc(8, 3), cid: "c3", mediaId: "mc", kind: "image", source: "generated-media" });
   now += 20_000;
-  assert.equal(store.getMeta(c.assetId), null, "expired meta reads as missing");
+  assert.equal(store.sweepExpired(), 2, "restoredA and c evicted to stubs");
+  assert.equal(store.sweepExpired(), 0, "second sweep does not double-evict existing stubs");
+  assert.equal(store.getMeta(c.assetId), null, "expired live meta reads as null");
+  const cStub = store.getStubMeta(c.assetId);
+  assert.ok(cStub, "expired entry keeps byte-less stub");
+  assert.equal(cStub.hasBytes, false);
+  assert.equal(cStub.evictReason, "expired");
+  assert.equal(fs.existsSync(store.pathsFor("alice", c.assetId).bin), false, ".bin deleted after expiry");
+  assert.equal(fs.existsSync(store.pathsFor("alice", c.assetId).meta), true, ".json stub kept after expiry");
+  // Stub counts 0 bytes toward 12B quota: putting a 12B asset does NOT fail or evict itself.
+  const d = store.put({ ownerUserId: "alice", seed: "d", buffer: Buffer.alloc(8, 4), cid: "c4", mediaId: "md" });
+  assert.ok(store.getMeta(d.assetId));
+  // Explicit purge removes stubs too.
+  assert.equal(store.purgeConversation({ cid: "c3" }), 1);
+  assert.equal(store.getStubMeta(c.assetId), null);
+  assert.equal(fs.existsSync(store.pathsFor("alice", c.assetId).meta), false);
   store.stopSweep?.();
 });
 
@@ -344,7 +383,7 @@ test("local cache: assetId preserved; non-image attachment + generated media reh
 
 // ---------- generated-file cache canonical key ----------
 
-test("generated-file cache: fileId+format canonical, positional fallback, 7d TTL", () => {
+test("generated-file cache: fileId+format canonical, positional fallback, 30d TTL", () => {
   const base = { ownerUserId: "alice", slotId: "slot-1", cid: "cid1", fileId: "gfile_1", format: "pdf" };
   const k1 = genCacheMod.generatedFileCacheKey({ ...base, turnIndex: 1, fileIndex: 0, filename: "A.pdf", source: "canvas" });
   const k2 = genCacheMod.generatedFileCacheKey({ ...base, turnIndex: 5, fileIndex: 2, filename: "renamed.pdf", source: "generated" });
@@ -356,7 +395,9 @@ test("generated-file cache: fileId+format canonical, positional fallback, 7d TTL
   const pos1 = genCacheMod.generatedFileCacheKey({ ownerUserId: "alice", slotId: "s", cid: "c", turnIndex: 1, fileIndex: 0, filename: "a.csv" });
   const pos2 = genCacheMod.generatedFileCacheKey({ ownerUserId: "alice", slotId: "s", cid: "c", turnIndex: 1, fileIndex: 0, filename: "b.csv" });
   assert.notEqual(pos1, pos2);
-  assert.equal(genCacheMod.GENERATED_FILE_CACHE_TTL_MS, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(genCacheMod.GENERATED_FILE_CACHE_TTL_MS, 30 * 24 * 60 * 60 * 1000);
+  assert.equal(assetMod.USER_ASSET_TTL_MS, 30 * 24 * 60 * 60 * 1000);
+  assert.equal(assetMod.USER_UPLOAD_FILE_TTL_MS, 30 * 24 * 60 * 60 * 1000);
 });
 
 // ---------- registry hydration ----------

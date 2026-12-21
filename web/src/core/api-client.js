@@ -164,7 +164,14 @@ export function translateError(error, { role = "user", context = "" } = {}) {
   let message = UI_COPY.feedback.serviceUnavailable;
   let showRetry = true;
 
-  if (context === "media_exhausted") {
+  if (code === "ATTACHMENT_EXPIRED") {
+    const clean = redactDiagnosticText(rawMessage);
+    message =
+      clean && clean.length <= 240 && !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(clean)
+        ? clean
+        : UI_COPY.feedback.attachmentExpired;
+    showRetry = false;
+  } else if (context === "media_exhausted") {
     message = UI_COPY.feedback.mediaLoadFailed;
     showRetry = true;
   } else if (context === "auth_login") {
@@ -338,11 +345,17 @@ export function buildMediaDescriptor(item = {}) {
   const kind = String(item?.kind || "").trim().toLowerCase();
   const turnIndex = Number(item?.turnIndex);
   const itemIndex = Number(item?.itemIndex);
+  const rawKindOrdinal = item?.kindOrdinal;
+  const kindOrdinal =
+    rawKindOrdinal !== undefined && rawKindOrdinal !== null && rawKindOrdinal !== ""
+      ? Number(rawKindOrdinal)
+      : -1;
   return {
     mediaId,
     ...( ["image", "video", "audio", "file"].includes(kind) ? { kind } : {}),
     ...(Number.isInteger(turnIndex) && turnIndex >= 0 ? { turnIndex } : {}),
     ...(Number.isInteger(itemIndex) && itemIndex >= 0 ? { itemIndex } : {}),
+    ...(Number.isInteger(kindOrdinal) && kindOrdinal >= 0 ? { kindOrdinal } : {}),
     ...(item?.slotKind ? { slotKind: String(item.slotKind) } : {}),
     ...(item?.filename || item?.name
       ? { filename: String(item.filename || item.name).slice(0, 240) }
@@ -1741,10 +1754,21 @@ export function createApiClient({
       context: "media",
     });
 
+    const isAssetUrl = initialUrl.startsWith("/api/gemini/assets/");
+    const isAttachmentExpired =
+      firstCode === "ATTACHMENT_EXPIRED" ||
+      String(firstJson?.code ?? "").trim().toUpperCase() === "ATTACHMENT_EXPIRED";
+    const isDeletedChat =
+      firstRes.status === 404 &&
+      /chat has been deleted|has been deleted/i.test(String(firstJson?.error || firstText || ""));
+
     const canRecover =
+      !isAttachmentExpired &&
+      !isDeletedChat &&
       Boolean(String(mediaId ?? "").trim()) &&
       (firstRes.status === 410 ||
         firstCode === "MEDIA_TOKEN_EXPIRED" ||
+        (isAssetUrl && firstRes.status === 404 && Boolean(String(cid ?? "").trim())) ||
         (refreshOnForbidden && firstRes.status === 403));
 
     if (!canRecover) {
@@ -1753,7 +1777,7 @@ export function createApiClient({
         payload: firstJson,
         rawText: firstText,
         role,
-        context: "media_exhausted",
+        context: isAttachmentExpired ? "media" : "media_exhausted",
       });
     }
 

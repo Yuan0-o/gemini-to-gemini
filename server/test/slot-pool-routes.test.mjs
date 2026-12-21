@@ -862,6 +862,7 @@ test("unified error classifier maps all 9 enum codes accurately and strips stack
     { err: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:10808"), { code: "ECONNREFUSED" }), code: "PROXY_10808_ERROR", status: 502 },
     { err: Object.assign(new Error("Redirected to accounts.google.com"), { status: 401 }), code: "SLOT_AUTH_EXPIRED", status: 401 },
     { err: Object.assign(new Error("MEDIA_TOKEN_EXPIRED"), { status: 410 }), code: "MEDIA_TOKEN_EXPIRED", status: 410 },
+    { err: Object.assign(new Error("Uploaded document expired"), { status: 410, code: "ATTACHMENT_EXPIRED" }), code: "ATTACHMENT_EXPIRED", status: 410 },
     { err: Object.assign(new Error("Navigation timed out after 30000ms"), { name: "TimeoutError" }), code: "UPSTREAM_TIMEOUT", status: 504 },
     { err: Object.assign(new Error("google.com/sorry captcha rate limit"), { status: 429 }), code: "UPSTREAM_BUSY", status: 429 },
     { err: Object.assign(new Error("inlineFiles rejected"), { status: 400 }), code: "UNSUPPORTED_FILE", status: 400 },

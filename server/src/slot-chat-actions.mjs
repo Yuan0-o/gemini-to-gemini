@@ -10897,7 +10897,7 @@ export async function collectFileDomProbe(page, turnIdx = -1) {
 const prefetchInFlight = new Set();
 
 /**
- * Auto-fetch every ready generated/canvas file in `turns` into the 1-day
+ * Auto-fetch every ready generated/canvas file in `turns` into the 30-day
  * server cache (fire-and-forget friendly; sequential to avoid queue
  * pileup). Cache hits are skipped without touching the browser, and
  * access never resets the expiry countdown.
@@ -10959,6 +10959,7 @@ export async function prefetchGeneratedFiles(
           blockIndex: Number.isInteger(file.blockIndex) ? file.blockIndex : 0,
           chipLocator: file.chipLocator || null,
           canvasContent: String(canvas?.content || ""),
+          previewTable: file.previewTable || null,
           timeoutMs: 45_000,
           onStreamReady: async ({ stream }) => {
             for await (const _chunk of stream) { /* cache layer buffers */ }
@@ -11154,8 +11155,39 @@ async function attemptNativeCanvasExport(page, { format = "", timeoutMs = 12_000
 }
 
 /**
+ * Lossless RFC 4180 CSV/TSV serialization from a cached `<generated-file-senna-preview>`
+ * table. Used strictly as a post-30d safety net when a non-Canvas Chat Python
+ * sandbox CSV/TSV chip's upstream download has expired (never for Office/binary).
+ */
+export function serializePreviewTableDelimited(previewTable, delimiter = ",") {
+  if (
+    !previewTable ||
+    typeof previewTable !== "object" ||
+    !Array.isArray(previewTable.headers) ||
+    previewTable.headers.length === 0 ||
+    !Array.isArray(previewTable.rows)
+  ) {
+    return null;
+  }
+  const delim = delimiter === "\t" ? "\t" : ",";
+  const escapeCell = (raw) => {
+    const s = String(raw ?? "");
+    if (s.includes(delim) || s.includes('"') || s.includes("\r") || s.includes("\n")) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const lines = [previewTable.headers.map(escapeCell).join(delim)];
+  for (const row of previewTable.rows) {
+    if (!Array.isArray(row)) continue;
+    lines.push(row.map(escapeCell).join(delim));
+  }
+  return Buffer.from(`${lines.join("\r\n")}\r\n`, "utf8");
+}
+
+/**
  * Triggers Google Gemini's native generated-file download card (e.g. ZIP / PDF / Markdown archives
- * produced by Task / Computer Use turns) and streams the file directly to the caller!
+ * produced in Chat turns) and streams the file directly to the caller!
  * Fast-path optimizations:
  * 1. Short-lived (90s) per-file resolved Google download URL cache -> instant (<200ms) direct stream!
  * 2. Reuses any already-open tab on /app/<cid> instead of a cold page.goto() (saves 2-4s)!
@@ -11179,6 +11211,7 @@ export async function downloadGeneratedFile(
     blockIndex = 0,
     chipLocator = null,
     canvasContent = "",
+    previewTable = null,
     signal = null,
     timeoutMs = 45_000,
     onStreamReady = null,
@@ -11204,9 +11237,9 @@ export async function downloadGeneratedFile(
     normalizeFormat(extensionOf(reqName) || "");
   const owner = String(ownerUserId || userId || "").trim();
 
-  // 1-day server cache: auto-fetched/clicked files are served from cache
+  // 30-day server cache: auto-fetched/clicked files are served from cache
   // until the fixed expiry (access never resets it); after expiry the
-  // next access re-fetches upstream and caches another day. Identity
+  // next access re-fetches upstream and caches another 30 days. Identity
   // includes the owner, so cross-account reads are impossible.
   const useCache =
     !_bypassCache &&
@@ -11245,6 +11278,7 @@ export async function downloadGeneratedFile(
         blockIndex,
         chipLocator,
         canvasContent,
+        previewTable,
         signal,
         timeoutMs,
         _streamRequest,
@@ -11787,7 +11821,11 @@ export async function downloadGeneratedFile(
                   null;
               }
               if (!targetChip) {
-                return { ok: false, message: "Could not find the corresponding generated-file download card" };
+                return {
+                  ok: false,
+                  turnsPresent: allTurns.length > 0,
+                  message: "Could not find the corresponding generated-file download card",
+                };
               }
               targetChip.setAttribute("data-gem-dl-chip", tag);
               // Hover-revealed download icons mount on mouseenter in some
@@ -11877,7 +11915,19 @@ export async function downloadGeneratedFile(
               }
               clickCandidates.forEach((el, idx) => el.setAttribute("data-gem-dl-target", `${tag}-${idx}`));
               clickCandidates[0]?.scrollIntoView?.({ block: "center", behavior: "instant" });
-              return { ok: true, fallbackName: chipName(targetChip), directUrl, candidateCount: clickCandidates.length, hasExplicit: Boolean(explicitBtn || iconBtn) };
+              const chipDisabled = Boolean(
+                targetChip.disabled ||
+                  targetChip.getAttribute?.("aria-disabled") === "true" ||
+                  /\b(?:file\s+)?expired\b|no longer available|已过期/i.test(String(targetChip.textContent || ""))
+              );
+              return {
+                ok: true,
+                fallbackName: chipName(targetChip),
+                directUrl,
+                candidateCount: clickCandidates.length,
+                hasExplicit: Boolean(explicitBtn || iconBtn),
+                chipDisabled,
+              };
             },
             {
               tIdx: reqTurnIdx,
@@ -11948,6 +11998,15 @@ export async function downloadGeneratedFile(
 
         if (!located?.ok) {
           void collectFileDomProbe(page, reqTurnIdx).catch(() => null);
+          if (located?.turnsPresent && reqSource === "generated") {
+            const err = createRelayError(
+              410,
+              "ATTACHMENT_EXPIRED",
+              "This generated file is no longer available upstream. Please ask Gemini to generate it again."
+            );
+            err.retryMode = "generate";
+            throw err;
+          }
           const err = createRelayError(404, "NOT_FOUND", located?.message || "Could not find the generated file download entry");
           err.retryMode = "fetch";
           throw err;
@@ -12315,6 +12374,7 @@ export async function downloadGeneratedFile(
           }
         };
 
+        let anyObservedExpiredStatus = 0;
         const clickAndCapture = async (locator, dlTimeout) => {
           const clickStartTs = Date.now();
           let settled = false;
@@ -12324,8 +12384,12 @@ export async function downloadGeneratedFile(
             if (settled) return;
             try {
               const status = Number(resp.status?.() || 0);
-              if (status < 200 || status >= 300) return;
               const url = String(resp.url?.() || "");
+              if ((status === 404 || status === 410) && isAllowedGoogleUrl(url) && isGeneratedFileDownloadUrl(url)) {
+                anyObservedExpiredStatus = status;
+                return;
+              }
+              if (status < 200 || status >= 300) return;
               if (!isAllowedGoogleUrl(url)) return;
               const headers = resp.headers?.() || {};
               const ct = String(headers["content-type"] || "").toLowerCase();
@@ -12559,6 +12623,15 @@ export async function downloadGeneratedFile(
             }
           }
           if (!capturedResult) {
+            if (anyObservedExpiredStatus === 404 || anyObservedExpiredStatus === 410 || located?.chipDisabled) {
+              const err = createRelayError(
+                410,
+                "ATTACHMENT_EXPIRED",
+                "This generated file is no longer available upstream. Please ask Gemini to generate it again."
+              );
+              err.retryMode = "generate";
+              throw err;
+            }
             const err = createRelayError(502, "UPSTREAM_BUSY", "Upstream file download did not start");
             err.retryMode = "fetch";
             throw err;
@@ -12741,8 +12814,52 @@ export async function downloadGeneratedFile(
   } catch (err) {
     if (isAbortError(err) || controller.signal.aborted) throw err;
     const normalized = normalizeActionError(err);
+    // CSV/TSV previewTable safety net for non-Canvas Python sandbox chips:
+    // only after real upstream download fails (expired sandbox kernel),
+    // never for Office/PDF/binary formats, and never on auth expiry.
+    const isDelimitedFormat = reqFormat === "csv" || reqFormat === "tsv";
+    const isUpstreamExpiredOrMissing =
+      normalized.status !== 401 &&
+      normalized.code !== "SLOT_AUTH_EXPIRED" &&
+      (normalized.status === 404 ||
+        normalized.status === 410 ||
+        normalized.code === "ATTACHMENT_EXPIRED" ||
+        normalized.code === "MEDIA_TOKEN_EXPIRED" ||
+        normalized.code === "NOT_FOUND" ||
+        normalized.code === "UPSTREAM_BUSY");
+    if (reqSource !== "canvas" && isDelimitedFormat && isUpstreamExpiredOrMissing && previewTable) {
+      const delimiter = reqFormat === "tsv" ? "\t" : ",";
+      const fallbackBuf = serializePreviewTableDelimited(previewTable, delimiter);
+      if (fallbackBuf?.length) {
+        const fallbackName = sanitizeMediaFilename(
+          preserveRequestedFilename("", reqName, `data.${reqFormat}`),
+          `data.${reqFormat}`
+        );
+        const fallbackMime =
+          reqFormat === "tsv"
+            ? "text/tab-separated-values; charset=utf-8"
+            : "text/csv; charset=utf-8";
+        if (typeof onStreamReady === "function") {
+          await onStreamReady({
+            stream: Readable.from([fallbackBuf]),
+            filename: fallbackName,
+            mimeType: fallbackMime,
+            contentLength: String(fallbackBuf.length),
+            pipeline,
+          });
+        }
+        return {
+          ok: true,
+          filename: fallbackName,
+          mimeType: fallbackMime,
+          previewTableFallback: true,
+          zeroDiskDirectStream: false,
+        };
+      }
+    }
     if (!normalized.retryMode) {
-      normalized.retryMode = normalized.status === 401 ? "generate" : "fetch";
+      normalized.retryMode =
+        normalized.status === 401 || normalized.code === "ATTACHMENT_EXPIRED" ? "generate" : "fetch";
     }
     normalized.cid = normalized.cid || cleanCid;
     if (normalized.turnIndex === undefined) normalized.turnIndex = reqTurnIdx;

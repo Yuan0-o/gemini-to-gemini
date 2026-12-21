@@ -367,6 +367,9 @@ export function normalizeMediaItem(raw, fallbackIndex = 0) {
     ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
     turnIndex: Number.isInteger(Number(raw.turnIndex)) && Number(raw.turnIndex) >= 0 ? Number(raw.turnIndex) : -1,
     itemIndex: Number.isInteger(Number(raw.itemIndex)) && Number(raw.itemIndex) >= 0 ? Number(raw.itemIndex) : fallbackIndex,
+    ...(raw.kindOrdinal !== undefined && raw.kindOrdinal !== null && raw.kindOrdinal !== "" && Number.isInteger(Number(raw.kindOrdinal)) && Number(raw.kindOrdinal) >= 0
+      ? { kindOrdinal: Number(raw.kindOrdinal) }
+      : {}),
     slotKind: String(raw.slotKind || (raw.isUserAttachment ? "userAttachment" : "media")),
     itemKey: mediaId || `__media_${fallbackIndex}`,
     kind,

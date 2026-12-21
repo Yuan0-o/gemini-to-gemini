@@ -848,6 +848,14 @@ export function partitionUserAttachments(userAttachments = [], attachmentsMeta =
     } else {
       fileAttachments.push({
         mediaId: String(raw.mediaId ?? "").trim(),
+        ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
+        ...(raw.assetExpired ? { assetExpired: true } : {}),
+        ...(Number.isInteger(Number(raw.turnIndex)) && Number(raw.turnIndex) >= 0 ? { turnIndex: Number(raw.turnIndex) } : {}),
+        ...(Number.isInteger(Number(raw.itemIndex)) && Number(raw.itemIndex) >= 0 ? { itemIndex: Number(raw.itemIndex) } : {}),
+        ...(raw.kindOrdinal !== undefined && raw.kindOrdinal !== null && raw.kindOrdinal !== "" && Number.isInteger(Number(raw.kindOrdinal)) && Number(raw.kindOrdinal) >= 0
+          ? { kindOrdinal: Number(raw.kindOrdinal) }
+          : {}),
+        ...(raw.slotKind ? { slotKind: String(raw.slotKind) } : {}),
         kind: kind || "file",
         name: String(raw.name ?? raw.filename ?? "Untitled file").trim() || "Untitled file",
         mimeType: String(raw.mimeType ?? "").trim(),

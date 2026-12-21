@@ -49,6 +49,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   PROXY_10808_ERROR: 502,
   SLOT_AUTH_EXPIRED: 401,
   MEDIA_TOKEN_EXPIRED: 410,
+  ATTACHMENT_EXPIRED: 410,
   UPSTREAM_TIMEOUT: 504,
   UPSTREAM_BUSY: 503,
   UNSUPPORTED_FILE: 400,
@@ -191,6 +192,7 @@ export function createMediaStreamRelay({
   // assetStore === false disables server-side persistence (tests / opt-out);
   // undefined uses the shared DATA_DIR store.
   const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
+  const bgRangePersistInFlight = new Set();
   if (typeof getSlotContext !== "function") {
     throw new TypeError("createMediaStreamRelay requires a getSlotContext(slotId, req) function");
   }
@@ -395,9 +397,10 @@ export function createMediaStreamRelay({
         }
       }
 
-      const doStreamRequest = (headers) =>
+      let activeTargetUrl = targetUrl;
+      const doStreamRequest = (headers, urlOverride = activeTargetUrl) =>
         streamRequest(
-          targetUrl,
+          urlOverride,
           {
             method,
             headers,
@@ -409,6 +412,7 @@ export function createMediaStreamRelay({
           },
           effectiveProxy
         );
+      let activeCookieHeader = cookieHeader;
       upstream = await doStreamRequest(forwardHeaders);
       // Instant-"expired" root cause: the ephemeral rd-gg upstream URL
       // refuses (403/404) when fetched with a stale cookie snapshot, long
@@ -422,13 +426,30 @@ export function createMediaStreamRelay({
       ) {
         upstream.abort();
         const freshCookies = String(
-          (await slotCtx.getGoogleCookieHeader(targetUrl, { forceRefresh: true }).catch(() => "")) || ""
+          (await slotCtx.getGoogleCookieHeader(activeTargetUrl, { forceRefresh: true }).catch(() => "")) || ""
         );
-        if (freshCookies && freshCookies !== cookieHeader) {
-          upstream = await doStreamRequest({ ...forwardHeaders, cookie: freshCookies });
-        } else if (freshCookies) {
+        if (freshCookies) {
+          activeCookieHeader = freshCookies;
           upstream = await doStreamRequest({ ...forwardHeaders, cookie: freshCookies });
         }
+      }
+      // FIFE =s0 fallback: if an upgraded lh*.googleusercontent.com/gg/...=s0
+      // URL returns 400/403/404 and the token carries the raw fallback URL
+      // (fb claim), retry once against the raw URL before giving up.
+      const fallbackUrl = String(payload?.fb || "").trim();
+      const postCookieStatus = Number(upstream.status || 0);
+      if (
+        (postCookieStatus === 400 || postCookieStatus === 403 || postCookieStatus === 404) &&
+        fallbackUrl &&
+        fallbackUrl !== activeTargetUrl &&
+        isAllowedGoogleUrl(fallbackUrl) &&
+        !clientClosed
+      ) {
+        upstream.abort();
+        activeTargetUrl = fallbackUrl;
+        const fbHeaders = { ...forwardHeaders };
+        if (activeCookieHeader) fbHeaders.cookie = activeCookieHeader;
+        upstream = await doStreamRequest(fbHeaders, activeTargetUrl);
       }
 
       if (clientClosed || res.destroyed || res.writableEnded) {
@@ -524,18 +545,113 @@ export function createMediaStreamRelay({
         res.flushHeaders();
       }
 
-      // Tee-on-200 into the server asset store (full GET only, never Range
-      // partials): the first successful relay persists the bytes so later
-      // devices / post-expiry loads serve from disk. Oversized streams stop
-      // collecting and simply are not cached.
+      // Tee into the server asset store on full 200 GET OR full-range 206 GET
+      // (bytes 0-(total-1)/total — browsers send `Range: bytes=0-` for
+      // <video>/<audio>, which previously prevented Veo/Lyria persistence).
+      // For partial 206 responses (e.g. first chunk of a large video), kick off
+      // a deduped background non-Range fetch so the full media lands in
+      // UserAssetStore for 30 days.
+      const hasRangeHeader = Boolean(getHeaderSingle(req.headers, "range"));
+      const contentRangeHeader = String(getHeaderSingle(upstream.headers, "content-range") || "").trim();
+      const crMatch = contentRangeHeader.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+      const crStart = crMatch ? Number(crMatch[1]) : -1;
+      const crEnd = crMatch ? Number(crMatch[2]) : -1;
+      const crTotal = crMatch && crMatch[3] !== "*" ? Number(crMatch[3]) : null;
+      const isComplete206 = Boolean(
+        upStatus === 206 &&
+          crMatch &&
+          crStart === 0 &&
+          crTotal !== null &&
+          crTotal > 0 &&
+          crEnd === crTotal - 1 &&
+          resolvedAssetStore &&
+          crTotal <= resolvedAssetStore.maxFileBytes
+      );
       const teeEligible = Boolean(
         resolvedAssetStore &&
-          upStatus === 200 &&
           method === "GET" &&
-          !getHeaderSingle(req.headers, "range") &&
           payload?.c &&
-          payload?.mid
+          payload?.mid &&
+          ((upStatus === 200 && !hasRangeHeader) || isComplete206)
       );
+      const persistBufferToAssetStore = (buffer, mimeHeader) => {
+        if (!resolvedAssetStore || !Buffer.isBuffer(buffer) || buffer.length === 0) return;
+        try {
+          const existingStub = resolvedAssetStore.findStubByMedia?.({
+            cid: String(payload.c || ""),
+            mediaId: String(payload.mid || ""),
+            slotId: payloadSlotId,
+          });
+          resolvedAssetStore.put({
+            ...(existingStub?.assetId ? { assetId: existingStub.assetId } : {}),
+            ownerUserId: String(payload.ow || payload.u || "").trim(),
+            slotId: payloadSlotId,
+            cid: String(payload.c || ""),
+            mediaId: String(payload.mid || ""),
+            filename: payload.fn || "media.bin",
+            mimeType: sanitizeMimeType(mimeHeader || payload.ct, "application/octet-stream"),
+            kind: payload.k || "image",
+            source: existingStub?.source || "generated-media",
+            buffer,
+          });
+        } catch {}
+      };
+      if (
+        !teeEligible &&
+        upStatus === 206 &&
+        method === "GET" &&
+        resolvedAssetStore &&
+        payload?.c &&
+        payload?.mid &&
+        (crTotal === null || crTotal <= resolvedAssetStore.maxFileBytes) &&
+        !resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid, slotId: payloadSlotId })
+      ) {
+        const bgKey = `${payloadSlotId}|${payload.c}|${payload.mid}`;
+        if (!bgRangePersistInFlight.has(bgKey)) {
+          bgRangePersistInFlight.add(bgKey);
+          void (async () => {
+            let bgUpstream = null;
+            try {
+              const bgHeaders = { referer: "https://gemini.google.com/" };
+              if (activeCookieHeader) bgHeaders.cookie = activeCookieHeader;
+              bgUpstream = await streamRequest(
+                activeTargetUrl,
+                {
+                  method: "GET",
+                  headers: bgHeaders,
+                  timeoutMs: upstreamTimeoutMs,
+                  maxRedirects,
+                  isAllowedRedirectHost: (_nextHost, nextUrl) => isAllowedGoogleUrl(nextUrl.toString()),
+                  isSameSiteHost: (curHost, nextHost) => isSameGoogleSite(curHost, nextHost),
+                },
+                effectiveProxy
+              );
+              if (Number(bgUpstream?.status) !== 200) return;
+              const bgCt = String(getHeaderSingle(bgUpstream.headers, "content-type") || "").toLowerCase();
+              if (bgCt.includes("text/html") && !isGeneratedHtmlFile) return;
+              const bgChunks = [];
+              let bgTotal = 0;
+              for await (const chunk of bgUpstream.stream) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                bgTotal += buf.length;
+                if (bgTotal > resolvedAssetStore.maxFileBytes) {
+                  bgUpstream.abort?.();
+                  return;
+                }
+                bgChunks.push(buf);
+              }
+              if (bgTotal > 0) {
+                persistBufferToAssetStore(Buffer.concat(bgChunks, bgTotal), bgCt);
+              }
+            } catch {
+              // Best-effort background persistence for partial 206 streams.
+            } finally {
+              try { bgUpstream?.abort?.(); } catch {}
+              bgRangePersistInFlight.delete(bgKey);
+            }
+          })().catch(() => {});
+        }
+      }
       const teeChunks = [];
       let teeBytes = 0;
       let teeOverflow = false;
@@ -557,22 +673,10 @@ export function createMediaStreamRelay({
         : null;
       const persistTee = () => {
         if (!tee || teeOverflow || teeBytes === 0) return;
-        try {
-          resolvedAssetStore.put({
-            ownerUserId: String(payload.ow || payload.u || "").trim(),
-            slotId: payloadSlotId,
-            cid: String(payload.c || ""),
-            mediaId: String(payload.mid || ""),
-            filename: payload.fn || "media.bin",
-            mimeType: sanitizeMimeType(
-              getHeaderSingle(upstream.headers, "content-type") || payload.ct,
-              "application/octet-stream"
-            ),
-            kind: payload.k || "image",
-            source: "generated-media",
-            buffer: Buffer.concat(teeChunks, teeBytes),
-          });
-        } catch {}
+        persistBufferToAssetStore(
+          Buffer.concat(teeChunks, teeBytes),
+          getHeaderSingle(upstream.headers, "content-type")
+        );
       };
 
       // Body idle watchdog: upstreamTimeoutMs only covers response headers, so
