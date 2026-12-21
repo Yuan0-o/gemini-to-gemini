@@ -186,6 +186,7 @@ export function createMediaStreamRelay({
   store = defaultConfigStore,
   assetStore = undefined,
   isInternallyShared = null,
+  isSlotAllowedForUser = null,
 } = {}) {
   // assetStore === false disables server-side persistence (tests / opt-out);
   // undefined uses the shared DATA_DIR store.
@@ -259,8 +260,16 @@ export function createMediaStreamRelay({
     // revoking the share immediately cuts media access. Everything else
     // cross-slot stays strictly 403.
     let sharedReadAllowed = false;
+    // Account history: token owner allowed on the origin slot may stream
+    // it while another slot is active (revoked/disabled stays 403).
+    let ownerHistoryAllowed = false;
     if (req.user?.role !== "admin" && req.user?.slotId && String(req.user.slotId).trim() !== payloadSlotId) {
-      if (
+      if (typeof isSlotAllowedForUser === "function") {
+        try { ownerHistoryAllowed = Boolean(await isSlotAllowedForUser(reqUserId, payloadSlotId)); } catch {}
+      }
+      if (ownerHistoryAllowed) {
+        // fall through to asset/upstream serving below
+      } else if (
         payload?.sh === 1 &&
         String(payload?.c ?? "").trim() &&
         typeof isInternallyShared === "function"
@@ -292,7 +301,7 @@ export function createMediaStreamRelay({
           const reqSlotId = String(req.user?.slotId ?? "").trim();
           const slotMatches = !meta.slotId || !reqSlotId || meta.slotId === reqSlotId;
           const authorized =
-            (meta.ownerUserId === reqUserId && (slotMatches || sharedReadAllowed)) ||
+            (meta.ownerUserId === reqUserId && (slotMatches || sharedReadAllowed || ownerHistoryAllowed)) ||
             req.user?.role === "admin" ||
             (sharedReadAllowed && String(meta.cid || "").replace(/^c_/, "") === String(payload.c).replace(/^c_/, ""));
           if (authorized) {

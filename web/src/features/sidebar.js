@@ -146,6 +146,13 @@ export function compareConversationOrder(a, b) {
   };
   const ga = groupOf(a);
   const gb = groupOf(b);
+  // Account history: ranks only comparable within one origin slot.
+  const aOrigin = String(a?.originSlotId || a?.slotId || "");
+  const bOrigin = String(b?.originSlotId || b?.slotId || "");
+  if (aOrigin && bOrigin && aOrigin !== bOrigin &&
+      Number(a?.updatedAt) && Number(b?.updatedAt)) {
+    return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+  }
   if (ga !== gb) return ga - gb;
   if (ga === 1) {
     const rankDiff = rankOf(a) - rankOf(b);

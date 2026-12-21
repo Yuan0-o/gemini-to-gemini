@@ -504,15 +504,23 @@ test("multi-slot isolation: logical conversations, orphans, assets, failover, sl
     "hello"
   );
 
+  const streamSlots = [];
   const runtime = createServerRuntime({
     dbInstance: db,
     slotPoolInstance: pool,
     startClusterSync: false,
     workspaceRouterOverrides: {
       assetStore,
-      chatApi: {
+      conversationsMod: {
         listConversations: async () => ({ items: [], pinnedItems: [] }),
-        getConversation: async (_rt, cid) => ({ cid, title: "Loaded", turns: [] }),
+        getConversation: async (rt, opts) => ({ cid: opts.cid, title: "Loaded", turns: [], _slot: rt.slotId }),
+      },
+      chatActionsMod: {
+        streamChatMessage: async (rt, opts, emit) => {
+          streamSlots.push({ slotId: rt.slotId, cid: opts.cid });
+          emit("done", { cid: opts.cid, stopped: false });
+          return { cid: opts.cid, turn: { markdown: "ok" } };
+        },
       },
     },
   });
@@ -533,29 +541,57 @@ test("multi-slot isolation: logical conversations, orphans, assets, failover, sl
     body: JSON.stringify({ username: "jessica", password: "pass1234", slotTarget: "slot-b" }),
   }).then((r) => r.json());
 
-  // On Slot B: sees conv_on_b ONLY — NOT conv_on_a, NOT conv_orphan_c!
+  // Account history on Slot B: own chats from BOTH allowed slots, NOT orphan (revoked slot-c)
   const listB = await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
     headers: { Authorization: `Bearer ${loginB.token}` },
   }).then((r) => r.json());
   const cidsB = (listB.items || []).map((x) => x.cid);
   assert.equal(cidsB.includes("conv_on_b"), true);
-  assert.equal(cidsB.includes("conv_on_a"), false, "Slot A logical conversation must not leak into Slot B");
+  assert.equal(cidsB.includes("conv_on_a"), true, "Slot A history shows while Slot B active");
+  assert.equal(listB.items.find((x) => x.cid === "conv_on_a")?.originSlotId, "slot-a");
+  assert.equal(listB.ownedCids.includes("conv_on_a"), true);
   assert.equal(cidsB.includes("conv_orphan_c"), false, "Orphan logical conversation must not appear on non-default Slot B");
 
-  // On Slot A (default): sees conv_on_a AND conv_orphan_c, NOT conv_on_b!
+  // On Slot A (default): account history + orphan, incl conv_on_b
   const listA = await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
     headers: { Authorization: `Bearer ${loginA.token}` },
   }).then((r) => r.json());
   const cidsA = (listA.items || []).map((x) => x.cid);
   assert.equal(cidsA.includes("conv_on_a"), true);
   assert.equal(cidsA.includes("conv_orphan_c"), true, "Orphan logical conversation appears on default slot");
-  assert.equal(cidsA.includes("conv_on_b"), false, "Slot B logical conversation must not leak into Slot A");
+  assert.equal(cidsA.includes("conv_on_b"), true, "Slot B history shows while Slot A active");
 
-  // Direct hit on Slot B for Slot A's logical conversation -> 404
+  // Direct hit on Slot B for Slot A's conversation -> 200, served from origin slot-a
   const directAOnB = await fetch(`${srv.baseUrl}/api/gemini/conversations/conv_on_a`, {
     headers: { Authorization: `Bearer ${loginB.token}` },
   });
-  assert.equal(directAOnB.status, 404);
+  assert.equal(directAOnB.status, 200);
+  assert.equal((await directAOnB.json())._slot, "slot-a");
+
+  // Continuation while Slot B active routes to origin slot-a
+  const cont = await fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${loginB.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ cid: "conv_on_a", prompt: "continue", requestId: "req_cont_a" }),
+  });
+  assert.equal(cont.status, 200);
+  await cont.text();
+  assert.deepEqual(streamSlots.at(-1), { slotId: "slot-a", cid: "conv_on_a" });
+
+  // Other user (bob, slot-b only) cannot open jessica's slot-a chat or asset
+  const loginBob = await fetch(`${srv.baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "bob", password: "pass1234" }),
+  }).then((r) => r.json());
+  const bobDirect = await fetch(`${srv.baseUrl}/api/gemini/conversations/conv_on_a`, {
+    headers: { Authorization: `Bearer ${loginBob.token}` },
+  });
+  assert.equal(bobDirect.status, 403);
+  const bobList = await fetch(`${srv.baseUrl}/api/gemini/conversations`, {
+    headers: { Authorization: `Bearer ${loginBob.token}` },
+  }).then((r) => r.json());
+  assert.equal((bobList.items || []).some((x) => x.cid === "conv_on_a" || x.cid === "conv_on_b"), false);
 
   // Direct hit on Slot B for orphan -> 404
   const directOrphanOnB = await fetch(`${srv.baseUrl}/api/gemini/conversations/conv_orphan_c`, {
@@ -563,7 +599,7 @@ test("multi-slot isolation: logical conversations, orphans, assets, failover, sl
   });
   assert.equal(directOrphanOnB.status, 404);
 
-  // Asset isolation: Slot A asset requested from Slot A -> 200; from Slot B -> 403; from Slot B with shareToken -> 200
+  // Asset account-history: owner from Slot B -> 200; bob -> 403; shareToken -> 200
   const assetOnA = await fetch(`${srv.baseUrl}/api/gemini/assets/asset_a1`, {
     headers: { Authorization: `Bearer ${loginA.token}` },
   });
@@ -572,7 +608,11 @@ test("multi-slot isolation: logical conversations, orphans, assets, failover, sl
   const assetOnB = await fetch(`${srv.baseUrl}/api/gemini/assets/asset_a1`, {
     headers: { Authorization: `Bearer ${loginB.token}` },
   });
-  assert.equal(assetOnB.status, 403);
+  assert.equal(assetOnB.status, 200, "owner attachment loads while another allowed slot active");
+  const assetBob = await fetch(`${srv.baseUrl}/api/gemini/assets/asset_a1`, {
+    headers: { Authorization: `Bearer ${loginBob.token}` },
+  });
+  assert.equal(assetBob.status, 403);
 
   const share = pool.registerInternalShare("conv_on_a", { slotId: "slot-a", userId: "u-1" });
   const assetOnBShared = await fetch(

@@ -1026,6 +1026,17 @@ export function createWorkspaceRouter({
           assetStore: resolvedAssetStore || false,
           // Shared-read media tokens (sh claim) are honored cross-slot only
           // while the internal share row is still active/unrevoked.
+          // Account history: owner may stream media from any enabled
+          // slot they are allowed on, not only the active slot. Token
+          // already binds user+slot+cid; this only widens active-slot.
+          isSlotAllowedForUser: (uid, slotId) => {
+            if (!dbHandle) return false;
+            try {
+              if (!isUserSlotAllowed(dbHandle, uid, slotId)) return false;
+              const row = dbHandle.prepare("SELECT enabled FROM gemini_slots WHERE id = ?").get(slotId);
+              return !row || Boolean(row.enabled);
+            } catch { return false; }
+          },
           isInternallyShared: (cid, slotId) => {
             if (!dbHandle) return false;
             try {
@@ -1155,14 +1166,49 @@ export function createWorkspaceRouter({
     return err;
   };
 
+  // Account history: a user's own chats from every ENABLED slot they are
+  // allowed on are visible/openable regardless of the session's active
+  // slot; opening/continuing routes to the conversation's origin slot.
+  const enabledAllowedLocalSlotIds = (userId, fallbackSlotId = "") => {
+    const fallback = String(fallbackSlotId || "").trim();
+    if (!dbHandle) return fallback ? [fallback] : [];
+    try {
+      const allowed = [...getAllowedLocalSlotIds(dbHandle, userId)];
+      if (!allowed.length) return fallback ? [fallback] : [];
+      const rows = dbHandle.prepare(
+        `SELECT id FROM gemini_slots WHERE enabled = 1 AND id IN (${allowed.map(() => "?").join(",")})`
+      ).all(...allowed);
+      const enabled = new Set(rows.map((r) => String(r.id)));
+      // Slots with no gemini_slots row (unit fakes / legacy) stay usable;
+      // only an explicit disabled row removes a slot from history.
+      const known = new Set(dbHandle.prepare(
+        `SELECT id FROM gemini_slots WHERE id IN (${allowed.map(() => "?").join(",")})`
+      ).all(...allowed).map((r) => String(r.id)));
+      const out = allowed.filter((id) => enabled.has(id) || !known.has(id));
+      if (fallback && !out.includes(fallback) && isUserSlotAllowed(dbHandle, userId, fallback)) out.unshift(fallback);
+      return out.length ? out : (fallback ? [fallback] : []);
+    } catch {
+      return fallback ? [fallback] : [];
+    }
+  };
+  const isSlotEnabledForHistory = (slotId) => {
+    if (!dbHandle || !slotId) return true;
+    try {
+      const row = dbHandle.prepare("SELECT enabled FROM gemini_slots WHERE id = ?").get(slotId);
+      return !row || Boolean(row.enabled);
+    } catch { return true; }
+  };
+
   const isLogicalVisibleOnSlot = (lc, ownerUid, currentSlotId, { fromCluster = false } = {}) => {
     if (!lc) return false;
     const lcSlot = String(lc.activeSlotId || "").trim();
     const curSlot = String(currentSlotId || "").trim();
     if (!lcSlot || lcSlot === curSlot) return true;
     if (fromCluster || !dbHandle) return true;
-    const allowedLocal = getAllowedLocalSlotIds(dbHandle, ownerUid);
-    if (allowedLocal.has(lcSlot)) return false;
+    // Origin slot still allowed (and enabled): account history shows it
+    // from any active slot. Origin revoked: orphan, default slot only
+    // (lazy-migration path), never on other slots.
+    if (enabledAllowedLocalSlotIds(ownerUid, curSlot).includes(lcSlot)) return true;
     const defaultLocal = getDefaultLocalSlotId(dbHandle, ownerUid);
     return Boolean(defaultLocal && curSlot === defaultLocal);
   };
@@ -1234,8 +1280,9 @@ export function createWorkspaceRouter({
 
     if (cleanCid && allowInternalSharedRead && !isAdmin) {
       const ownOwner =
-        boundSlotId && typeof slotPool.getConversationOwner === "function"
-          ? slotPool.getConversationOwner(cleanCid, boundSlotId)
+        typeof slotPool.getConversationOwner === "function"
+          ? slotPool.getConversationOwner(cleanCid, boundSlotId) ||
+            slotPool.getConversationOwner(cleanCid)
           : null;
       const isSelfOwned = Boolean(ownOwner && ownOwner.userId === userId);
       if (!isSelfOwned && typeof slotPool.getInternalShare === "function") {
@@ -1248,6 +1295,53 @@ export function createWorkspaceRouter({
           sharedOwnerUserId = String(shareRec.ownerUserId || "").trim();
         }
       }
+    }
+
+    // Account-history origin routing: an owned conversation living on
+    // another slot the user is allowed on (enabled) is served from its
+    // origin slot — view, attachments/media/files, rename/pin/delete/
+    // share, and continuation all stay on the origin Google account.
+    // Client-supplied slot overrides remain blocked above; origin is
+    // derived server-side from ownership/logical records only. Revoked
+    // or disabled origins keep the orphan/lazy-migration behavior.
+    let originSlotId = "";
+    if (cleanCid && !isSharedRead && !fromCluster && boundSlotId) {
+      try {
+        const logical = migrationManager ? migrationManager.getLogicalConversation(cleanCid) : null;
+        let candidate = "";
+        let candidateOwner = "";
+        if (logical?.activeSlotId) {
+          candidate = String(logical.activeSlotId).trim();
+          candidateOwner = String(logical.ownerUserId || "").trim();
+        }
+        if ((!candidate || candidate === boundSlotId) && typeof slotPool.getConversationOwner === "function") {
+          const ownerAny = slotPool.getConversationOwner(cleanCid);
+          if (ownerAny?.slotId && ownerAny.slotId !== boundSlotId) {
+            candidate = String(ownerAny.slotId).trim();
+            candidateOwner = String(ownerAny.userId || "").trim();
+          }
+        }
+        if ((!candidate || candidate === boundSlotId) && dbHandle) {
+          const row = dbHandle.prepare(
+            `SELECT slot_id, user_id FROM user_conversations
+              WHERE deleted_at IS NULL AND (local_conv_id IN (?, ?) OR cid IN (?, ?))
+              ORDER BY (user_id = ?) DESC, updated_at DESC LIMIT 1`
+          ).get(cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`, userId);
+          if (row?.slot_id && String(row.slot_id) !== boundSlotId) {
+            candidate = String(row.slot_id).trim();
+            candidateOwner = String(row.user_id || "").trim();
+          }
+        }
+        if (
+          candidate && candidate !== boundSlotId &&
+          (candidateOwner === userId || isAdmin) &&
+          isSlotEnabledForHistory(candidate) &&
+          (isAdmin || enabledAllowedLocalSlotIds(userId, boundSlotId).includes(candidate))
+        ) {
+          originSlotId = candidate;
+          effectiveSlotId = candidate;
+        }
+      } catch {}
     }
 
     if (!effectiveSlotId) {
@@ -1372,6 +1466,8 @@ export function createWorkspaceRouter({
     return {
       userId,
       slotId: effectiveSlotId,
+      activeSlotId: boundSlotId,
+      originSlotId: originSlotId || effectiveSlotId,
       cid: cleanCid,
       runtime,
       isSharedRead,
@@ -1949,7 +2045,13 @@ export function createWorkspaceRouter({
         sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Cross-user media access is not allowed"));
         return;
       }
-      if (!sameSlot && !shareAllowed) {
+      // Account history: owner (or admin) may fetch attachments from any
+      // enabled slot they are allowed on, whatever slot is active.
+      const ownerHistoryAllowed = Boolean(
+        meta.slotId && (isAdminUser(req.user) ||
+          (isOwner && enabledAllowedLocalSlotIds(userId, activeSlotId).includes(meta.slotId)))
+      );
+      if (!sameSlot && !shareAllowed && !ownerHistoryAllowed) {
         sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Cross-slot media access is not allowed"));
         return;
       }
@@ -2297,6 +2399,12 @@ export function createWorkspaceRouter({
         : String(req.query?.ownerUserId || req.query?.owner || "").trim();
       const offset = /^\d+$/.test(cursor) ? Number(cursor) : 0;
       const dbBacked = typeof slotPool.listConversationsFromDb === "function" && slotPool.strictCidIsolation !== false;
+      // Account history: own chats from all enabled allowed slots.
+      // Admin all/unowned scope stays on the active slot (unassigned
+      // merge is active-slot upstream); admin "mine" is account history.
+      const historySlotIds = (!isAdmin || scope === "mine") && !req.user?.fromCluster
+        ? enabledAllowedLocalSlotIds(userId, slotId)
+        : [slotId];
 
       let result = null;
       let enrichByCid = new Map();
@@ -2356,13 +2464,16 @@ export function createWorkspaceRouter({
         // rank sort below, never on corrupted timestamps beforehand.
         const pageLimit = Math.min(200, Math.max(1, limit || 40));
         result = slotPool.listConversationsFromDb({
-          slotId, userId, isAdmin, ownerFilterUserId, query: q,
+          slotId, slotIds: historySlotIds, userId, isAdmin, ownerFilterUserId, query: q,
           pinnedOnly: req.query?.pinnedOnly === "1" || req.query?.pinnedOnly === "true",
           limit: Math.min(500, offset + pageLimit + 250), offset: 0,
         }) || { items: [], pinnedItems: [], hasMore: false, nextCursor: null };
         dbHasMoreBeyond = Boolean(result.hasMore);
         const enrich = (it) => {
-          const src = enrichByCid.get(normalizeCid(it.cid));
+          // Upstream enrichment is active-slot only; never title/rank a
+          // cross-slot row from a same-cid active-slot entry.
+          const src = (!it.originSlotId || it.originSlotId === slotId)
+            ? enrichByCid.get(normalizeCid(it.cid)) : null;
           const betterTitle = src && !isGenericConversationTitle(src.title) ? src.title : it.title;
           return {
             ...it,
@@ -2424,7 +2535,7 @@ export function createWorkspaceRouter({
       const ownedCids = enforceCidFilter
         ? (dbBacked && isAdmin
             ? [...(result.pinnedItems || []), ...(result.items || [])].map((i) => normalizeCid(i.cid)).filter(Boolean)
-            : slotPool.listUserConversationIds(userId, slotId))
+            : slotPool.listUserConversationIds(userId, historySlotIds))
         : [];
       const ownedSet = dbBacked ? null
         : enforceCidFilter ? new Set(ownedCids.map((c) => normalizeCid(c)).filter(Boolean)) : null;
@@ -2437,7 +2548,7 @@ export function createWorkspaceRouter({
         const curTitle = String(it.title || "").trim();
         let nextTitle = curTitle;
         if (isGenericConversationTitle(curTitle) && localCache) {
-          const better = localCache.resolveBetterTitle(slotId, cid, curTitle);
+          const better = localCache.resolveBetterTitle(it.originSlotId || slotId, cid, curTitle);
           if (better && better !== curTitle) {
             nextTitle = better;
           }
@@ -2457,8 +2568,8 @@ export function createWorkspaceRouter({
       // upgrades any optimistic __pending__<requestId> rows even if user switched away before data.cid arrived!
       const resolvedJobs = [];
       const userSlotJobs = Array.from(streamJobs.values())
-        .filter((j) => !j.isTemporary && !j.deleted && j.userId === userId && j.slotId === slotId &&
-                       !isDeletedOnSlot(slotId, j.cid) && !isDeletedAnySlot(j.cid) &&
+        .filter((j) => !j.isTemporary && !j.deleted && j.userId === userId && historySlotIds.includes(j.slotId) &&
+                       !isDeletedOnSlot(j.slotId, j.cid) && !isDeletedAnySlot(j.cid) &&
                        !isDeletedAnySlot(j.localConvId))
         .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
 
@@ -2474,6 +2585,7 @@ export function createWorkspaceRouter({
             title: job.provisionalTitle || "New chat",
             mode: job.mode || "chat",
             model: job.model || "",
+            originSlotId: job.slotId,
           });
         }
       }
@@ -2500,6 +2612,7 @@ export function createWorkspaceRouter({
                 activeRequestId: job.requestId,
                 mode: job.mode || "chat",
                 model: job.model || "",
+                originSlotId: job.slotId,
               });
             }
             continue;
@@ -2537,12 +2650,14 @@ export function createWorkspaceRouter({
               activeRequestId: job.requestId,
               mode: job.mode || "chat",
               model: job.model || "",
+              originSlotId: job.slotId,
             });
           }
         }
       }
 
-      // Merge logical conversations (only current slot, plus orphans not in user's allow-list on default slot)
+      // Merge logical conversations (account history: all allowed slots,
+      // plus orphans not in user's allow-list on default slot)
       if (migrationManager && (dbBacked || !cursor)) {
         const fromCluster = Boolean(req.user?.fromCluster);
         const allLogical = migrationManager.listLogicalConversationsForUser(userId);
@@ -2550,11 +2665,11 @@ export function createWorkspaceRouter({
           isLogicalVisibleOnSlot(lc, userId, slotId, { fromCluster })
         );
         const byLocalId = new Map();
-        const byUpstreamOnActiveSlot = new Map();
+        const byUpstreamOnOriginSlot = new Map();
         for (const lc of logicalList) {
           byLocalId.set(lc.localConvId, lc);
-          if (lc.activeSlotId === slotId && lc.upstreamConvId) {
-            byUpstreamOnActiveSlot.set(lc.upstreamConvId, lc);
+          if (lc.activeSlotId && lc.upstreamConvId) {
+            byUpstreamOnOriginSlot.set(`${lc.activeSlotId}|${lc.upstreamConvId}`, lc);
           }
         }
 
@@ -2563,8 +2678,10 @@ export function createWorkspaceRouter({
           const out = [];
           for (const it of list) {
             const rawCid = normalizeCid(it?.cid || it?.id);
-            // Prefer active-slot upstream match first so A -> B -> A migrations dedupe onto the latest generation
-            const lc = byUpstreamOnActiveSlot.get(rawCid) || byLocalId.get(rawCid) || null;
+            // Prefer origin-slot upstream match so A -> B -> A migrations
+            // dedupe onto the latest generation, cross-slot rows included.
+            const lc = byUpstreamOnOriginSlot.get(`${it.originSlotId || slotId}|${rawCid}`) ||
+              byLocalId.get(rawCid) || null;
             if (lc) {
               if (seenLogicalIds.has(lc.localConvId)) continue;
               seenLogicalIds.add(lc.localConvId);
@@ -2572,6 +2689,7 @@ export function createWorkspaceRouter({
                 ...it,
                 cid: lc.localConvId,
                 id: lc.localConvId,
+                originSlotId: lc.activeSlotId || it.originSlotId || slotId,
                 title: isGenericConversationTitle(it.title) && lc.title ? lc.title : it.title,
               });
             } else {
@@ -2593,14 +2711,14 @@ export function createWorkspaceRouter({
         for (const lc of logicalList) {
           if (seenLogicalIds.has(lc.localConvId)) continue;
           if (qLower && !String(lc.title || "").toLowerCase().includes(qLower)) continue;
-          if (lc.activeSlotId === slotId) {
+          if (historySlotIds.includes(lc.activeSlotId)) {
             let hasOwnership = false, hasTurns = false;
             if (dbHandle) {
               try {
                 hasOwnership = Boolean(dbHandle.prepare(
                   `SELECT 1 AS x FROM user_conversations
                     WHERE user_id = ? AND (local_conv_id IN (?, ?) OR (slot_id = ? AND cid IN (?, ?))) LIMIT 1`
-                ).get(userId, lc.localConvId, `c_${lc.localConvId}`, slotId,
+                ).get(userId, lc.localConvId, `c_${lc.localConvId}`, lc.activeSlotId,
                       normalizeCid(lc.upstreamConvId), `c_${normalizeCid(lc.upstreamConvId)}`));
               } catch {}
               try {
@@ -2612,9 +2730,10 @@ export function createWorkspaceRouter({
             if (!hasOwnership && !(Number(lc.migrationGen || 0) > 0 && hasTurns)) continue;
           }
           seenLogicalIds.add(lc.localConvId);
-          const rankSrc =
-            enrichByCid.get(normalizeCid(lc.upstreamConvId)) ||
-            enrichByCid.get(normalizeCid(lc.localConvId));
+          const rankSrc = lc.activeSlotId === slotId
+            ? enrichByCid.get(normalizeCid(lc.upstreamConvId)) ||
+              enrichByCid.get(normalizeCid(lc.localConvId))
+            : null;
           const item = {
             cid: lc.localConvId,
             id: lc.localConvId,
@@ -2627,6 +2746,7 @@ export function createWorkspaceRouter({
             isGenerating: false,
             mode: normalizeChatMode(lc.mode || lc.taskMeta?.mode),
             model: sanitizeRequestedModel(lc.model),
+            originSlotId: lc.activeSlotId || slotId,
           };
           if (lc.pinned) {
             enrichedPinned.push(item);

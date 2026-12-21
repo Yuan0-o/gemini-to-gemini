@@ -145,9 +145,16 @@ export function compareConversationOrder(a, b) {
   };
   const ga = groupOf(a);
   const gb = groupOf(b);
-  if (ga !== gb) return ga - gb;
   const aUpdated = Number(a?.updatedAt) || 0;
   const bUpdated = Number(b?.updatedAt) || 0;
+  // Account history merges slots: upstream ranks are only comparable
+  // within one slot, so cross-slot rows order chronologically.
+  const aOrigin = String(a?.originSlotId || a?.slotId || "");
+  const bOrigin = String(b?.originSlotId || b?.slotId || "");
+  if (aOrigin && bOrigin && aOrigin !== bOrigin && aUpdated && bUpdated) {
+    return bUpdated - aUpdated;
+  }
+  if (ga !== gb) return ga - gb;
   if (ga === 1) {
     const rankDiff = rankOf(a) - rankOf(b);
     if (rankDiff !== 0) return rankDiff;
@@ -4075,8 +4082,10 @@ export class SlotPoolManager extends EventEmitter {
 
   listUserConversationIds(userId, slotId) {
     const uid = String(userId ?? "").trim();
-    const sid = String(slotId ?? "").trim();
-    if (!uid || !sid) return [];
+    const slotIds = [...new Set((Array.isArray(slotId) ? slotId : [slotId])
+      .map((s) => String(s ?? "").trim()).filter(Boolean))];
+    const sid = slotIds[0] || "";
+    if (!uid || !slotIds.length) return [];
 
     const ordered = [];
     const seen = new Set();
@@ -4085,11 +4094,11 @@ export class SlotPoolManager extends EventEmitter {
       try {
         const rows = this.db
           .prepare(
-            `SELECT uc.cid FROM user_conversations uc WHERE uc.user_id = ? AND uc.slot_id = ? AND uc.deleted_at IS NULL
+            `SELECT uc.cid FROM user_conversations uc WHERE uc.user_id = ? AND uc.slot_id IN (${slotIds.map(() => "?").join(",")}) AND uc.deleted_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE (d.slot_id = uc.slot_id AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.cid,1,2)='c_' THEN substr(uc.cid,3) ELSE uc.cid END)) OR (uc.local_conv_id <> '' AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.local_conv_id,1,2)='c_' THEN substr(uc.local_conv_id,3) ELSE uc.local_conv_id END)))
            ORDER BY uc.updated_at DESC`
           )
-          .all(uid, sid);
+          .all(uid, ...slotIds);
         for (const r of rows) {
           const c = normalizeCid(r?.cid);
           if (c && !seen.has(c)) {
@@ -4104,7 +4113,7 @@ export class SlotPoolManager extends EventEmitter {
     // (e.g. a quarantined legacy row) must never re-show a chat to a user.
     if (!this.db?.prepare) {
       for (const [k, v] of this._cidOwners.entries()) {
-        if (v && !v.isTemp && v.userId === uid && v.slotId === sid && !seen.has(k) && !this.isConversationDeleted(sid, k)) {
+        if (v && !v.isTemp && v.userId === uid && slotIds.includes(v.slotId) && !seen.has(k) && !this.isConversationDeleted(v.slotId, k)) {
           seen.add(k);
           ordered.push(k);
         }
@@ -4403,15 +4412,17 @@ export class SlotPoolManager extends EventEmitter {
   }
 
   /** DB-backed per-user list/search: pagination can never be starved by other users. */
-  listConversationsFromDb({ slotId, userId, isAdmin = false, ownerFilterUserId = "", query = "", pinnedOnly = false, limit = 40, offset = 0 } = {}) {
-    const sid = String(slotId || "").trim();
+  listConversationsFromDb({ slotId, slotIds = null, userId, isAdmin = false, ownerFilterUserId = "", query = "", pinnedOnly = false, limit = 40, offset = 0 } = {}) {
+    const allSlotIds = [...new Set((Array.isArray(slotIds) && slotIds.length ? slotIds : [slotId])
+      .map((s) => String(s || "").trim()).filter(Boolean))];
+    const sid = allSlotIds[0] || "";
     const uid = String(userId || "").trim();
     if (!sid || !this.db?.prepare) return null;
     const lim = Math.min(500, Math.max(1, Number(limit) || 40));
     const off = Math.max(0, Number(offset) || 0);
-    const where = ["uc.slot_id = ?", "uc.deleted_at IS NULL",
+    const where = [`uc.slot_id IN (${allSlotIds.map(() => "?").join(",")})`, "uc.deleted_at IS NULL",
       "NOT EXISTS (SELECT 1 FROM deleted_conversations d WHERE (d.slot_id = uc.slot_id AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.cid,1,2)='c_' THEN substr(uc.cid,3) ELSE uc.cid END)) OR (uc.local_conv_id <> '' AND (CASE WHEN substr(d.cid,1,2)='c_' THEN substr(d.cid,3) ELSE d.cid END) = (CASE WHEN substr(uc.local_conv_id,1,2)='c_' THEN substr(uc.local_conv_id,3) ELSE uc.local_conv_id END)))"];
-    const params = [sid];
+    const params = [...allSlotIds];
     if (!isAdmin) { where.push("uc.user_id = ?"); params.push(uid); }
     else if (ownerFilterUserId === "__unowned__") { where.push("(uc.user_id = '' OR uc.user_id IS NULL)"); }
     else if (ownerFilterUserId) { where.push("uc.user_id = ?"); params.push(String(ownerFilterUserId)); }
@@ -4443,7 +4454,7 @@ export class SlotPoolManager extends EventEmitter {
     }
     try {
       const rows = this.db.prepare(
-        `SELECT uc.cid, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
+        `SELECT uc.cid, uc.slot_id, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
                 uc.snippet, uc.local_conv_id, uc.source, uc.upstream_rank, uc.upstream_rank_synced_at,
                 u.username AS owner_username
            FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id
@@ -4472,6 +4483,7 @@ export class SlotPoolManager extends EventEmitter {
         upstreamRank: r.upstream_rank === null || r.upstream_rank === undefined ? null : Number(r.upstream_rank),
         upstreamRankSyncedAt: Number(r.upstream_rank_synced_at) || 0,
         snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
+        originSlotId: String(r.slot_id || sid),
         ...(q ? { matchedQuery: true } : {}),
         url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
         isTemp: false, isGenerating: false,
