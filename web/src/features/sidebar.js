@@ -1799,7 +1799,15 @@ export function createSidebar(options = {}) {
           tierBadge.textContent = tierBadgeText;
           accountHeader.appendChild(tierBadge);
         }
-        sections.push([accountHeader]);
+        const usage = doc.createElement("div");
+        usage.className = "gem-ws-popover-usage";
+        usage.textContent = "Usage …";
+        api.getQuota?.().then((r) => {
+          const q = r?.quota;
+          const fmt = (w) => w ? `${w.leftPct}% left${w.resetAt ? " · resets " + new Date(w.resetAt).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : ""}` : "—";
+          usage.textContent = q?.fiveHour ? `5-hour ${fmt(q.fiveHour)} · Weekly ${fmt(q.weekly)}` : "Usage unavailable";
+        }).catch(() => { usage.textContent = "Usage unavailable"; });
+        sections.push([accountHeader, usage]);
       }
 
       // Workspace switcher section: shown only when the user has 2+ allowed slots.

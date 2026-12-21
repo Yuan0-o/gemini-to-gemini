@@ -97,6 +97,7 @@ import {
   resolveAccountTier,
 } from "./model-tier.mjs";
 import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
+import { quotaFromSnapshot, readQuotaInPage } from "./slot-quota.mjs";
 /**
  * M06B Modular Slot Pool Orchestration Foundation:
  * - Decoupled from admin/login modules via dependency injection and the locked SlotPool operational
@@ -997,6 +998,25 @@ export class GeminiSlotRuntime {
     return tier === "pro" || tier === "ultra";
   }
 
+  // On-demand quota: cached 60s, pooled tab to /usage, never main page.
+  async getQuota({ refresh = false } = {}) {
+    const now = this.pool.nowFn();
+    if (this._quota && (!refresh || now - this._quotaAt < 60_000)) return this._quota;
+    if (this._quotaInFlight) return this._quotaInFlight;
+    this._quotaInFlight = (async () => {
+      try {
+        const snap = await this.runConcurrentPageTask(async (rt) => {
+          await rt.page.goto("https://gemini.google.com/usage", { waitUntil: "domcontentloaded", timeout: 20000 });
+          await rt.page.waitForTimeout(1500);
+          return rt.page.evaluate(readQuotaInPage);
+        }, { timeoutMs: 30000 });
+        const q = quotaFromSnapshot(snap, this.pool.nowFn());
+        if (q) { this._quota = q; this._quotaAt = this.pool.nowFn(); }
+      } catch {}
+      return this._quota || { supported: null, fiveHour: null, weekly: null, fetchedAt: null, stale: true };
+    })().finally(() => { this._quotaInFlight = null; });
+    return this._quotaInFlight;
+  }
   getAccountTier() {
     return resolveAccountTier(
       this.cachedGoogleProfile?.tier || this.lastHealth?.googleTier || "",

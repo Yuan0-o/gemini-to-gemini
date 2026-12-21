@@ -289,7 +289,7 @@ export function createSlotPicker({
       const sub = doc.createElement("span");
       sub.className = "gem-slot-sub";
       const loc = slot.isRemote ? (String(slot.nodeName || "").trim() || "Remote") : "Local";
-      sub.textContent = `${loc} · ${meta.label}`;
+      sub.textContent = `${loc} · ${meta.label}` + (slot.quota?.fiveHour ? ` · 5h ${slot.quota.fiveHour.leftPct}% · Wk ${slot.quota.weekly?.leftPct ?? "—"}%` : "");
 
       body.appendChild(topRow);
       body.appendChild(sub);

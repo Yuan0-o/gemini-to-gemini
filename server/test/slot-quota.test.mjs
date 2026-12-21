@@ -1,0 +1,13 @@
+import test from "node:test"; import assert from "node:assert/strict";
+import { parseQuotaText } from "../src/slot-quota.mjs";
+import { listAllowed, isAllowed } from "../src/user-slots.mjs";
+test("quota parse",()=>{ const q=parseQuotaText("Current usage 38% resets 15:40 Weekly limit 12%"); assert.equal(q.fiveHour.leftPct,62); assert.equal(q.weekly.leftPct,88); assert.equal(parseQuotaText("nope"),null); });
+test("ZZY all slots dynamic", async () => {
+  const { default: Database } = await import("better-sqlite3").catch(()=>({default:null}));
+  if (!Database) return;
+  const db=new Database(":memory:");
+  db.exec("CREATE TABLE users(id TEXT,username TEXT,slot_id TEXT,created_at TEXT);CREATE TABLE gemini_slots(id TEXT,enabled INT,created_at TEXT);CREATE TABLE user_slots(user_id TEXT,slot_target TEXT,local_slot_id TEXT,remote_node_id TEXT,remote_slot_id TEXT,is_default INT,sort_order INT,last_used_at INT,created_at TEXT);");
+  db.prepare("INSERT INTO users VALUES('u1','ZZY','s1','')").run();
+  db.prepare("INSERT INTO gemini_slots VALUES('s1',1,''),('s2',1,'')").run();
+  assert.equal(listAllowed(db,"u1").length,2); assert.equal(isAllowed(db,"u1","s2"),true);
+});

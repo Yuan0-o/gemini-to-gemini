@@ -364,6 +364,7 @@ export function createServerRuntime({
           isDefault: Boolean(entry.isDefault),
           isActive: Boolean(activeClean && activeClean === entry.target),
           lastUsedAt: Number(entry.lastUsedAt || 0),
+          quota: rt?._quota ? { fiveHour: rt._quota.fiveHour, weekly: rt._quota.weekly, blockedUntil: rt._quota.blockedUntil || null, fetchedAt: rt._quota.fetchedAt || null } : null,
         });
       }
     }

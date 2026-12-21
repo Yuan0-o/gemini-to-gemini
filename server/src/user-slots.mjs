@@ -85,11 +85,31 @@ function readLegacyUserSlotEntry(db, userId) {
   }
 }
 
+export const PRIMARY_ALL_SLOTS_USERNAME = "zzy";
+export function isPrimaryAllSlotsUser(db, userId) {
+  try {
+    const row = db.prepare("SELECT username FROM users WHERE id = ?").get(String(userId||""));
+    return String(row?.username||"").trim().toLowerCase() === PRIMARY_ALL_SLOTS_USERNAME;
+  } catch { return false; }
+}
+function mergePrimaryAllSlots(db, uid, entries) {
+  if (!isPrimaryAllSlotsUser(db, uid)) return entries;
+  try {
+    const slots = db.prepare("SELECT id FROM gemini_slots WHERE enabled = 1 ORDER BY created_at ASC, id ASC").all();
+    const seen = new Set(entries.map(e=>e.target));
+    const out=[...entries];
+    for (const r of slots) {
+      const id=String(r.id||"").trim(); if(!id||seen.has(id)) continue;
+      out.push({userId:uid,target:id,slotTarget:id,localSlotId:id,remoteNodeId:"",remoteSlotId:"",isRemote:false,isDefault:out.length===0,sortOrder:out.length,lastUsedAt:0,createdAt:""});
+    }
+    return out;
+  } catch { return entries; }
+}
 export function listAllowed(db, userId) {
   const uid = String(userId ?? "").trim();
   if (!db?.prepare || !uid) return [];
   if (!hasUserSlotsTable(db)) {
-    return readLegacyUserSlotEntry(db, uid);
+    return mergePrimaryAllSlots(db, uid, readLegacyUserSlotEntry(db, uid));
   }
   try {
     const rows = db
@@ -102,9 +122,9 @@ export function listAllowed(db, userId) {
       )
       .all(uid);
     if (!rows.length) {
-      return readLegacyUserSlotEntry(db, uid);
+      return mergePrimaryAllSlots(db, uid, readLegacyUserSlotEntry(db, uid));
     }
-    return rows.map((r) => {
+    return mergePrimaryAllSlots(db, uid, rows.map((r) => {
       const remoteNodeId = String(r.remote_node_id || "").trim();
       const remoteSlotId = String(r.remote_slot_id || "").trim();
       const isRemote = Boolean(remoteNodeId && remoteSlotId);
@@ -123,7 +143,7 @@ export function listAllowed(db, userId) {
         lastUsedAt: Number(r.last_used_at || 0),
         createdAt: String(r.created_at || ""),
       };
-    });
+    }));
   } catch {
     return [];
   }
@@ -162,6 +182,9 @@ export function isAllowed(db, userId, targetOrSlotId) {
   if (!db?.prepare || !uid || !raw) return false;
   const parsed = parseTarget(raw);
   if (!parsed.target) return false;
+  if (!parsed.isRemote && isPrimaryAllSlotsUser(db, uid)) {
+    try { return Boolean(db.prepare("SELECT 1 AS x FROM gemini_slots WHERE id = ? AND enabled = 1").get(parsed.localSlotId)); } catch {}
+  }
   if (!hasUserSlotsTable(db)) {
     const legacy = readLegacyUserSlotEntry(db, uid);
     return legacy.some((item) => item.target === parsed.target || (!parsed.isRemote && item.localSlotId === parsed.localSlotId));

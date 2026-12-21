@@ -1944,6 +1944,7 @@ export function createApiClient({
   const logout = () => requestJson("/api/auth/logout", { method: "POST" });
   const getMe = () => requestJson("/api/auth/me");
   const getGeminiStatus = () => requestJson("/api/gemini/status");
+  const getQuota = () => requestJson("/api/gemini/quota?refresh=1");
   const getModels = () => requestJson("/api/gemini/models");
 
   // ===== Conversations and temporary chats =====
@@ -2547,6 +2548,7 @@ export function createApiClient({
     logout,
     getMe,
     getGeminiStatus,
+    getQuota,
     getModels,
     listConversations,
     getConversation,
