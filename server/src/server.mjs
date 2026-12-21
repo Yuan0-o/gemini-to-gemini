@@ -375,7 +375,9 @@ export function createServerRuntime({
     }
     if (String(role || "").toLowerCase() !== "admin") {
       const nicks = assignSlotNicknames(out);
-      out.forEach((slot, i) => { slot.name = nicks[i]; slot.description = ""; slot.nodeName = slot.isRemote ? "Remote" : ""; });
+      // Nickname only the slot (Google account) name; nodeName is an
+      // admin-chosen infrastructure label, not account-identifying.
+      out.forEach((slot, i) => { slot.name = nicks[i]; slot.description = ""; if (!slot.isRemote) slot.nodeName = ""; });
     }
     return out;
   }
@@ -1225,7 +1227,6 @@ export function createServerRuntime({
 
     if (req.user.role !== "admin" && slotName) {
       slotName = slotNickname(slotName, activeSlotTargetForNick(req));
-      remoteNodeName = isRemote ? "Remote" : remoteNodeName;
     }
     const effectiveSlotId =
       formatCompositeSlotTarget({
