@@ -3,6 +3,7 @@ import express from "express";
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
 import { ensurePendingUserTurn } from "./pending-turn.mjs";
+import { slotNickname } from "./slot-nickname.mjs";
 import { verifyMediaToken } from "./relay-provider.mjs";
 import {
   isGenericConversationTitle,
@@ -2214,6 +2215,9 @@ export function createWorkspaceRouter({
         delete safeStatus.googleAccount;
         delete safeStatus.googleDisplayName;
         delete safeStatus.googleEmail;
+        safeStatus.name = slotNickname(safeStatus.name, slotId);
+        safeStatus.slotName = safeStatus.name;
+        safeStatus.description = "";
         if (safeStatus.health && typeof safeStatus.health === "object") {
           safeStatus.health = { ...safeStatus.health };
           delete safeStatus.health.googleAccount;
@@ -2273,6 +2277,10 @@ export function createWorkspaceRouter({
       const { slotId, runtime } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const force = req.query?.force === "1" || req.query?.force === "true";
       const data = await slotPool.getSlotModels(slotId, { force, signal: tracker.signal });
+      if (!isAdminUser(req.user) && data && typeof data === "object") {
+        if ("name" in data) data.name = slotNickname(data.name, slotId);
+        delete data.googleAccount; delete data.googleDisplayName; delete data.googleEmail;
+      }
       const taskAccess = taskAccessFor(req, slotId, runtime, data?.taskModeAvailable);
       res.json({
         ok: true,

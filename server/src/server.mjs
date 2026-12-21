@@ -24,6 +24,7 @@ import {
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
 import { slotPool } from "./slot-pool.mjs";
+import { assignSlotNicknames, slotNickname } from "./slot-nickname.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
 import { createAdminRouter } from "./admin-routes.mjs";
@@ -295,7 +296,7 @@ export function createServerRuntime({
     return null;
   }
 
-  function buildAllowedSlotsForUser(userId, activeTarget = "") {
+  function buildAllowedSlotsForUser(userId, activeTarget = "", role = "") {
     const entries = listAllowed(dbInstance, userId);
     if (!entries.length) return [];
     const activeClean = String(activeTarget || "").trim();
@@ -372,14 +373,21 @@ export function createServerRuntime({
         });
       }
     }
+    if (String(role || "").toLowerCase() !== "admin") {
+      const nicks = assignSlotNicknames(out);
+      out.forEach((slot, i) => { slot.name = nicks[i]; slot.description = ""; slot.nodeName = slot.isRemote ? "Remote" : ""; });
+    }
     return out;
   }
 
+  function activeSlotTargetForNick(req) {
+    return String(req.user?.activeSlotTarget || req.user?.slotId || req.user?.remoteSlotId || "");
+  }
   function createSessionForUser(user, { slotTarget = "", now = Date.now() } = {}) {
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = now + 7 * 24 * 3600 * 1000;
     const multiReady = hasUserSlotsTable(dbInstance) && hasSessionActiveSlotColumn(dbInstance);
-    const allowedSlots = buildAllowedSlotsForUser(user.id, "");
+    const allowedSlots = buildAllowedSlotsForUser(user.id, "", user.role);
     const enabledSlots = allowedSlots.filter((s) => s.enabled);
 
     let activeTarget = "";
@@ -544,7 +552,7 @@ export function createServerRuntime({
     }
 
     // Session target is empty or revoked (missed JOIN).
-    const allowedSlots = buildAllowedSlotsForUser(row.id, "");
+    const allowedSlots = buildAllowedSlotsForUser(row.id, "", row.role);
     const enabledSlots = allowedSlots.filter((s) => s.enabled);
     const wasRevoked = Boolean(sessionTarget);
 
@@ -1183,7 +1191,7 @@ export function createServerRuntime({
     }
     touchLastUsed(dbInstance, req.user.id, entry.target, now);
 
-    const allowedSlots = buildAllowedSlotsForUser(req.user.id, entry.target);
+    const allowedSlots = buildAllowedSlotsForUser(req.user.id, entry.target, req.user.role);
     res.json({
       ok: true,
       activeSlotTarget: entry.target,
@@ -1215,6 +1223,10 @@ export function createServerRuntime({
       slotEnabled = slot ? Boolean(slot.enabled) : false;
     }
 
+    if (req.user.role !== "admin" && slotName) {
+      slotName = slotNickname(slotName, activeSlotTargetForNick(req));
+      remoteNodeName = isRemote ? "Remote" : remoteNodeName;
+    }
     const effectiveSlotId =
       formatCompositeSlotTarget({
         slotId: req.user.slotId || null,
@@ -1223,7 +1235,7 @@ export function createServerRuntime({
       }) || null;
 
     const activeSlotTarget = String(req.user.activeSlotTarget || effectiveSlotId || "").trim();
-    const allowedSlots = buildAllowedSlotsForUser(req.user.id, activeSlotTarget);
+    const allowedSlots = buildAllowedSlotsForUser(req.user.id, activeSlotTarget, req.user.role);
 
     res.json({
       ok: true,
