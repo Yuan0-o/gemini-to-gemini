@@ -212,6 +212,8 @@ export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fi
       const url = new URL(rawUrl, "http://local.invalid");
       if (filename) url.searchParams.set("filename", filename);
       if (format) url.searchParams.set("format", format);
+      const healFileId = String(out.fileId || out.mediaId || "").trim();
+      if (healFileId) url.searchParams.set("fileId", healFileId);
       if (tIdx !== null && !url.searchParams.has("turnIndex")) {
         url.searchParams.set("turnIndex", String(tIdx));
       }
@@ -224,6 +226,9 @@ export function healGeneratedFileMetadata(file, { cid = "", turnIndex = null, fi
     out.downloadUrl =
       `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file` +
       `?turnIndex=${tIdx}&fileIndex=${fIdx}&filename=${encodeURIComponent(filename)}` +
+      (String(out.fileId || out.mediaId || "").trim()
+        ? `&fileId=${encodeURIComponent(String(out.fileId || out.mediaId).trim())}`
+        : "") +
       (out.source ? `&source=${encodeURIComponent(String(out.source))}` : "") +
       (out.canvasId ? `&canvasId=${encodeURIComponent(String(out.canvasId))}` : "") +
       (format ? `&format=${encodeURIComponent(format)}` : "");

@@ -12,7 +12,8 @@ import {
   OVERLAY_TYPES,
   overlayManager as defaultOverlayManager,
 } from "../core/overlay-manager.js";
-import { apiClient as defaultApiClient } from "../core/api-client.js";
+import { apiClient as defaultApiClient, buildMediaDescriptor } from "../core/api-client.js";
+import { resolveMediaBlob } from "../core/media-cache.js";
 import {
   MEDIA_KINDS,
   MEDIA_STATES,
@@ -25,6 +26,7 @@ import {
   buildRemixReferencePayload,
   copyImageAsPngToClipboard,
   createMediaRecoveryController,
+  trackBlobUrl,
   registerDefaultLightbox,
 } from "./media-gallery.js";
 
@@ -488,7 +490,32 @@ export function createLightbox({
     } else {
       const img = doc.createElement("img");
       img.className = "gem-lb-image";
-      img.src = active.streamUrl;
+      // Cache/recovery first (descriptor) so an expired token renews
+      // instead of a broken stage; raw src only as fallback.
+      void resolveMediaBlob({
+        cid: active.cid || cid,
+        mediaId: active.mediaId,
+        streamUrl: active.streamUrl,
+        fetchBlob: async () => {
+          const fetched = await apiClient.fetchMediaWithRecovery({
+            url: active.streamUrl,
+            cid: active.cid || cid,
+            mediaId: active.mediaId,
+            descriptor: buildMediaDescriptor(active),
+            refreshOnForbidden: true,
+            onRefreshing: () => {},
+          });
+          if (fetched?.url && fetched.url !== active.streamUrl) active.streamUrl = fetched.url;
+          return fetched.response.blob();
+        },
+      })
+        .then(({ blob }) => {
+          if (domRefs?.activeMediaEl !== img) return;
+          img.src = blob ? trackBlobUrl(blob) : active.streamUrl;
+        })
+        .catch(() => {
+          if (domRefs?.activeMediaEl === img && !img.src) img.src = active.streamUrl;
+        });
       img.alt = active.alt || UI_COPY.canvasMedia.fullscreenView;
       img.draggable = false;
       img.addEventListener("load", () => {
@@ -1114,6 +1141,7 @@ export function createLightbox({
         url: active.streamUrl,
         cid: active.cid || cid,
         mediaId: active.mediaId,
+        descriptor: buildMediaDescriptor(active),
         refreshOnForbidden: true,
         onRefreshing: () => {},
       });

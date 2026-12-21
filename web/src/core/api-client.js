@@ -288,6 +288,29 @@ export function generateUploadId() {
   return `upl_${generateUuidLike()}`;
 }
 
+/**
+ * Stable media descriptor for /media/refresh: coordinates let the server
+ * match the exact fresh candidate even when its RAM registry is cold
+ * (restart / local-cache hit) and many media items share the conversation.
+ */
+export function buildMediaDescriptor(item = {}) {
+  const mediaId = String(item?.mediaId || item?.fileId || "").trim();
+  if (!mediaId) return null;
+  const kind = String(item?.kind || "").trim().toLowerCase();
+  const turnIndex = Number(item?.turnIndex);
+  const itemIndex = Number(item?.itemIndex);
+  return {
+    mediaId,
+    ...( ["image", "video", "audio", "file"].includes(kind) ? { kind } : {}),
+    ...(Number.isInteger(turnIndex) && turnIndex >= 0 ? { turnIndex } : {}),
+    ...(Number.isInteger(itemIndex) && itemIndex >= 0 ? { itemIndex } : {}),
+    ...(item?.slotKind ? { slotKind: String(item.slotKind) } : {}),
+    ...(item?.filename || item?.name
+      ? { filename: String(item.filename || item.name).slice(0, 240) }
+      : {}),
+  };
+}
+
 export function generateRequestId() {
   return `req_${generateUuidLike()}`;
 }
@@ -1544,7 +1567,10 @@ export function createApiClient({
     };
   }
 
-  async function refreshMediaTokens({ cid = "", mediaIds = [], shareToken = "" } = {}) {
+  async function refreshMediaTokens({ cid = "", mediaIds = [], mediaDescriptors = [], shareToken = "" } = {}) {
+    const descriptors = (Array.isArray(mediaDescriptors) ? mediaDescriptors : [])
+      .map((d) => buildMediaDescriptor(d))
+      .filter(Boolean);
     const normalizedIds = Array.isArray(mediaIds)
       ? mediaIds.map((id) => String(id ?? "").trim()).filter(Boolean)
       : [];
@@ -1552,14 +1578,15 @@ export function createApiClient({
       method: "POST",
       body: {
         cid: String(cid ?? "").trim(),
-        mediaIds: normalizedIds,
+        mediaIds: normalizedIds.length ? normalizedIds : descriptors.map((d) => d.mediaId),
+        ...(descriptors.length ? { media: descriptors } : {}),
         ...(String(shareToken || "").trim() ? { shareToken: String(shareToken).trim() } : {}),
       },
       context: "media",
     });
   }
 
-  async function refreshSingleMediaDedup({ cid = "", mediaId = "", signal = null } = {}) {
+  async function refreshSingleMediaDedup({ cid = "", mediaId = "", descriptor = null, signal = null } = {}) {
     const normalizedCid = String(cid ?? "").trim();
     const normalizedMediaId = String(mediaId ?? "").trim();
     if (!normalizedMediaId) {
@@ -1575,9 +1602,14 @@ export function createApiClient({
     if (!inFlight) {
       // Do not bind a single caller's AbortSignal to the shared deduped request, preventing abort contagion!
       inFlight = (async () => {
+        const desc = buildMediaDescriptor({ ...(descriptor || {}), mediaId: normalizedMediaId });
         const res = await requestJson("/api/gemini/media/refresh", {
           method: "POST",
-          body: { cid: normalizedCid, mediaIds: [normalizedMediaId] },
+          body: {
+            cid: normalizedCid,
+            mediaIds: [normalizedMediaId],
+            ...(desc ? { media: [desc] } : {}),
+          },
           context: "media",
         });
         return extractRefreshedMediaItem(res, normalizedMediaId);
@@ -1612,6 +1644,7 @@ export function createApiClient({
     url,
     cid = "",
     mediaId = "",
+    descriptor = null,
     signal = null,
     refreshOnForbidden = true,
     onRefreshing = onMediaRefreshing,
@@ -1671,7 +1704,7 @@ export function createApiClient({
 
     let refreshedItem = null;
     try {
-      refreshedItem = await refreshSingleMediaDedup({ cid, mediaId, signal });
+      refreshedItem = await refreshSingleMediaDedup({ cid, mediaId, descriptor, signal });
     } catch (refreshErr) {
       const translated = translateError(refreshErr, { role, context: "media_exhausted" });
       throw new ApiError(translated.message, {
@@ -1723,6 +1756,7 @@ export function createApiClient({
   async function resolveRefreshedMediaUrl({
     cid = "",
     mediaId = "",
+    descriptor = null,
     currentUrl = "",
     attemptedCount = 0,
     probeFirst = false,
@@ -1783,7 +1817,7 @@ export function createApiClient({
     });
 
     try {
-      const refreshedItem = await refreshSingleMediaDedup({ cid, mediaId, signal });
+      const refreshedItem = await refreshSingleMediaDedup({ cid, mediaId, descriptor, signal });
       const nextUrl = String(refreshedItem?.streamUrl ?? "").trim();
       if (!nextUrl) {
         return {
@@ -2117,6 +2151,49 @@ export function createApiClient({
     );
   };
 
+  // ===== Task mode / computer panel =====
+  const openTaskStream = (cid, streamOpts = {}) =>
+    openSseStream(`/api/gemini/task/stream?cid=${encodeURIComponent(String(cid ?? ""))}`, {
+      idleTimeoutMs: 0,
+      ...streamOpts,
+      method: "GET",
+      allowReconnect: true,
+    });
+  const takeoverTask = (cid) =>
+    requestJson("/api/gemini/task/takeover", {
+      method: "POST",
+      body: { cid: String(cid ?? "") },
+      context: "mutation",
+      timeoutMs: 20000,
+    });
+  const releaseTask = (cid, { reason = "released", useBeacon = false, force = false } = {}) => {
+    const body = { cid: String(cid ?? ""), reason: String(reason || "released"), ...(force ? { force: true } : {}) };
+    if (useBeacon) {
+      const beaconFn = resolveSendBeacon();
+      if (beaconFn) {
+        const payload =
+          typeof Blob === "function"
+            ? new Blob([JSON.stringify(body)], { type: "text/plain" })
+            : JSON.stringify(body);
+        const ok = Boolean(beaconFn(resolveUrl("/api/gemini/task/release"), payload));
+        return Promise.resolve({ ok, beacon: true });
+      }
+      return requestJson("/api/gemini/task/release", {
+        method: "POST", body, keepalive: true, timeoutMs: 8000,
+      });
+    }
+    return requestJson("/api/gemini/task/release", {
+      method: "POST", body, context: "mutation", timeoutMs: 15000,
+    });
+  };
+  const sendTaskInput = (cid, input = {}) =>
+    requestJson("/api/gemini/task/input", {
+      method: "POST",
+      body: { cid: String(cid ?? ""), input: input && typeof input === "object" ? input : {} },
+      context: "mutation",
+      timeoutMs: 15000,
+    });
+
   // ===== Canvas API =====
   const openCanvas = (cid, payload = {}, { signal = null } = {}) =>
     requestJson(`/api/gemini/conversations/${encodeURIComponent(String(cid ?? ""))}/canvas/open`, {
@@ -2399,6 +2476,7 @@ export function createApiClient({
     cancelFileUpload,
     fetchMediaWithRecovery,
     resolveRefreshedMediaUrl,
+    resolveUrl,
     getHealth,
     login,
     logout,
@@ -2425,6 +2503,10 @@ export function createApiClient({
     approveResearchPlan,
     confirmTurnAction,
     triggerInteractiveCardAction,
+    openTaskStream,
+    takeoverTask,
+    releaseTask,
+    sendTaskInput,
     openCanvas,
     syncCanvas,
     exportCanvas,

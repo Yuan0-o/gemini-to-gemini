@@ -709,7 +709,7 @@ test("SlotRuntime multi-tab concurrent pool executes distinct chats in parallel 
     });
     assert.ok(cachedBeforeStop, "Cached conversation should be readable by owner");
     assert.equal(cachedBeforeStop.model, "neon");
-    assert.equal(cachedBeforeStop.mode, "chat", "legacy task mode must coerce to chat");
+    assert.equal(cachedBeforeStop.mode, "task", "task mode is preserved in cache");
     assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].fileType, "ZIP");
     assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].filename, "news_hotspots_2026-12-04.zip");
     assert.equal(cachedBeforeStop.turns[1].generatedFiles[0].fileIndex, 0);

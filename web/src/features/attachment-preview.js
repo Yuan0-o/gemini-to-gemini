@@ -19,7 +19,7 @@
 import { ensureHljs, ensurePdfjs } from "../render/render-vendors.js";
 import { Icons } from "../icons.js";
 import { overlayManager as defaultOverlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
-import { apiClient as defaultApiClient } from "../core/api-client.js";
+import { apiClient as defaultApiClient, buildMediaDescriptor } from "../core/api-client.js";
 import { renderMarkdownPipeline } from "../render/markdown-katex.js";
 import { isSafeMediaStreamUrl, buildMediaDirectDownloadUrl, formatByteSize } from "./media-gallery.js";
 import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
@@ -328,8 +328,10 @@ export async function downloadPreviewAttachment({
     blob = await fetchBlobOverride();
   } else if (localBlob) {
     blob = localBlob;
-  } else if (streamUrl && androidBridge && typeof fetchStreamBlob === "function") {
-    // Bridge needs bytes, not a URL: fetch through the recovery chain.
+  } else if (streamUrl && typeof fetchStreamBlob === "function") {
+    // Always fetch through the recovery chain (Android bridge AND
+    // desktop): a raw ?download=1 href saves a JSON 410 body when the
+    // token/upstream expired.
     blob = await fetchStreamBlob();
   } else if (streamUrl) {
     href = buildMediaDirectDownloadUrl(streamUrl) || streamUrl;
@@ -389,7 +391,8 @@ export function openAttachmentPreview({
   const name = String(attachment.name || attachment.filename || "Attachment").trim() || "Attachment";
   const mimeType = String(attachment.mimeType || "").trim();
   const size = Number(attachment.size) > 0 ? Number(attachment.size) : 0;
-  const mediaId = String(attachment.mediaId || "").trim();
+  const mediaId = String(attachment.mediaId || attachment.fileId || "").trim();
+  const descriptor = buildMediaDescriptor({ ...attachment, mediaId });
   let streamUrl = isSafeMediaStreamUrl(attachment.streamUrl) ? attachment.streamUrl : "";
   const localBlob = attachment.blob instanceof Blob ? attachment.blob : null;
   // Generated/canvas files fetch through their download route instead of
@@ -529,7 +532,7 @@ export function openAttachmentPreview({
     if (fetchBlobOverride) return await fetchBlobOverride();
     if (!streamUrl) throw new Error("This attachment is no longer available to preview.");
     const { response, url } = await apiClient.fetchMediaWithRecovery({
-      url: streamUrl, cid, mediaId, signal: abort?.signal,
+      url: streamUrl, cid, mediaId, descriptor, signal: abort?.signal,
     });
     if (url) streamUrl = url;
     return await response.blob();
@@ -553,7 +556,7 @@ export function openAttachmentPreview({
     }
     if (!streamUrl) throw new Error("This attachment is no longer available to preview.");
     const { response, url } = await apiClient.fetchMediaWithRecovery({
-      url: streamUrl, cid, mediaId, signal: abort?.signal,
+      url: streamUrl, cid, mediaId, descriptor, signal: abort?.signal,
     });
     if (url) streamUrl = url;
     return readResponseTextCapped(response);
@@ -680,7 +683,7 @@ export function openAttachmentPreview({
             retried = true;
             try {
               const res = await apiClient.resolveRefreshedMediaUrl?.({
-                cid, mediaId, currentUrl: streamUrl, probeFirst: false,
+                cid, mediaId, descriptor, currentUrl: streamUrl, probeFirst: false,
               });
               if (res?.ok && res.streamUrl && !destroyed) {
                 streamUrl = res.streamUrl;

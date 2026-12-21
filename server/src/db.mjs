@@ -113,6 +113,8 @@ db.exec(`
     description TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     proxy_override TEXT NOT NULL DEFAULT '',
+    task_mode_policy TEXT NOT NULL DEFAULT 'auto',
+    task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only',
     profile_dir TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -251,6 +253,24 @@ db.exec(`
   }
 }
 
+
+
+/** Idempotent Task-mode slot policy columns (safe defaults: Task auto,
+ * takeover dedicated-only). Works on injected/test DBs too. */
+export function ensureTaskPolicyColumns(targetDb) {
+  if (!targetDb?.prepare) return;
+  try {
+    const cols = new Set(targetDb.prepare("PRAGMA table_info(gemini_slots)").all().map((c) => c.name));
+    if (!cols.size) return;
+    if (!cols.has("task_mode_policy")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN task_mode_policy TEXT NOT NULL DEFAULT 'auto';");
+    }
+    if (!cols.has("task_takeover_policy")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only';");
+    }
+  } catch {}
+}
+ensureTaskPolicyColumns(db);
 
 export function ensureIsolationSchema(targetDb) {
   if (!targetDb || typeof targetDb.exec !== "function") return;
@@ -495,6 +515,7 @@ export function ensureMigrationSchema(targetDb) {
   } catch {}
 
 
+  ensureTaskPolicyColumns(targetDb);
   ensureIsolationSchema(targetDb);
   try {
     const uCols = new Set(targetDb.prepare("PRAGMA table_info(users)").all().map((c) => c.name));

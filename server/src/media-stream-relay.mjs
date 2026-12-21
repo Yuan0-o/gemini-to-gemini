@@ -12,6 +12,7 @@ import {
   sanitizeMimeType,
   verifyMediaToken,
 } from "./relay-provider.mjs";
+import { getUserAssetStore, serveUserAsset } from "./user-asset-store.mjs";
 
 /**
  * Zero-buffering, zero-disk, zero-queue streaming media relay (M01):
@@ -183,7 +184,12 @@ export function createMediaStreamRelay({
   maxRedirects = 5,
   logOutcome = null,
   store = defaultConfigStore,
+  assetStore = undefined,
+  isInternallyShared = null,
 } = {}) {
+  // assetStore === false disables server-side persistence (tests / opt-out);
+  // undefined uses the shared DATA_DIR store.
+  const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
   if (typeof getSlotContext !== "function") {
     throw new TypeError("createMediaStreamRelay requires a getSlotContext(slotId, req) function");
   }
@@ -248,9 +254,54 @@ export function createMediaStreamRelay({
       sendJsonError(req, res, 403, "FORBIDDEN", "The media token has no valid slot binding");
       return;
     }
+    // Cross-slot is allowed ONLY for a shared-read token (sh claim issued
+    // after share-token validation) whose internal share is still active;
+    // revoking the share immediately cuts media access. Everything else
+    // cross-slot stays strictly 403.
+    let sharedReadAllowed = false;
     if (req.user?.role !== "admin" && req.user?.slotId && String(req.user.slotId).trim() !== payloadSlotId) {
-      sendJsonError(req, res, 403, "FORBIDDEN", "Cross-slot media access is not allowed");
-      return;
+      if (
+        payload?.sh === 1 &&
+        String(payload?.c ?? "").trim() &&
+        typeof isInternallyShared === "function"
+      ) {
+        try {
+          sharedReadAllowed = Boolean(
+            await isInternallyShared(String(payload.c).trim(), payloadSlotId)
+          );
+        } catch {
+          sharedReadAllowed = false;
+        }
+      }
+      if (!sharedReadAllowed) {
+        sendJsonError(req, res, 403, "FORBIDDEN", "Cross-slot media access is not allowed");
+        return;
+      }
+    } else if (payload?.sh === 1) {
+      sharedReadAllowed = true;
+    }
+
+    // Server asset cache first: bytes persisted on first successful relay
+    // (or at upload time) survive upstream URL expiry, server restarts,
+    // logout, and device switches. Authorization: asset owner, admin, or
+    // an active shared-read token for the same conversation.
+    if (resolvedAssetStore && payload?.c && payload?.mid) {
+      try {
+        const meta = resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid });
+        if (meta) {
+          const authorized =
+            meta.ownerUserId === reqUserId ||
+            req.user?.role === "admin" ||
+            (sharedReadAllowed && String(meta.cid || "").replace(/^c_/, "") === String(payload.c).replace(/^c_/, ""));
+          if (authorized) {
+            const buffer = resolvedAssetStore.readBuffer(meta);
+            if (buffer) {
+              serveUserAsset(req, res, meta, buffer, { download: isDownloadRequested(req) });
+              return;
+            }
+          }
+        }
+      } catch {}
     }
 
     const targetUrl = String(payload?.url ?? "").trim();
@@ -462,6 +513,57 @@ export function createMediaStreamRelay({
         res.flushHeaders();
       }
 
+      // Tee-on-200 into the server asset store (full GET only, never Range
+      // partials): the first successful relay persists the bytes so later
+      // devices / post-expiry loads serve from disk. Oversized streams stop
+      // collecting and simply are not cached.
+      const teeEligible = Boolean(
+        resolvedAssetStore &&
+          upStatus === 200 &&
+          method === "GET" &&
+          !getHeaderSingle(req.headers, "range") &&
+          payload?.c &&
+          payload?.mid
+      );
+      const teeChunks = [];
+      let teeBytes = 0;
+      let teeOverflow = false;
+      const tee = teeEligible
+        ? new Transform({
+            transform(chunk, _encoding, callback) {
+              if (!teeOverflow) {
+                teeBytes += chunk.length;
+                if (teeBytes > resolvedAssetStore.maxFileBytes) {
+                  teeOverflow = true;
+                  teeChunks.length = 0;
+                } else {
+                  teeChunks.push(Buffer.from(chunk));
+                }
+              }
+              callback(null, chunk);
+            },
+          })
+        : null;
+      const persistTee = () => {
+        if (!tee || teeOverflow || teeBytes === 0) return;
+        try {
+          resolvedAssetStore.put({
+            ownerUserId: String(payload.ow || payload.u || "").trim(),
+            slotId: payloadSlotId,
+            cid: String(payload.c || ""),
+            mediaId: String(payload.mid || ""),
+            filename: payload.fn || "media.bin",
+            mimeType: sanitizeMimeType(
+              getHeaderSingle(upstream.headers, "content-type") || payload.ct,
+              "application/octet-stream"
+            ),
+            kind: payload.k || "image",
+            source: "generated-media",
+            buffer: Buffer.concat(teeChunks, teeBytes),
+          });
+        } catch {}
+      };
+
       // Body idle watchdog: upstreamTimeoutMs only covers response headers, so
       // a stalled body would otherwise hang the client (and the socket) until
       // the client gives up. Abort if no bytes arrive for bodyIdleTimeoutMs.
@@ -488,12 +590,16 @@ export function createMediaStreamRelay({
         });
         armIdleTimer();
         try {
-          await pipeline(upstream.stream, idleGuard, res);
+          if (tee) await pipeline(upstream.stream, idleGuard, tee, res);
+          else await pipeline(upstream.stream, idleGuard, res);
+          persistTee();
         } finally {
           if (idleTimer) clearTimeout(idleTimer);
         }
       } else {
-        await pipeline(upstream.stream, res);
+        if (tee) await pipeline(upstream.stream, tee, res);
+        else await pipeline(upstream.stream, res);
+        persistTee();
       }
     } catch (err) {
       if (upstream) {

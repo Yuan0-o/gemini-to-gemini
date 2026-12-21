@@ -103,24 +103,28 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
     triggerLabel: "Auto",
     title: "Auto",
     subtitle: "Adapts to your needs",
+    taskAllowed: false,
   }),
   Object.freeze({
     id: "helium",
     triggerLabel: "Helium",
     title: "Everyday help",
     subtitle: "Helium",
+    taskAllowed: true,
   }),
   Object.freeze({
     id: "neon",
     triggerLabel: "Neon",
     title: "Deeper analysis",
     subtitle: "4 Neon",
+    taskAllowed: true,
   }),
   Object.freeze({
     id: "carbon",
     triggerLabel: "Carbon",
     title: "Code & complex work",
     subtitle: "4 Carbon",
+    taskAllowed: true,
   }),
 ]);
 
@@ -460,11 +464,13 @@ function normalizeModelEntry(raw) {
   const triggerLabel = String(raw.triggerLabel ?? raw.shortName ?? raw.label ?? raw.title ?? id).trim();
   const title = String(raw.title ?? raw.label ?? triggerLabel).trim();
   const subtitle = String(raw.subtitle ?? raw.description ?? "").trim();
+  const catalog = DEFAULT_COMPOSER_MODELS.find((m) => m.id === normalizeModelId(id));
   return {
     id,
     triggerLabel,
     title,
     subtitle,
+    taskAllowed: catalog ? catalog.taskAllowed : raw.taskAllowed !== false,
   };
 }
 
@@ -488,10 +494,10 @@ export function resolveAvailableModels(models = [], mode = "chat", tier = "") {
     // Catalog labels win so legacy scraped entries (e.g. Hydrogen) relabel
     // to the current model name (Helium).
     return catalog
-      ? { ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle }
+      ? { ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle, taskAllowed: catalog.taskAllowed }
       : scraped;
-  });
-  return ordered.filter(Boolean);
+  }).filter(Boolean);
+  return mode === "task" ? ordered.filter((m) => m.taskAllowed !== false) : ordered;
 }
 
 function resolveObjectUrlApi(win) {
@@ -655,6 +661,7 @@ export function createComposer(options = {}) {
     const currentId = String(state.model ?? "").trim();
     const matched = available.find((m) => m.id === currentId);
     if (matched) return matched;
+    if (state.mode === "task") return available[available.length - 1] || null;
     const autoDefault = available.find((m) => m.id === "auto");
     return autoDefault || available.find((m) => m.id === "neon") || available[0];
   }
@@ -711,6 +718,7 @@ export function createComposer(options = {}) {
     return Object.freeze({
       text,
       mode: st.mode,
+      taskModeAvailable: Boolean(st.slotStatus?.taskModeAvailable ?? st.slotStatus?.health?.taskModeAvailable),
       model: effectiveModel?.id || st.model || "",
       modelMeta: effectiveModel ? { ...effectiveModel } : null,
       thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
@@ -1409,8 +1417,13 @@ export function createComposer(options = {}) {
       pop.appendChild(divider);
 
       const primaryToolIds = new Set(["image_gen", "video_gen", "music_gen"]);
-      const primaryTools = COMPOSER_TOOL_ITEMS.filter((t) => primaryToolIds.has(t.id));
-      const secondaryTools = COMPOSER_TOOL_ITEMS.filter((t) => !primaryToolIds.has(t.id));
+      const isTaskMode = store.getState().mode === "task";
+      const primaryTools = isTaskMode
+        ? []
+        : COMPOSER_TOOL_ITEMS.filter((t) => primaryToolIds.has(t.id));
+      const secondaryTools = COMPOSER_TOOL_ITEMS.filter(
+        (t) => !primaryToolIds.has(t.id),
+      );
       const activeTools = store.getState().tools;
 
       const buildToolBtn = (tool) => {
@@ -1684,16 +1697,13 @@ export function createComposer(options = {}) {
   }
 
   function setMode(mode) {
-    if (mode === "task") mode = "chat";
     if (!CHAT_MODES.includes(mode)) {
       throw new RangeError(`Unsupported input mode: ${String(mode)}`);
     }
     const prevMode = store.getState().mode;
     store.setMode(mode);
     syncAmbientGlow();
-    if (!syncModeInPlace(store.getState())) {
-      render();
-    }
+    render();
     notifyStateChange();
     if (prevMode !== mode && onModeChange) {
       try {
@@ -1725,6 +1735,9 @@ export function createComposer(options = {}) {
     const normalized = String(toolId ?? "").trim();
     if (!SUPPORTED_TOOLS.includes(normalized)) {
       throw new RangeError(`Unsupported tool toggle: ${normalized}`);
+    }
+    if (store.getState().mode === "task" && ["image_gen", "video_gen", "music_gen"].includes(normalized)) {
+      return [...store.getState().tools];
     }
     const nextTools = store.toggleTool(normalized);
     if (!nextTools.includes("image_gen") && (openMenu === "aspect" || openMenu === "format")) {
@@ -1850,7 +1863,9 @@ export function createComposer(options = {}) {
         mode: st.mode,
         model: effectiveModel?.id || st.model || "",
         thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
-        tools: [...st.tools],
+        tools: st.mode === "task"
+          ? st.tools.filter((t) => !["image_gen", "video_gen", "music_gen"].includes(t))
+          : [...st.tools],
         uploads,
         attachmentsPreview,
         gemId: st.activeGemId || null,
@@ -2349,6 +2364,30 @@ export function createComposer(options = {}) {
       dock.appendChild(queueBanner);
     }
 
+    // Chat|Task segmented toggle: new, non-temporary conversations only,
+    // and only when the slot really offers Task upstream + policy allows.
+    if (!hasMessages && !snap.isTemporary && snap.taskModeAvailable) {
+      const seg = doc.createElement("div");
+      seg.className = "gem-mode-segmented";
+      seg.setAttribute("role", "tablist");
+      seg.setAttribute("aria-label", "Conversation mode");
+      for (const m of [
+        { id: "chat", label: "Chat" },
+        { id: "task", label: "Task" },
+      ]) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = `gem-mode-seg-btn mode-${m.id}${snap.mode === m.id ? " is-active" : ""}`;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("data-composer-mode", m.id);
+        btn.setAttribute("aria-selected", String(snap.mode === m.id));
+        btn.textContent = m.label;
+        btn.addEventListener("click", () => setMode(m.id));
+        seg.appendChild(btn);
+      }
+      dock.appendChild(seg);
+    }
+
     // 2. Main input pill (standard mode / task mode / three-row image creation mode)
     const pill = doc.createElement("div");
     pill.className = [
@@ -2450,9 +2489,11 @@ export function createComposer(options = {}) {
         ? "Describe the video you want to create..."
         : snap.tools.includes("music_gen")
           ? "Describe the music you want to create..."
-          : hasMessages
-            ? "Ask a follow-up..."
-            : UI_COPY.composer.askGemini;
+          : snap.mode === "task" && !hasMessages
+            ? "Describe a task for Gemini to do on its computer..."
+            : hasMessages
+              ? "Ask a follow-up..."
+              : UI_COPY.composer.askGemini;
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
     ta.addEventListener("input", () => {
       setText(ta.value, { syncDraft: true, immediateDraft: false });
@@ -2755,13 +2796,14 @@ export function createComposer(options = {}) {
       nextState.tools !== prevState.tools ||
       nextState.activeStream !== prevState.activeStream ||
       nextState.queueState !== prevState.queueState ||
-      nextState.role !== prevState.role;
+      nextState.role !== prevState.role ||
+      Boolean(nextState.slotStatus?.taskModeAvailable ?? nextState.slotStatus?.health?.taskModeAvailable) !==
+        Boolean(prevState.slotStatus?.taskModeAvailable ?? prevState.slotStatus?.health?.taskModeAvailable) ||
+      tierFromComposerState(nextState) !== tierFromComposerState(prevState);
 
     if (modeOnlyChanged) {
       syncAmbientGlow();
-      if (!syncModeInPlace(nextState)) {
-        render();
-      }
+      render();
       notifyStateChange();
       return;
     }

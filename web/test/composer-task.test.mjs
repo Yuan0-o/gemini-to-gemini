@@ -784,7 +784,7 @@ test("3. 代码文件夹过滤忽略目录并严格逐文件顺序流式推送�
 // ============================================================================
 // 测试组 4：双模式光效、图像三行、+ 菜单与模型三档、停止生成/取消排队与草稿/临时对话隔离
 // ============================================================================
-test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
+test("4. 对话模式（Task 保留、未知等级 Carbon 过滤）、三行图像创作、菜单 LIFO Esc、停止生成/排队取消与草稿隔离", async () => {
   const { doc, win } = createFakeDom();
   const storage = createMemoryStorage();
   const store = createAppStore({
@@ -852,7 +852,7 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
     },
   });
 
-  // 1) 旧 task 模式强制回落 chat；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
+  // 1) Task 模式保留（Auto 自动切到任务模型）；未知等级 Carbon 从模型列表过滤、setModel 回落 auto
   assert.equal(COMPOSER_UPLOAD_ACTIONS.length, 4);
   assert.equal(COMPOSER_TOOL_ITEMS.length, 5);
   // Create image uses the Nano Banana icon; Upload an image keeps "images".
@@ -868,7 +868,14 @@ test("4. 对话模式（旧 task 回落 chat、未知等级 Carbon 过滤）、�
   assert.deepEqual(store.getState().tools, [], "canvas can never be selected");
   assert.equal(THINKING_LEVEL_OPTIONS.length, 3);
   composer.setMode("task");
-  assert.equal(glowEl.classList.contains("mode-task"), false);
+  assert.equal(store.getState().mode, "task", "task mode is preserved");
+  assert.notEqual(store.getState().model, "auto", "Auto cannot run Task");
+  assert.deepEqual(
+    resolveAvailableModels([], "task", "pro").map((m) => m.id),
+    ["helium", "neon"],
+    "task model list excludes Auto",
+  );
+  composer.setMode("chat");
   assert.equal(store.getState().mode, "chat");
   assert.equal(resolveAvailableModels([{ id: "carbon" }, { id: "neon" }]).some((m) => m.id === "carbon"), false);
   assert.equal(resolveAvailableModels([]).some((m) => m.id === "carbon"), false);
@@ -1003,8 +1010,8 @@ test("8. M11 源码静态合规扫描（零 TODO/FIXME、零原生弹窗/离开�
   // 确认样式表保留 @property 氛围光效定义与加载态样式
   const cssContent = await fs.readFile(path.join(WEB_ROOT, "src/styles/composer-task.css"), "utf8");
   assert.ok(cssContent.includes("@property --lm-glow-base"));
-  assert.ok(!cssContent.includes(".mode-task"), "composer-task.css 不得残留 Task 模式样式");
-  assert.ok(!cssContent.includes(".gem-task-"), "composer-task.css 不得残留 Task 面板样式");
+  assert.ok(cssContent.includes(".gem-mode-segmented"), "Chat|Task segmented styles present");
+  assert.ok(cssContent.includes(".gem-task-panel"), "Task panel styles present");
 });
 
 // ============================================================================

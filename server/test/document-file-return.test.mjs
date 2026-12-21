@@ -1547,14 +1547,14 @@ describe("upstream Office binary validation, 3-way capture & zero reply-text fal
     }
   });
 
-  it("source guard: zero fallbackContent wiring in workspace-routes/slot-chat-actions and cache is upstream-v7", () => {
+  it("source guard: zero fallbackContent wiring in workspace-routes/slot-chat-actions and cache is upstream-v8", () => {
     const routesSrc = fs.readFileSync(new URL("../src/workspace-routes.mjs", import.meta.url), "utf8");
     const actionsSrc = fs.readFileSync(new URL("../src/slot-chat-actions.mjs", import.meta.url), "utf8");
     const cacheSrc = fs.readFileSync(new URL("../src/generated-file-cache.mjs", import.meta.url), "utf8");
     assert.ok(!routesSrc.includes("fallbackContent"), "workspace-routes must not wire fallbackContent");
     assert.ok(!actionsSrc.includes("fallbackContent"), "slot-chat-actions must not wire fallbackContent");
     assert.ok(!actionsSrc.includes("office fetch deadline"), "15s office fetch deadline race must be removed");
-    assert.ok(cacheSrc.includes('"upstream-v7"'), "cache key prefix must be upstream-v7");
+    assert.ok(cacheSrc.includes('"upstream-v8"'), "cache key prefix must be upstream-v8");
   });
 
   it("strips unfenced execution blocks, /mnt/data/, libreoffice, toggle chrome, and matches rd-gg download URLs", () => {

@@ -6,6 +6,7 @@
 
 import {
   coerceModelForTier,
+  coerceTaskModel,
   filterModelsForTier,
   normalizeAccountTier,
   normalizeModelId,
@@ -51,7 +52,7 @@ export function composerPrefsStorageKeyForUser(userId) {
   return uid ? `${COMPOSER_PREFS_STORAGE_PREFIX}${uid}` : "";
 }
 export const THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
-export const CHAT_MODES = Object.freeze(["chat"]);
+export const CHAT_MODES = Object.freeze(["chat", "task"]);
 export const SUPPORTED_TOOLS = Object.freeze([
   "deep_research",
   "image_gen",
@@ -75,7 +76,12 @@ export const WORKSPACE_VIEWS = Object.freeze([
 export const PANEL_MODES = Object.freeze({
   NONE: "none",
   CANVAS: "canvas",
+  TASK: "task",
 });
+export const TASK_MEDIA_TOOLS = Object.freeze(["image_gen", "video_gen", "music_gen"]);
+export function createInitialTaskPanelState() {
+  return { open: false, cid: "", takeoverActive: false, readOnly: true, connectionState: "idle" };
+}
 
 
 function createIdleStream(epoch = 0) {
@@ -152,8 +158,11 @@ export function tierFromSlotStatus(slotStatus) {
 }
 
 function sanitizeChatMode(mode) {
-  return mode === "task" ? "chat" : mode;
+  const s = String(mode ?? "").trim().toLowerCase();
+  if (s === "task" || s === "agent" || s === "computer") return "task";
+  return s === "chat" ? "chat" : mode;
 }
+export { sanitizeChatMode };
 
 function generateFallbackId(prefix) {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -530,6 +539,7 @@ export function createAppStore(options = {}) {
     activeGemId: initial.activeGemId ? normalizeId(initial.activeGemId) : null,
     activePanel: PANEL_MODES.NONE,
     canvasState: createInitialCanvasState(),
+    taskPanelState: createInitialTaskPanelState(),
   };
 
   function emit(prevState) {
@@ -752,6 +762,7 @@ export function createAppStore(options = {}) {
       patch.activeGemId = null;
       patch.activePanel = PANEL_MODES.NONE;
       patch.canvasState = createInitialCanvasState();
+      patch.taskPanelState = createInitialTaskPanelState();
       patch.updateInfo = null;
     } else if (nextRole !== "admin") {
       patch.updateInfo = null;
@@ -811,7 +822,7 @@ export function createAppStore(options = {}) {
   function setSlotStatus(slotStatus) {
     const next = slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus;
     const tier = tierFromSlotStatus(next);
-    commit({
+    const patch = {
       slotStatus: next,
       ...(tier
         ? {
@@ -819,7 +830,19 @@ export function createAppStore(options = {}) {
             model: state.model ? sanitizeModelId(state.model, tier) : state.model,
           }
         : {}),
-    });
+    };
+    if (state.mode === "task") {
+      const taskModel = coerceTaskModel(patch.model || state.model, tier);
+      if (taskModel) patch.model = taskModel;
+      // A new (not yet sent) task selection the slot cannot serve falls
+      // back to Chat instead of failing on send; existing conversations
+      // keep their mode (upstream owns it).
+      const available = next?.taskModeAvailable ?? next?.health?.taskModeAvailable;
+      if (available === false && !state.cid && (state.activeTurns || []).length === 0) {
+        patch.mode = "chat";
+      }
+    }
+    commit(patch);
   }
 
   function setUpdateInfo(info) {
@@ -900,6 +923,7 @@ export function createAppStore(options = {}) {
       activeGemId: null,
       activePanel: PANEL_MODES.NONE,
       canvasState: createInitialCanvasState(),
+      taskPanelState: createInitialTaskPanelState(),
       });
   }
 
@@ -967,6 +991,8 @@ export function createAppStore(options = {}) {
     streamEpoch += 1;
     const patch = {
       cid: nextCid,
+      ...(cidChanged ? { taskPanelState: createInitialTaskPanelState() } : {}),
+      ...(nextTemp && state.mode === "task" ? { mode: "chat" } : {}),
       isTemporary: nextTemp,
       tempId: nextTempId,
       activeStream: createIdleStream(streamEpoch),
@@ -997,6 +1023,8 @@ export function createAppStore(options = {}) {
       activeStream: createIdleStream(streamEpoch),
       queueState: null,
       mobileDrawerOpen: false,
+      taskPanelState: createInitialTaskPanelState(),
+      ...(isTemp && state.mode === "task" ? { mode: "chat" } : {}),
     });
   }
 
@@ -1214,11 +1242,36 @@ export function createAppStore(options = {}) {
       throw new RangeError(`Unsupported input mode: ${String(mode)}`);
     }
     const prefs = readComposerPrefs();
-    writeComposerPrefs({ ...prefs, mode });
-    if (state.cid) {
-      recordConversationPrefs(state.cid, { mode });
+    const patch = { mode };
+    if (mode === "task") {
+      // Auto cannot run Task; media tools are Chat-only.
+      const taskModel = coerceTaskModel(state.model, tierFromSlotStatus(state.slotStatus));
+      if (taskModel) patch.model = taskModel;
+      patch.tools = (state.tools || []).filter((t) => !TASK_MEDIA_TOOLS.includes(t));
     }
-    commit({ mode });
+    writeComposerPrefs({ ...prefs, mode, ...(patch.model ? { model: patch.model } : {}) });
+    if (state.cid) {
+      recordConversationPrefs(state.cid, { mode, ...(patch.model ? { model: patch.model } : {}) });
+    }
+    commit(patch);
+  }
+
+  function setTaskPanelState(patch = {}) {
+    const next = { ...state.taskPanelState, ...(patch && typeof patch === "object" ? patch : {}) };
+    next.open = Boolean(next.open);
+    next.cid = normalizeId(next.cid);
+    next.takeoverActive = Boolean(next.takeoverActive);
+    next.readOnly = next.readOnly !== false;
+    next.connectionState = String(next.connectionState || "idle");
+    commit({
+      taskPanelState: next,
+      activePanel: next.open
+        ? PANEL_MODES.TASK
+        : state.activePanel === PANEL_MODES.TASK
+          ? PANEL_MODES.NONE
+          : state.activePanel,
+    });
+    return { ...next };
   }
 
   function setModel(modelId) {
@@ -1406,6 +1459,7 @@ export function createAppStore(options = {}) {
     markQueueCancelError,
     clearQueueState,
     setMode,
+    setTaskPanelState,
     setModel,
     setModels,
     recordConversationPrefs,

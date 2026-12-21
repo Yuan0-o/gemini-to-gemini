@@ -1,6 +1,7 @@
 import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
 import { isConversationTombstoned } from "./db.mjs";
 import { dropSynthesizedCodeFiles, healGeneratedFileMetadata, stripFileExecutionSource } from "./document-files.mjs";
+import { assetStreamUrl, getUserAssetStore } from "./user-asset-store.mjs";
 
 /**
  * Local Text-Only Conversation Cache & Sync Store (Ubuntu LAN Engine).
@@ -51,10 +52,9 @@ function normalizeModelId(raw) {
 
 function normalizeModeId(raw, hasComputerUse = false) {
   const s = String(raw ?? "").trim().toLowerCase();
-  // Agent/task mode was removed: legacy cached records coerce to chat.
-  if (s === "task" || s === "computer" || s === "agent") return "chat";
+  if (s === "task" || s === "computer" || s === "agent") return "task";
   if (s === "chat") return "chat";
-  return hasComputerUse ? "chat" : "";
+  return hasComputerUse ? "task" : "";
 }
 
 
@@ -96,7 +96,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
   const cleaned = turns.map((t, idx) => {
     const role = t?.role === "user" ? "user" : "model";
     const rawMedia = Array.isArray(t?.media) ? t.media : [];
-    const media = rawMedia.map((m) => {
+    const media = rawMedia.map((m, mIdx) => {
       hasMedia = true;
       const mid = String(m?.mediaId || m?.id || "").trim();
       const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
@@ -104,6 +104,10 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
       const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
       return {
         mediaId: mid,
+        ...(m?.assetId ? { assetId: String(m.assetId) } : {}),
+        turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+        itemIndex: mIdx,
+        slotKind: "media",
         kind: String(m?.kind || reg?.kind || "image"),
         name: sanitizeMediaFilename(m?.name || m?.filename || reg?.filename || "media"),
         mimeType: sanitizeMimeType(m?.mimeType || reg?.mimeType || "image/png"),
@@ -120,7 +124,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
     });
 
     const rawAttachments = Array.isArray(t?.userAttachments) ? t.userAttachments : [];
-    const userAttachments = rawAttachments.map((a) => {
+    const userAttachments = rawAttachments.map((a, aIdx) => {
       const mid = String(a?.mediaId || a?.id || "").trim();
       const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
       const candidateUpstream = String(reg?.url || a?._upstreamUrl || "").trim();
@@ -132,6 +136,10 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
       if (safeUpstream || attKind === "image" || attMime.startsWith("image/")) hasMedia = true;
       return {
         mediaId: mid,
+        ...(a?.assetId ? { assetId: String(a.assetId) } : {}),
+        turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+        itemIndex: aIdx,
+        slotKind: "userAttachment",
         kind: attKind,
         name: sanitizeMediaFilename(a?.name || a?.filename || reg?.filename || "attachment"),
         mimeType: sanitizeMimeType(a?.mimeType || reg?.mimeType || "application/octet-stream"),
@@ -156,6 +164,9 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
       return healGeneratedFileMetadata({
         fileId,
         mediaId: fileId,
+        turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+        itemIndex: fIdx,
+        slotKind: "generatedFile",
         fileIndex: safeFileIndex,
         name: safeName,
         filename: safeFilename,
@@ -250,13 +261,28 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
   return { turns: cleaned, hasMedia };
 }
 
-export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId = "", slotId = "", cid = "" } = {}) {
+export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId = "", slotId = "", cid = "", sharedRead = false, ownerUserId = "", assetStore = undefined } = {}) {
   if (!Array.isArray(storedTurns)) return { turns: [], missingMediaSign: false };
   let missingMediaSign = false;
 
+  const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
   const signOne = (item) => {
     const upstream = String(item?._upstreamUrl || "").trim();
     const { _upstreamUrl, ...publicItem } = item || {};
+    // Server-persisted bytes win over re-signing a possibly-expired
+    // upstream URL: assetId directly, or (cid, mediaId) lookup for media
+    // teed into the store after this turn was cached.
+    if (publicItem.assetId && (!resolvedAssetStore || resolvedAssetStore.getMeta(publicItem.assetId))) {
+      return { ...publicItem, streamUrl: assetStreamUrl(publicItem.assetId) };
+    }
+    if (resolvedAssetStore && cid && publicItem.mediaId) {
+      try {
+        const meta = resolvedAssetStore.findByMedia({ cid, mediaId: publicItem.mediaId });
+        if (meta) {
+          return { ...publicItem, assetId: meta.assetId, streamUrl: assetStreamUrl(meta.assetId) };
+        }
+      } catch {}
+    }
     if (!upstream || !isAllowedGoogleUrl(upstream)) {
       if (publicItem.kind === "image" || publicItem.kind === "video" || publicItem.kind === "audio") {
         missingMediaSign = true;
@@ -271,6 +297,10 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           kind: ["image", "video", "audio", "file"].includes(publicItem.kind) ? publicItem.kind : "image",
           filename: publicItem.filename || publicItem.name || "media",
           mimeType: publicItem.mimeType || "application/octet-stream",
+          cid,
+          mediaId: publicItem.mediaId || publicItem.fileId || "",
+          shared: Boolean(sharedRead),
+          ownerUserId: ownerUserId || "",
         });
         const streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
         if (streamUrl) {
@@ -322,7 +352,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     richCards: Array.isArray(t?.richCards) ? t.richCards.map(signRichCard) : [],
     userAttachments: Array.isArray(t?.userAttachments)
       ? t.userAttachments.map((a) => {
-          if (a?._upstreamUrl) return signOne(a);
+          if (a?._upstreamUrl || a?.assetId || (cid && a?.mediaId)) return signOne(a);
           const { _upstreamUrl, ...rest } = a || {};
           if (rest.kind === "image" || String(rest.mimeType || "").startsWith("image/")) {
             missingMediaSign = true;
@@ -333,7 +363,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     // Strip stale synthesized code chips ("code FILE", code.ppt) from
     // previously cached conversations without an upstream re-sync.
     generatedFiles: healedFiles.map((gf) => {
-          if (gf?._upstreamUrl) {
+          if (gf?._upstreamUrl || gf?.assetId || (cid && (gf?.mediaId || gf?.fileId))) {
             const signed = signOne({ ...gf, kind: "file" });
             const { kind: _kind, ...rest } = signed;
             return { ...rest, mediaId: rest.mediaId || rest.fileId || "" };
@@ -1037,6 +1067,8 @@ export class LocalTextCacheStore {
       userId: uid,
       slotId: rec.slotId,
       cid: rec.cid,
+      sharedRead: Boolean(allowSharedRead),
+      ownerUserId: rec.userId || "",
     });
     if (missingMediaSign) {
       // Fall back to live upstream extraction when a media URL was not yet captured for token re-signing

@@ -246,7 +246,7 @@ function createMinimalDom() {
   return { doc, win };
 }
 
-test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 回落 chat、未知等级 Carbon 消毒为 auto", () => {
+test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模式持久化、未知等级 Carbon 消毒为 auto", () => {
   const { doc, win } = createMinimalDom();
   const storage = createMemoryStorage();
 
@@ -270,9 +270,9 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 
     themeStorage: storage,
     initialState: { user: { id: "u1", role: "user" } },
   });
-  assert.equal(store2.getState().mode, "chat", "旧 task 模式必须强制回落 chat");
+  assert.equal(store2.getState().mode, "task", "task mode persists across reload");
   assert.equal(store2.getState().model, "neon");
-  assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "chat", model: "neon" });
+  assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "task", model: "neon" });
 
   // 未知等级：模型列表含 Carbon 须过滤，目录补齐 Auto/Helium/Neon（旧 hydrogen 条目别名迁移）
   const drafts = createDraftStore({ storage: createMemoryStorage() });
@@ -306,11 +306,12 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，旧 task 
   assert.equal(store2.getState().model, "auto", "composer setModel(carbon) 必须消毒为 auto");
   assert.equal(composer.getState().model, "auto", "未知等级有效模型绝不为 Carbon");
 
-  // 旧 task 模式强制回落 chat，Chat 工具保留
+  // Task mode preserved; non-media tools retained, Auto coerced to a task model
   store2.toggleTool("deep_research");
   assert.deepEqual(store2.getState().tools, ["deep_research"]);
   composer.setMode("task");
-  assert.equal(composer.getState().mode, "chat");
+  assert.equal(composer.getState().mode, "task");
+  assert.notEqual(store2.getState().model, "auto");
   assert.deepEqual(store2.getState().tools, ["deep_research"]);
 
   composer.destroy();
@@ -990,14 +991,15 @@ test("Live Sync: Clearing interactive_cards must clear waitingForUser AND goalSt
   assert.equal(liveTurn.goalStatus, null, "恢复运行后 goalStatus 必须清空，不再残留 Waiting for your input");
 });
 
-test("hasComputerUse strictly follows official real signal; no Task panel/mode remnants in main", async () => {
+test("hasComputerUse strictly follows official real signal; Task panel wired in main", async () => {
   const { readFileSync } = await import("node:fs");
   const mainSrc = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
   assert.ok(
     mainSrc.includes("const hasComputerUse = Boolean(rawTaskMeta.hasComputerUse);"),
     "openConversation 不得凭空将 hasTaskSteps/lastGoalLabel 伪造为 hasComputerUse: true",
   );
-  assert.ok(!mainSrc.includes("createTaskPanel"), "main 不得再引用 Task 面板");
+  assert.ok(mainSrc.includes("createTaskPanel"), "main wires the Task computer panel");
+  assert.ok(mainSrc.includes("toggleTaskPanel"), "Computer button toggles the panel");
   assert.ok(!mainSrc.includes("#/scheduled"), "main 不得再跳转定时任务页");
   assert.ok(
     !mainSrc.includes("hasComputerUse: Boolean(data?.hasComputer || hasSteps || activeConvTaskMeta?.hasComputerUse || isTaskStream)"),

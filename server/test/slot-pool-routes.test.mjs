@@ -239,8 +239,8 @@ test("static compliance: zero M06A direct imports, zero legacy image caches, zer
   assert.match(slotPoolSrc, /toChromiumProxyConfig\s*\(/, "slot-pool.mjs must launch Chromium via toChromiumProxyConfig");
   assert.match(slotPoolSrc, /gemini-chrome-cache-/, "slot-pool.mjs must use /dev/shm/gemini-chrome-cache-<slotId>");
   assert.match(slotPoolSrc, /reclaimProfileLock/, "slot-pool.mjs must call proxy-net.mjs reclaimProfileLock");
-  assert.doesNotMatch(slotPoolSrc, /slot-task-browser/, "slot-pool.mjs must NOT reference the removed task browser");
-  assert.doesNotMatch(workspaceRoutesSrc, /slot-task-browser/, "workspace-routes.mjs must NOT reference the removed task browser");
+  assert.match(slotPoolSrc, /slot-task-browser/, "slot-pool.mjs wires the hardened task browser");
+  assert.match(workspaceRoutesSrc, /slot-task-browser/, "workspace-routes.mjs mounts task routes");
   assert.match(slotPoolSrc, /invalidateConversationCache/, "slot-pool.mjs must forward invalidateConvCache to M03 invalidateConversationCache");
 });
 
@@ -1319,7 +1319,9 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
     });
     assert.equal(badStyleRes.status, 400);
 
-    // 8. Removed Agent/Scheduled/Notebooks/Library routes return 404 NOT_FOUND
+    // 8. Removed Scheduled/Notebooks/Library routes return 404 NOT_FOUND;
+    // re-added Task routes exist but are capability/policy gated (403 here:
+    // no upstream Task toggle detected on the fixture slot).
     for (const [method, urlPath, body] of [
       ["GET", "/api/gemini/nav/library"],
       ["GET", "/api/gemini/scheduled"],
@@ -1327,10 +1329,6 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
       ["POST", "/api/gemini/scheduled", { title: "x", prompt: "y" }],
       ["GET", "/api/gemini/notebooks"],
       ["POST", "/api/gemini/notebooks", { title: "x" }],
-      ["GET", "/api/gemini/task/stream?cid=cid_stream_1"],
-      ["POST", "/api/gemini/task/takeover", { cid: "cid_stream_1" }],
-      ["POST", "/api/gemini/task/release", { cid: "cid_stream_1" }],
-      ["POST", "/api/gemini/task/input", { cid: "cid_stream_1", type: "click", x: 1, y: 1 }],
       ["POST", "/api/gemini/conversations/cid_stream_1/watch", {}],
     ]) {
       const res = await fetch(`${srv.baseUrl}${urlPath}`, {
@@ -1339,6 +1337,20 @@ test("workspace routes reject inlineFiles (400), retire legacy /api/relay/* (404
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       assert.equal(res.status, 404, `${method} ${urlPath} must return 404 after removal, got ${res.status}`);
+      await res.text();
+    }
+    for (const [method, urlPath, body] of [
+      ["GET", "/api/gemini/task/stream?cid=cid_stream_1"],
+      ["POST", "/api/gemini/task/takeover", { cid: "cid_stream_1" }],
+      ["POST", "/api/gemini/task/release", { cid: "cid_stream_1" }],
+      ["POST", "/api/gemini/task/input", { cid: "cid_stream_1", type: "click", x: 1, y: 1 }],
+    ]) {
+      const res = await fetch(`${srv.baseUrl}${urlPath}`, {
+        method,
+        headers: authHeaders,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      assert.equal(res.status, 403, `${method} ${urlPath} must be gated without Task capability, got ${res.status}`);
       await res.text();
     }
   } finally {
@@ -2072,7 +2084,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
 
   const srv = await startTestServer(app);
   try {
-    // 1. Start a new chat stream (legacy mode:"task" coerces to chat; no cid yet!) and abort client socket
+    // 1. Start a new chat stream (no cid yet!) and abort client socket
     const clientAbort = new AbortController();
     const streamPromise = fetch(`${srv.baseUrl}/api/gemini/chat/stream`, {
       method: "POST",
@@ -2080,7 +2092,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
       body: JSON.stringify({
         requestId: "req_pending_live_1",
         prompt: "帮我查询资料写一个冒泡排序",
-        mode: "task",
+        mode: "chat",
         model: "neon",
       }),
       signal: clientAbort.signal,
@@ -2101,7 +2113,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
     assert.ok(pendingRow, "Pending pre-cid job must be visible in GET /conversations");
     assert.equal(pendingRow.isGenerating, true);
     assert.equal(pendingRow.isPending, true);
-    assert.equal(pendingRow.mode, "chat", "legacy task mode must coerce to chat");
+    assert.equal(pendingRow.mode, "chat");
     assert.equal(pendingRow.model, "neon");
 
     // 3. GET /chat/stream/:reqId/status returns cid="" & isGenerating=true for owner, 403 for other user, 404 for unknown
@@ -2113,7 +2125,7 @@ test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade,
     assert.equal(statusPending.ok, true);
     assert.equal(statusPending.cid, "");
     assert.equal(statusPending.isGenerating, true);
-    assert.equal(statusPending.mode, "chat", "legacy task mode must coerce to chat");
+    assert.equal(statusPending.mode, "chat");
     assert.equal(statusPending.model, "neon");
 
     const statusForbidden = await fetch(`${srv.baseUrl}/api/gemini/chat/stream/req_pending_live_1/status`, {

@@ -21,6 +21,7 @@ import { appStore } from "../core/app-store.js";
 import { overlayManager, OVERLAY_TYPES } from "../core/overlay-manager.js";
 import {
   apiClient,
+  buildMediaDescriptor,
   VALID_MODIFY_STYLES,
   VALID_FEEDBACK_RATINGS,
   VALID_SHARE_MODES,
@@ -311,7 +312,7 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
     } catch {}
   }
   const rawStreamUrl = String(raw.streamUrl ?? "").trim();
-  const safeStreamUrl = rawStreamUrl.startsWith("/api/gemini/media/") ? rawStreamUrl : "";
+  const safeStreamUrl = rawStreamUrl.startsWith("/api/gemini/media/") || rawStreamUrl.startsWith("/api/gemini/assets/") ? rawStreamUrl : "";
   const fileId = String(raw.fileId ?? raw.mediaId ?? `gfile_${idx}`).trim() || `gfile_${idx}`;
   const rawPreview = raw.previewTable && typeof raw.previewTable === "object" ? raw.previewTable : null;
   const previewTable =
@@ -325,6 +326,11 @@ function normalizeGeneratedFileItem(raw, idx = 0) {
     fileId,
     mediaId: String(raw.mediaId ?? fileId).trim() || fileId,
     fileIndex: Number.isInteger(Number(raw.fileIndex)) && Number(raw.fileIndex) >= 0 ? Number(raw.fileIndex) : idx,
+    turnIndex: Number.isInteger(Number(raw.turnIndex)) && Number(raw.turnIndex) >= 0 ? Number(raw.turnIndex) : -1,
+    itemIndex: Number.isInteger(Number(raw.itemIndex)) && Number(raw.itemIndex) >= 0 ? Number(raw.itemIndex) : idx,
+    slotKind: "generatedFile",
+    kind: "file",
+    ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
     name: name || filename,
     filename: filename || name,
     fileType: healedExt ? healedExt.toUpperCase() : String(raw.fileType ?? "").trim().toUpperCase() || "FILE",
@@ -430,6 +436,7 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
         url: appendDownloadParam(streamUrl),
         cid,
         mediaId: file.mediaId || file.fileId || "",
+        descriptor: buildMediaDescriptor(file),
       });
       const blob = await response.blob();
       await assertOfficeBlobMagic(blob, file);
@@ -448,7 +455,8 @@ export async function fetchGeneratedFileBlob(file, { api = null, cid = "", fetch
   const doFetch =
     fetchImpl || (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
   if (!doFetch) throw new Error("File download is unavailable in this browser.");
-  const res = await doFetch(downloadUrl, { method: "GET", credentials: "same-origin" });
+  const resolvedDownloadUrl = typeof api?.resolveUrl === "function" ? api.resolveUrl(downloadUrl) : downloadUrl;
+  const res = await doFetch(resolvedDownloadUrl, { method: "GET", credentials: "include" });
   if (!res.ok) {
     let errMsg = `File download failed (HTTP ${res.status})`;
     let errCode = "";

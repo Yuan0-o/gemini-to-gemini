@@ -80,6 +80,23 @@ export function coerceModelForTier(rawModel, tier) {
   return allowedModelIdsForTier(tier).includes(id) ? id : "auto";
 }
 
+// Task mode cannot run on Auto: keep a valid task model, else pick the
+// highest task-allowed tier model; null when the tier has none (Free).
+export function coerceTaskModel(rawModel, tier = "") {
+  const allowed = new Set(allowedModelIdsForTier(tier));
+  const taskModels = MODEL_CATALOG.filter((m) => m.taskAllowed && allowed.has(m.id));
+  if (taskModels.length === 0) return null;
+  const wanted = normalizeModelId(rawModel);
+  const hit = taskModels.find((m) => m.id === wanted);
+  return hit ? hit.id : taskModels[taskModels.length - 1].id;
+}
+
+export function isTaskAllowedModel(rawModel, tier = "") {
+  const id = normalizeModelId(rawModel);
+  const entry = MODEL_CATALOG.find((m) => m.id === id);
+  return Boolean(entry?.taskAllowed && allowedModelIdsForTier(tier).includes(id));
+}
+
 export function modelsForTier(tier) {
   const allowed = new Set(allowedModelIdsForTier(tier));
   return MODEL_CATALOG.filter((m) => allowed.has(m.id)).map((m) => ({ ...m }));
@@ -99,7 +116,7 @@ export function filterModelsForTier(models, tier) {
     const scraped = byId.get(id);
     const catalog = MODEL_CATALOG.find((m) => m.id === id);
     return scraped && typeof scraped === "object"
-      ? { ...catalog, ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle }
+      ? { ...catalog, ...scraped, id, triggerLabel: catalog.triggerLabel, title: catalog.title, subtitle: catalog.subtitle, taskAllowed: catalog.taskAllowed }
       : { ...catalog };
   });
 }

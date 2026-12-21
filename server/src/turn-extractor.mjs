@@ -610,6 +610,10 @@ function invokeMediaTokenSigner(meta, options) {
           secretHex,
           nowMs,
           store,
+          cid: options?.cid || "",
+          mediaId: meta?.mediaId || "",
+          shared: Boolean(options?.sharedRead),
+          ownerUserId: options?.ownerUserId || "",
         });
       } else {
         result = customSigner(resolvedUserId, {
@@ -622,6 +626,10 @@ function invokeMediaTokenSigner(meta, options) {
           secretHex,
           nowMs,
           store,
+          cid: options?.cid || "",
+          mediaId: meta?.mediaId || "",
+          shared: Boolean(options?.sharedRead),
+          ownerUserId: options?.ownerUserId || "",
         });
       }
     } else if (typeof runtime?.signMediaToken === "function") {
@@ -631,6 +639,10 @@ function invokeMediaTokenSigner(meta, options) {
         kind,
         filename,
         mimeType,
+        cid: options?.cid || "",
+        mediaId: meta?.mediaId || "",
+        shared: Boolean(options?.sharedRead),
+        ownerUserId: options?.ownerUserId || "",
       });
     } else {
       if (!resolvedUserId || !resolvedSlotId) return "";
@@ -645,6 +657,10 @@ function invokeMediaTokenSigner(meta, options) {
         secretHex,
         nowMs,
         store,
+        cid: options?.cid || "",
+        mediaId: meta?.mediaId || "",
+        shared: Boolean(options?.sharedRead),
+        ownerUserId: options?.ownerUserId || "",
       });
     }
   } catch {
@@ -4861,12 +4877,13 @@ function normalizeRichCards(rawCards, options, turnSeed) {
           kind: "image",
           filename: `card-thumb-${i + 1}.jpg`,
           mimeType: "image/jpeg",
+          mediaId: createStableId("med", `${turnSeed}|card_thumb|${i}`),
         },
         options
       );
       if (typeof options?.onMediaRegistered === "function") {
         options.onMediaRegistered({
-          mediaId: createStableId("med", `${turnSeed}|card_thumb|${rawThumb}`),
+          mediaId: createStableId("med", `${turnSeed}|card_thumb|${i}`),
           kind: "image",
           upstreamUrl: rawThumb,
           posterUpstreamUrl: "",
@@ -5016,6 +5033,12 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
         ? `${rawKind}-${i + 1}.${inferredExt}`
         : raw.filename || raw.name || `${rawKind}-${i + 1}.${defaultExt}`;
     const filename = sanitizeMediaFilename(rawFilename, `${rawKind}-${i + 1}.${defaultExt}`);
+    // Stable positional identity: NEVER hash the rotating upstream URL, or
+    // a re-scrape after Google rotates /rd-gg/ produces a different mediaId
+    // and refresh/asset lookup can never match the original.
+    const mediaId =
+      String(raw.mediaId || "").trim() ||
+      createStableId("med", `${turnSeed}|media|${rawKind}|${i}`);
 
     if (upstreamUrl) {
       if (!isAllowedGoogleUrl(upstreamUrl)) {
@@ -5029,7 +5052,7 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
         continue;
       }
       seen.add(upstreamUrl);
-      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind: rawKind, filename, mimeType }, options);
+      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind: rawKind, filename, mimeType, mediaId }, options);
     } else if (existingStreamUrl) {
       if (seen.has(existingStreamUrl)) {
         noteDrop(rawKind, "duplicate", existingStreamUrl);
@@ -5062,10 +5085,6 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
     const height = Number.isFinite(Number(raw.height)) && Number(raw.height) > 0 ? Math.round(Number(raw.height)) : 0;
     const aspectRatio = String(raw.aspectRatio || "").trim() || computeAspectRatio(width, height);
     const durationSec = parseDurationSeconds(raw.durationSec ?? raw.duration);
-    const mediaId =
-      String(raw.mediaId || "").trim() ||
-      createStableId("med", `${turnSeed}|${rawKind}|${upstreamUrl || existingStreamUrl}`);
-
     if (upstreamUrl && typeof options?.onMediaRegistered === "function") {
       options.onMediaRegistered({
         mediaId,
@@ -5085,6 +5104,10 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
 
     out.push({
       mediaId,
+      ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
+      turnIndex: Number.isInteger(options?.turnIndex) ? options.turnIndex : -1,
+      itemIndex: i,
+      slotKind: "media",
       kind: rawKind,
       streamUrl,
       posterUrl,
@@ -5131,9 +5154,12 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     const existingStreamUrl =
       typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
 
+    const mediaId =
+      String(raw.mediaId || "").trim() ||
+      createStableId("att", `${turnSeed}|att|${kind}|${name}|${i}`);
     let streamUrl = "";
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
-      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind, filename: name, mimeType }, options);
+      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind, filename: name, mimeType, mediaId }, options);
     } else if (existingStreamUrl) {
       streamUrl = existingStreamUrl;
     }
@@ -5141,10 +5167,6 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     const dedupeKey = upstreamUrl || `${name}|${size ?? ""}|${mimeType}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-
-    const mediaId =
-      String(raw.mediaId || "").trim() ||
-      createStableId("att", `${turnSeed}|${kind}|${upstreamUrl || name}|${i}`);
 
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && typeof options?.onMediaRegistered === "function") {
       options.onMediaRegistered({
@@ -5159,6 +5181,10 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
 
     out.push({
       mediaId,
+      ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
+      turnIndex: Number.isInteger(options?.turnIndex) ? options.turnIndex : -1,
+      itemIndex: i,
+      slotKind: "userAttachment",
       kind,
       name,
       mimeType,
@@ -5260,7 +5286,7 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     const format = normalizeFileFormatBadge(healed.format || raw.format || raw.fileType || "") ||
       String(raw.format || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
     const downloadUrl = cleanCid
-      ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}` +
+      ? `/api/gemini/conversations/${encodeURIComponent(cleanCid)}/generated-file?turnIndex=${turnIdx}&fileIndex=${fileIndex}&filename=${encodeURIComponent(filename)}&fileId=${encodeURIComponent(fileId)}` +
         (source ? `&source=${encodeURIComponent(source)}` : "") +
         (canvasId ? `&canvasId=${encodeURIComponent(canvasId)}` : "") +
         (format ? `&format=${encodeURIComponent(format)}` : "")
@@ -5293,7 +5319,7 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     let extractionState = "pending";
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
       streamUrl = invokeMediaTokenSigner(
-        { url: upstreamUrl, kind: "file", filename, mimeType },
+        { url: upstreamUrl, kind: "file", filename, mimeType, mediaId: fileId },
         options
       );
       extractionState = "ready";
@@ -5335,6 +5361,9 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     out.push({
       fileId,
       mediaId: fileId,
+      turnIndex: turnIdx,
+      itemIndex: i,
+      slotKind: "generatedFile",
       fileIndex,
       name: displayName,
       filename,
@@ -5687,7 +5716,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
 
   // Citations, Rich Cards, Media, Generated Files, Canvases, User Attachments
   const citations = role === "model" ? normalizeCitations(src.citations) : [];
-  const richCards = role === "model" ? normalizeRichCards(src.richCards, options, turnSeed) : [];
+  const richCards = role === "model" ? normalizeRichCards(src.richCards, { ...options, turnIndex }, turnSeed) : [];
 
   const combinedRawMedia = [
     ...(Array.isArray(src.media) ? src.media : []),
@@ -5705,7 +5734,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   ];
   const { media, stats: mediaStats } =
     role === "model"
-      ? normalizeMediaList(combinedRawMedia, options, turnSeed)
+      ? normalizeMediaList(combinedRawMedia, { ...options, turnIndex }, turnSeed)
       : {
           media: [],
           stats: {
@@ -5786,7 +5815,7 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
     : Array.isArray(src.attachments)
       ? src.attachments
       : [];
-  const userAttachments = role === "user" ? normalizeUserAttachments(rawUserAtts, options, turnSeed) : [];
+  const userAttachments = role === "user" ? normalizeUserAttachments(rawUserAtts, { ...options, turnIndex }, turnSeed) : [];
 
   // Drafts
   const rawDrafts = src.drafts && typeof src.drafts === "object" ? src.drafts : {};

@@ -63,6 +63,11 @@ import {
   stripKnownFileExtension,
 } from "./document-files.mjs";
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
+import {
+  coerceTaskModel,
+  isSharedSlotConsentBlocked,
+  normalizeChatMode,
+} from "./task-policy.mjs";
 
 /**
  * M04 Chat Streaming, Bidirectional Stop, Branch Editing, Draft Switching,
@@ -79,7 +84,7 @@ export const MUTATION_FALLBACK_POLL_MS = 80;
 export const DEFAULT_CHAT_TIMEOUT_MS = 180_000;
 export const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 
-export const VALID_CHAT_MODES = Object.freeze(["chat"]);
+export const VALID_CHAT_MODES = Object.freeze(["chat", "task"]);
 export const VALID_THINKING_LEVELS = Object.freeze(["fast", "balanced", "deep"]);
 export const VALID_CHAT_TOOLS = Object.freeze([
   "deep_research",
@@ -234,9 +239,10 @@ export function turnHasExpectedMedia(turn, expectKinds = []) {
  * auto-resend is disabled for long-running tools (a resend would duplicate
  * the generation and burn quota).
  */
-export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model = "" } = {}) {
+export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model = "", mode = "chat" } = {}) {
   const list = (Array.isArray(tools) ? tools : []).filter((t) => VALID_CHAT_TOOLS.includes(t));
-  const longRunning = list.some((t) => LONG_RUNNING_CHAT_TOOLS.includes(t));
+  const isTask = normalizeChatMode(mode) === "task";
+  const longRunning = isTask || list.some((t) => LONG_RUNNING_CHAT_TOOLS.includes(t));
   const minimumTimeoutMs = longRunning
     ? DEFAULT_TASK_TIMEOUT_MS
     : list.includes("image_gen")
@@ -249,8 +255,10 @@ export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model
   // a fast model false-stalled CC's second slot twice per send.
   const modelKey = String(model || "").trim();
   const isSlowReasoningModel = !modelKey || /^(?:auto|neon|carbon|ultra|pro|thinking|deep)/i.test(modelKey);
-  const stallTimeoutMs = longRunning
+  const stallTimeoutMs = isTask
     ? 120_000
+    : longRunning
+      ? 120_000
     : list.includes("image_gen")
       ? 65_000
       : isSlowReasoningModel
@@ -616,6 +624,12 @@ function normalizeActionError(
 ) {
   if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code) && Number.isInteger(err.status)) {
     return err;
+  }
+  if (err?.code === "TOOL_ACTIVATION_FAILED") {
+    const e = new Error(String(err.message || "Could not activate Task mode upstream; the message was not sent."));
+    e.code = "TOOL_ACTIVATION_FAILED";
+    e.status = Number.isInteger(err.status) ? err.status : 502;
+    return e;
   }
   const msg = String(err?.message || "");
   if (err?.code === "UPSTREAM_STREAM_STALL" || /UPSTREAM_STREAM_STALL/.test(msg)) {
@@ -1895,6 +1909,10 @@ export async function runPageStreamingLoop({
           taskProgressBadge: snap.taskProgressBadge || "",
           hasComputer: Boolean(snap.hasComputer),
           remoteBrowserOpen: Boolean(snap.remoteBrowserOpen),
+          taskMeta: {
+            hasComputerUse: Boolean(snap.hasComputer || snap.remoteBrowserOpen),
+            planStatusText: snap.taskProgressBadge || "",
+          },
         });
       }
     }
@@ -3043,6 +3061,7 @@ export async function configurePageComposer(
   page,
   {
     cid = "",
+    mode: rawMode = "chat",
     model: rawModel = "",
     thinkingLevel = "",
     tools = [],
@@ -3060,7 +3079,10 @@ export async function configurePageComposer(
   if (!page || isPageClosed(page)) return { tools: {} };
   // Tier gate at the slot layer too: over-tier models coerce to Auto
   // (unknown tier never grants Carbon).
-  const model = coerceModelForTier(rawModel, accountTier);
+  const mode = normalizeChatMode(rawMode);
+  const model = mode === "task"
+    ? (coerceTaskModel(rawModel, accountTier) || coerceModelForTier(rawModel, accountTier))
+    : coerceModelForTier(rawModel, accountTier);
 
   // 1. Temporary chat: engage AND verify before typing. Fail closed —
   // a temporary prompt must never leak into permanent Google history.
@@ -3133,73 +3155,98 @@ export async function configurePageComposer(
     }
   }
 
-  // Helper: ensure the Chat mode button on Google Gemini composer is genuinely pressed (idempotent & fast)
+  // Helper: ensure the Chat/Task mode tab is genuinely selected on a new
+  // conversation. Chat keeps the legacy best-effort behaviour; Task is
+  // strict — absent/unverifiable tab fails fast and never degrades to Chat.
   const ensureComposerMode = async (targetMode) => {
-    if (cid || targetMode !== "chat") return;
-    const modeState = await page
-      .evaluate((tm) => {
-        const isVis = (el) => {
-          if (!el) return false;
-          const st = window.getComputedStyle(el);
-          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        };
-        const isActiveEl = (el) => {
-          if (!el) return false;
-          if (
-            el.getAttribute("aria-selected") === "true" ||
-            el.getAttribute("aria-checked") === "true" ||
-            el.getAttribute("aria-pressed") === "true" ||
-            el.getAttribute("data-active") === "true"
-          ) {
-            return true;
-          }
-          const cls = String(el.className || "").toLowerCase();
-          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) {
-            return true;
-          }
-          const parentToggle = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
-          if (parentToggle && parentToggle !== el) {
-            const pCls = String(parentToggle.className || "").toLowerCase();
+    const target = normalizeChatMode(targetMode);
+    if (cid) return; // existing conversation keeps its upstream mode
+    const labels = target === "task"
+      ? ["task", "agent", "任务", "智能体"]
+      : ["chat", "对话", "对话模式"];
+    const readAndClick = (click) =>
+      page
+        .evaluate(({ tm, labels: wanted, click: doClick }) => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const isActiveEl = (el) => {
+            if (!el) return false;
             if (
-              parentToggle.getAttribute("aria-selected") === "true" ||
-              parentToggle.getAttribute("aria-checked") === "true" ||
-              /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
-            ) {
-              return true;
+              el.getAttribute("aria-selected") === "true" ||
+              el.getAttribute("aria-checked") === "true" ||
+              el.getAttribute("aria-pressed") === "true" ||
+              el.getAttribute("data-active") === "true"
+            ) return true;
+            const cls = String(el.className || "").toLowerCase();
+            if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
+            const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
+            if (parent && parent !== el) {
+              const pCls = String(parent.className || "").toLowerCase();
+              if (
+                parent.getAttribute("aria-selected") === "true" ||
+                parent.getAttribute("aria-checked") === "true" ||
+                /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
+              ) return true;
+            }
+            return false;
+          };
+          const candidates = Array.from(
+            document.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]')
+          ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query") && isVis(el));
+          const tab = candidates.find((el) => {
+            const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
+            const t = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+            if (el.disabled === true || el.getAttribute("aria-disabled") === "true") return false;
+            if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) return false;
+            return dm === tm || (tm === "task" && dm === "agent") || wanted.includes(t);
+          });
+          if (!tab) return { found: false, active: false };
+          if (isActiveEl(tab)) return { found: true, active: true };
+          if (doClick) tab.click();
+          return { found: true, active: false, clicked: Boolean(doClick) };
+        }, { tm: target, labels, click })
+        .catch(() => ({ found: false, active: false }));
+
+    let state = await readAndClick(true);
+    if (state?.active) return;
+    if (state?.clicked) {
+      for (let i = 0; i < 12; i += 1) {
+        await page.waitForTimeout?.(150).catch(() => {});
+        state = await readAndClick(false);
+        if (state?.active) return;
+      }
+    }
+    if (target === "task") {
+      // Locator fallback for late-hydrated/shadow toggles, then re-verify.
+      if (typeof page.locator === "function") {
+        try {
+          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(Task|Agent|任务|智能体)\s*$/i }).first();
+          if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
+            await btnLoc.click({ timeout: 2500 });
+            for (let i = 0; i < 12; i += 1) {
+              await page.waitForTimeout?.(150).catch(() => {});
+              state = await readAndClick(false);
+              if (state?.active) return;
             }
           }
-          return false;
-        };
-        const candidates = Array.from(
-          document.querySelectorAll('[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]')
-        ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list") && isVis(el));
-        const matcher = (el) => {
-          const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-          const t = String(el.textContent || "").trim().toLowerCase();
-          return dm === "chat" || t === "chat" || t === "对话" || t === "对话模式";
-        };
-        const tab = candidates.find(matcher);
-        if (!tab) return { found: false, alreadyActive: false };
-        if (isActiveEl(tab)) return { found: true, alreadyActive: true };
-        tab.click();
-        return { found: true, alreadyActive: false, clicked: true };
-      }, targetMode)
-      .catch(() => ({ found: false, alreadyActive: false }));
-
-    if (modeState?.alreadyActive) {
-      return;
+        } catch {}
+      }
+      const err = new Error(
+        "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat or ask an administrator to check the slot.",
+      );
+      err.code = "TOOL_ACTIVATION_FAILED";
+      err.status = 502;
+      throw err;
     }
-    if (modeState?.clicked) {
-      await page.waitForTimeout?.(180).catch(() => {});
-      return;
-    }
-    // Fallback to Playwright locator click if DOM query missed shadow/late-hydrated toggle
+    // Chat fallback locator (legacy best-effort).
     if (typeof page.locator === "function") {
       try {
-        const modeRe = /^\s*(Chat|对话|对话模式)\s*$/i;
-        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: modeRe }).first();
+        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(Chat|对话|对话模式)\s*$/i }).first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
           await btnLoc.click({ timeout: 2500 });
           await page.waitForTimeout?.(200).catch(() => {});
@@ -3208,8 +3255,8 @@ export async function configurePageComposer(
     }
   };
 
-  // 2. Force Chat mode (on new conversation)
-  await ensureComposerMode("chat");
+  // 2. Force the requested mode (new conversation only; Task strict-verified)
+  await ensureComposerMode(mode);
 
   // 3. Model & Thinking level (idempotent: skip clicking if already selected; always close overlays)
   const cleanModel = skipModelSwitch ? "" : String(model || "").trim();
@@ -3344,8 +3391,8 @@ export async function configurePageComposer(
       }
     }
     if (switchRes?.changedModel) {
-      // Re-verify Chat toggle stayed pressed ONLY if we actually switched models
-      await ensureComposerMode("chat");
+      // Re-verify mode toggle stayed pressed ONLY if we actually switched models
+      await ensureComposerMode(mode);
     }
   }
 
@@ -4348,6 +4395,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     cid = "",
     requestId: rawRequestId = "",
     prompt = "",
+    mode: rawMode = "chat",
     model: rawModel = "",
     thinkingLevel: rawThinkingLevel = "balanced",
     tools: rawTools = [],
@@ -4377,14 +4425,25 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(400, "UNSUPPORTED_FILE", "Inline inlineFiles transfer has been removed. Please use the streaming upload channel.");
   }
 
-  // Agent/task mode was removed: every send is a chat send. Model is
-  // coerced to the slot account's tier (Carbon is Ultra-only).
-  const mode = "chat";
+  const mode = normalizeChatMode(rawMode);
   const accountTier =
     typeof runtime?.getAccountTier === "function"
       ? runtime.getAccountTier()
       : runtime?.lastHealth?.googleTier || "";
-  const model = coerceModelForTier(rawModel, accountTier);
+  // Task cannot run on Auto: coerce to the highest task-allowed tier model,
+  // or reject outright on tiers with none (Free) — never degrade to chat.
+  let model = coerceModelForTier(rawModel, accountTier);
+  if (mode === "task") {
+    const taskModel = coerceTaskModel(rawModel, accountTier);
+    if (!taskModel) {
+      throw createRelayError(
+        403,
+        "FORBIDDEN",
+        "Task mode needs a Helium, Neon, or Carbon model, which this account tier does not include.",
+      );
+    }
+    model = taskModel;
+  }
 
   const rawThinkingStr = String(rawThinkingLevel ?? "").trim();
   const thinkingLevel = rawThinkingStr ? normalizeThinkingLevel(rawThinkingStr) : "";
@@ -4402,6 +4461,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
     throw createRelayError(400, "FORBIDDEN", "The Canvas tool has been removed. Please send without it.");
   }
   const normalizedTools = normalizeRpcTools(rawTools).filter((t) => VALID_CHAT_TOOLS.includes(t));
+  if (mode === "task" && normalizedTools.some((t) => MEDIA_GEN_TOOLS.includes(t))) {
+    throw createRelayError(
+      400,
+      "FORBIDDEN",
+      "Image, video, and music tools are not available in Task mode. Switch to Chat to use them.",
+    );
+  }
   const normalizedUploads = normalizeUploadList(rawUploads);
   const validStagedFiles = Array.isArray(rawStagedFiles)
     ? rawStagedFiles.filter((f) => f && Buffer.isBuffer(f.buffer) && f.buffer.length > 0)
@@ -4420,6 +4486,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   const isTemporary =
     Boolean(temporary) || Boolean(cleanTempId) ||
     Boolean(initialCid && runtime?.isTempSession?.(initialCid));
+  if (mode === "task" && isTemporary) {
+    throw createRelayError(400, "FORBIDDEN", "Task mode is not available in temporary chats.");
+  }
   const hasStagedOnlyUploads = normalizedUploads.some((u) => String(u.uploadPath || "").startsWith("staged://"));
   if (hasStagedOnlyUploads && validStagedFiles.length < normalizedUploads.length) {
     throw createRelayError(400, "UNSUPPORTED_FILE", "The attachment temporary cache has expired. Please add the attachment again before sending.");
@@ -4435,14 +4504,16 @@ export async function streamChatMessage(runtime, params = {}, emit) {
   // The Google-wire RPC path cannot encode tools/temporary: never silently
   // degrade a tool request (or leak a temporary chat into history) there.
   // (The compat wire used with tlsOptions in tests does encode them.)
-  if (useRpcUploadPath && !tlsOptions && (normalizedTools.length > 0 || isTemporary)) {
+  if (useRpcUploadPath && !tlsOptions && (normalizedTools.length > 0 || isTemporary || mode === "task")) {
     logMediaToolOutcome("rpc_tool_request_rejected", { tools: normalizedTools, temporary: isTemporary });
     throw createRelayError(
       400,
       "UNSUPPORTED_FILE",
       normalizedTools.length > 0
         ? `The requested tool (${normalizedTools.join(", ")}) cannot be applied to this attachment upload, so the message was not sent as plain chat. Please re-upload the attachment (smaller files attach in-page) and retry.`
-        : "Temporary chat cannot be applied to this attachment upload, so the message was not sent. Please re-upload the attachment and retry."
+        : mode === "task"
+          ? "Task mode cannot be applied to this attachment upload, so the message was not sent as plain chat. Please re-upload the attachment (smaller files attach in-page) and retry."
+          : "Temporary chat cannot be applied to this attachment upload, so the message was not sent. Please re-upload the attachment and retry."
     );
   }
 
@@ -4495,7 +4566,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
   // timeoutMs from the route is a floor for long-running tools (see
   // resolveChatToolTiming); undefined keeps the per-tool defaults.
-  const toolTiming = resolveChatToolTiming({ tools: normalizedTools, timeoutMs, model });
+  const toolTiming = resolveChatToolTiming({ tools: normalizedTools, timeoutMs, model, mode });
   const effectiveTimeoutMs = toolTiming.timeoutMs;
   if (normalizedTools.length > 0) {
     logMediaToolOutcome("tool_request", {
@@ -4682,7 +4753,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           const requestedModelLower = String(model || "").trim().toLowerCase();
           // Default unspecified turns to 'auto', while honoring explicit
           // user model choices (Helium / Neon).
-          const effectivePageModel = !requestedModelLower ? "auto" : model;
+          const effectivePageModel = mode === "task" ? model : !requestedModelLower ? "auto" : model;
 
           const nativeX11Display = /gemini\.google\.com/i.test(String(page.url?.() || ""))
             ? String(activeRt.nativeX11Display || "").trim()
@@ -4708,6 +4779,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           const configureComposerForSend = () =>
             configurePageComposer(page, {
               cid: initialCid,
+              mode,
               model: effectivePageModel,
               accountTier,
               thinkingLevel: needsComposerDomConfig ? thinkingLevel : "",
@@ -4768,6 +4840,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               if (normalizedTools.length > 0) {
                 await configurePageComposer(page, {
                   cid: initialCid,
+                  mode,
                   model: effectivePageModel,
               accountTier,
                   thinkingLevel: "",
@@ -4912,6 +4985,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               : await attachPageMutationObserver(page, () => wakeup.trigger());
 
             tripletEmitter.emitEvent("status", {
+              mode,
               stage: attempt > 1 ? "retrying" : "streaming",
               message:
                 attempt > 1 ? "Retrying — the upstream model channel is not responding; resending automatically…" : "Generating reply…",
@@ -4924,7 +4998,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               const x11SubmitArgs = {
                 display: nativeX11Display,
                 promptText,
-                mode: "chat",
+                mode,
                 model: effectivePageModel,
               accountTier,
                 tools: normalizedTools,
@@ -4949,6 +5023,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 });
                 await configurePageComposer(page, {
                   cid: initialCid,
+                  mode,
                   model: effectivePageModel,
               accountTier,
                   thinkingLevel: "",
@@ -5006,7 +5081,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   readModelTurnSnapshotFromPage(page, {
                     targetMode: "latest",
                     beforeModelCount,
-                    isTaskMode: false,
+                    isTaskMode: mode === "task",
                     elapsedMs: Date.now() - streamStartedAt,
                   }),
               });
@@ -5082,6 +5157,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             turn: loopRes.turn,
             extra: {
               hasComputer: Boolean(loopRes.hasComputer),
+              mode,
+              model,
+              taskMeta: {
+                mode,
+                model,
+                hasComputerUse: Boolean(loopRes.hasComputer),
+              },
             },
           });
 
@@ -5091,6 +5173,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             requestId,
             stopped: loopRes.stopped,
             hasComputer: Boolean(loopRes.hasComputer),
+            mode,
+            model,
+            taskMeta: { mode, model, hasComputerUse: Boolean(loopRes.hasComputer) },
             turn: donePayload?.turn || loopRes.turn,
             meta: {
               ...(donePayload?.meta || tracker.getSnapshot().meta),
@@ -8063,6 +8148,72 @@ export async function approveDeepResearch(
 
 export const VALID_ACTION_DECISIONS = Object.freeze(["allow", "deny"]);
 
+const ACCOUNT_CONSENT_SELECTORS = [
+  "drive-share-confirmation-dialog",
+  "extension-opt-in",
+  "workspace-extension-opt-in",
+  "photos-consent-card",
+  "mcp-consent-card",
+  "gmail-consent-card",
+  "drive-consent-card",
+  "[data-test-id*='drive-share']",
+  "[data-test-id*='extension-opt-in']",
+  "[data-test-id*='workspace-extension']",
+  "[data-test-id*='photos-consent']",
+  "[data-test-id*='mcp-consent']",
+].join(", ");
+
+/**
+ * Shared-slot consent guard: a non-admin on a shared Google account may
+ * answer sandbox-local task cards, but affirmative clicks on Google
+ * account-level consent surfaces (Drive/Gmail/Workspace/Photos/extension/
+ * MCP/sharing) are admin-only. Checked from request metadata AND the live
+ * DOM before any click, so a lying client cannot bypass it.
+ */
+export async function assertSharedSlotConsentAllowed(page, {
+  isSharedSlot = false,
+  userRole = "",
+  cardKind = "",
+  cardTitle = "",
+  actionLabel = "",
+  decision = "",
+  skipDomScan = false,
+} = {}) {
+  const user = { role: userRole };
+  if (!isSharedSlotConsentBlocked({ isSharedSlot, user, cardKind, cardTitle, actionLabel, decision })) {
+    // Metadata alone does not prove account-level; still DOM-scan below when
+    // shared + non-admin + affirmative.
+    if (!isSharedSlot || userRole === "admin") return;
+    const affirmative = decision ? decision === "allow" : !/^(deny|decline|no|no thanks|cancel|dismiss|reject|not now|skip|close)\b/i.test(String(actionLabel || "").trim());
+    if (!affirmative || skipDomScan || !page || typeof page.evaluate !== "function") return;
+  } else {
+    throw createRelayError(
+      403,
+      "SHARED_SLOT_ADMIN_ONLY",
+      "This Google account consent can only be approved by an administrator on a shared slot.",
+    );
+  }
+  const found = await page
+    .evaluate((sel) => {
+      for (const el of document.querySelectorAll(sel)) {
+        const st = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        if (st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0) {
+          return el.tagName.toLowerCase();
+        }
+      }
+      return "";
+    }, ACCOUNT_CONSENT_SELECTORS)
+    .catch(() => "");
+  if (found) {
+    throw createRelayError(
+      403,
+      "SHARED_SLOT_ADMIN_ONLY",
+      "This Google account consent can only be approved by an administrator on a shared slot.",
+    );
+  }
+}
+
 export function validateActionDecision(rawDecision) {
   const clean = String(rawDecision ?? "").trim().toLowerCase();
   if (clean === "allow" || clean === "approve") return "allow";
@@ -8082,6 +8233,8 @@ export async function confirmTurnAction(
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
     pollIntervalMs = MUTATION_FALLBACK_POLL_MS,
     heartbeatIntervalMs = SSE_HEARTBEAT_INTERVAL_MS,
+    isSharedSlot = false,
+    userRole = "",
   } = {},
   emit
 ) {
@@ -8138,6 +8291,12 @@ export async function confirmTurnAction(
             cid: cleanCid,
             waitSelector: "remy-confirmation-card-v2, action-card, model-response",
             signal: controller.signal,
+          });
+          await assertSharedSlotConsentAllowed(page, {
+            isSharedSlot,
+            userRole,
+            cardKind: "remy-confirmation-card-v2",
+            decision: validDecision,
           });
 
           wakeup = createWakeupChannel();
@@ -8419,6 +8578,8 @@ export async function triggerInteractiveCardAction(
     elicitationAction = "",
     elicitationAnswers = null,
     inputValues = null,
+    isSharedSlot = false,
+    userRole = "",
     requestId: rawRequestId = "",
     signal = null,
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
@@ -8437,6 +8598,19 @@ export async function triggerInteractiveCardAction(
   const reqElicitAnswers = Array.isArray(elicitationAnswers) ? elicitationAnswers : null;
   if (!reqActionLabel && reqActionIndex < 0 && !reqElicitAction) {
     throw createRelayError(400, "FORBIDDEN", "Missing the identifier of the interactive button to click.");
+  }
+  if (isSharedSlotConsentBlocked({
+    isSharedSlot,
+    user: { role: userRole },
+    cardKind: reqCardKind,
+    cardTitle: reqCardTitle,
+    actionLabel: reqActionLabel,
+  })) {
+    throw createRelayError(
+      403,
+      "SHARED_SLOT_ADMIN_ONLY",
+      "This Google account consent can only be approved by an administrator on a shared slot.",
+    );
   }
   assertRuntimeAvailable(runtime, { cid: cleanCid, userId, requiresPageNavigation: true });
 
@@ -8576,6 +8750,15 @@ export async function triggerInteractiveCardAction(
               });
             }
           }
+
+          await assertSharedSlotConsentAllowed(page, {
+            isSharedSlot,
+            userRole,
+            cardKind: reqCardKind,
+            cardTitle: reqCardTitle,
+            actionLabel: reqActionLabel,
+            skipDomScan: isElicitationRequest,
+          });
 
           wakeup = createWakeupChannel();
           observerHandle = await attachPageMutationObserver(page, () => wakeup.trigger());

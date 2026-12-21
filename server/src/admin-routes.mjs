@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import express from "express";
-import { hashPassword as defaultHashPassword, Paths } from "./db.mjs";
+import { ensureTaskPolicyColumns, hashPassword as defaultHashPassword, Paths } from "./db.mjs";
+import {
+  isValidTaskPolicy,
+  normalizeTaskPolicy,
+  TASK_MODE_DEFAULT_POLICY,
+  TASK_POLICIES,
+  TASK_TAKEOVER_DEFAULT_POLICY,
+} from "./task-policy.mjs";
 import {
   buildProxyUrlFromFields,
   isDirectProxy,
@@ -336,6 +343,16 @@ export function createAdminRouter({
     throw new TypeError("createAdminRouter requires an injected db handle");
   }
   const resolvedNodeType = normalizeNodeType(nodeType || clusterManager?.nodeType || "master");
+  try { ensureTaskPolicyColumns(dbHandle); } catch {}
+
+  const parseTaskPolicyField = (body, camel, snake, fallback) => {
+    const raw = body?.[camel] !== undefined ? body[camel] : body?.[snake];
+    if (raw === undefined) return fallback;
+    if (!isValidTaskPolicy(raw)) {
+      throw createRouteError(400, "FORBIDDEN", `${camel} must be one of: ${TASK_POLICIES.join(", ")}`);
+    }
+    return normalizeTaskPolicy(raw, fallback);
+  };
 
   // Ensure users table has remote_node_id / remote_slot_id columns even on lightweight mock test DBs
   try {
@@ -567,6 +584,11 @@ export function createAdminRouter({
         created_at: row.created_at,
         updated_at: row.updated_at,
         boundUsersCount: boundCountMap.get(row.id) || 0,
+        taskModePolicy: normalizeTaskPolicy(row.task_mode_policy, TASK_MODE_DEFAULT_POLICY),
+        task_mode_policy: normalizeTaskPolicy(row.task_mode_policy, TASK_MODE_DEFAULT_POLICY),
+        taskTakeoverPolicy: normalizeTaskPolicy(row.task_takeover_policy, TASK_TAKEOVER_DEFAULT_POLICY),
+        task_takeover_policy: normalizeTaskPolicy(row.task_takeover_policy, TASK_TAKEOVER_DEFAULT_POLICY),
+        taskModeAvailable: Boolean(runtime.taskModeAvailable ?? runtime.health?.taskModeAvailable ?? false),
         online,
         googleSignedIn,
         signedIn: googleSignedIn,
@@ -1379,6 +1401,8 @@ export function createAdminRouter({
       const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
       const rawProxyOverride = body.proxy_override !== undefined ? body.proxy_override : body.proxyOverride;
       const proxyOverride = validateProxyUrl(rawProxyOverride ?? "", { allowEmpty: true });
+      const taskModePolicy = parseTaskPolicyField(body, "taskModePolicy", "task_mode_policy", TASK_MODE_DEFAULT_POLICY);
+      const taskTakeoverPolicy = parseTaskPolicyField(body, "taskTakeoverPolicy", "task_takeover_policy", TASK_TAKEOVER_DEFAULT_POLICY);
 
       if (!name || name.length > 100) {
         throw createRouteError(400, "FORBIDDEN", "Slot name must not be empty and must be at most 100 characters");
@@ -1393,9 +1417,9 @@ export function createAdminRouter({
       try {
         dbHandle
           .prepare(
-            "INSERT INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, task_mode_policy, task_takeover_policy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
           )
-          .run(id, name, description, enabled ? 1 : 0, proxyOverride, profileDir, now, now);
+          .run(id, name, description, enabled ? 1 : 0, proxyOverride, profileDir, taskModePolicy, taskTakeoverPolicy, now, now);
       } catch (err) {
         try {
           fs.rmSync(slotRootDir, { recursive: true, force: true });
@@ -1440,6 +1464,14 @@ export function createAdminRouter({
       const proxyOverride = hasProxyPatch
         ? validateProxyUrl(rawProxyOverride ?? "", { allowEmpty: true })
         : existing.proxy_override;
+      const taskModePolicy = parseTaskPolicyField(
+        body, "taskModePolicy", "task_mode_policy",
+        normalizeTaskPolicy(existing.task_mode_policy, TASK_MODE_DEFAULT_POLICY),
+      );
+      const taskTakeoverPolicy = parseTaskPolicyField(
+        body, "taskTakeoverPolicy", "task_takeover_policy",
+        normalizeTaskPolicy(existing.task_takeover_policy, TASK_TAKEOVER_DEFAULT_POLICY),
+      );
 
       if (!name || name.length > 100) {
         throw createRouteError(400, "FORBIDDEN", "Slot name must not be empty and must be at most 100 characters");
@@ -1448,9 +1480,9 @@ export function createAdminRouter({
       try {
         dbHandle
           .prepare(
-            "UPDATE gemini_slots SET name = ?, description = ?, enabled = ?, proxy_override = ?, updated_at = ? WHERE id = ?"
+            "UPDATE gemini_slots SET name = ?, description = ?, enabled = ?, proxy_override = ?, task_mode_policy = ?, task_takeover_policy = ?, updated_at = ? WHERE id = ?"
           )
-          .run(name, description, enabled ? 1 : 0, proxyOverride, new Date().toISOString(), id);
+          .run(name, description, enabled ? 1 : 0, proxyOverride, taskModePolicy, taskTakeoverPolicy, new Date().toISOString(), id);
       } catch (err) {
         if (isUniqueConstraintError(err)) {
           throw createRouteError(409, "UPSTREAM_BUSY", "Slot name already exists");

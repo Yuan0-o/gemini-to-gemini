@@ -62,7 +62,7 @@ export function isSafeCardThumbnailUrl(url) {
   if (lower.startsWith("https://") || lower.startsWith("http://")) {
     return true;
   }
-  if (cleaned.startsWith("/api/gemini/media/")) {
+  if (cleaned.startsWith("/api/gemini/media/") || cleaned.startsWith("/api/gemini/assets/")) {
     return !cleaned.includes("..");
   }
   return false;

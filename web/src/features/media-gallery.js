@@ -12,6 +12,7 @@ import { Icons } from "../icons.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import {
   apiClient as defaultApiClient,
+  buildMediaDescriptor,
   buildMediaDownloadUrl,
   translateError,
 } from "../core/api-client.js";
@@ -45,6 +46,7 @@ export const DEFAULT_MAX_AUTO_REFRESH_ATTEMPTS = 1;
 export const ALLOWED_MEDIA_URL_PREFIXES = Object.freeze([
   "/api/gemini/media/",
   "/api/gemini/images/",
+  "/api/gemini/assets/",
 ]);
 
 const MIN_ASPECT_RATIO = 0.2;
@@ -362,6 +364,10 @@ export function normalizeMediaItem(raw, fallbackIndex = 0) {
 
   return {
     mediaId,
+    ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
+    turnIndex: Number.isInteger(Number(raw.turnIndex)) && Number(raw.turnIndex) >= 0 ? Number(raw.turnIndex) : -1,
+    itemIndex: Number.isInteger(Number(raw.itemIndex)) && Number(raw.itemIndex) >= 0 ? Number(raw.itemIndex) : fallbackIndex,
+    slotKind: String(raw.slotKind || (raw.isUserAttachment ? "userAttachment" : "media")),
     itemKey: mediaId || `__media_${fallbackIndex}`,
     kind,
     streamUrl,
@@ -736,6 +742,7 @@ export async function copyImageAsPngToClipboard(
       url: normalized.streamUrl,
       cid: effectiveCid,
       mediaId: normalized.mediaId,
+      descriptor: buildMediaDescriptor(normalized),
       signal,
       refreshOnForbidden: true,
       onRefreshing: () => {
@@ -881,6 +888,7 @@ export function createMediaRecoveryController({
       key,
       mediaId,
       cid: String(rawItem?.cid ?? cid ?? "").trim(),
+      descriptor: buildMediaDescriptor(rawItem || {}),
       streamUrl,
       posterUrl,
       state: MEDIA_STATES.LOADING,
@@ -989,6 +997,7 @@ export function createMediaRecoveryController({
       const result = await apiClient.resolveRefreshedMediaUrl({
         cid: record.cid || String(cid ?? "").trim(),
         mediaId: record.mediaId,
+        descriptor: record.descriptor,
         currentUrl,
         attemptedCount: 0,
         probeFirst,
@@ -1346,7 +1355,79 @@ function createActionButton(doc, { className, iconSvg, label, title = label, onC
   return btn;
 }
 
-function createDownloadAnchor(doc, { className, iconSvg, label, href, filename = "" }) {
+/**
+ * Download a media item through the recovery chain (browser cache ->
+ * fetchMediaWithRecovery with descriptor -> Android bridge / blob anchor)
+ * instead of a raw <a href="...?download=1">, which saves a JSON 410 body
+ * when the token/upstream expired and does not save at all in Android
+ * WebView.
+ */
+export async function downloadMediaItem(item, {
+  cid = "",
+  apiClient = defaultApiClient,
+  doc = globalThis.document ?? null,
+  win = globalThis.window ?? null,
+  onUrlUpdated = null,
+} = {}) {
+  const normalized = normalizeMediaItem(item) || item;
+  if (!normalized?.streamUrl || !isSafeMediaStreamUrl(normalized.streamUrl)) return false;
+  const effectiveCid = String(cid || normalized.cid || "").trim();
+  const fetchBlob = async () => {
+    const fetched = await apiClient.fetchMediaWithRecovery({
+      url: buildMediaDirectDownloadUrl(normalized.streamUrl) || normalized.streamUrl,
+      cid: effectiveCid,
+      mediaId: normalized.mediaId,
+      descriptor: buildMediaDescriptor(normalized),
+      refreshOnForbidden: true,
+      onRefreshing: () => {},
+    });
+    if (fetched?.url && fetched.url !== normalized.streamUrl) {
+      onUrlUpdated?.({ mediaId: normalized.mediaId, streamUrl: fetched.url, cid: effectiveCid });
+    }
+    return fetched.response.blob();
+  };
+  let blob = null;
+  try {
+    const resolved = await resolveMediaBlob({
+      cid: effectiveCid,
+      mediaId: normalized.mediaId,
+      streamUrl: normalized.streamUrl,
+      fetchBlob,
+    });
+    blob = resolved?.blob || null;
+  } catch {
+    blob = await fetchBlob().catch(() => null);
+  }
+  if (!blob) return false;
+  const filename =
+    normalized.filename || normalized.name ||
+    (normalized.mediaId ? `${normalized.mediaId}` : "gemini-media");
+  const bridge = win?.AndroidDownloadBridge || win?.__geminiAndroidDownload || null;
+  if (bridge && typeof bridge.saveBase64FileAsync === "function") {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < buf.length; i += 0x8000) {
+      binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    }
+    await bridge.saveBase64FileAsync(
+      filename,
+      blob.type || normalized.mimeType || "application/octet-stream",
+      (win?.btoa || globalThis.btoa)(binary)
+    );
+    return true;
+  }
+  if (!doc?.body) return false;
+  const blobUrl = trackBlobUrl(blob);
+  const a = doc.createElement("a");
+  a.href = blobUrl;
+  a.download = filename;
+  doc.body.appendChild(a);
+  a.click();
+  a.remove?.();
+  return true;
+}
+
+function createDownloadAnchor(doc, { className, iconSvg, label, href, filename = "", onDownload = null }) {
   const link = doc.createElement("a");
   link.className = className;
   link.href = href || "#";
@@ -1366,6 +1447,13 @@ function createDownloadAnchor(doc, { className, iconSvg, label, href, filename =
   link.appendChild(textSpan);
   link.addEventListener("click", (ev) => {
     ev.stopPropagation?.();
+    if (typeof onDownload === "function") {
+      // Recovery-chain download; the href stays as a no-JS/right-click
+      // fallback but a plain click never saves an expired-token error body.
+      ev.preventDefault?.();
+      void onDownload();
+      return;
+    }
     if (!href) {
       ev.preventDefault?.();
     }
@@ -1454,6 +1542,7 @@ export function createMediaGallery({
         url: item.streamUrl,
         cid: item.cid || cid,
         mediaId: item.mediaId,
+        descriptor: buildMediaDescriptor(item),
         refreshOnForbidden: true,
         onRefreshing: () => {},
       });
@@ -1737,6 +1826,7 @@ export function createMediaGallery({
                 : UI_COPY.canvasMedia.downloadOriginalImage,
           href: downloadHref,
           filename: item.filename || "",
+          onDownload: () => downloadMediaItem(item, { cid, apiClient, doc }),
         }),
       );
     }
@@ -1842,6 +1932,7 @@ export function createMediaGallery({
           label: UI_COPY.canvasMedia.downloadOriginalImage,
           href: downloadHref,
           filename: item.filename || (item.mediaId ? `${item.mediaId}.png` : "gemini-image.png"),
+          onDownload: () => downloadMediaItem(item, { cid, apiClient, doc }),
         });
 
         const remixBtn = createActionButton(doc, {
@@ -1988,6 +2079,7 @@ export function createMediaGallery({
         label: UI_COPY.canvasMedia.downloadVideo,
         href: downloadHref,
         filename: item.filename || (item.mediaId ? `${item.mediaId}.mp4` : "gemini-video.mp4"),
+        onDownload: () => downloadMediaItem(item, { cid, apiClient, doc }),
       });
       controlsEl.appendChild(downloadLinkEl);
 
@@ -2074,6 +2166,7 @@ export function createMediaGallery({
         label: UI_COPY.canvasMedia.downloadAudio,
         href: downloadHref,
         filename: item.filename || (item.mediaId ? `${item.mediaId}.mp3` : "gemini-audio.mp3"),
+        onDownload: () => downloadMediaItem(item, { cid, apiClient, doc }),
       });
       controlsEl.appendChild(downloadLinkEl);
 
@@ -2401,7 +2494,32 @@ export function createUserImageThumbnails({
 
       const imgEl = doc.createElement("img");
       imgEl.className = "gem-user-media-thumb-img";
-      imgEl.src = item.streamUrl;
+      // Browser cache -> recovery fetch (descriptor) instead of raw src,
+      // so an expired token renews instead of a broken thumbnail.
+      void resolveMediaBlob({
+        cid: item.cid || cid,
+        mediaId: item.mediaId,
+        streamUrl: item.streamUrl,
+        fetchBlob: async () => {
+          const fetched = await apiClient.fetchMediaWithRecovery({
+            url: item.streamUrl,
+            cid: item.cid || cid,
+            mediaId: item.mediaId,
+            descriptor: buildMediaDescriptor(item),
+            refreshOnForbidden: true,
+            onRefreshing: () => {},
+          });
+          if (fetched?.url && fetched.url !== item.streamUrl) item.streamUrl = fetched.url;
+          return fetched.response.blob();
+        },
+      })
+        .then(({ blob }) => {
+          if (destroyed) return;
+          imgEl.src = blob ? trackBlobUrl(blob) : item.streamUrl;
+        })
+        .catch(() => {
+          if (!destroyed) imgEl.src = item.streamUrl;
+        });
       imgEl.alt = item.name || item.alt || UI_COPY.composer.uploadImage;
       imgEl.loading = "lazy";
       imgEl.decoding = "async";

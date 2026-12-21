@@ -82,6 +82,13 @@ import {
   toggleExtension,
 } from "./slot-workspace-features.mjs";
 import {
+  detectTaskToggleInPage,
+  normalizeTaskPolicy,
+  DEFAULT_TASK_MODE_POLICY,
+  DEFAULT_TASK_TAKEOVER_POLICY,
+} from "./task-policy.mjs";
+import { disposeTaskBrowser, forceReleaseTaskForSlot } from "./slot-task-browser.mjs";
+import {
   accountTierLabel,
   coerceModelForTier,
   filterModelsForTier,
@@ -859,6 +866,11 @@ export class GeminiSlotRuntime {
     this.description = String(slotRow.description || "");
     this.profileDir = String(slotRow.profile_dir || "");
     this.proxyOverride = String(slotRow.proxy_override || "");
+    this.taskModePolicy = normalizeTaskPolicy(slotRow.task_mode_policy, DEFAULT_TASK_MODE_POLICY);
+    this.taskTakeoverPolicy = normalizeTaskPolicy(
+      slotRow.task_takeover_policy,
+      DEFAULT_TASK_TAKEOVER_POLICY,
+    );
     this.enabled = Boolean(slotRow.enabled !== 0 && slotRow.enabled !== false);
     this.pool = pool;
 
@@ -899,6 +911,9 @@ export class GeminiSlotRuntime {
     this._checkedOutPages = new Set();
     this._primaryPageInUse = false;
     this._cidPageMap = new Map();
+    // Bounded dedicated Task-browser tabs (max enforced by the controller).
+    this._dedicatedTaskPages = new Map();
+    this._taskBrowserPinnedPages = new Set();
     this._cidSerialChains = new Map();
     this._tabPoolWaiters = [];
 
@@ -924,7 +939,7 @@ export class GeminiSlotRuntime {
     this._nativeChromeChild = null;
     this._nativeCdpBrowser = null;
     this._nativeCdpPort = 0;
-    this.cachedGoogleProfile = { displayName: "", tier: "" };
+    this.cachedGoogleProfile = { displayName: "", tier: "", taskModeAvailable: false };
     this.lastRunningCids = [];
     this.lastHealth = {
       online: false,
@@ -938,6 +953,7 @@ export class GeminiSlotRuntime {
       googleDisplayName: "",
       googleTier: "",
       runningCids: [],
+      taskModeAvailable: false,
       currentModel: "",
       availableModels: DEFAULT_ULTRA_MODELS,
       thinkingLevels: DEFAULT_THINKING_LEVELS,
@@ -1065,6 +1081,29 @@ export class GeminiSlotRuntime {
     return null;
   }
 
+  pinTaskPage(cid, page) {
+    const normCid = normalizeCid(cid);
+    if (!normCid || !page) return false;
+    if (!this._dedicatedTaskPages.has(normCid) && this._dedicatedTaskPages.size >= 2) return false;
+    this._dedicatedTaskPages.set(normCid, page);
+    this._taskBrowserPinnedPages.add(page);
+    return true;
+  }
+
+  unpinTaskPage(cid, page = null) {
+    const normCid = normalizeCid(cid);
+    const pinned = this._dedicatedTaskPages.get(normCid);
+    if (pinned && (!page || pinned === page)) {
+      this._dedicatedTaskPages.delete(normCid);
+      this._taskBrowserPinnedPages.delete(pinned);
+    }
+  }
+
+  getTaskPage(cid) {
+    const page = this._dedicatedTaskPages.get(normalizeCid(cid));
+    return page && !this._isSpecificPageClosed(page) ? page : null;
+  }
+
   async _acquirePooledPage({ signal = null, userId = "", onQueuePosition = null } = {}) {
     if (signal?.aborted) {
       throw createAbortError(signal.reason || "USER_STOP");
@@ -1148,6 +1187,7 @@ export class GeminiSlotRuntime {
 
   _releasePooledPage(page, { recycle = true } = {}) {
     if (!page) return;
+    if (this._taskBrowserPinnedPages?.has(page)) return; // pinned task tab: controller owns it
     this._checkedOutPages.delete(page);
     try { page._lastOwnerUserId = page._ownerUserId || page._lastOwnerUserId || ""; page._ownerUserId = ""; page._activeCid = ""; } catch {}
     if (page === this.page) {
@@ -2772,6 +2812,10 @@ export class GeminiSlotRuntime {
 
   async close({ dispose = true, reclaimLock = true } = {}) {
     if (dispose) this.disposed = true;
+    await forceReleaseTaskForSlot(this, "slot_closed").catch(() => {});
+    await disposeTaskBrowser(this).catch(() => {});
+    this._dedicatedTaskPages.clear();
+    this._taskBrowserPinnedPages.clear();
     this.abortAllActiveRequests("SLOT_CLOSED");
     this.invalidateConvCache(null);
     this._tempSessions.clear();
@@ -3008,7 +3052,26 @@ export class GeminiSlotRuntime {
           '[data-test-id="bard-mode-menu-button"], button[aria-label*="model"], button[aria-label*="模型"]'
         );
         const currentModel = modelBtn ? (modelBtn.textContent || "").trim().replace(/\s+/g, " ") : "";
+        // Real upstream Task/Agent capability: visible, enabled, exact-label
+        // toggle only (never inferred from sign-in state or plan tier).
+        const taskModeAvailable = (() => {
+          const cands = Array.from(
+            document.querySelectorAll('button[data-mode], [role="tab"], [role="radio"], mat-button-toggle button, mat-button-toggle, button')
+          ).filter((el) => !el.closest("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query") && isVis(el));
+          for (const el of cands) {
+            const disabled = el.disabled === true || el.getAttribute("aria-disabled") === "true" ||
+              el.hasAttribute("disabled") || /\b(disabled|locked)\b/.test(String(el.className || "").toLowerCase());
+            if (disabled) continue;
+            const dm = String(el.getAttribute("data-mode") || "").trim().toLowerCase();
+            const label = String(el.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+            if (/\b(upgrade|locked|ultra only|pro only|plus only|get task|try task)\b/.test(label)) continue;
+            if (dm === "task" || dm === "agent") return true;
+            if (label === "task" || label === "agent" || label === "任务" || label === "智能体") return true;
+          }
+          return false;
+        })();
         return {
+          taskModeAvailable,
           url,
           title,
           isSorry,
@@ -3047,8 +3110,9 @@ export class GeminiSlotRuntime {
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
       }
+      this.cachedGoogleProfile.taskModeAvailable = Boolean(domInfo.taskModeAvailable);
     } else {
-      this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+      this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
       this.invalidateConvCache(null);
     }
 
@@ -3074,6 +3138,7 @@ export class GeminiSlotRuntime {
       googleTier: signedIn ? accountTierLabel(this.getAccountTier()) : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
+      taskModeAvailable: Boolean(signedIn && this.cachedGoogleProfile.taskModeAvailable),
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
       availableModels: filterModelsForTier(this.lastModels?.models, this.getAccountTier()),
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
@@ -3126,6 +3191,13 @@ export class GeminiSlotRuntime {
             activeModel: "auto",
             activeThinkingLevel: "balanced",
           };
+        }
+        const taskDetected = await this.page.evaluate(detectTaskToggleInPage).catch(() => false);
+        if (typeof taskDetected === "boolean") {
+          this.cachedGoogleProfile.taskModeAvailable = taskDetected;
+          this.lastHealth.taskModeAvailable = Boolean(
+            this.lastHealth.googleSignedIn && taskDetected,
+          );
         }
         const scraped = await this.page
           .evaluate(async () => {
@@ -3250,7 +3322,7 @@ export class GeminiSlotRuntime {
 
   markAuthExpired(reason = "The bound account's sign-in has expired. Please ask an administrator to verify it again.") {
     const msg = redactSensitiveErrorText(reason) || "The bound account's sign-in has expired. Please ask an administrator to verify it again.";
-    this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+    this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
     this.invalidateConvCache(null);
     this.lastError = msg;
     this.lastHealthAt = 0;
@@ -3290,6 +3362,11 @@ export class GeminiSlotRuntime {
       googleDisplayName: this.lastHealth.googleDisplayName || "",
       googleTier: this.lastHealth.googleTier || accountTierLabel(this.getAccountTier()),
       accountTier: this.getAccountTier(),
+      taskModeAvailable: Boolean(
+        this.lastHealth.googleSignedIn && this.cachedGoogleProfile?.taskModeAvailable,
+      ),
+      taskModePolicy: this.taskModePolicy,
+      taskTakeoverPolicy: this.taskTakeoverPolicy,
       loginLocked: this.isLoginLocked(),
       loginInProgress: this.isLoginLocked(),
       queueDepth: this.queueDepth,
@@ -3647,6 +3724,8 @@ export class SlotPoolManager extends EventEmitter {
       rt.description = String(row.description || "");
       rt.profileDir = String(row.profile_dir || rt.profileDir);
       rt.proxyOverride = String(row.proxy_override || "");
+      rt.taskModePolicy = normalizeTaskPolicy(row.task_mode_policy, DEFAULT_TASK_MODE_POLICY);
+      rt.taskTakeoverPolicy = normalizeTaskPolicy(row.task_takeover_policy, DEFAULT_TASK_TAKEOVER_POLICY);
       rt.enabled = Boolean(row.enabled);
       rt._loginLocked = this.loginLocks.has(id);
     }
@@ -4668,6 +4747,7 @@ export class SlotPoolManager extends EventEmitter {
       if (rt) {
         rt._loginLocked = true;
         // Step 2: abort active & queued requests
+        await forceReleaseTaskForSlot(rt, "login_suspended").catch(() => {});
         abortedRequests = rt.abortAllActiveRequests("SLOT_LOGIN_SUSPENDED");
         // Step 3 & 4: close resident Chromium, clear cookie snapshot & /dev/shm cache
         await rt._closeBrowserOnly({ reclaimLock: false });
@@ -4819,7 +4899,7 @@ export class SlotPoolManager extends EventEmitter {
 
       if (rt) {
         rt._loginLocked = false;
-        rt.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "" };
+        rt.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
         rt.lastError = "";
         rt.consecutiveFailures = 0;
         rt.lastHealthAt = 0;

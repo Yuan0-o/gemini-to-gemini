@@ -32,6 +32,7 @@ import {
   purgeConversationRuntimeState,
   disposeTempChat,
   refreshMediaTokens,
+  registerCachedMedia,
 } from "./slot-conversations.mjs";
 import {
   streamChatMessage,
@@ -75,6 +76,21 @@ import {
 import { inspectActiveGenerationOnPage } from "./active-generation.mjs";
 import { coerceModelForTier } from "./model-tier.mjs";
 import { getGeneratedFileCache } from "./generated-file-cache.mjs";
+import {
+  coerceTaskModel,
+  policyAllowsUser,
+  normalizeChatMode,
+  normalizeTaskPolicy,
+  TASK_MODE_DEFAULT_POLICY,
+  TASK_TAKEOVER_DEFAULT_POLICY,
+} from "./task-policy.mjs";
+import { taskBrowserController } from "./slot-task-browser.mjs";
+import {
+  assetStreamUrl,
+  getUserAssetStore,
+  serveUserAsset,
+  userAssetIdFor,
+} from "./user-asset-store.mjs";
 
 /**
  * M06B Workspace Router (/api/gemini/* & deprecated /api/relay/*):
@@ -248,6 +264,9 @@ export function parseMediaRefreshDescriptors(body = {}) {
       turnIndex: Number.isInteger(Number(entry.turnIndex)) && Number(entry.turnIndex) >= 0 ? Number(entry.turnIndex) : -1,
       itemIndex: Number.isInteger(Number(entry.itemIndex)) && Number(entry.itemIndex) >= 0 ? Number(entry.itemIndex) : -1,
       filename: String(entry.filename || entry.name || "").trim().slice(0, 240),
+      slotKind: ["media", "userAttachment", "generatedFile", "richCard"].includes(String(entry.slotKind || ""))
+        ? String(entry.slotKind)
+        : "",
     });
   }
   return descriptors;
@@ -526,7 +545,9 @@ export function createWorkspaceRouter({
   workspaceFeaturesMod = null,
   migrationManager = null,
   sseHeartbeatIntervalMs = DEFAULT_SSE_HEARTBEAT_MS,
+  assetStore = undefined,
 } = {}) {
+  const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
   if (!slotPool || typeof slotPool.getSlotRuntime !== "function") {
     throw new TypeError("createWorkspaceRouter requires an injected slotPool instance");
   }
@@ -682,6 +703,11 @@ export function createWorkspaceRouter({
       } catch {}
     }
     abortStreamJobsForDelete([cleanCid, cleanUpstream, ...Array.from(targetMap.values()).map((t) => t.cid)]);
+    try {
+      for (const t of targetMap.values()) resolvedAssetStore?.purgeConversation?.({ cid: t.cid });
+      resolvedAssetStore?.purgeConversation?.({ cid: cleanCid });
+      resolvedAssetStore?.purgeConversation?.({ cid: cleanUpstream });
+    } catch {}
     try {
       migrationManager?.deleteLogicalConversation(cleanCid, ownerUserId, {
         isAdmin: true, slotId: ctx.slotId, upstreamCid: cleanUpstream,
@@ -990,6 +1016,22 @@ export function createWorkspaceRouter({
         createMediaStreamRelay({
           getSlotContext: getSlotContextFn,
           store: slotPool.configStore,
+          assetStore: resolvedAssetStore || false,
+          // Shared-read media tokens (sh claim) are honored cross-slot only
+          // while the internal share row is still active/unrevoked.
+          isInternallyShared: (cid, slotId) => {
+            if (!dbHandle) return false;
+            try {
+              const row = dbHandle
+                .prepare(
+                  "SELECT share_token, revoked_at FROM shared_internal_conversations WHERE slot_id = ? AND cid IN (?, ?) LIMIT 1"
+                )
+                .get(slotId, normalizeCid(cid), `c_${normalizeCid(cid)}`);
+              return Boolean(row && row.share_token && !row.revoked_at);
+            } catch {
+              return false;
+            }
+          },
         });
 
   const resolvedUploadRelay =
@@ -1302,6 +1344,62 @@ export function createWorkspaceRouter({
       throw createSlotError(403, "SHARED_SLOT_ADMIN_ONLY", "This shared-account setting can only be changed by an administrator");
     }
   };
+  const taskAccessFor = (req, slotId, runtime = null, rawCapability = undefined) => {
+    let modePolicy = runtime?.taskModePolicy;
+    let takeoverPolicy = runtime?.taskTakeoverPolicy;
+    if ((!modePolicy || !takeoverPolicy) && dbHandle) {
+      try {
+        const row = dbHandle
+          .prepare("SELECT task_mode_policy, task_takeover_policy FROM gemini_slots WHERE id = ?")
+          .get(slotId);
+        modePolicy = modePolicy || row?.task_mode_policy;
+        takeoverPolicy = takeoverPolicy || row?.task_takeover_policy;
+      } catch {}
+    }
+    modePolicy = normalizeTaskPolicy(modePolicy, TASK_MODE_DEFAULT_POLICY);
+    takeoverPolicy = normalizeTaskPolicy(takeoverPolicy, TASK_TAKEOVER_DEFAULT_POLICY);
+    const capability = Boolean(
+      rawCapability ??
+        runtime?.lastHealth?.taskModeAvailable ??
+        runtime?.cachedGoogleProfile?.taskModeAvailable ??
+        false,
+    );
+    const shared = isSharedSlotFor(slotId);
+    const user = req?.user || {};
+    const policyAllowed = policyAllowsUser(modePolicy, user, { isSharedSlot: shared });
+    const takeoverPolicyAllowed = policyAllowsUser(takeoverPolicy, user, { isSharedSlot: shared });
+    const taskModeAvailable = capability && policyAllowed;
+    const taskTakeoverAvailable = taskModeAvailable && takeoverPolicyAllowed;
+    return {
+      capability,
+      policyAllowed,
+      takeoverPolicyAllowed,
+      isSharedSlot: shared,
+      taskModePolicy: modePolicy,
+      taskTakeoverPolicy: takeoverPolicy,
+      taskModeAvailable,
+      taskTakeoverAvailable,
+    };
+  };
+  // An existing conversation already known to be a task (logical record or
+  // local cache) may continue / open its computer even when the upstream
+  // toggle is not visible on the current page (capability reads false).
+  const isKnownTaskConversation = (ctx, cid) => {
+    if (normalizeChatMode(ctx?.logicalConv?.mode) === "task") return true;
+    try {
+      const cached = slotPool?.localTextCache?.enabled
+        ? slotPool.localTextCache.getConversationForUser(ctx.slotId, cid, {
+            userId: ctx.effectiveOwnerUserId || ctx.userId,
+            isAdmin: Boolean(ctx.isAdmin),
+          })
+        : null;
+      return Boolean(
+        cached && (normalizeChatMode(cached.mode || cached.taskMeta?.mode) === "task" || cached.taskMeta?.hasComputerUse),
+      );
+    } catch {
+      return false;
+    }
+  };
   const recordTurnMediaAssets = (ctx, cid, turn, prompt = "") => {
     try {
       if (typeof slotPool.recordMediaAssets !== "function" || !turn) return;
@@ -1337,9 +1435,17 @@ export function createWorkspaceRouter({
   const isPendingLazyMigration = (ctx) =>
     Boolean(ctx?.logicalConv?.activeSlotId && ctx.logicalConv.activeSlotId !== ctx.slotId);
 
-  const buildTurnAttachmentsMeta = (uploads = [], stagedFiles = []) => {
+  const buildTurnAttachmentsMeta = (uploads = [], stagedFiles = [], ownerUserId = "") => {
     const out = [];
     const seen = new Set();
+    // assetId is only claimed when the staged bytes are in hand (they are
+    // persisted to the user asset store on successful send); RPC-path
+    // uploads without staged bytes never get a dangling assetId.
+    const stagedIds = new Set(
+      (Array.isArray(stagedFiles) ? stagedFiles : [])
+        .map((f) => String(f?.uploadId || "").trim())
+        .filter(Boolean)
+    );
     const addMeta = (item) => {
       if (!item || typeof item !== "object") return;
       const name = String(item.name || item.filename || item.originalName || "").trim();
@@ -1350,8 +1456,14 @@ export function createWorkspaceRouter({
       const key = `${name}|${mimeType}|${size}`;
       if (seen.has(key)) return;
       seen.add(key);
+      const uploadId = String(item.uploadId || "").trim();
+      const assetId =
+        ownerUserId && uploadId && (stagedIds.has(uploadId) || Buffer.isBuffer(item.buffer))
+          ? userAssetIdFor(ownerUserId, `upload|${uploadId}`)
+          : String(item.assetId || "");
       out.push({
         mediaId: String(item.mediaId || item.uploadId || "").slice(0, 120),
+        ...(assetId ? { assetId } : {}),
         name: name.slice(0, 240),
         mimeType: mimeType.slice(0, 120),
         size,
@@ -1361,6 +1473,108 @@ export function createWorkspaceRouter({
     if (Array.isArray(uploads)) uploads.forEach(addMeta);
     if (Array.isArray(stagedFiles)) stagedFiles.forEach(addMeta);
     return out;
+  };
+
+  // Persist staged upload bytes into the per-user asset store after a
+  // successful non-temporary send, bound to the final conversation id, so
+  // attachments load/download on any device. Never called for temp chats.
+  const persistUploadAssets = (ctx, stagedFiles, cid, slotId = "") => {
+    if (!resolvedAssetStore || !Array.isArray(stagedFiles) || stagedFiles.length === 0) return 0;
+    const cleanCid = normalizeCid(cid);
+    if (!cleanCid) return 0;
+    let stored = 0;
+    stagedFiles.forEach((file, i) => {
+      try {
+        const meta = resolvedAssetStore.put({
+          ownerUserId: ctx.userId,
+          slotId: slotId || ctx.slotId,
+          cid: cleanCid,
+          itemIndex: i,
+          slotKind: "userAttachment",
+          mediaId: String(file?.uploadId || ""),
+          seed: `upload|${String(file?.uploadId || "")}`,
+          filename: file?.name || file?.filename || "attachment",
+          mimeType: file?.mimeType || "application/octet-stream",
+          kind: String(file?.mimeType || "").startsWith("image/") ? "image" : "file",
+          source: "upload",
+          buffer: file?.buffer,
+        });
+        if (meta) stored += 1;
+      } catch {}
+    });
+    return stored;
+  };
+
+  // Durable media/file descriptors for conversation_turns.extra_json, so
+  // migrated conversations keep photos and generated files. Stream URLs
+  // are rebuilt at serve time (asset store / heal), never stored.
+  const buildTurnExtra = (turn) => {
+    if (!turn || typeof turn !== "object") return {};
+    const media = (Array.isArray(turn.media) ? turn.media : []).map((m, i) => ({
+      mediaId: String(m?.mediaId || ""),
+      ...(m?.assetId ? { assetId: String(m.assetId) } : {}),
+      kind: String(m?.kind || "image"),
+      filename: String(m?.filename || m?.name || ""),
+      name: String(m?.name || m?.filename || ""),
+      mimeType: String(m?.mimeType || ""),
+      turnIndex: Number.isInteger(m?.turnIndex) ? m.turnIndex : -1,
+      itemIndex: Number.isInteger(m?.itemIndex) ? m.itemIndex : i,
+      slotKind: "media",
+      ...(m?.width ? { width: m.width } : {}),
+      ...(m?.height ? { height: m.height } : {}),
+      ...(m?.aspectRatio ? { aspectRatio: String(m.aspectRatio) } : {}),
+      ...(m?.durationSec ? { durationSec: m.durationSec } : {}),
+      ...(m?.alt ? { alt: String(m.alt) } : {}),
+      ...(m?.prompt ? { prompt: String(m.prompt) } : {}),
+    })).filter((m) => m.mediaId || m.assetId);
+    const generatedFiles = (Array.isArray(turn.generatedFiles) ? turn.generatedFiles : [])
+      .filter((f) => f && !f.localExport && String(f.source || "").toLowerCase() !== "local-reply")
+      .map((f, i) => ({
+        fileId: String(f.fileId || f.mediaId || ""),
+        mediaId: String(f.mediaId || f.fileId || ""),
+        fileIndex: Number.isInteger(f.fileIndex) ? f.fileIndex : i,
+        itemIndex: Number.isInteger(f.itemIndex) ? f.itemIndex : i,
+        slotKind: "generatedFile",
+        name: String(f.name || f.filename || ""),
+        filename: String(f.filename || f.name || ""),
+        fileType: String(f.fileType || ""),
+        mimeType: String(f.mimeType || ""),
+        size: Number.isFinite(Number(f.size)) ? Number(f.size) : null,
+        extractionState: String(f.extractionState || "ready"),
+        ...(f.source ? { source: String(f.source) } : {}),
+        ...(f.canvasId ? { canvasId: String(f.canvasId) } : {}),
+        ...(f.canvasKind ? { canvasKind: String(f.canvasKind) } : {}),
+        ...(f.format ? { format: String(f.format) } : {}),
+        ...(f.chipLocator ? { chipLocator: f.chipLocator } : {}),
+        ...(Number.isInteger(f.blockIndex) ? { blockIndex: f.blockIndex } : {}),
+      }))
+      .filter((f) => f.filename);
+    const extra = {};
+    if (media.length) extra.media = media;
+    if (generatedFiles.length) extra.generatedFiles = generatedFiles;
+    return extra;
+  };
+
+  // Shared-read viewers are not the asset owner: bare asset URLs would
+  // 403. Append the (already validated) share token so the asset route's
+  // active-share check authorizes them; revocation still cuts access.
+  // Applied only at serve time, never persisted into caches/timelines.
+  const withShareTokenAssetUrls = (turns, shareToken) => {
+    const token = String(shareToken || "").trim();
+    if (!token || !Array.isArray(turns)) return turns;
+    const suffix = `shareToken=${encodeURIComponent(token)}`;
+    const fix = (item) => {
+      if (!item || typeof item !== "object") return item;
+      const url = String(item.streamUrl || "");
+      if (!url.startsWith("/api/gemini/assets/") || url.includes("shareToken=")) return item;
+      return { ...item, streamUrl: `${url}${url.includes("?") ? "&" : "?"}${suffix}` };
+    };
+    return turns.map((t) => ({
+      ...t,
+      ...(Array.isArray(t?.media) ? { media: t.media.map(fix) } : {}),
+      ...(Array.isArray(t?.userAttachments) ? { userAttachments: t.userAttachments.map(fix) } : {}),
+      ...(Array.isArray(t?.generatedFiles) ? { generatedFiles: t.generatedFiles.map(fix) } : {}),
+    }));
   };
 
   const formatCleanTimelineTurns = (cid) => {
@@ -1380,9 +1594,45 @@ export function createWorkspaceRouter({
               turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
             })
           : t?.generatedFiles;
+        const assetUrlFor = (item) => {
+          // Only claim an asset URL when bytes actually exist (temp-chat
+          // and RPC uploads carry a deterministic assetId but no bytes).
+          if (item?.assetId && (!resolvedAssetStore || resolvedAssetStore.getMeta(item.assetId))) {
+            return assetStreamUrl(item.assetId);
+          }
+          if (resolvedAssetStore && item?.mediaId) {
+            try {
+              const meta = resolvedAssetStore.findByMedia({ cid, mediaId: item.mediaId });
+              if (meta) return assetStreamUrl(meta.assetId);
+            } catch {}
+          }
+          return "";
+        };
+        const media = Array.isArray(t?.media)
+          ? t.media.map((m) => ({ ...m, streamUrl: m?.streamUrl || assetUrlFor(m) }))
+          : t?.media;
+        const userAttachments =
+          Array.isArray(t?.userAttachments) && t.userAttachments.length > 0
+            ? t.userAttachments.map((a) => ({ ...a, streamUrl: a?.streamUrl || assetUrlFor(a) }))
+            : Array.isArray(t?.attachmentsMeta) && t.attachmentsMeta.length > 0
+              ? t.attachmentsMeta.map((a, i) => ({
+                  mediaId: String(a.mediaId || ""),
+                  ...(a.assetId ? { assetId: String(a.assetId) } : {}),
+                  kind: String(a.kind || "file"),
+                  name: String(a.name || "attachment"),
+                  mimeType: String(a.mimeType || "application/octet-stream"),
+                  size: Number(a.size) || null,
+                  turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+                  itemIndex: i,
+                  slotKind: "userAttachment",
+                  streamUrl: assetUrlFor(a),
+                }))
+              : t?.userAttachments;
         return {
           ...t,
           ...(generatedFiles ? { generatedFiles } : {}),
+          ...(media ? { media } : {}),
+          ...(userAttachments ? { userAttachments } : {}),
           markdown: stripFileExecutionSource(
             String(t?.markdown || ""),
             Array.isArray(generatedFiles) ? generatedFiles : [],
@@ -1434,7 +1684,11 @@ export function createWorkspaceRouter({
     return turns.map((t) => {
       if (t?.role !== "user") return t;
       userOrdinal += 1;
-      if (Array.isArray(t.userAttachments) && t.userAttachments.length > 0) return t;
+      const existingAtts = Array.isArray(t.userAttachments) ? t.userAttachments : [];
+      const needsHeal =
+        existingAtts.length === 0 ||
+        existingAtts.some((a) => !a?.streamUrl && !a?.assetId);
+      if (!needsHeal) return t;
       const prompt = String(t.markdown || "").trim();
       const allUser = timeline.filter((x) => x?.role === "user");
       const byOrdinal = allUser[userOrdinal];
@@ -1444,16 +1698,35 @@ export function createWorkspaceRouter({
           ? byOrdinal
           : metaUserTurns.find((e) => prompt && String(e.markdown || "").trim() === prompt);
       if (!candidate) return t;
+      const metaAtts = candidate.attachmentsMeta.map((a, i) => ({
+        mediaId: String(a.mediaId || ""),
+        ...(a.assetId ? { assetId: String(a.assetId) } : {}),
+        kind: String(a.kind || "file"),
+        name: String(a.name || "attachment"),
+        mimeType: String(a.mimeType || "application/octet-stream"),
+        size: Number(a.size) || null,
+        turnIndex: Number.isInteger(t.turnIndex) ? t.turnIndex : -1,
+        itemIndex: i,
+        slotKind: "userAttachment",
+        streamUrl: a.assetId && (!resolvedAssetStore || resolvedAssetStore.getMeta(a.assetId)) ? assetStreamUrl(a.assetId) : "",
+      }));
+      if (existingAtts.length === 0) return { ...t, userAttachments: metaAtts };
+      // Heal existing attachments in place from durable meta (assetId /
+      // streamUrl) matched by name, then by position.
       return {
         ...t,
-        userAttachments: candidate.attachmentsMeta.map((a, i) => ({
-          mediaId: "",
-          kind: String(a.kind || "file"),
-          name: String(a.name || "attachment"),
-          mimeType: String(a.mimeType || "application/octet-stream"),
-          size: Number(a.size) || null,
-          streamUrl: "",
-        })),
+        userAttachments: existingAtts.map((a, i) => {
+          if (a?.streamUrl || a?.assetId) return a;
+          const match =
+            metaAtts.find((m) => m.name === String(a?.name || a?.filename || "")) || metaAtts[i];
+          if (!match?.assetId) return a;
+          return {
+            ...a,
+            mediaId: a.mediaId || match.mediaId,
+            assetId: match.assetId,
+            streamUrl: match.streamUrl,
+          };
+        }),
       };
     });
   };
@@ -1566,6 +1839,59 @@ export function createWorkspaceRouter({
     geminiSubRouter.head("/images/:imgId/png", (req, res) => resolvedMediaRelay.handleLegacyImageRequest(req, res));
   }
 
+  // Server-persisted user assets (uploads + generated media): the
+  // cross-device path. Strictly owner / admin / valid internal-share
+  // token for the asset's conversation; everyone else 403.
+  const handleAssetRequest = (req, res) => {
+    try {
+      const userId = String(req.user?.id ?? "").trim();
+      if (!userId) {
+        sendWorkspaceError(req, res, createSlotError(401, "SLOT_AUTH_EXPIRED", "Your session has expired. Please sign in again."));
+        return;
+      }
+      const meta = resolvedAssetStore?.getMeta?.(String(req.params?.assetId || ""));
+      if (!meta) {
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "This attachment is no longer available."));
+        return;
+      }
+      const isOwner = meta.ownerUserId === userId;
+      let shareAllowed = false;
+      if (!isOwner && !isAdminUser(req.user) && meta.cid) {
+        const shareToken = String(req.query?.shareToken || req.headers?.["x-share-token"] || "").trim();
+        if (shareToken && typeof slotPool.isInternallyShared === "function") {
+          shareAllowed = Boolean(
+            slotPool.isInternallyShared(meta.cid, meta.slotId || "", shareToken)
+          );
+        }
+      }
+      if (!isOwner && !isAdminUser(req.user) && !shareAllowed) {
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Cross-user media access is not allowed"));
+        return;
+      }
+      if (meta.cid && isDeletedAnySlot(meta.cid)) {
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "This chat has been deleted"));
+        return;
+      }
+      const buffer = resolvedAssetStore.readBuffer(meta);
+      if (!buffer) {
+        sendWorkspaceError(req, res, createSlotError(404, "NOT_FOUND", "This attachment is no longer available."));
+        return;
+      }
+      const download = ["1", "true"].includes(String(req.query?.download || ""));
+      serveUserAsset(req, res, meta, buffer, { download });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  };
+  geminiSubRouter.get("/assets/:assetId", handleAssetRequest);
+  geminiSubRouter.head("/assets/:assetId", handleAssetRequest);
+
+  // sendBeacon release posts JSON as text/plain (no CORS preflight on
+  // pagehide); parse only that route as text, handler JSON-parses it.
+  geminiSubRouter.use(
+    "/task/release",
+    express.text({ type: ["text/plain"], limit: "16kb" }),
+  );
   // 2. Route-scoped JSON parser (2mb limit; skips if outer app already parsed body)
   const jsonParser = express.json({ limit: "2mb" });
   geminiSubRouter.use((req, res, next) => {
@@ -1707,10 +2033,19 @@ export function createWorkspaceRouter({
             typeof signed === "string" ? signed : String(signed?.streamUrl || "");
         } catch {}
       }
+      const taskAccess = taskAccessFor(req, slotId, runtime, status?.taskModeAvailable);
+      safeStatus.taskModeAvailable = taskAccess.taskModeAvailable;
+      if (safeStatus.health && typeof safeStatus.health === "object") {
+        safeStatus.health.taskModeAvailable = taskAccess.taskModeAvailable;
+      }
       res.json({
         ok: true,
         slotId,
         ...safeStatus,
+        taskModeAvailable: taskAccess.taskModeAvailable,
+        taskTakeoverAvailable: taskAccess.taskTakeoverAvailable,
+        taskModePolicy: taskAccess.taskModePolicy,
+        taskTakeoverPolicy: taskAccess.taskTakeoverPolicy,
         platformUser: { id: userId, username: req.user?.username || "", role: req.user?.role || "user" },
         isSharedSlot: isSharedSlotFor(slotId),
         ...(googleAvatarStreamUrl ? { googleAvatarStreamUrl } : {}),
@@ -1725,18 +2060,128 @@ export function createWorkspaceRouter({
   geminiSubRouter.get("/models", async (req, res) => {
     const tracker = createRequestAbortTracker(req, res);
     try {
-      const { slotId } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
+      const { slotId, runtime } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const force = req.query?.force === "1" || req.query?.force === "true";
       const data = await slotPool.getSlotModels(slotId, { force, signal: tracker.signal });
+      const taskAccess = taskAccessFor(req, slotId, runtime, data?.taskModeAvailable);
       res.json({
         ok: true,
         slotId,
         ...data,
+        taskModeAvailable: taskAccess.taskModeAvailable,
+        taskTakeoverAvailable: taskAccess.taskTakeoverAvailable,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
     } finally {
       tracker.cleanup();
+    }
+  });
+
+  // ================= TASK MODE / COMPUTER PANEL =================
+  // Read-only viewing and takeover are separate grants. Ownership is the
+  // same isolated-slot check as every conversation route; internal
+  // shared-read links never grant task viewing or control.
+  const resolveTaskContext = (req, rawCid, { requireTakeover = false } = {}) => {
+    const cid = normalizeCid(rawCid);
+    if (!cid) throw createSlotError(400, "FORBIDDEN", "Missing conversation id");
+    const ctx = resolveIsolatedSlotContext(req, { cid });
+    if (ctx.isSharedRead) {
+      throw createSlotError(403, "FORBIDDEN", "Shared read-only access cannot open the task computer.");
+    }
+    const access = taskAccessFor(req, ctx.slotId, ctx.runtime);
+    const upstreamCid = resolveUpstreamCid(ctx) || cid;
+    if (!access.policyAllowed || (!access.capability && !isKnownTaskConversation(ctx, upstreamCid))) {
+      throw createSlotError(403, "FORBIDDEN", "Task mode is not available for your account on this slot.");
+    }
+    if (requireTakeover && !access.takeoverPolicyAllowed) {
+      throw createSlotError(
+        403,
+        "SHARED_SLOT_ADMIN_ONLY",
+        access.isSharedSlot
+          ? "Taking over the task computer on a shared slot is administrator-only. You can watch read-only."
+          : "Taking over the task computer is not enabled for your account on this slot.",
+      );
+    }
+    return { ctx, cid: resolveUpstreamCid(ctx) || cid, access };
+  };
+  const parseTaskBody = (req) => {
+    if (typeof req.body === "string") {
+      try { return JSON.parse(req.body || "{}"); } catch { return {}; }
+    }
+    return req.body && typeof req.body === "object" ? req.body : {};
+  };
+
+  geminiSubRouter.get("/task/stream", async (req, res) => {
+    try {
+      const { ctx, cid, access } = resolveTaskContext(req, req.query?.cid);
+      await taskBrowserController.attachStream(ctx.runtime, req, res, {
+        userId: ctx.userId,
+        cid,
+        readOnly: !access.taskTakeoverAvailable,
+        canTakeover: access.taskTakeoverAvailable,
+      });
+    } catch (err) {
+      if (!res.headersSent) sendWorkspaceError(req, res, err);
+      else { try { res.end(); } catch {} }
+    }
+  });
+
+  geminiSubRouter.post("/task/takeover", async (req, res) => {
+    try {
+      const body = parseTaskBody(req);
+      const { ctx, cid } = resolveTaskContext(req, body.cid, { requireTakeover: true });
+      const out = await taskBrowserController.takeover(ctx.runtime, { userId: ctx.userId, cid });
+      res.json({ ok: true, cid, ...out });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/task/release", async (req, res) => {
+    try {
+      const body = parseTaskBody(req);
+      const { ctx, cid } = resolveTaskContext(req, body.cid);
+      const out = await taskBrowserController.release(ctx.runtime, {
+        userId: ctx.userId,
+        cid,
+        reason: String(body.reason || "released").slice(0, 64),
+        force: isAdminUser(req.user) && body.force === true,
+      });
+      // After hand-back, tell the client whether upstream is still
+      // generating so it can resume watching the conversation stream.
+      let watch = null;
+      try {
+        const page = ctx.runtime?.findOpenPageForCid?.(cid) || ctx.runtime?.page || null;
+        if (page && typeof inspectActiveGenerationOnPage === "function") {
+          const info = await inspectActiveGenerationOnPage(page).catch(() => null);
+          if (info) {
+            watch = {
+              isUpstreamGenerating: Boolean(info.isUpstreamGenerating),
+              planStatusText: info.planStatusText || "",
+            };
+          }
+        }
+      } catch {}
+      res.json({ ok: true, cid, ...out, ...(watch ? { watch } : {}) });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
+    }
+  });
+
+  geminiSubRouter.post("/task/input", async (req, res) => {
+    try {
+      const body = parseTaskBody(req);
+      const { ctx, cid } = resolveTaskContext(req, body.cid, { requireTakeover: true });
+      const input = body.input && typeof body.input === "object" ? body.input : body;
+      const out = await taskBrowserController.forwardInput(ctx.runtime, {
+        userId: ctx.userId,
+        cid,
+        input,
+      });
+      res.json({ ok: true, cid, ...out });
+    } catch (err) {
+      sendWorkspaceError(req, res, err);
     }
   });
 
@@ -2083,7 +2528,7 @@ export function createWorkspaceRouter({
             upstreamRankSyncedAt: Number(rankSrc?.upstreamRankSyncedAt) || listSyncedAt,
             isTemp: false,
             isGenerating: false,
-            mode: "chat",
+            mode: normalizeChatMode(lc.mode || lc.taskMeta?.mode),
             model: sanitizeRequestedModel(lc.model),
           };
           if (lc.pinned) {
@@ -2192,9 +2637,9 @@ export function createWorkspaceRouter({
             id: logicalConv.localConvId,
             title: logicalConv.title || "New chat",
             pinned: Boolean(logicalConv.pinned),
-            mode: "chat",
+            mode: normalizeChatMode(logicalConv.mode),
             model: sanitizeRequestedModel(logicalConv.model),
-            turns: ensurePendingUserTurn(cleanTurns, activeMigJob),
+            turns: ensurePendingUserTurn(isSharedRead ? withShareTokenAssetUrls(cleanTurns, ctx.shareToken) : cleanTurns, activeMigJob),
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
             ...(activeMigJob ? { activeRequestId: activeMigJob.requestId } : {}),
@@ -2225,6 +2670,14 @@ export function createWorkspaceRouter({
           isAdmin: ctx.isAdmin,
         });
         if (cachedConv) {
+          // Hydrate RAM mediaRegistry from cached _upstreamUrls so a later
+          // 410 refresh can match rotated URLs (cold after restart).
+          try {
+            const rawRec = localCache.getRawConversationRecord?.(slotId, upstreamCid);
+            if (rawRec?.turns) {
+              registerCachedMedia(runtime, { userId, cid: upstreamCid, turns: rawRec.turns });
+            }
+          } catch {}
           const ageMs = Date.now() - Number(cachedConv.syncedAt || 0);
           // Never serve an incomplete pending placeholder ([userTurn] only, empty last model turn, or "Getting started") when no job is running!
           const lastCachedTurn =
@@ -2247,10 +2700,18 @@ export function createWorkspaceRouter({
             ((cachedConv.turns.length === 1 && cachedConv.turns[0]?.role === "user") ||
               hasEmptyLastModelTurn ||
               /^getting started$/i.test(String(cachedConv.taskMeta?.planStatusText || "").trim()));
-          // Ephemeral Google /rd-gg/ image URLs expire after ~20-30 min; if cached media is >15 min old
-          // and the slot is idle, fall through to live extraction so images load immediately on first paint!
+          // Ephemeral Google /rd-gg/ URLs expire after ~20-30 min. Media
+          // backed by the server asset store never goes stale; only
+          // unbacked media older than 15 min (slot idle) falls through to
+          // live extraction. Background refresh already runs at >=5 min.
+          const hasUnbackedMedia = (cachedConv.turns || []).some((t) =>
+            [...(t?.media || []), ...(t?.userAttachments || [])].some(
+              (m) => m && !String(m.streamUrl || "").startsWith("/api/gemini/assets/")
+            )
+          );
           const staleCachedMedia =
             Boolean(cachedConv.hasMedia) &&
+            hasUnbackedMedia &&
             !activeJob &&
             ageMs >= 15 * 60_000 &&
             !runtime.busy &&
@@ -2269,7 +2730,7 @@ export function createWorkspaceRouter({
             ) {
               bgConvRefreshBySlot.add(slotId);
               void convApi
-                .getConversation(runtime, { userId, cid: upstreamCid, force: false, allowInternalSharedRead: Boolean(isSharedRead), shareToken: ctx.shareToken, userRole: req.user?.role || "" })
+                .getConversation(runtime, { userId, cid: upstreamCid, force: false, allowInternalSharedRead: Boolean(isSharedRead), shareToken: ctx.shareToken, userRole: req.user?.role || "", ownerUserId: cacheOwnerUserId })
                 .then((fresh) => {
                   if (
                     fresh &&
@@ -2309,7 +2770,7 @@ export function createWorkspaceRouter({
                   title: cachedConv.title || "New chat",
                   activeSlotId: slotId,
                   upstreamConvId: upstreamCid,
-                  mode: "chat",
+                  mode: normalizeChatMode(cachedConv.mode || cachedConv.taskMeta?.mode),
                   model: sanitizeRequestedModel(cachedConv.model),
                 });
                 if (migrationManager.getCleanTimeline(cid).length === 0) {
@@ -2318,6 +2779,8 @@ export function createWorkspaceRouter({
                       role: t?.role === "user" ? "user" : "assistant",
                       markdown: String(t?.markdown || ""),
                       thinking: t?.thinking || {},
+                      attachmentsMeta: Array.isArray(t?.userAttachments) ? t.userAttachments : [],
+                      extra: buildTurnExtra(t),
                       sourceSlotId: slotId,
                       sourceUpstreamCid: upstreamCid,
                     });
@@ -2334,8 +2797,13 @@ export function createWorkspaceRouter({
             res.json({
               ok: true,
               ...cachedConv,
-              turns: ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), activeJob),
-              mode: "chat",
+              turns: ensurePendingUserTurn(
+                isSharedRead
+                  ? withShareTokenAssetUrls(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), ctx.shareToken)
+                  : mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns),
+                activeJob
+              ),
+              mode: normalizeChatMode(cachedConv.mode || cachedConv.taskMeta?.mode),
               model: sanitizeRequestedModel(cachedConv.model),
               cid,
               ...(isSharedRead ? { readOnlyShared: true } : {}),
@@ -2363,6 +2831,7 @@ export function createWorkspaceRouter({
           allowInternalSharedRead: Boolean(isSharedRead),
           shareToken: ctx.shareToken,
           userRole: req.user?.role || "",
+          ownerUserId: cacheOwnerUserId,
         });
       } catch (err) {
         // Confirmed upstream-missing (404 only — never 403/login/transient):
@@ -2426,7 +2895,7 @@ export function createWorkspaceRouter({
             title: result.title || "New chat",
             activeSlotId: slotId,
             upstreamConvId: upstreamCid,
-            mode: "chat",
+            mode: normalizeChatMode(result.mode || result.taskMeta?.mode),
             model: sanitizeRequestedModel(result.model),
           });
           if (migrationManager.getCleanTimeline(cid).length === 0) {
@@ -2435,6 +2904,8 @@ export function createWorkspaceRouter({
                 role: t?.role === "user" ? "user" : "assistant",
                 markdown: String(t?.markdown || ""),
                 thinking: t?.thinking || {},
+                attachmentsMeta: Array.isArray(t?.userAttachments) ? t.userAttachments : [],
+                extra: buildTurnExtra(t),
                 sourceSlotId: slotId,
                 sourceUpstreamCid: upstreamCid,
               });
@@ -2453,15 +2924,18 @@ export function createWorkspaceRouter({
             { initialSurface: surface }
           );
           if (watchReqId) {
-            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: "chat", model: sanitizeRequestedModel(result.model) };
+            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: normalizeChatMode(result.mode || result.taskMeta?.mode), model: sanitizeRequestedModel(result.model) };
           }
         }
       }
       scheduleFilePrefetch(runtime, cacheOwnerUserId, upstreamCid, result?.turns);
+      if (isSharedRead && Array.isArray(result?.turns)) {
+        result = { ...result, turns: withShareTokenAssetUrls(result.turns, ctx.shareToken) };
+      }
       res.json({
         ok: true,
         ...result,
-        mode: "chat",
+        mode: normalizeChatMode(result?.mode || result?.taskMeta?.mode),
         model: sanitizeRequestedModel(result?.model),
         cid,
         ...(isSharedRead ? { readOnlyShared: true } : {}),
@@ -2610,7 +3084,12 @@ export function createWorkspaceRouter({
       );
       try { purgeConversationRuntimeState(runtime, upstreamCid); } catch {}
       try { purgeConversationRuntimeState(runtime, cid); } catch {}
-      // Deleted conversation: purge its 1-day generated-file cache.
+      // Deleted conversation: purge its generated-file cache + user assets.
+      try {
+        for (const t of targets) resolvedAssetStore?.purgeConversation?.({ cid: t.cid });
+        resolvedAssetStore?.purgeConversation?.({ cid: upstreamCid });
+        resolvedAssetStore?.purgeConversation?.({ cid });
+      } catch {}
       try {
         const fileCache = getGeneratedFileCache();
         for (const t of targets) {
@@ -2701,6 +3180,7 @@ export function createWorkspaceRouter({
         allowInternalSharedRead: Boolean(isSharedRead),
         shareToken: ctx.shareToken,
         userRole: req.user?.role || "",
+        ownerUserId: ctx.effectiveOwnerUserId || userId,
       });
 
       // Post-validate by identity: an item returned for a requested mediaId
@@ -2768,8 +3248,7 @@ export function createWorkspaceRouter({
 
   geminiSubRouter.post("/chat/stream", async (req, res) => {
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    // Agent/task mode was removed: mode is always "chat" regardless of
-    // client input. Model is tier-coerced once the slot is resolved.
+    const requestedMode = normalizeChatMode(body.mode);
     let requestedModel = sanitizeRequestedModel(body.model);
 
     // Canvas removed: reject before any job/SSE state exists.
@@ -2813,11 +3292,49 @@ export function createWorkspaceRouter({
     }
     requestedModel = sanitizeRequestedModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
 
+    // Task mode gate: real upstream capability + slot policy + task-allowed
+    // model, all checked before any job/SSE state exists. Never degrade a
+    // task send to chat/Auto.
+    if (requestedMode === "task") {
+      if (body.temporary) {
+        sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Task mode is not available in temporary chats."));
+        return;
+      }
+      const access = taskAccessFor(req, ctx.slotId, ctx.runtime);
+      // Starting Task needs the real upstream toggle; following up in an
+      // existing task conversation only needs policy (the toggle may not
+      // render on a conversation page, so capability can read false).
+      const taskGateOk =
+        access.policyAllowed &&
+        (access.capability || (ctx.cid && isKnownTaskConversation(ctx, resolveUpstreamCid(ctx) || ctx.cid)));
+      if (!taskGateOk) {
+        sendWorkspaceError(
+          req, res,
+          createSlotError(403, "FORBIDDEN", !access.policyAllowed
+            ? "Task mode is not enabled for your account on this slot. Please ask an administrator."
+            : "Task mode is not available on this account upstream."),
+        );
+        return;
+      }
+      const taskModel = coerceTaskModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
+      if (!taskModel) {
+        sendWorkspaceError(req, res, createSlotError(403, "FORBIDDEN", "Task mode needs a Helium, Neon, or Carbon model, which this account tier does not include."));
+        return;
+      }
+      requestedModel = taskModel;
+    }
+
     // Non-destructive staged-attachment validation + RPC degradation guard,
     // before any job/SSE state exists and before consuming anything: one
     // expired attachment reports per-item and leaves the rest resendable.
     const routeTools = normalizeRouteTools(body.tools);
-    const chatTimeoutMs = resolveChatTimeoutMs(routeTools);
+    if (requestedMode === "task" && routeTools.some((t) => ["image_gen", "video_gen", "music_gen"].includes(t))) {
+      sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Image, video, and music tools are not available in Task mode. Switch to Chat to use them."));
+      return;
+    }
+    const chatTimeoutMs = requestedMode === "task"
+      ? Math.max(resolveChatTimeoutMs(routeTools), 600_000)
+      : resolveChatTimeoutMs(routeTools);
     const uploadPlan = planStagedAttachments(ctx.userId, body.uploads);
     if (uploadPlan.missingStagedOnly.length > 0) {
       sendWorkspaceError(req, res, stagedMissingError(uploadPlan.missingStagedOnly));
@@ -2828,7 +3345,7 @@ export function createWorkspaceRouter({
     if (
       uploadPlan.canPeek &&
       uploadPlan.willUseRpc &&
-      (routeTools.length > 0 || Boolean(body.temporary) || hasNonDefaultThinking)
+      (routeTools.length > 0 || Boolean(body.temporary) || hasNonDefaultThinking || requestedMode === "task")
     ) {
       // Not all attachments are staged (e.g. >50MiB direct upload), so this
       // would fall to the Google-wire RPC path, which cannot carry tools,
@@ -2838,6 +3355,7 @@ export function createWorkspaceRouter({
         ...(routeTools.length > 0 ? [`tools (${routeTools.join(", ")})`] : []),
         ...(body.temporary ? ["temporary chat"] : []),
         ...(hasNonDefaultThinking ? [`thinking level "${thinkingKey}"`] : []),
+        ...(requestedMode === "task" ? ["Task mode"] : []),
       ];
       sendWorkspaceError(
         req,
@@ -2909,9 +3427,9 @@ export function createWorkspaceRouter({
       localConvId: normalizeCid(ctx.logicalConv?.localConvId || ctx.cid),
       upstreamCid: normalizeCid(ctx.logicalConv?.upstreamConvId || ctx.cid),
       prompt: String(body.prompt || "").trim(),
-      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, []),
+      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, [], ctx.userId),
       provisionalTitle,
-      mode: "chat",
+      mode: requestedMode,
       model: String(requestedModel || ""),
       isTemporary,
       startedAt: Date.now(),
@@ -2933,7 +3451,7 @@ export function createWorkspaceRouter({
         slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, job.cid, {
           userId: ctx.userId,
           prompt: body.prompt,
-          mode: "chat",
+          mode: requestedMode,
           model: requestedModel || "",
           userAttachments: job.attachmentsMeta,
         });
@@ -2985,9 +3503,9 @@ export function createWorkspaceRouter({
               slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
                 userId: ctx.userId,
                 prompt: body.prompt,
-                mode: "chat",
+                mode: requestedMode,
                 model: requestedModel || "",
-                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
+                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
               });
             }
             emitUserWorkspaceEvent(ctx.userId, {
@@ -3050,7 +3568,7 @@ export function createWorkspaceRouter({
           );
         }
         stagedFiles = consumed.files;
-        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
+        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
       }
 
       let deferredDonePayload = null;
@@ -3109,7 +3627,7 @@ export function createWorkspaceRouter({
           } catch {}
         }
 
-        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
+        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
         const migOutcome = await migrationManager.executeLazyMigrationOrSend({
           localConvId: resolvedLocalCid,
           ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
@@ -3133,7 +3651,7 @@ export function createWorkspaceRouter({
                 cid: sendUpstreamCid,
                 requestId,
                 prompt: sendPrompt,
-                mode: "chat",
+                mode: requestedMode,
                 model: requestedModel,
                 thinkingLevel: body.thinkingLevel,
                 tools: body.tools,
@@ -3154,6 +3672,7 @@ export function createWorkspaceRouter({
               upstreamConvId: normalizeCid(r?.cid || ""),
               assistantMarkdown: r?.turn?.markdown ?? "",
               thinking: r?.turn?.thinking || {},
+              extra: buildTurnExtra(r?.turn),
             };
           },
         });
@@ -3181,7 +3700,7 @@ export function createWorkspaceRouter({
               cid: sendUpstreamCid,
               requestId,
               prompt: body.prompt,
-              mode: "chat",
+              mode: requestedMode,
               model: requestedModel,
               thinkingLevel: body.thinkingLevel,
               tools: body.tools,
@@ -3217,10 +3736,10 @@ export function createWorkspaceRouter({
                 title: provisionalTitle || "New chat",
                 activeSlotId: ctx.slotId,
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
-                mode: "chat",
+                mode: requestedMode,
                 model: requestedModel || "",
               });
-              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles);
+              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
               migrationManager.appendCleanTurn(resolvedLocalCid, {
                 role: "user",
                 markdown: String(body.prompt || ""),
@@ -3233,6 +3752,7 @@ export function createWorkspaceRouter({
                   role: "assistant",
                   markdown: result.turn.markdown,
                   thinking: result.turn.thinking || {},
+                  extra: buildTurnExtra(result.turn),
                   sourceSlotId: ctx.slotId,
                   sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
                 });
@@ -3267,8 +3787,16 @@ export function createWorkspaceRouter({
           isTemp: isTemporary,
         });
       }
+      if (!deletedDuringStream && !isTemporary && ownerRegisterCid) {
+        // Cross-device: persist upload bytes bound to this conversation
+        // (both upstream and local alias when they differ).
+        persistUploadAssets(ctx, stagedFiles, ownerRegisterCid, activeSlotIdAfterSend);
+        if (finalCid && finalCid !== ownerRegisterCid) {
+          persistUploadAssets(ctx, stagedFiles, finalCid, activeSlotIdAfterSend);
+        }
+      }
       if (!deletedDuringStream && !isTemporary && ownerRegisterCid && result?.turn) {
-        // Auto-fetch generated/canvas files into the 1-day cache as soon
+        // Auto-fetch generated/canvas files into the server cache as soon
         // as the turn returns (covers non-streaming-loop paths too).
         scheduleFilePrefetch(
           activeRuntimeAfterSend || ctx.runtime,
@@ -3300,12 +3828,12 @@ export function createWorkspaceRouter({
             prompt: body.prompt,
             modelTurn: result.turn,
             model: requestedModel || "",
-            mode: "chat",
+            mode: requestedMode,
             hasComputerUse: Boolean(result?.hasComputer),
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
             mediaUrlMap,
-            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
+            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
           });
           scheduleSmartTitleSync(activeSlotIdAfterSend, ownerRegisterCid, provisionalTitle);
         } else if (result?.stopped) {
@@ -3589,6 +4117,7 @@ export function createWorkspaceRouter({
             newUserMarkdown: String(body.prompt || ""),
             newAssistantMarkdown: editRes?.turn?.markdown,
             thinking: editRes?.turn?.thinking || {},
+            extra: buildTurnExtra(editRes?.turn),
             sourceSlotId: ctx.slotId,
             sourceUpstreamCid: upstreamCid,
           });
@@ -3830,6 +4359,7 @@ export function createWorkspaceRouter({
       const source = String(req.query?.source || "").trim();
       const canvasId = String(req.query?.canvasId || "").trim();
       const format = String(req.query?.format || "").trim();
+      const queryFileId = String(req.query?.fileId || "").trim();
       // Enrich canvas/generated-file metadata from the local text cache so
       // fileId, chipLocator, and canvas metadata stay available across reloads.
       let canvasContent = "";
@@ -3839,15 +4369,14 @@ export function createWorkspaceRouter({
       let fileId = "";
       try {
         const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
-        const cachedConv = localCache?.getConversationForUser?.(ctx.slotId, upstreamCid, {
-          userId: ctx.userId,
-          runtime: ctx.runtime,
-          allowSharedRead: true,
-          isAdmin: ctx.isAdmin,
-        });
-        const turn = (cachedConv?.turns || []).find(
+        // Raw record, NOT getConversationForUser: an unhydrated user image
+        // (missingMediaSign) must never blank fileId/chipLocator/canvas
+        // metadata and cause a generated-file cache miss.
+        const rawRec = localCache?.getRawConversationRecord?.(ctx.slotId, upstreamCid);
+        const rawTurns = Array.isArray(rawRec?.turns) ? rawRec.turns : [];
+        const turn = rawTurns.find(
           (t) => Number(t.turnIndex) === turnIndex
-        ) || (cachedConv?.turns || [])[turnIndex];
+        ) || rawTurns[turnIndex];
         const file = findCachedGeneratedFile(turn?.generatedFiles || [], {
           filename,
           fileIndex,
@@ -3858,6 +4387,7 @@ export function createWorkspaceRouter({
           docTitle = String(file.name || "");
           fileId = String(file.fileId || file.mediaId || "");
         }
+        if (!fileId && queryFileId) fileId = queryFileId;
         const canvas = (turn?.canvases || []).find(
           (c) => (canvasId && c.canvasId === canvasId) || Number(c.blockIndex) === blockIndex
         );
@@ -4120,6 +4650,7 @@ export function createWorkspaceRouter({
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
       decision = validateActionDecision(body.decision || body.action);
+      if (ctx.isSharedRead) throw createSlotError(403, "FORBIDDEN", "Shared read-only access cannot answer task cards.");
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -4157,6 +4688,8 @@ export function createWorkspaceRouter({
           requestId,
           turnIndex,
           decision,
+          isSharedSlot: isSharedSlotFor(ctx.slotId),
+          userRole: req.user?.role || "",
           signal: sse.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -4182,6 +4715,7 @@ export function createWorkspaceRouter({
     try {
       ctx = resolveIsolatedSlotContext(req, { cid: req.params.cid });
       turnIndex = parseTurnIndexParam(req.params.turnIndex);
+      if (ctx.isSharedRead) throw createSlotError(403, "FORBIDDEN", "Shared read-only access cannot answer task cards.");
     } catch (err) {
       sendWorkspaceError(req, res, err);
       return;
@@ -4213,7 +4747,7 @@ export function createWorkspaceRouter({
       cid: normalizeCid(ctx.cid),
       prompt: actionLabel || cardKind || "interactive_action",
       provisionalTitle: "",
-      mode: "chat",
+      mode: normalizeChatMode(body.mode),
       model: "",
       isTemporary: false,
       startedAt: Date.now(),
@@ -4312,6 +4846,8 @@ export function createWorkspaceRouter({
           elicitationAction,
           elicitationAnswers,
           inputValues: body.inputValues && typeof body.inputValues === "object" ? body.inputValues : null,
+          isSharedSlot: isSharedSlotFor(ctx.slotId),
+          userRole: req.user?.role || "",
           signal: jobController.signal,
           heartbeatIntervalMs: sseHeartbeatIntervalMs,
         },
@@ -4659,7 +5195,7 @@ export function createWorkspaceRouter({
               prompt: body.prompt,
               mode: "chat",
               model: requestedModel || "",
-              userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
+              userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
             });
           }
         }
@@ -4743,6 +5279,7 @@ export function createWorkspaceRouter({
           lastMessageAt: Date.now(),
         });
       }
+      if (!deletedDuringGenerate && finalCid) persistUploadAssets(ctx, stagedFiles, finalCid, ctx.slotId);
       if (!deletedDuringGenerate && finalCid && result?.turn) recordTurnMediaAssets(ctx, finalCid, result.turn, body.prompt);
       invalidateSlotListSwr(ctx.slotId);
       const hasTurnContent = Boolean(
@@ -4764,7 +5301,7 @@ export function createWorkspaceRouter({
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid),
             mediaUrlMap,
-            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles),
+            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
           });
           scheduleSmartTitleSync(ctx.slotId, finalCid, provisionalTitle);
         } else if (result?.stopped) {
@@ -5083,7 +5620,7 @@ export function createWorkspaceRouter({
           turns: snap.turns,
           taskMeta: snap.taskMeta || null,
           model: snap.model || "",
-          mode: "chat",
+          mode: normalizeChatMode(snap.mode || snap.taskMeta?.mode),
           mediaUrlMap: mediaUrls,
         });
       } catch {}

@@ -475,6 +475,18 @@ export function buildSlotBoundUsersMap(users = []) {
   return map;
 }
 
+export const TASK_POLICY_OPTIONS = Object.freeze([
+  Object.freeze({ id: "auto", label: "Auto (any bound user)" }),
+  Object.freeze({ id: "enabled", label: "Enabled (any bound user)" }),
+  Object.freeze({ id: "dedicated_only", label: "Dedicated slots only (admins on shared)" }),
+  Object.freeze({ id: "admin_only", label: "Admins only" }),
+  Object.freeze({ id: "disabled", label: "Disabled (nobody)" }),
+]);
+export function normalizeTaskPolicyClient(raw, fallback = "auto") {
+  const v = String(raw ?? "").trim().toLowerCase();
+  return TASK_POLICY_OPTIONS.some((o) => o.id === v) ? v : fallback;
+}
+
 function normalizeSlotItem(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id ?? raw.slotId ?? "").trim();
@@ -506,6 +518,9 @@ function normalizeSlotItem(raw) {
     loginSessionId: raw.loginSessionId ? String(raw.loginSessionId) : null,
     queueDepth: Math.max(0, Number(raw.queueDepth) || 0),
     busy: Boolean(raw.busy),
+    taskModePolicy: normalizeTaskPolicyClient(raw.taskModePolicy ?? raw.task_mode_policy, "auto"),
+    taskTakeoverPolicy: normalizeTaskPolicyClient(raw.taskTakeoverPolicy ?? raw.task_takeover_policy, "dedicated_only"),
+    taskModeAvailable: Boolean(raw.taskModeAvailable),
     lastError: raw.lastError ? redactDiagnosticText(String(raw.lastError)) : "",
   };
 }
@@ -1261,6 +1276,8 @@ export function createAdminConsole({
       description,
       enabled,
       proxyOverride: proxyCheck.value,
+      taskModePolicy: normalizeTaskPolicyClient(formData.taskModePolicy ?? formData.task_mode_policy, "auto"),
+      taskTakeoverPolicy: normalizeTaskPolicyClient(formData.taskTakeoverPolicy ?? formData.task_takeover_policy, "dedicated_only"),
     };
 
     try {
@@ -2565,6 +2582,42 @@ export function createAdminConsole({
     proxyField.appendChild(proxyInput);
     form.appendChild(proxyField);
 
+    const buildPolicyField = (labelText, name, value) => {
+      const field = createEl("label", { className: "gem-admin-field" });
+      field.appendChild(createEl("span", { className: "gem-admin-label", text: labelText }));
+      const select = createEl("select", {
+        className: "gem-admin-input",
+        attrs: { name },
+      });
+      for (const opt of TASK_POLICY_OPTIONS) {
+        const optionEl = createEl("option", { text: opt.label, attrs: { value: opt.id } });
+        select.appendChild(optionEl);
+      }
+      select.value = value;
+      field.appendChild(select);
+      form.appendChild(field);
+      return select;
+    };
+    const taskModePolicySelect = buildPolicyField(
+      "Task mode policy (who may start Task chats)",
+      "taskModePolicy",
+      editingSlot?.taskModePolicy || "auto",
+    );
+    const taskTakeoverPolicySelect = buildPolicyField(
+      "Computer takeover policy (who may control the task browser)",
+      "taskTakeoverPolicy",
+      editingSlot?.taskTakeoverPolicy || "dedicated_only",
+    );
+    if (editingSlot) {
+      const capNote = createEl("p", {
+        className: "gem-admin-field-note",
+        text: editingSlot.taskModeAvailable
+          ? "Upstream Task toggle detected on this slot."
+          : "No upstream Task toggle detected on this slot yet; Task stays hidden until Google offers it.",
+      });
+      form.appendChild(capNote);
+    }
+
     const checkWrap = createEl("label", { className: "gem-admin-checkbox-row" });
     const enabledCheck = createEl("input", {
       attrs: { type: "checkbox", name: "enabled" },
@@ -2606,6 +2659,8 @@ export function createAdminConsole({
           name: nameInput.value,
           description: descInput.value,
           proxyOverride: proxyInput.value,
+          taskModePolicy: taskModePolicySelect.value,
+          taskTakeoverPolicy: taskTakeoverPolicySelect.value,
           enabled: Boolean(enabledCheck.checked),
         },
         { slotId: editingSlot?.id || null },

@@ -1,9 +1,12 @@
 /**
- * One-day server cache for generated/canvas files.
+ * Server cache for generated/canvas files (default 7 days, env
+ * GENERATED_FILE_CACHE_TTL_MS; Google's sandbox artifacts often expire
+ * within a day upstream, so a 24h cache made cross-device downloads after
+ * a day unrecoverable).
  *
  * Auto-fetched file bytes are cached on disk under DATA_DIR so re-entering
  * a conversation (or clicking preview/download) is instant. Semantics:
- * - Expiry is fixed at FIRST cache time (createdAt + 24h). Access,
+ * - Expiry is fixed at FIRST cache time (createdAt + TTL). Access,
  *   re-entry, and re-put of an unexpired entry never reset the countdown.
  * - After expiry the bytes + meta are deleted (cleanup sweep + lazy check
  *   on access); the next access re-fetches upstream and caches another day.
@@ -17,7 +20,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const GENERATED_FILE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const _envTtlMs = Number(process.env.GENERATED_FILE_CACHE_TTL_MS);
+export const GENERATED_FILE_CACHE_TTL_MS =
+  Number.isFinite(_envTtlMs) && _envTtlMs > 0 ? Math.trunc(_envTtlMs) : 7 * 24 * 60 * 60 * 1000;
 export const GENERATED_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,19 +49,33 @@ export function generatedFileCacheKey({
   format = "",
   filename = "",
 } = {}) {
-  const identity = [
-    "upstream-v7", // invalidate cached reply-text fallback files; upstream bytes only
-    norm(ownerUserId),
-    norm(slotId),
-    norm(cid).replace(/^c_/, ""),
-    String(Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1),
-    String(Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0),
-    norm(fileId),
-    norm(canvasId),
-    norm(source),
-    norm(format).toLowerCase(),
-    norm(filename).toLowerCase(),
-  ].join("|");
+  // Canonical identity: a stable fileId (or canvasId) + format identifies
+  // the file within (owner, slot, cid). Format stays in the key: the same
+  // canvas exported as pdf vs docx is different bytes (and office must
+  // never be served a cached pdf). Hashing turnIndex/fileIndex/source/
+  // filename alongside it caused spurious misses whenever prefetch and
+  // click normalized any secondary attribute differently (e.g. live
+  // turnIndex vs stored turnIndex). Positional identity is only the
+  // fallback when no stable id exists.
+  const stableId = norm(fileId) || (norm(canvasId) ? `canvas:${norm(canvasId)}` : "");
+  const stableIdentity = stableId ? `${stableId}|${norm(format).toLowerCase()}` : "";
+  const identity = stableIdentity
+    ? [
+        "upstream-v8",
+        norm(ownerUserId),
+        norm(slotId),
+        norm(cid).replace(/^c_/, ""),
+        stableIdentity,
+      ].join("|")
+    : [
+        "upstream-v8",
+        norm(ownerUserId),
+        norm(slotId),
+        norm(cid).replace(/^c_/, ""),
+        String(Number.isInteger(Number(turnIndex)) ? Number(turnIndex) : -1),
+        String(Number.isInteger(Number(fileIndex)) && Number(fileIndex) >= 0 ? Number(fileIndex) : 0),
+        norm(filename).toLowerCase(),
+      ].join("|");
   return crypto.createHash("sha256").update(identity).digest("hex");
 }
 

@@ -50,6 +50,7 @@ import {
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels, tierFromComposerState } from "./features/composer.js";
+import { createTaskPanel } from "./features/task-panel.js";
 import { coerceModelForTier, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
 import { RENDER_VENDORS_READY_EVENT } from "./render/render-vendors.js";
@@ -278,6 +279,7 @@ function createAppController() {
   let sidebarCtrl = null;
   let turnRenderer = null;
   let canvasDrawer = null;
+  let taskPanelCtrl = null;
   let composerCtrl = null;
   let secondaryViewsCtrl = null;
   let personalizationViewsCtrl = null;
@@ -772,6 +774,9 @@ function createAppController() {
       unsubscribeWorkspaceStore = null;
     }
     try {
+      taskPanelCtrl?.destroy?.();
+    } catch {}
+    try {
       canvasDrawer?.destroy?.();
     } catch {}
     try {
@@ -797,6 +802,7 @@ function createAppController() {
     sidebarCtrl = null;
     turnRenderer = null;
     canvasDrawer = null;
+    taskPanelCtrl = null;
     composerCtrl = null;
     secondaryViewsCtrl = null;
     personalizationViewsCtrl = null;
@@ -1063,6 +1069,7 @@ function createAppController() {
       abortActiveChatStreamOnly();
       abortConvLoad();
       closeSharedLightbox();
+      taskPanelCtrl?.close?.({ reason: "logout" });
       api.resetSessionState?.("LOGOUT");
 
       if (callServer) {
@@ -1607,6 +1614,17 @@ function createAppController() {
       sidebarCtrl?.openSettingsMenu?.(mobileAvatarBtn, { includeTheme: true });
     });
 
+    const mobileComputerBtn = document.createElement("button");
+    mobileComputerBtn.type = "button";
+    mobileComputerBtn.className = "mobile-hdr-icon-btn mobile-computer-btn";
+    mobileComputerBtn.title = "Computer";
+    mobileComputerBtn.setAttribute("aria-label", "Open Gemini computer");
+    mobileComputerBtn.setAttribute("data-top-action", "computer");
+    mobileComputerBtn.hidden = true;
+    setIconHtml(mobileComputerBtn, Icons.monitor);
+    mobileComputerBtn.addEventListener("click", () => toggleTaskPanel());
+
+    mobileRight.appendChild(mobileComputerBtn);
     mobileRight.appendChild(mobileTempBtn);
     mobileRight.appendChild(mobileNewChatBtn);
     mobileRight.appendChild(mobileStepPillEl);
@@ -1683,6 +1701,23 @@ function createAppController() {
       sidebarCtrl?.openSettingsMenu?.(desktopAvatarBtn, { includeTheme: true });
     });
 
+    const desktopComputerBtn = document.createElement("button");
+    desktopComputerBtn.type = "button";
+    desktopComputerBtn.className = "top-pill-btn computer-pill-btn";
+    desktopComputerBtn.title = "Computer";
+    desktopComputerBtn.setAttribute("aria-label", "Open Gemini computer");
+    desktopComputerBtn.setAttribute("data-top-action", "computer");
+    desktopComputerBtn.hidden = true;
+    const desktopComputerIco = document.createElement("span");
+    desktopComputerIco.className = "gem-inline-ico";
+    setIconHtml(desktopComputerIco, Icons.monitor);
+    const desktopComputerLbl = document.createElement("span");
+    desktopComputerLbl.textContent = "Computer";
+    desktopComputerBtn.appendChild(desktopComputerIco);
+    desktopComputerBtn.appendChild(desktopComputerLbl);
+    desktopComputerBtn.addEventListener("click", () => toggleTaskPanel());
+
+    desktopTopRightEl.appendChild(desktopComputerBtn);
     desktopTopRightEl.appendChild(desktopStepPillEl);
     desktopTopRightEl.appendChild(desktopConvMenuBtn);
     desktopTopRightEl.appendChild(desktopTempBtn);
@@ -1784,8 +1819,13 @@ function createAppController() {
     canvasHostEl.className = "gem-split-panel-slot gem-canvas-host";
     canvasHostEl.hidden = true;
 
+    const taskHostEl = document.createElement("div");
+    taskHostEl.className = "gem-split-panel-slot gem-task-host";
+    taskHostEl.hidden = true;
+
     workspaceSplitEl.appendChild(chatPaneEl);
     workspaceSplitEl.appendChild(canvasHostEl);
+    workspaceSplitEl.appendChild(taskHostEl);
     mainStageEl.appendChild(workspaceSplitEl);
 
     // Full-page view hosts for Secondary Views, Personalization Views, and Admin Console
@@ -1853,6 +1893,7 @@ function createAppController() {
       mobileNewChatBtn,
       mobileStepPillEl,
       mobileConvMenuBtn,
+      mobileComputerBtn,
       mobileAvatarBtn,
       mobileAvatarInner,
       desktopAvatarBtn,
@@ -1860,6 +1901,7 @@ function createAppController() {
       desktopTopRightEl,
       desktopStepPillEl,
       desktopConvMenuBtn,
+      desktopComputerBtn,
       desktopTempBtn,
       desktopAdminBtn,
       slotBannerEl,
@@ -1876,6 +1918,7 @@ function createAppController() {
       composerHostEl,
       composerMountEl,
       canvasHostEl,
+      taskHostEl,
       secondaryHostEl,
       personalizationHostEl,
       adminHostEl,
@@ -1987,8 +2030,50 @@ function createAppController() {
     if (!dom) return;
     const st = appStore.getState();
     const canvasOpen = Boolean(st.canvasState?.open);
+    const taskOpen = Boolean(taskPanelCtrl?.isOpen?.() || st.taskPanelState?.open);
     dom.canvasHostEl.hidden = !canvasOpen;
+    if (dom.taskHostEl) dom.taskHostEl.hidden = !taskOpen;
     dom.workspaceSplitEl.classList.toggle("has-canvas", canvasOpen);
+    dom.workspaceSplitEl.classList.toggle("has-task", taskOpen);
+  }
+
+  function taskTakeoverAvailable(state = appStore.getState()) {
+    return Boolean(
+      state?.slotStatus?.taskTakeoverAvailable ??
+        state?.slotStatus?.health?.taskTakeoverAvailable,
+    );
+  }
+
+  function toggleTaskPanel() {
+    const st = appStore.getState();
+    const cid = String(st.cid || "").trim();
+    if (!cid || st.isTemporary) return;
+    if (taskPanelCtrl?.isOpen?.()) {
+      taskPanelCtrl.close({ reason: "user" });
+      syncPanelHostVisibility();
+      syncViewVisibility(appStore.getState());
+      return;
+    }
+    if (!taskPanelCtrl) {
+      taskPanelCtrl = createTaskPanel({
+        store: appStore,
+        api,
+        overlays: overlayManager,
+        onClose: () => {
+          syncPanelHostVisibility();
+          syncViewVisibility(appStore.getState());
+        },
+      });
+      if (dom?.taskHostEl) taskPanelCtrl.mount(dom.taskHostEl);
+    }
+    // Canvas and Computer share the split slot.
+    if (st.canvasState?.open) {
+      try { canvasDrawer?.close?.({ reason: "task_panel" }); } catch {}
+      appStore.closeCanvasPanel?.({ reason: "task_panel" });
+    }
+    taskPanelCtrl.open(cid, { canTakeover: taskTakeoverAvailable(st) });
+    syncPanelHostVisibility();
+    syncViewVisibility(appStore.getState());
   }
 
   function computeAwaitingConfirmation(turnsList = []) {
@@ -2022,7 +2107,7 @@ function createAppController() {
     const list = Array.isArray(turns) ? turns : (turnRenderer?.getTurns?.() || []);
     const hasMessages = list.length > 0 || convLoading || Boolean(chatErrorState);
     const awaitingConf = computeAwaitingConfirmation(list) || Boolean(activeConvTaskMeta?.pendingConfirmation);
-    dom.chatPaneEl.setAttribute("data-mode", "chat");
+    dom.chatPaneEl.setAttribute("data-mode", appStore.getState().mode || "chat");
     dom.chatPaneEl.classList.toggle("has-messages", hasMessages);
     dom.chatPaneEl.classList.toggle("is-empty", !hasMessages);
     dom.zeroStateWrapEl.hidden = hasMessages;
@@ -2122,7 +2207,7 @@ function createAppController() {
     }
 
     if (dom.chatPaneEl) {
-      dom.chatPaneEl.setAttribute("data-mode", "chat");
+      dom.chatPaneEl.setAttribute("data-mode", appStore.getState().mode || "chat");
     }
     if (dom.zeroTitleEl) {
       dom.zeroTitleEl.textContent = AUTH_COPY.chatGreeting;
@@ -2157,6 +2242,14 @@ function createAppController() {
     if (dom.desktopConvMenuBtn) {
       dom.desktopConvMenuBtn.hidden = !isChat || !hasActiveThread;
     }
+    const showComputer = Boolean(
+      isChat &&
+        state.cid &&
+        !state.isTemporary &&
+        (activeConvTaskMeta?.hasComputerUse || state.taskPanelState?.open),
+    );
+    if (dom.desktopComputerBtn) dom.desktopComputerBtn.hidden = !showComputer;
+    if (dom.mobileComputerBtn) dom.mobileComputerBtn.hidden = !showComputer;
     dom.desktopTempBtn.hidden = !showTempShortcut;
     dom.desktopTempBtn.classList.toggle("is-active", Boolean(state.isTemporary));
     dom.desktopAdminBtn.hidden = true;
@@ -2278,6 +2371,7 @@ function createAppController() {
   }
 
   function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false, fromHistory = false } = {}) {
+    taskPanelCtrl?.close?.({ reason: "conversation_switch" });
     const prevView = appStore.getState().view;
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
     abortConvLoad();
@@ -2380,7 +2474,7 @@ function createAppController() {
             appStore.setView("chat");
             appStore.startNewConversation({ temporary: false });
             const rawTargetMode = String(statusRes.mode || detachedMeta?.mode || "").trim();
-            const targetMode = rawTargetMode === "task" ? "chat" : rawTargetMode;
+            const targetMode = rawTargetMode === "task" ? "task" : rawTargetMode === "chat" ? "chat" : "";
             const targetModel = sanitizeModelId(statusRes.model || detachedMeta?.model || "", tierFromComposerState(appStore.getState()));
             if (targetMode && appStore.getState().mode !== targetMode) appStore.setMode(targetMode);
             if (targetModel && appStore.getState().model !== targetModel) appStore.setModel(targetModel);
@@ -2432,6 +2526,9 @@ function createAppController() {
 
     // If user switches away while a background stream is running (EVEN before its cid arrived!),
     // track it in detachedPendingJobs and keep background poller alive so its real cid & completion sync cleanly!
+    if (taskPanelCtrl?.isOpen?.() && taskPanelCtrl.getState?.().cid !== cleanCid) {
+      taskPanelCtrl.close({ reason: "conversation_switch" });
+    }
     const shouldKeepBg = Boolean(activeChatStream && (!activeChatStream.cid || activeChatStream.cid !== cleanCid));
     abortActiveChatStreamOnly({ keepRunningInBackground: shouldKeepBg });
     abortConvLoad();
@@ -2505,8 +2602,10 @@ function createAppController() {
 
       // Restore conversation's real model & mode (fixes Bug #1: Task/Neon resetting to Hydrogen on refresh!)
       const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
-      const detectedMode =
-        data?.mode || data?.taskMeta?.mode || savedPrefs?.mode || hasTaskSignals ? "chat" : "";
+      const rawDetectedMode = String(
+        data?.mode || data?.taskMeta?.mode || savedPrefs?.mode || (hasComputerUse ? "task" : ""),
+      ).trim();
+      const detectedMode = rawDetectedMode === "task" ? "task" : rawDetectedMode === "chat" ? "chat" : "";
       const detectedModel = sanitizeModelId(
         data?.model || data?.taskMeta?.model || savedPrefs?.model || "",
         tierFromComposerState(appStore.getState()),
@@ -3015,7 +3114,7 @@ function createAppController() {
         if (ev === "status") {
           appStore.updateStreamPhase(String(data?.phase || "streaming"), String(data?.statusText || data?.message || ""));
           const nextBadge = String(data?.taskProgressBadge || "").trim();
-          const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen);
+          const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen || data?.taskMeta?.hasComputerUse);
           if (nextBadge || hasComp) {
             activeConvTaskMeta = {
               ...(activeConvTaskMeta || {}),
@@ -3443,7 +3542,7 @@ function createAppController() {
             const phase = String(data?.phase || "streaming");
             appStore.updateStreamPhase(phase, String(data?.statusText || data?.message || ""));
             const nextBadge = String(data?.taskProgressBadge || "").trim();
-            const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen);
+            const hasComp = Boolean(data?.hasComputer || data?.remoteBrowserOpen || data?.taskMeta?.hasComputerUse);
             if (nextBadge || hasComp) {
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
@@ -3507,6 +3606,14 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
           if (ev === "done") {
+            if (data?.hasComputer || data?.taskMeta?.hasComputerUse) {
+              activeConvTaskMeta = {
+                ...(activeConvTaskMeta || {}),
+                ...(data.taskMeta && typeof data.taskMeta === "object" ? data.taskMeta : {}),
+                hasComputerUse: true,
+              };
+              syncViewVisibility(appStore.getState());
+            }
             if (activeConvTaskMeta) {
               const finalGoalLabel = String(data?.turn?.goalStatus?.label || "").trim();
               const hasPending = computeAwaitingConfirmation(turnRenderer?.getTurns?.() || [data?.turn]);

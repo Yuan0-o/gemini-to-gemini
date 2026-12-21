@@ -1666,7 +1666,7 @@ export async function listConversations(
 // 2. getConversation(runtime, { userId, cid })
 // ============================================================================
 
-function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTurns }) {
+function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTurns, sharedRead = false, ownerUserId = "" }) {
   const registeredById = new Map();
   const registeredInOrder = [];
 
@@ -1676,6 +1676,8 @@ function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTur
     slotId: runtime.slotId,
     cid,
     runtime,
+    sharedRead: Boolean(sharedRead),
+    ownerUserId: String(ownerUserId || ""),
     ...(runtimeStore ? { store: runtimeStore } : {}),
     onMediaRegistered: (rec) => {
       if (rec && rec.mediaId) {
@@ -1747,7 +1749,7 @@ function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTur
       for (let cIdx = 0; cIdx < rawTurn.richCards.length; cIdx++) {
         const rawThumb = String(rawTurn.richCards[cIdx]?.thumbnailUrl || rawTurn.richCards[cIdx]?.thumbnail || "").trim();
         if (!rawThumb) continue;
-        const thumbId = createStableId("med", `${turnSeed}|card_thumb|${rawThumb}`);
+        const thumbId = createStableId("med", `${turnSeed}|card_thumb|${cIdx}`);
         const rec = registeredById.get(thumbId);
         if (rec) {
           matchedIds.add(rec.mediaId);
@@ -2332,7 +2334,7 @@ async function extractRawConversationFromUpstream(
 
 export async function getConversation(
   runtime,
-  { userId, cid, force = false, signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}
+  { userId, cid, force = false, signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "", ownerUserId = "" } = {}
 ) {
   const state = getSlotState(runtime);
   const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead, shareToken, userRole });
@@ -2360,6 +2362,8 @@ export async function getConversation(
         cid: normCid,
         isTemp: false,
         rawTurns: cached.rawTurns,
+        sharedRead: Boolean(allowInternalSharedRead),
+        ownerUserId,
       });
       return {
         ok: true,
@@ -2471,6 +2475,8 @@ export async function getConversation(
     cid: normCid,
     isTemp: effectiveIsTemp,
     rawTurns: rawResult.rawTurns,
+    sharedRead: Boolean(allowInternalSharedRead),
+    ownerUserId,
   });
 
   return {
@@ -3080,6 +3086,12 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
   );
 
   let signed;
+  const claims = {
+    cid: String(meta?.cid || ""),
+    mediaId: String(meta?.mediaId || ""),
+    shared: Boolean(meta?.shared),
+    ownerUserId: String(meta?.ownerUserId || ""),
+  };
   if (typeof runtime.signMediaToken === "function") {
     signed = runtime.signMediaToken(resolvedUserId, {
       slotId: resolvedSlotId,
@@ -3087,6 +3099,7 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
       kind,
       filename,
       mimeType,
+      ...claims,
     });
   } else {
     const runtimeStore = runtime?.configStore || runtime?.store;
@@ -3097,6 +3110,7 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
       kind,
       filename,
       mimeType,
+      ...claims,
       ...(runtimeStore ? { store: runtimeStore } : {}),
     });
   }
@@ -3238,7 +3252,7 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
       for (let cIdx = 0; cIdx < rawTurn.richCards.length; cIdx++) {
         const rawThumb = String(rawTurn.richCards[cIdx]?.thumbnailUrl || rawTurn.richCards[cIdx]?.thumbnail || "").trim();
         if (!rawThumb) continue;
-        const thumbId = createStableId("med", `${turnSeed}|card_thumb|${rawThumb}`);
+        const thumbId = createStableId("med", `${turnSeed}|card_thumb|${cIdx}`);
         const rec = registeredById.get(thumbId);
         if (rec) pushCandidate(rec, tIdx, "richCard", cIdx);
       }
@@ -3256,7 +3270,7 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
 
 export async function refreshMediaTokens(
   runtime,
-  { userId, cid, mediaIds = [], actorUserId = "", signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "" } = {}
+  { userId, cid, mediaIds = [], mediaDescriptors = [], actorUserId = "", signal = null, allowInternalSharedRead = false, shareToken = "", userRole = "", ownerUserId = "" } = {}
 ) {
   const state = getSlotState(runtime);
   const normUserId = await assertUserAuthorizedForRuntime(runtime, userId, cid, { allowInternalSharedRead, shareToken, userRole });
@@ -3342,6 +3356,11 @@ export async function refreshMediaTokens(
   const refreshed = {};
   const missingIds = [];
   const usedFreshCandidates = new Set();
+  const descriptorById = new Map(
+    (Array.isArray(mediaDescriptors) ? mediaDescriptors : [])
+      .filter((d) => d && String(d.mediaId || "").trim())
+      .map((d) => [String(d.mediaId).trim(), d])
+  );
 
   for (let reqIdx = 0; reqIdx < targetIds.length; reqIdx += 1) {
     const reqId = targetIds[reqIdx];
@@ -3367,6 +3386,41 @@ export async function refreshMediaTokens(
               c.itemIndex === prevEntry.itemIndex &&
               c.kind === prevEntry.kind
           ) || null;
+      }
+    }
+
+    // Descriptor match (cold registry after restart / local-cache hit):
+    // the client sends stable coordinates, so a single requested id can
+    // match its exact fresh candidate even among many media items.
+    if (!candidate) {
+      const desc = descriptorById.get(reqId);
+      if (desc) {
+        const descKind = String(desc.kind || "").trim().toLowerCase();
+        const descTurn = Number.isInteger(Number(desc.turnIndex)) ? Number(desc.turnIndex) : -1;
+        const descItem = Number.isInteger(Number(desc.itemIndex)) ? Number(desc.itemIndex) : -1;
+        const descSlotKind = String(desc.slotKind || "").trim();
+        const descName = String(desc.filename || "").trim().toLowerCase();
+        if (descTurn >= 0 && descItem >= 0) {
+          candidate =
+            freshList.find(
+              (c) =>
+                !usedFreshCandidates.has(c) &&
+                c.turnIndex === descTurn &&
+                c.itemIndex === descItem &&
+                (!descSlotKind || c.slotKind === descSlotKind) &&
+                (!descKind || c.kind === descKind)
+            ) || null;
+        }
+        if (!candidate && descName) {
+          const byName = freshList.filter(
+            (c) =>
+              !usedFreshCandidates.has(c) &&
+              String(c.filename || "").trim().toLowerCase() === descName &&
+              (!descKind || c.kind === descKind) &&
+              (descTurn < 0 || c.turnIndex === descTurn)
+          );
+          if (byName.length === 1) candidate = byName[0];
+        }
       }
     }
 
@@ -3403,6 +3457,10 @@ export async function refreshMediaTokens(
       kind: candidate.kind,
       filename: candidate.filename,
       mimeType: candidate.mimeType,
+      cid: normCid,
+      mediaId: reqId,
+      shared: Boolean(allowInternalSharedRead),
+      ownerUserId,
     });
 
     let posterUrl = "";
@@ -3412,6 +3470,10 @@ export async function refreshMediaTokens(
         kind: "image",
         filename: "poster.jpg",
         mimeType: "image/jpeg",
+        cid: normCid,
+        mediaId: reqId,
+        shared: Boolean(allowInternalSharedRead),
+        ownerUserId,
       });
       posterUrl = signedPoster.streamUrl;
     }
@@ -3472,6 +3534,51 @@ export async function refreshMediaTokens(
     refreshed,
     missingIds,
   };
+}
+
+/**
+ * Hydrate the RAM mediaRegistry from local-text-cache turns (which carry
+ * `_upstreamUrl`). Without this, a cache-hit conversation read never
+ * registers its media, so a later 410 -> /media/refresh finds no prevEntry
+ * and cannot match the rotated upstream URL. Returns entries registered.
+ */
+export function registerCachedMedia(runtime, { userId = "", cid = "", turns = [] } = {}) {
+  if (!runtime || typeof runtime !== "object" || !Array.isArray(turns)) return 0;
+  const normCid = normalizeCid(cid);
+  if (!normCid) return 0;
+  const state = getSlotState(runtime);
+  let registered = 0;
+  const registerList = (list, turnIndex, slotKind, kindOf) => {
+    (Array.isArray(list) ? list : []).forEach((item, itemIndex) => {
+      const mediaId = String(item?.mediaId || item?.fileId || item?.id || "").trim();
+      const upstreamUrl = String(item?._upstreamUrl || "").trim();
+      if (!mediaId || !upstreamUrl || !isAllowedGoogleUrl(upstreamUrl)) return;
+      registerMediaOwnership(state, {
+        isTemp: false,
+        cid: normCid,
+        slotId: runtime.slotId,
+        userId,
+        record: {
+          mediaId,
+          kind: kindOf(item),
+          upstreamUrl,
+          filename: item?.filename || item?.name || "media.bin",
+          mimeType: item?.mimeType || "application/octet-stream",
+          turnIndex,
+          slotKind,
+          itemIndex,
+        },
+      });
+      registered += 1;
+    });
+  };
+  turns.forEach((turn, tIdx) => {
+    const turnIndex = Number.isInteger(turn?.turnIndex) ? turn.turnIndex : tIdx;
+    registerList(turn?.media, turnIndex, "media", (m) => m?.kind || "image");
+    registerList(turn?.userAttachments, turnIndex, "userAttachment", (a) => a?.kind || "file");
+    registerList(turn?.generatedFiles, turnIndex, "generatedFile", () => "file");
+  });
+  return registered;
 }
 
 export function getConversationMediaUrls(runtime, cid) {

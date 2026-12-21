@@ -215,6 +215,14 @@ export function signMediaToken(params = {}) {
     secretHex,
     nowMs = Date.now(),
     store = defaultConfigStore,
+    cid,
+    c,
+    mediaId,
+    mid,
+    shared,
+    sh,
+    ownerUserId,
+    ow,
   } = params || {};
 
   const resolvedUserId = String(userId ?? u ?? "").trim();
@@ -260,6 +268,18 @@ export function signMediaToken(params = {}) {
     ct: sanitizeMimeType(mimeType ?? ct, "application/octet-stream"),
     exp,
   };
+  // Cross-device / shared-read claims (all optional, backward compatible):
+  // c = conversation id, mid = stable mediaId (asset-store lookup key),
+  // sh = 1 only when issued for a validated internal share read (the relay
+  // re-checks the share is still active before allowing cross-slot access),
+  // ow = asset owner when the viewer is not the owner.
+  const resolvedCid = String(cid ?? c ?? "").trim().replace(/^c_/, "").slice(0, 128);
+  if (resolvedCid) payload.c = resolvedCid;
+  const resolvedMediaId = String(mediaId ?? mid ?? "").trim().slice(0, 160);
+  if (resolvedMediaId) payload.mid = resolvedMediaId;
+  if (shared === true || sh === 1 || sh === "1") payload.sh = 1;
+  const resolvedOwner = String(ownerUserId ?? ow ?? "").trim().slice(0, 160);
+  if (resolvedOwner && resolvedOwner !== resolvedUserId) payload.ow = resolvedOwner;
 
   const key = resolveSecretKey(secretHex, store);
   const iv = crypto.randomBytes(12);
@@ -273,7 +293,9 @@ export function signMediaToken(params = {}) {
     token,
     streamUrl: buildMediaStreamUrl(token),
     expiresAt: exp,
-    payload,
+    // Normalized view matching verifyMediaToken's defaults; the wire
+    // payload stays compact (claims omitted when absent).
+    payload: { ...payload, c: payload.c || "", mid: payload.mid || "", sh: payload.sh || 0, ow: payload.ow || "" },
   };
 }
 
@@ -343,6 +365,10 @@ export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store =
     fn: sanitizeMediaFilename(parsed.fn, "media.bin"),
     ct: sanitizeMimeType(parsed.ct, "application/octet-stream"),
     exp,
+    c: typeof parsed.c === "string" ? parsed.c.trim().replace(/^c_/, "").slice(0, 128) : "",
+    mid: typeof parsed.mid === "string" ? parsed.mid.trim().slice(0, 160) : "",
+    sh: parsed.sh === 1 ? 1 : 0,
+    ow: typeof parsed.ow === "string" ? parsed.ow.trim().slice(0, 160) : "",
   };
 }
 

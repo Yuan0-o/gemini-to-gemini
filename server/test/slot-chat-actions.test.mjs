@@ -582,8 +582,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
       (err) => err.status === 400 && err.code === "UNSUPPORTED_FILE"
     );
 
-    // 1b. Invalid thinkingLevel rejected with 400. (Mode is not validated:
-    // Agent/task mode was removed and every send coerces to chat — see 1d.)
+    // 1b. Invalid thinkingLevel rejected with 400.
     await assert.rejects(
       () =>
         streamChatMessage(
@@ -688,7 +687,15 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     assert.equal(runtime.activeAborts.size, 0);
     assert.ok(runtime.invalidatedCids.includes("conv_m04_live_01"));
 
-    // 1d. Temporary chat + legacy Task mode input: coerces to Chat, MUST markTempSession and NEVER invalidate history convCache
+    // 1d. Task + temporary is rejected outright (never degraded to chat).
+    await assert.rejects(
+      () => streamChatMessage(runtime, {
+        userId: "u-alice", cid: "", requestId: "req-task-temp",
+        prompt: "task", mode: "task", temporary: true,
+      }, () => {}),
+      (err) => err.status === 400,
+    );
+    // Temporary chat: MUST markTempSession and NEVER invalidate history convCache
     runtime.invalidatedCids.length = 0;
     const tempCollector = createEventCollector();
     const tempRes = await streamChatMessage(
@@ -698,7 +705,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
         cid: "",
         requestId: "req-temp-01",
         prompt: "临时任务测试",
-        mode: "task",
+        mode: "chat",
         thinkingLevel: "fast",
         temporary: true,
         pollIntervalMs: 60,
@@ -707,7 +714,7 @@ test("M04.1 streamChatMessage streams incrementally via MutationObserver bridge 
     );
     assert.equal(tempRes.ok, true);
     const tempDomState = await page.evaluate(() => window.__selectedState);
-    assert.equal(tempDomState.mode, "chat", "legacy task mode input must coerce to chat");
+    assert.equal(tempDomState.mode, "chat");
     assert.ok(
       tempDomState.temporary === true || /temporary-chat=true/.test(page.url()),
       "temporary mode engaged upstream (toggle or temporary-chat URL)"
@@ -2141,7 +2148,7 @@ test("M04.11 enforces multi-slot concurrency isolation, login lock guards & stri
     // Constant & enum sanity check
     assert.equal(SSE_HEARTBEAT_INTERVAL_MS, 15_000);
     assert.equal(MUTATION_FALLBACK_POLL_MS, 80);
-    assert.deepEqual([...VALID_CHAT_MODES], ["chat"]);
+    assert.deepEqual([...VALID_CHAT_MODES], ["chat", "task"]);
     assert.deepEqual([...VALID_THINKING_LEVELS], ["fast", "balanced", "deep"]);
     assert.deepEqual([...VALID_MODIFY_STYLES], ["shorter", "longer", "simpler", "casual", "professional"]);
     assert.deepEqual([...VALID_FEEDBACK_RATINGS], ["up", "down", "none"]);
