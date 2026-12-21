@@ -1079,8 +1079,11 @@ test("Admin-only top-left yellow version badge: visible ONLY for admin with hasU
   assert.equal(sidebarHost.querySelector('[data-admin-update-badge="true"]'), null, "普通用户组严禁显示版本更新提示");
 
   // 3. Chinese README removed: file absent and English README has no entry/link to it
-  assert.equal(existsSync(new URL("../../README.md", import.meta.url)), false, "README.md must not exist");
   assert.equal(existsSync(new URL("../../README.zh-CN.md", import.meta.url)), false, "README.zh-CN.md must not exist");
+  const enReadmePath = new URL("../../README.md", import.meta.url);
+  if (existsSync(enReadmePath)) {
+    assert.ok(!readFileSync(enReadmePath, "utf8").includes("README.zh-CN"), "README.md must not link to the removed Chinese README");
+  }
 
   sidebar.destroy();
   overlays.destroy();

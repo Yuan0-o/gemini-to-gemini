@@ -17,6 +17,7 @@ import {
   INSERT_COMPOSER_TEXT_FN,
   promptPresentInEditor,
 } from "./composer-prompt.mjs";
+import { inspectComposerModeInPage } from "./task-policy.mjs";
 
 function logAttach(event, fields = {}) {
   try { console.info(`[attach] ${event}`, fields); } catch {}
@@ -138,12 +139,12 @@ async function xdo(display, args, signal = null) {
   });
 }
 
-async function smoothMouseMove(display, x1, y1, x2, y2, { steps = 6, stepDelayMs = 22, signal = null } = {}) {
+async function smoothMouseMove(display, x1, y1, x2, y2, { steps = 6, stepDelayMs = 22, signal = null, xdoFn = xdo } = {}) {
   const count = Math.max(1, Number(steps) || 1);
   for (let i = 1; i <= count; i += 1) {
     const x = Math.round(x1 + ((x2 - x1) * i) / count);
     const y = Math.round(y1 + ((y2 - y1) * i) / count);
-    await xdo(display, ["mousemove", "--sync", String(x), String(y)], signal);
+    await xdoFn(display, ["mousemove", "--sync", String(x), String(y)], signal);
     if (i < count && stepDelayMs > 0) {
       await sleep(stepDelayMs, signal);
     }
@@ -892,7 +893,8 @@ export async function x11SelectModelOnPage(page, { display, model = "", cursor =
   if (!menuPt) return { ok: false, changed: false, cursor, reason: "model_menu_not_found" };
 
   const lowWanted = cleanModel.toLowerCase();
-  if (menuPt.text.toLowerCase().includes(lowWanted)) {
+  const triggerLow = String(menuPt.text || "").toLowerCase();
+  if (triggerLow.includes(lowWanted) || (lowWanted === "helium" && triggerLow.includes("hydrogen"))) {
     return { ok: true, changed: false, cursor };
   }
 
@@ -1104,135 +1106,54 @@ export async function x11ClickElementOnPage(
   return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
 }
 
-const MODE_TOGGLE_LABELS = Object.freeze({
-  task: Object.freeze(["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"]),
-  chat: Object.freeze(["chat", "chat mode", "对话", "对话模式", "聊天"]),
-});
-
 /**
- * Queries the Chat | Task segmented toggle on `/app` (piercing shadow roots,
- * unwrapping `<mat-button-toggle>` hosts to their clickable inner `<button>`,
- * and inspecting descendant active attributes) and activates the requested
- * mode with a genuine X11 pointer click (`isTrusted === true`) under the
- * caller's X11 lock.
+ * Queries the Chat | Task segmented toggle on `/app` via the unified
+ * `inspectComposerModeInPage` helper (piercing shadow roots, unwrapping
+ * `<mat-button-toggle>` / MDC segmented hosts to their clickable inner
+ * `<button>`, and inspecting broadened active attributes) and activates the
+ * requested mode with a genuine X11 pointer click (`isTrusted === true`) under
+ * the caller's X11 lock.
  */
 export async function x11EnsureChatModeOnPage(
   page,
   { display, mode = "task", cursor = { x: 240, y: 260 }, signal = null, waitMs = 2500 } = {}
 ) {
   const target = String(mode || "").trim().toLowerCase() === "task" ? "task" : "chat";
-  const wanted = MODE_TOGGLE_LABELS[target] || MODE_TOGGLE_LABELS.chat;
   let cur = { x: Number(cursor?.x) || 240, y: Number(cursor?.y) || 260 };
 
   const inspectToggle = async () =>
     page
-      .evaluate(({ tm, labels }) => {
-        const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
-        const isVis = (el) => {
-          if (!el) return false;
-          const st = window.getComputedStyle(el);
-          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-          const r = el.getBoundingClientRect();
-          return r && r.width > 0 && r.height > 0;
-        };
-        const isActiveEl = (el) => {
-          if (!el) return false;
-          if (
-            el.getAttribute("aria-selected") === "true" ||
-            el.getAttribute("aria-checked") === "true" ||
-            el.getAttribute("aria-pressed") === "true" ||
-            el.getAttribute("data-active") === "true"
-          ) return true;
-          const cls = String(el.className || "").toLowerCase();
-          if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
-          const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
-          if (parent && parent !== el) {
-            const pCls = String(parent.className || "").toLowerCase();
-            if (
-              parent.getAttribute("aria-selected") === "true" ||
-              parent.getAttribute("aria-checked") === "true" ||
-              parent.getAttribute("aria-pressed") === "true" ||
-              /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
-            ) return true;
-          }
-          const child = el.querySelector?.("button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true']");
-          if (child) return true;
-          return false;
-        };
-        const norm = (raw) =>
-          String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
-            .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental", "forum", "sparkles", "bolt", "psychology", "smart"].includes(t))
-            .join(" ").trim();
-        const cleanText = (el) => {
-          try {
-            const clone = el.cloneNode(true);
-            clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove());
-            return clone.textContent || "";
-          } catch { return el.textContent || ""; }
-        };
-        const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]';
-        const found = [];
-        const walk = (root, depth) => {
-          if (!root || depth > 6 || found.length > 400) return;
-          try { found.push(...root.querySelectorAll(SEL)); } catch {}
-          try {
-            for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
-          } catch {}
-        };
-        walk(document, 0);
-        const candidates = found.filter(
-          (el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el)
-        );
-        const matched = candidates.find((el) => {
-          if (el.disabled === true || el.getAttribute("aria-disabled") === "true") return false;
-          const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-          if (dm === tm || (tm === "task" && dm === "agent")) return true;
-          for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
-            const t = norm(raw);
-            if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) continue;
-            if (labels.includes(t)) return true;
-          }
-          const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
-          if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
-            if (tm === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
-            if (tm === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
-          }
-          return false;
-        });
-        if (!matched) return { found: false, active: false, point: null };
-        const clickTarget = matched.tagName?.toLowerCase() === "mat-button-toggle"
-          ? matched.querySelector("button") || matched
-          : matched;
-        const active = isActiveEl(clickTarget) || isActiveEl(matched);
-        const r = clickTarget.getBoundingClientRect();
-        const point = r && r.width >= 2 && r.height >= 2
-          ? {
-              x: Math.round((window.screenX || 0) + r.left + r.width / 2),
-              y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
-            }
-          : null;
-        return { found: true, active, point };
-      }, { tm: target, labels: [...wanted] })
-      .catch(() => ({ found: false, active: false, point: null }));
+      .evaluate(inspectComposerModeInPage, { targetMode: target, wantPoint: true })
+      .catch(() => ({
+        found: false,
+        active: false,
+        disabled: false,
+        point: null,
+        chatFound: false,
+        upgradeFound: false,
+        isHydratedZeroState: false,
+        currentModelText: "",
+        composerControls: [],
+      }));
 
   let state = await inspectToggle();
-  if (!state.found && waitMs > 0) {
+  if (!state.found && !state.disabled && waitMs > 0) {
     const deadline = Date.now() + waitMs;
-    while (!state.found && Date.now() < deadline) {
+    while (!state.found && !state.disabled && Date.now() < deadline) {
       await sleep(200, signal);
       state = await inspectToggle();
     }
   }
-  if (state.active) return { ok: true, found: true, active: true, cursor: cur };
-  if (!state.found || !state.point || !display) {
-    return { ok: false, found: Boolean(state.found), active: false, cursor: cur };
+  if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
+  if (!state.found || state.disabled || !state.point || !display) {
+    return { ok: false, found: Boolean(state.found), active: false, cursor: cur, state };
   }
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     if (attempt > 0) {
       state = await inspectToggle();
-      if (state.active) return { ok: true, found: true, active: true, cursor: cur };
-      if (!state.point) break;
+      if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
+      if (!state.point || state.disabled) break;
     }
     await smoothMouseMove(display, cur.x, cur.y, state.point.x, state.point.y, { steps: 6, signal });
     cur = { x: state.point.x, y: state.point.y };
@@ -1241,10 +1162,10 @@ export async function x11EnsureChatModeOnPage(
     for (let i = 0; i < 12; i += 1) {
       await sleep(150, signal);
       state = await inspectToggle();
-      if (state.active) return { ok: true, found: true, active: true, cursor: cur };
+      if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
     }
   }
-  return { ok: false, found: Boolean(state.found), active: Boolean(state.active), cursor: cur };
+  return { ok: false, found: Boolean(state.found), active: Boolean(state.active), cursor: cur, state };
 }
 
 /**
@@ -1273,8 +1194,13 @@ export async function x11SubmitPromptOnPage(
     withLock = null,
     signal = null,
     onBeforePressEnter = null,
+    onTaskEvidence = null,
     attachmentCount = 0,
     expectTaskToggle = false,
+    _xdo = xdo,
+    _selectModel = x11SelectModelOnPage,
+    _ensureMode = x11EnsureChatModeOnPage,
+    _writeClipboard = writeX11Clipboard,
   } = {}
 ) {
   const textStr = String(promptText ?? "");
@@ -1287,31 +1213,124 @@ export async function x11SubmitPromptOnPage(
     await sleep(260, signal);
 
     let cursor = { x: 240, y: 260 };
-    await xdo(display, ["mousemove", "--sync", String(cursor.x), String(cursor.y)], signal);
+    await _xdo(display, ["mousemove", "--sync", String(cursor.x), String(cursor.y)], signal);
     await sleep(120, signal);
 
     // Dismiss any stray CDK overlay before interacting
     await dismissOverlayIfOpen(page, display, signal);
 
-    // 0. In Task mode on a new conversation, ensure the Task toggle is
-    // activated with a genuine X11 pointer click (`isTrusted: true`) under
-    // the X11 lock before typing.
+    const warnings = [];
+    const cleanModel = String(model || "").trim();
+
+    // 0. In Task mode on a new conversation:
+    //    First ensure clean zero-state /app (at most one quick navigation if
+    //    not), then switch away from Auto to effectivePageModel via genuine
+    //    X11 click BEFORE touching Task, then click and verify Task toggle via
+    //    genuine X11 click. Fail fast BEFORE pasting any prompt text if Task
+    //    cannot be verified.
     if (mode === "task" && expectTaskToggle) {
-      const modeRes = await x11EnsureChatModeOnPage(page, { display, mode: "task", cursor, signal });
+      const pageInfo = await page
+        .evaluate(() => ({
+          pathname: String(window.location?.pathname || ""),
+          href: String(window.location?.href || ""),
+          hasTurns: Boolean(
+            document.querySelector("user-query, model-response, [data-role='user'], [data-role='model']")
+          ),
+        }))
+        .catch(() => ({ pathname: "", href: "", hasTurns: false }));
+      const onCleanApp = /^\/(?:u\/\d+\/)?app\/?$/i.test(pageInfo.pathname) && !pageInfo.hasTurns;
+      if (!onCleanApp && typeof page.goto === "function" && /gemini\.google\.com/i.test(pageInfo.href)) {
+        try {
+          const origin = new URL(pageInfo.href).origin;
+          await page.goto(`${origin}/app`, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+          await sleep(600, signal);
+          await dismissOverlayIfOpen(page, display, signal);
+        } catch {}
+      }
+
+      if (cleanModel) {
+        const selRes = await _selectModel(page, { display, model: cleanModel, cursor, signal });
+        if (selRes?.cursor) cursor = selRes.cursor;
+        if (!selRes?.ok) {
+          warnings.push(`task_model_select_failed:${selRes?.reason || "unknown"}`);
+          console.warn("[x11-tools] task model selection failed before toggle", {
+            model: cleanModel,
+            reason: selRes?.reason || "unknown",
+          });
+        }
+      }
+
+      const modeRes = await _ensureMode(page, { display, mode: "task", cursor, signal, waitMs: 2500 });
       if (modeRes?.cursor) cursor = modeRes.cursor;
+      if (modeRes?.active) {
+        try { onTaskEvidence?.({ available: true }); } catch {}
+      } else {
+        const st = modeRes?.state || {};
+        const chatOnly = Boolean(st.chatFound && !st.found) || Boolean(st.upgradeFound && !st.found);
+        const zeroStateUnavailable =
+          Boolean(st.isHydratedZeroState) && !st.found && !st.disabled && !chatOnly;
+        if (chatOnly || zeroStateUnavailable) {
+          try {
+            onTaskEvidence?.({
+              available: false,
+              conclusive: true,
+              ...(zeroStateUnavailable
+                ? {
+                    reason: "zero_state_no_task_toggle",
+                    currentModelText: st.currentModelText || "",
+                    composerControls: st.composerControls || [],
+                  }
+                : {}),
+            });
+          } catch {}
+        }
+        const reason = st.disabled
+          ? "task_toggle_disabled"
+          : chatOnly
+            ? "task_toggle_chat_only"
+            : zeroStateUnavailable
+              ? "zero_state_no_task_toggle"
+              : st.found
+                ? "task_toggle_clicked_not_active"
+                : "task_toggle_missing";
+        const message = st.disabled
+          ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
+          : chatOnly
+            ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
+            : zeroStateUnavailable
+              ? "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent."
+              : st.found
+                ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
+                : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
+        try {
+          console.info("[task] x11_toggle_unverified_before_paste", {
+            reason,
+            found: Boolean(st.found),
+            disabled: Boolean(st.disabled),
+            chatFound: Boolean(st.chatFound),
+            isHydratedZeroState: Boolean(st.isHydratedZeroState),
+            currentModelText: st.currentModelText || "",
+            url: String(page.url?.() || "").slice(0, 120),
+          });
+        } catch {}
+        const err = new Error(message);
+        err.code = "TASK_TOGGLE_UNVERIFIED";
+        err.status = 502;
+        err.toolId = "task";
+        err.reason = reason;
+        err.showRetry = !(st.disabled || chatOnly || zeroStateUnavailable);
+        err.taskToggle = st;
+        throw err;
+      }
     }
 
-    const warnings = [];
-    // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes)
+    // 1. Select requested model via genuine X11 pointer clicks (in Chat & Images modes).
     // Model already tier-coerced by the slot layer; Carbon reaches here
     // only on Ultra slots, where the upstream menu offers it.
-    const cleanModel = String(model || "").trim();
-    // Upstream author guard: NEVER select model via X11 in Task mode.
-    // The model menu is a Chat-mode control; opening/clicking it flips
-    // the upstream composer back to Chat, silently degrading the send.
-    // Task model is applied via DOM in configurePageComposer instead.
+    // In Task mode, model selection already ran in step 0 BEFORE Task toggle;
+    // never open the model menu AFTER Task is toggled (it flips back to Chat).
     if (mode !== "task" && cleanModel) {
-      const selRes = await x11SelectModelOnPage(page, { display, model: cleanModel, cursor, signal });
+      const selRes = await _selectModel(page, { display, model: cleanModel, cursor, signal });
       if (selRes?.cursor) cursor = selRes.cursor;
       if (!selRes?.ok) {
         warnings.push(`model_select_failed:${selRes?.reason || "unknown"}`);
@@ -1402,10 +1421,10 @@ export async function x11SubmitPromptOnPage(
       throw new Error("Could not find the upstream chat input box");
     }
 
-    await smoothMouseMove(display, cursor.x, cursor.y, edPt.x, edPt.y, { steps: 6, signal });
+    await smoothMouseMove(display, cursor.x, cursor.y, edPt.x, edPt.y, { steps: 6, signal, xdoFn: _xdo });
     cursor = { x: edPt.x, y: edPt.y };
     await sleep(110, signal);
-    await xdo(display, ["click", "1"], signal);
+    await _xdo(display, ["click", "1"], signal);
     await sleep(220, signal);
 
     // 3. Populate prompt text via X11 clipboard + Ctrl+V, then READ BACK
@@ -1420,16 +1439,16 @@ export async function x11SubmitPromptOnPage(
       let verified = false;
       for (let attempt = 1; attempt <= 3 && !verified; attempt += 1) {
         if (attempt > 1) {
-          await xdo(display, ["click", "1"], signal);
+          await _xdo(display, ["click", "1"], signal);
           await sleep(180, signal);
         }
         await page.evaluate(CLEAR_COMPOSER_TEXT_FN, editorSel).catch(() => false);
         await page.evaluate(FOCUS_COMPOSER_END_FN, editorSel).catch(() => false);
         await sleep(60, signal);
         if (attempt < 3) {
-          await writeX11Clipboard(display, textStr);
+          await _writeClipboard(display, textStr);
           await sleep(110, signal);
-          await xdo(display, ["key", "ctrl+v"], signal);
+          await _xdo(display, ["key", "ctrl+v"], signal);
           await sleep(280, signal);
         } else {
           // Last resort: in-page insertText (preserves chips/Quill state).
@@ -1474,7 +1493,7 @@ export async function x11SubmitPromptOnPage(
     // X11 click under lock and verify; abort if still not active instead
     // of silently sending a normal chat.
     if (mode === "task" && expectTaskToggle) {
-      const preEnterMode = await x11EnsureChatModeOnPage(page, {
+      const preEnterMode = await _ensureMode(page, {
         display,
         mode: "task",
         cursor,
@@ -1519,7 +1538,7 @@ export async function x11SubmitPromptOnPage(
     const hadTextBeforeEnter = preEditorText.length > 0;
 
     // 4. Submit with real X11 Return key (with real X11 Send-button click fallback if Return didn't submit)
-    await xdo(display, ["key", "Return"], signal);
+    await _xdo(display, ["key", "Return"], signal);
 
     const lowModel = cleanModel.toLowerCase();
     // Auto rides the same slow preview channel as Neon/Carbon; a 600ms

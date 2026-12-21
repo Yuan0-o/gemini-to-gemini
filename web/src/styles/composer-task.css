@@ -375,6 +375,7 @@ html.dark .gem-images-tool-pill {
   --gem-composer-single-line: 38px;
   min-height: var(--gem-composer-single-line);
   max-height: 168px;
+  box-sizing: border-box;
   border: 0 !important;
   box-shadow: none !important;
   background: transparent !important;
@@ -385,6 +386,10 @@ html.dark .gem-images-tool-pill {
   overflow-y: auto;
   color: var(--on-surface, #1f1f1f);
   outline: none;
+}
+
+.gem-composer-ta:placeholder-shown {
+  overflow-y: hidden;
 }
 
 .gem-composer-ta:focus,
@@ -402,8 +407,18 @@ html.dark .gem-images-tool-pill {
 }
 
 .gem-composer-ta::placeholder {
-  color: var(--on-surface-muted, #5f6368);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 400;
+  letter-spacing: -0.005em;
+  color: color-mix(in srgb, var(--on-surface-muted, #5f6368) 88%, transparent);
   opacity: 1;
+  transition: color 180ms ease, opacity 180ms ease;
+}
+
+.gem-composer-ta:focus::placeholder {
+  opacity: 0.72;
 }
 
 .gem-model-trigger {
@@ -987,6 +1002,10 @@ html.dark .gem-popover-thinking-btn.is-active {
     gap: 8px;
   }
 
+  .gem-composer-pill.is-multiline .gem-composer-main-row {
+    align-items: flex-end;
+  }
+
   .gem-composer-main-row .gem-model-trigger,
   .gem-images-mid-row .gem-model-trigger {
     display: none !important;
@@ -1058,9 +1077,6 @@ html.dark .gem-mode-seg-slider {
     margin: 0 auto 14px !important;
     background: transparent !important;
   }
-}
-.gem-composer-dock[data-mode="task"] .gem-composer-pill {
-  border-color: rgba(138, 132, 255, 0.45);
 }
 
 .workspace-split.has-task { background: var(--stage-surface); }

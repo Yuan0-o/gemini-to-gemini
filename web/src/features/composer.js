@@ -1719,6 +1719,19 @@ export function createComposer(options = {}) {
     return text;
   }
 
+  function computePlaceholder(snap) {
+    if (snap.isImageMode) return UI_COPY.composer.describeImage;
+    if (snap.tools.includes("video_gen")) return UI_COPY.composer.describeVideo;
+    if (snap.tools.includes("music_gen")) return UI_COPY.composer.describeMusic;
+    if (snap.mode === "task" && !hasMessages) return UI_COPY.composer.assignTask;
+    if (hasMessages) {
+      return snap.mode === "task"
+        ? UI_COPY.composer.addTaskInstructions
+        : UI_COPY.composer.askFollowUp;
+    }
+    return UI_COPY.composer.askGemini;
+  }
+
   function syncModeInPlace(stateOverride = null) {
     if (destroyed || !rootEl || !pillEl) return false;
     const snap = computeSnapshot();
@@ -1727,8 +1740,9 @@ export function createComposer(options = {}) {
     if (modelNameEl) {
       modelNameEl.textContent = snap.modelMeta?.triggerLabel || UI_COPY.composer.selectModel;
     }
-    if (textareaEl && !hasMessages && !snap.isImageMode) {
-      textareaEl.placeholder = UI_COPY.composer.askGemini;
+    if (textareaEl) {
+      textareaEl.placeholder = computePlaceholder({ ...snap, mode: nextMode });
+      autoResizeTextarea();
     }
     updateInteractiveButtonStates();
     return true;
@@ -2145,6 +2159,16 @@ export function createComposer(options = {}) {
       );
       if (Number.isFinite(v) && v > 0) singleLine = v;
     } catch {}
+    // When empty, skip scrollHeight measurement completely so wrapped
+    // ::placeholder lines can never inflate empty pill height or flip
+    // .is-multiline (Chat and Task empty pills remain pixel-identical).
+    if (text.length === 0) {
+      textareaEl.style.height = `${singleLine}px`;
+      if (pillEl && pillEl.classList) {
+        pillEl.classList.toggle("is-multiline", false);
+      }
+      return;
+    }
     textareaEl.style.height = "auto";
     const sh = Number(textareaEl.scrollHeight) || singleLine;
     const clamped = Math.min(168, Math.max(singleLine, sh));
@@ -2497,17 +2521,7 @@ export function createComposer(options = {}) {
     ta.className = `gem-composer-ta${snap.isImageMode ? " is-image-ta" : ""}`;
     ta.rows = 1;
     ta.value = text;
-    ta.placeholder = snap.isImageMode
-      ? "Describe the image you want to create..."
-      : snap.tools.includes("video_gen")
-        ? "Describe the video you want to create..."
-        : snap.tools.includes("music_gen")
-          ? "Describe the music you want to create..."
-          : snap.mode === "task" && !hasMessages
-            ? "Describe a task for Gemini to do on its computer..."
-            : hasMessages
-              ? "Ask a follow-up..."
-              : UI_COPY.composer.askGemini;
+    ta.placeholder = computePlaceholder(snap);
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
     ta.addEventListener("input", () => {
       setText(ta.value, { syncDraft: true, immediateDraft: false });

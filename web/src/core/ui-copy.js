@@ -72,6 +72,12 @@ export const UI_COPY = deepFreeze({
 
   composer: {
     askGemini: "Ask Gemini",
+    assignTask: "Assign a task to Gemini",
+    askFollowUp: "Ask a follow-up",
+    addTaskInstructions: "Add task instructions",
+    describeImage: "Describe an image",
+    describeVideo: "Describe a video",
+    describeMusic: "Describe music",
     inputPlaceholder: "Ask a question, or drop in images and files...",
     selectModel: "Select model",
     thinkingDepthSummary: "Thinking level: Low / Medium / High",

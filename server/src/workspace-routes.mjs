@@ -505,6 +505,8 @@ export function createSseSession(
       status: mapped.status,
       message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
       error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+      ...(err?.reason ? { reason: String(err.reason) } : {}),
+      ...(typeof err?.showRetry === "boolean" ? { showRetry: err.showRetry } : {}),
     });
   };
 
@@ -1510,14 +1512,16 @@ export function createWorkspaceRouter({
     modePolicy = normalizeTaskPolicy(modePolicy, TASK_MODE_DEFAULT_POLICY);
     takeoverPolicy = normalizeTaskPolicy(takeoverPolicy, TASK_TAKEOVER_DEFAULT_POLICY);
     const slotTier = normalizeAccountTier(slotPool.getSlotTier?.(slotId) || runtime?.getAccountTier?.() || "");
+    const effectiveAvail = runtime?.effectiveTaskModeAvailable?.();
     const explicitNeg = Boolean(runtime?.cachedGoogleProfile?.taskModeNegative);
     const tierPresumed = !explicitNeg && (slotTier === "pro" || slotTier === "ultra");
     const capability = Boolean(
-      rawCapability ||
-        runtime?.effectiveTaskModeAvailable?.() ||
-        runtime?.lastHealth?.taskModeAvailable ||
-        runtime?.cachedGoogleProfile?.taskModeAvailable ||
-        tierPresumed,
+      !explicitNeg &&
+        (rawCapability ||
+          effectiveAvail ||
+          runtime?.lastHealth?.taskModeAvailable ||
+          runtime?.cachedGoogleProfile?.taskModeAvailable ||
+          tierPresumed),
     );
     const shared = isSharedSlotFor(slotId);
     const user = req?.user || {};
@@ -1535,6 +1539,7 @@ export function createWorkspaceRouter({
       taskModePolicy: modePolicy,
       taskTakeoverPolicy: takeoverPolicy,
       taskModeAvailable,
+      taskModeNegative: explicitNeg,
       taskTakeoverAvailable,
     };
   };
@@ -2241,14 +2246,17 @@ export function createWorkspaceRouter({
       }
       const taskAccess = taskAccessFor(req, slotId, runtime, status?.taskModeAvailable);
       safeStatus.taskModeAvailable = taskAccess.taskModeAvailable;
+      safeStatus.taskModeNegative = taskAccess.taskModeNegative;
       if (safeStatus.health && typeof safeStatus.health === "object") {
         safeStatus.health.taskModeAvailable = taskAccess.taskModeAvailable;
+        safeStatus.health.taskModeNegative = taskAccess.taskModeNegative;
       }
       res.json({
         ok: true,
         slotId,
         ...safeStatus,
         taskModeAvailable: taskAccess.taskModeAvailable,
+        taskModeNegative: taskAccess.taskModeNegative,
         taskTakeoverAvailable: taskAccess.taskTakeoverAvailable,
         taskModePolicy: taskAccess.taskModePolicy,
         taskTakeoverPolicy: taskAccess.taskTakeoverPolicy,
@@ -2287,6 +2295,7 @@ export function createWorkspaceRouter({
         slotId,
         ...data,
         taskModeAvailable: taskAccess.taskModeAvailable,
+        taskModeNegative: taskAccess.taskModeNegative,
         taskTakeoverAvailable: taskAccess.taskTakeoverAvailable,
       });
     } catch (err) {

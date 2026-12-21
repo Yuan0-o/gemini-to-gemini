@@ -920,14 +920,16 @@ export function createAppStore(options = {}) {
       if (taskModel) patch.model = taskModel;
       // Align with taskModeAvailableFromState: a stale taskModeAvailable:false
       // on a Pro/Ultra slot must NOT silently flip Task back to Chat. Only
-      // reset on a new conversation when policy explicitly disables Task or
-      // tier is conclusively Free/Plus with available === false.
+      // reset on a new conversation when policy explicitly disables Task,
+      // upstream conclusively reports taskModeNegative, or tier is
+      // conclusively Free/Plus with available === false.
       const policy = String(next?.taskModePolicy ?? state.slotStatus?.taskModePolicy ?? "").toLowerCase();
       const policyBlocks =
         policy === "disabled" || (policy === "admin_only" && state.role !== "admin");
+      const negative = Boolean(next?.taskModeNegative || next?.health?.taskModeNegative);
       const available = next?.taskModeAvailable ?? next?.health?.taskModeAvailable;
       const conclusiveNonProTier = effectiveTier === "free" || effectiveTier === "plus";
-      const shouldResetToChat = policyBlocks || (available === false && conclusiveNonProTier);
+      const shouldResetToChat = policyBlocks || negative || (available === false && conclusiveNonProTier);
       if (shouldResetToChat && !state.cid && (state.activeTurns || []).length === 0) {
         patch.mode = "chat";
       }

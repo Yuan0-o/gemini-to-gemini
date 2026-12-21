@@ -65,6 +65,7 @@ import {
 import { getGeneratedFileCache, generatedFileCacheKey } from "./generated-file-cache.mjs";
 import {
   coerceTaskModel,
+  inspectComposerModeInPage,
   isSharedSlotConsentBlocked,
   normalizeChatMode,
 } from "./task-policy.mjs";
@@ -631,6 +632,7 @@ function normalizeActionError(
     const e = new Error(String(err.message || "Could not activate Task mode upstream; the message was not sent."));
     e.code = err.code;
     e.reason = err.reason || undefined;
+    if (typeof err.showRetry === "boolean") e.showRetry = err.showRetry;
     e.status = Number.isInteger(err.status) ? err.status : 502;
     return e;
   }
@@ -3181,107 +3183,32 @@ export async function configurePageComposer(
   const ensureComposerMode = async (targetMode) => {
     const target = normalizeChatMode(targetMode);
     if (cid) return; // existing conversation keeps its upstream mode
-    const labels = target === "task"
-      ? ["task", "tasks", "task mode", "agent", "agent mode", "任务", "任务模式", "智能体", "智能体模式"]
-      : ["chat", "chat mode", "对话", "对话模式", "聊天"];
     const readAndClick = (click) =>
       page
-        .evaluate(({ tm, labels: wanted, click: doClick }) => {
-          const isVis = (el) => {
-            if (!el) return false;
-            const st = window.getComputedStyle(el);
-            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-          };
-          const isActiveEl = (el) => {
-            if (!el) return false;
-            if (
-              el.getAttribute("aria-selected") === "true" ||
-              el.getAttribute("aria-checked") === "true" ||
-              el.getAttribute("aria-pressed") === "true" ||
-              el.getAttribute("data-active") === "true"
-            ) return true;
-            const cls = String(el.className || "").toLowerCase();
-            if (/\b(selected|active|is-active|is-selected|mdc-tab--active|mat-button-toggle-checked)\b/.test(cls)) return true;
-            const parent = el.closest?.("mat-button-toggle, [role='tab'], [role='radio']");
-            if (parent && parent !== el) {
-              const pCls = String(parent.className || "").toLowerCase();
-              if (
-                parent.getAttribute("aria-selected") === "true" ||
-                parent.getAttribute("aria-checked") === "true" ||
-                parent.getAttribute("aria-pressed") === "true" ||
-                /\b(selected|active|mat-button-toggle-checked)\b/.test(pCls)
-              ) return true;
-            }
-            const child = el.querySelector?.("button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true']");
-            if (child) return true;
-            return false;
-          };
-          const SEL = '[role="tab"], [role="radio"], mat-button-toggle button, button[data-mode], button, [role="button"]';
-          const found = [];
-          const walk = (root, depth) => {
-            if (!root || depth > 6 || found.length > 400) return;
-            try { found.push(...root.querySelectorAll(SEL)); } catch {}
-            try {
-              for (const el of root.querySelectorAll("*")) if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
-            } catch {}
-          };
-          walk(document, 0);
-          const norm = (raw) =>
-            String(raw || "").toLowerCase().replace(/[·•|/\\—–-]+/g, " ").split(/\s+/)
-              .filter((t) => t && !t.includes("_") && !["new", "beta", "preview", "experimental", "forum", "sparkles", "bolt", "psychology", "smart"].includes(t))
-              .join(" ").trim();
-          const cleanText = (el) => {
-            try {
-              const clone = el.cloneNode(true);
-              clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols, [class*='icon']").forEach((n) => n.remove());
-              return clone.textContent || "";
-            } catch { return el.textContent || ""; }
-          };
-          const candidates = found.filter(
-            (el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el),
-          );
-          const isDisabledEl = (el) =>
-            el.disabled === true || el.getAttribute("aria-disabled") === "true" ||
-            el.closest?.("mat-button-toggle")?.getAttribute?.("aria-disabled") === "true";
-          const matchesMode = (el, modeWanted, labelsWanted) => {
-            const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-            if (dm === modeWanted || (modeWanted === "task" && dm === "agent")) return true;
-            for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
-              if (labelsWanted.includes(norm(raw))) return true;
-            }
-            const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
-            if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
-              if (modeWanted === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
-              if (modeWanted === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
-            }
-            return false;
-          };
-          const matching = candidates.filter((el) => matchesMode(el, tm, wanted));
-          const tab = matching.find((el) => !isDisabledEl(el)) || null;
-          const disabledTab = !tab && matching.length > 0;
-          const chatFound = tm === "task" && candidates.some((el) =>
-            matchesMode(el, "chat", ["chat", "chat mode", "对话", "对话模式", "聊天"]));
-          const upgradeFound = tm === "task" && candidates.some((el) =>
-            /\b(upgrade|locked|ultra only|pro only|plus only)\b|升级/.test(norm(cleanText(el))) &&
-            /(task|agent|任务|智能体)/.test(norm(cleanText(el))));
-          if (!tab) return { found: false, active: false, disabled: disabledTab, chatFound, upgradeFound };
-          const clickTarget = tab.tagName?.toLowerCase() === "mat-button-toggle"
-            ? tab.querySelector("button") || tab
-            : tab;
-          if (isActiveEl(clickTarget) || isActiveEl(tab)) return { found: true, active: true, disabled: false, chatFound, upgradeFound };
-          if (doClick) clickTarget.click();
-          return { found: true, active: false, clicked: Boolean(doClick), disabled: false, chatFound, upgradeFound };
-        }, { tm: target, labels, click })
-        .catch(() => ({ found: false, active: false, disabled: false, chatFound: false, upgradeFound: false }));
+        .evaluate(inspectComposerModeInPage, { targetMode: target, click: Boolean(click) })
+        .catch(() => ({
+          found: false,
+          active: false,
+          disabled: false,
+          chatFound: false,
+          upgradeFound: false,
+          isHydratedZeroState: false,
+          composerControls: [],
+        }));
 
     const reportEvidence = (ev) => { try { onTaskEvidence?.(ev); } catch {} };
+    // X11 slots defer Task activation to genuine X11 pointer clicks under
+    // the X11 focus lock (after X11 model selection); only do a non-mutating
+    // read here so we never waste 1s on untrusted DOM clicks.
+    if (deferTaskToggleToX11 && target === "task") {
+      const probe = await readAndClick(false);
+      if (probe?.active) reportEvidence({ available: true });
+      return probe;
+    }
     let state = await readAndClick(true);
-    // Wait properly for late hydration: up to ~8s on DOM slots. X11
-    // slots only probe briefly here — their real click comes later.
+    // Wait properly for late hydration: up to ~8s on DOM slots.
     if (!state?.found && !state?.disabled) {
-      const polls = deferTaskToggleToX11 && target === "task" ? 4 : Math.max(0, Math.round((Number(taskToggleWaitMs) || 0) / 250));
+      const polls = Math.max(0, Math.round((Number(taskToggleWaitMs) || 0) / 250));
       for (let w = 0; w < polls && !state?.found && !state?.disabled; w += 1) {
         if (signal?.aborted) break;
         await page.waitForTimeout?.(250).catch(() => {});
@@ -3318,10 +3245,18 @@ export async function configurePageComposer(
       }
     }
     if (target === "task") {
-      // Locator fallback for late-hydrated/shadow toggles, then re-verify.
+      // Locator fallback for late-hydrated/shadow toggles, scoped to visible
+      // composer/main controls with digit-aware ligature prefix (e.g. robot_2).
       if (typeof page.locator === "function" && !state?.disabled) {
         try {
-          const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i }).first();
+          const btnLoc = page
+            .locator("main, input-area-v2")
+            .locator('button:visible, [role="tab"]:visible, [role="radio"]:visible')
+            .filter({
+              hasText:
+                /^\s*(?:[a-z0-9_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i,
+            })
+            .first();
           if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
             await btnLoc.click({ timeout: 2500 });
             state = { ...state, found: true, clicked: true };
@@ -3333,29 +3268,47 @@ export async function configurePageComposer(
           }
         } catch {}
       }
-      // X11 slots: record and let the genuine X11 click + pre-Enter
-      // gate decide; never hard-fail here on a missed DOM search.
-      if (deferTaskToggleToX11) return state;
       const chatOnly = Boolean(state?.chatFound && !state?.found) || Boolean(state?.upgradeFound && !state?.found);
-      if (chatOnly) reportEvidence({ available: false, conclusive: true });
+      const zeroStateUnavailable = Boolean(state?.isHydratedZeroState) && !state?.found && !state?.disabled && !chatOnly;
+      if (chatOnly || zeroStateUnavailable) {
+        reportEvidence({
+          available: false,
+          conclusive: true,
+          ...(zeroStateUnavailable
+            ? {
+                reason: "zero_state_no_task_toggle",
+                currentModelText: state?.currentModelText || "",
+                composerControls: state?.composerControls || [],
+              }
+            : {}),
+        });
+      }
       const reason = state?.disabled
         ? "task_toggle_disabled"
         : chatOnly
           ? "task_toggle_chat_only"
-          : state?.clicked
-            ? "task_toggle_clicked_not_active"
-            : "task_toggle_missing";
+          : zeroStateUnavailable
+            ? "zero_state_no_task_toggle"
+            : state?.clicked
+              ? "task_toggle_clicked_not_active"
+              : "task_toggle_missing";
       const message = state?.disabled
         ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
         : chatOnly
           ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
-          : state?.clicked
-            ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
-            : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
+          : zeroStateUnavailable
+            ? "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent."
+            : state?.clicked
+              ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
+              : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
       try {
         console.info("[task] toggle_unverified", {
-          reason, found: Boolean(state?.found), disabled: Boolean(state?.disabled),
-          clicked: Boolean(state?.clicked), chatFound: Boolean(state?.chatFound),
+          reason,
+          found: Boolean(state?.found),
+          disabled: Boolean(state?.disabled),
+          clicked: Boolean(state?.clicked),
+          chatFound: Boolean(state?.chatFound),
+          isHydratedZeroState: Boolean(state?.isHydratedZeroState),
           url: String(page.url?.() || "").slice(0, 120),
         });
       } catch {}
@@ -3363,13 +3316,20 @@ export async function configurePageComposer(
       err.code = "TASK_TOGGLE_UNVERIFIED";
       err.status = 502;
       err.reason = reason;
+      err.showRetry = !(state?.disabled || chatOnly || zeroStateUnavailable);
       err.taskToggle = state;
       throw err;
     }
     // Chat fallback locator (legacy best-effort).
     if (typeof page.locator === "function") {
       try {
-        const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s*)*(Chat|Chat mode|对话|对话模式|聊天)(?:\s*(?:New|Beta|Preview))?\s*$/i }).first();
+        const btnLoc = page
+          .locator("main, input-area-v2")
+          .locator('button:visible, [role="tab"]:visible, [role="radio"]:visible')
+          .filter({
+            hasText: /^\s*(?:[a-z0-9_]+\s*)*(Chat|Chat mode|对话|对话模式|聊天)(?:\s*(?:New|Beta|Preview))?\s*$/i,
+          })
+          .first();
         if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
           await btnLoc.click({ timeout: 2500 });
           await page.waitForTimeout?.(200).catch(() => {});
@@ -4927,8 +4887,10 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               temporary: isTemporary,
               imageAspectRatio: nativeX11Display ? "" : imageAspectRatio,
               imageFormat: nativeX11Display ? "" : imageFormat,
-              // Task: DOM model switch (upstream author), X11 must not touch model menu.
-              skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+              // On X11 slots, model switching + Task toggle both run via genuine
+              // X11 pointer clicks under withX11InputLock (model-first -> Task)
+              // instead of untrusted DOM .click() calls.
+              skipModelSwitch: Boolean(nativeX11Display),
               deferTaskToggleToX11: Boolean(nativeX11Display),
               signal: controller.signal,
               onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
@@ -5157,6 +5119,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 signal: controller.signal,
                 attachmentCount: validStagedFiles.length,
                 expectTaskToggle: mode === "task" && !initialCid,
+                onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
               };
               try {
                 const submitRes = await x11SubmitPromptOnPage(page, x11SubmitArgs);
@@ -5164,7 +5127,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 if (mode === "task" && x11Submitted) activeRt._applyTaskEvidence?.({ available: true });
                 x11PromptStillInComposer = submitRes?.promptStillInComposer === true;
               } catch (submitErr) {
-                if ((submitErr?.code !== "TOOL_ACTIVATION_FAILED" && submitErr?.code !== "TASK_TOGGLE_UNVERIFIED") || controller.signal.aborted) throw submitErr;
+                if (submitErr?.code !== "TOOL_ACTIVATION_FAILED" || controller.signal.aborted) throw submitErr;
                 // X11 could not verify a tool (thrown before typing): fall
                 // back once to verified DOM activation, then submit without
                 // X11 tool reconciliation. DOM failure throws a clear error.
@@ -5176,13 +5139,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   cid: initialCid,
                   mode,
                   model: effectivePageModel,
-              accountTier,
+                  accountTier,
                   thinkingLevel: "",
                   tools: normalizedTools,
                   temporary: false,
                   imageAspectRatio,
                   imageFormat,
-                  skipModelSwitch: mode !== "task",
+                  skipModelSwitch: true,
                   signal: controller.signal,
                   onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
                 });
@@ -5394,6 +5357,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -5870,6 +5835,8 @@ export async function editUserTurn(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -6113,6 +6080,8 @@ export async function regenerateTurn(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -6528,6 +6497,8 @@ export async function modifyResponse(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -8211,6 +8182,8 @@ export async function syncCanvasEdit(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -8843,6 +8816,8 @@ export async function approveDeepResearch(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -9303,6 +9278,8 @@ export async function confirmTurnAction(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),
@@ -10605,6 +10582,8 @@ export async function triggerInteractiveCardAction(
       code: normalizedErr.code,
       status: normalizedErr.status,
       message: normalizedErr.message,
+      ...(normalizedErr.reason ? { reason: normalizedErr.reason } : {}),
+      ...(typeof normalizedErr.showRetry === "boolean" ? { showRetry: normalizedErr.showRetry } : {}),
       ...(normalizedErr.retryMode ? { retryMode: normalizedErr.retryMode } : {}),
       ...(normalizedErr.cid ? { cid: normalizedErr.cid } : {}),
       ...(Number.isInteger(normalizedErr.turnIndex) ? { turnIndex: normalizedErr.turnIndex } : {}),

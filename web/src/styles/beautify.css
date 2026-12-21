@@ -219,6 +219,12 @@ html.dark[data-skin="jade"] .lm-glow {
 .gem-composer-pill:focus-within::after {
   opacity: 1;
 }
+.gem-composer-dock[data-mode="task"] .gem-composer-pill::after {
+  opacity: 0.28;
+}
+.gem-composer-dock[data-mode="task"] .gem-composer-pill:focus-within::after {
+  opacity: 1;
+}
 
 /* ---------- B: send button gradient when active ---------- */
 .gem-composer-action-btn.send-ready,

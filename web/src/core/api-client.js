@@ -255,7 +255,14 @@ export function translateError(error, { role = "user", context = "" } = {}) {
           clean && clean.length <= 240 && !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(clean)
             ? clean
             : UI_COPY.feedback.serviceUnavailable;
-        showRetry = code !== "QUOTA_EXHAUSTED";
+        const reason = String(error?.reason ?? "").trim().toLowerCase();
+        const nonRetriableTask =
+          code === "TASK_TOGGLE_UNVERIFIED" &&
+          (error?.showRetry === false ||
+            reason === "zero_state_no_task_toggle" ||
+            reason === "task_toggle_chat_only" ||
+            reason === "task_toggle_disabled");
+        showRetry = code !== "QUOTA_EXHAUSTED" && !nonRetriableTask;
         break;
       }
       case "UNSUPPORTED_FILE":

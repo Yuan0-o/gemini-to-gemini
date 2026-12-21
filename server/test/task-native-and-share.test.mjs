@@ -12,7 +12,8 @@ import {
   readModelTurnSnapshotFromPage,
   resolveChatToolTiming,
 } from "../src/slot-chat-actions.mjs";
-import { x11EnsureChatModeOnPage } from "../src/x11-native-input.mjs";
+import { x11EnsureChatModeOnPage, x11SubmitPromptOnPage } from "../src/x11-native-input.mjs";
+import { detectTaskToggleInPage, inspectComposerModeInPage, normalizeToggleLabel } from "../src/task-policy.mjs";
 import { inspectActiveGenerationOnPage } from "../src/active-generation.mjs";
 import { createWorkspaceRouter } from "../src/workspace-routes.mjs";
 
@@ -630,6 +631,142 @@ test("Task toggle: model-first un-greys Task; disabled/chat-only/defer report re
     });
     assert.equal(deferred.taskToggle.found, false);
   } finally {
+    await context.close();
+  }
+});
+
+test("Task toggle detector: preserves .button-with-icon labels, strips robot_2 ligatures, pierces shadowRoot past 500 sidenav buttons", async () => {
+  assert.equal(normalizeToggleLabel("robot_2Task"), "task");
+  assert.equal(normalizeToggleLabel("robot_2 Task"), "task");
+  assert.equal(normalizeToggleLabel("task_altTask Beta"), "task");
+  assert.equal(normalizeToggleLabel("chat_bubbleChat"), "chat");
+
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // 500 <bard-sidenav> buttons BEFORE shadow host + Material .button-with-icon wrapper + robot_2 ligature + MDC active state
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <bard-sidenav id="nav"></bard-sidenav>
+      <main>
+        <div id="shadow-host"></div>
+      </main>
+      <script>
+        const nav = document.getElementById("nav");
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < 500; i += 1) {
+          const b = document.createElement("button");
+          b.textContent = "History item " + i;
+          frag.appendChild(b);
+        }
+        nav.appendChild(frag);
+        const shadow = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+        shadow.innerHTML = \`
+          <div class="mdc-segmented-button">
+            <button id="chat-btn" class="mdc-segmented-button__segment mdc-segmented-button__segment--selected">
+              <span class="button-with-icon"><google-symbol>chat_bubble</google-symbol><span>Chat</span></span>
+            </button>
+            <button id="task-btn" class="mdc-segmented-button__segment">
+              <span class="mat-mdc-button-with-icon"><span class="tab-icon-label">robot_2Task</span></span>
+            </button>
+          </div>
+        \`;
+        shadow.getElementById("task-btn").addEventListener("click", () => {
+          shadow.getElementById("chat-btn").classList.remove("mdc-segmented-button__segment--selected");
+          shadow.getElementById("task-btn").classList.add("mdc-segmented-button__segment--selected");
+        });
+      </script>
+    </body></html>`);
+
+    const detected = await page.evaluate(detectTaskToggleInPage);
+    assert.equal(detected.hasChat, true, "must detect Chat inside .button-with-icon past 500 sidenav buttons");
+    assert.equal(detected.hasTask, true, "must detect Task inside .mat-mdc-button-with-icon with robot_2 ligature");
+    assert.equal(detected.available, true);
+
+    const res = await configurePageComposer(page, {
+      cid: "",
+      mode: "task",
+      model: "",
+      skipModelSwitch: true,
+    });
+    assert.equal(res.taskToggle.active, true, "must click and verify MDC selected state inside shadowRoot");
+
+    const x11Res = await x11EnsureChatModeOnPage(page, { display: "", mode: "task", waitMs: 300 });
+    assert.equal(x11Res.ok, true);
+    assert.equal(x11Res.active, true);
+  } finally {
+    await context.close();
+  }
+});
+
+test("X11 Task submission: selects model FIRST before Task toggle, aborts cleanly without pasting on miss", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <rich-textarea><div contenteditable="true" role="textbox" id="ed"></div></rich-textarea>
+          <button data-test-id="bard-mode-menu-button">Neon</button>
+        </input-area-v2>
+      </main>
+    </body></html>`);
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = srv.address().port;
+  try {
+    await page.goto(`http://127.0.0.1:${port}/app`, { waitUntil: "domcontentloaded" });
+
+    // Hydrated zero-state /app without Task toggle -> conclusive negative
+    const zeroEv = await page.evaluate(detectTaskToggleInPage);
+    assert.equal(zeroEv.isHydratedZeroState, true);
+    assert.equal(zeroEv.available, false);
+    assert.equal(zeroEv.conclusive, true);
+    assert.equal(zeroEv.reason, "zero_state_no_task_toggle");
+    assert.ok(Array.isArray(zeroEv.composerControls) && zeroEv.composerControls.length > 0);
+
+    const callOrder = [];
+    const pasted = [];
+    const evidenceLog = [];
+    await assert.rejects(
+      () =>
+        x11SubmitPromptOnPage(page, {
+          display: ":99",
+          promptText: "DO NOT PASTE THIS",
+          mode: "task",
+          model: "neon",
+          expectTaskToggle: true,
+          onTaskEvidence: (ev) => evidenceLog.push(ev),
+          _xdo: async (_disp, args) => { callOrder.push(`xdo:${args.join(" ")}`); },
+          _selectModel: async (_p, opts) => {
+            callOrder.push(`selectModel:${opts.model}`);
+            return { ok: true, changed: true, cursor: opts.cursor };
+          },
+          _ensureMode: async (_p, opts) => {
+            callOrder.push(`ensureMode:${opts.mode}`);
+            const st = await page.evaluate(inspectComposerModeInPage, { targetMode: "task", wantPoint: true });
+            return { ok: false, found: false, active: false, cursor: opts.cursor, state: st };
+          },
+          _writeClipboard: async (_disp, txt) => { pasted.push(txt); },
+        }),
+      (err) =>
+        err.code === "TASK_TOGGLE_UNVERIFIED" &&
+        err.reason === "zero_state_no_task_toggle" &&
+        err.showRetry === false &&
+        /not enabled on this Google workspace upstream/i.test(err.message),
+    );
+    assert.equal(pasted.length, 0, "must NEVER paste prompt when Task toggle fails before paste");
+    const editorText = await page.evaluate(() => document.getElementById("ed").textContent || "");
+    assert.equal(editorText, "", "composer editor must remain completely empty");
+    const selIdx = callOrder.indexOf("selectModel:neon");
+    const modeIdx = callOrder.indexOf("ensureMode:task");
+    assert.ok(selIdx >= 0 && modeIdx > selIdx, `selectModel must run before ensureMode, got ${JSON.stringify(callOrder)}`);
+    assert.equal(evidenceLog.length, 1);
+    assert.equal(evidenceLog[0].available, false);
+    assert.equal(evidenceLog[0].conclusive, true);
+    assert.equal(evidenceLog[0].reason, "zero_state_no_task_toggle");
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
     await context.close();
   }
 });

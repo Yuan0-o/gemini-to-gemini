@@ -993,10 +993,28 @@ export class GeminiSlotRuntime {
       if (evidence.available === true) {
         this.cachedGoogleProfile.taskModeNegative = false;
         this.cachedGoogleProfile.taskModeNegativeAt = 0;
+        this._loggedZeroStateControls = false;
       } else if (evidence.conclusive === true) {
         this.cachedGoogleProfile.taskModeNegative = true;
         this.cachedGoogleProfile.taskModeNegativeAt = this.pool.nowFn();
+        if (evidence.reason === "zero_state_no_task_toggle" && !this._loggedZeroStateControls) {
+          this._loggedZeroStateControls = true;
+          try {
+            console.info("[task] zero_state_controls", {
+              slotId: this.slotId,
+              tier: this.getAccountTier(),
+              currentModelText: String(evidence.currentModelText || ""),
+              controls: Array.isArray(evidence.composerControls)
+                ? evidence.composerControls.slice(0, 25)
+                : [],
+            });
+          } catch {}
+        }
       }
+    }
+    if (this.lastHealth && typeof this.lastHealth === "object") {
+      this.lastHealth.taskModeAvailable = this.effectiveTaskModeAvailable();
+      this.lastHealth.taskModeNegative = Boolean(this.cachedGoogleProfile.taskModeNegative);
     }
   }
 
@@ -3229,6 +3247,7 @@ export class GeminiSlotRuntime {
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
       taskModeAvailable: this.effectiveTaskModeAvailable(signedIn),
+      taskModeNegative: signedIn ? Boolean(this.cachedGoogleProfile?.taskModeNegative) : false,
       currentModel: domInfo.currentModel || this.lastModels?.triggerText || "Neon",
       availableModels: filterModelsForTier(this.lastModels?.models, this.getAccountTier()),
       thinkingLevels: this.lastModels?.thinkingLevels || DEFAULT_THINKING_LEVELS,
@@ -3433,6 +3452,8 @@ export class GeminiSlotRuntime {
     const verifiedSignedInReady = Boolean(
       this.lastHealth.googleSignedIn && !this.disposed && !this.isLoginLocked() && this.enabled
     );
+    const taskModeAvailable = this.effectiveTaskModeAvailable();
+    const taskModeNegative = Boolean(this.cachedGoogleProfile?.taskModeNegative);
     return {
       id: this.slotId,
       slotId: this.slotId,
@@ -3449,7 +3470,8 @@ export class GeminiSlotRuntime {
       googleDisplayName: this.lastHealth.googleDisplayName || "",
       googleTier: this.lastHealth.googleTier || accountTierLabel(this.getAccountTier()),
       accountTier: this.getAccountTier(),
-      taskModeAvailable: this.effectiveTaskModeAvailable(),
+      taskModeAvailable,
+      taskModeNegative,
       taskModePolicy: this.taskModePolicy,
       taskTakeoverPolicy: this.taskTakeoverPolicy,
       loginLocked: this.isLoginLocked(),

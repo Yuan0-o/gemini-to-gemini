@@ -336,21 +336,27 @@ test("db: task policy columns added idempotently with safe defaults", () => {
   db.close();
 });
 
-test("task send chain: X11/model/thinking never flip Task back to Chat (upstream author sequence)", async () => {
+test("task send chain: X11 model-first -> Task toggle before paste; thinking never flips Task back to Chat", async () => {
   const { readFileSync } = await import("node:fs");
   const x11 = readFileSync(new URL("../src/x11-native-input.mjs", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/slot-chat-actions.mjs", import.meta.url), "utf8");
-  // X11 model selection is Chat-only; Task model goes through DOM.
+  // In Task mode, step 1 (post-toggle) never touches model/image menus;
+  // step 0 selects model BEFORE touching Task toggle.
   assert.match(x11, /if \(mode !== "task" && cleanModel\)/);
   assert.match(x11, /if \(mode !== "task" && imageAspectRatio\)/);
   assert.match(x11, /if \(mode !== "task" && imageFormat\)/);
+  const taskBlockIdx = x11.indexOf('if (mode === "task" && expectTaskToggle)');
+  const taskSelectIdx = x11.indexOf("_selectModel(page", taskBlockIdx);
+  const taskToggleIdx = x11.indexOf("_ensureMode(page", taskBlockIdx);
+  assert.ok(taskBlockIdx > 0 && taskSelectIdx > taskBlockIdx && taskToggleIdx > taskSelectIdx, "X11 Task must select model BEFORE touching Task toggle");
   // Final gate before Enter on new task conversations.
   assert.match(x11, /expectTaskToggle/);
   assert.match(x11, /task_toggle_not_active_before_enter/);
   assert.match(chat, /expectTaskToggle: mode === "task" && !initialCid/);
-  // Thinking menu never opens in Task; DOM model switch not skipped in Task.
+  // Thinking menu never opens in Task; X11 skips untrusted DOM model switch.
   assert.match(chat, /const cleanThinking = mode === "task" \? ""/);
-  assert.match(chat, /skipModelSwitch: Boolean\(nativeX11Display && mode !== "task"\)/);
-  // Task gets slow-channel foreground hold.
+  assert.match(chat, /skipModelSwitch: Boolean\(nativeX11Display\)/);
+  // Task and Auto both preserve slow-channel foreground hold.
   assert.match(x11, /mode === "task" \|\|/);
+  assert.match(x11, /lowModel === "auto"/);
 });

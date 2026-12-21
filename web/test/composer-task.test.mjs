@@ -19,7 +19,7 @@ import { UI_COPY, formatQueueWaiting, formatUploadProgress } from "../src/core/u
 import { PANEL_MODES, createAppStore } from "../src/core/app-store.js";
 import { createDraftStore } from "../src/core/draft-store.js";
 import { OVERLAY_TYPES, createOverlayManager } from "../src/core/overlay-manager.js";
-import { ApiError, MAX_UPLOAD_BYTES, createApiClient } from "../src/core/api-client.js";
+import { ApiError, MAX_UPLOAD_BYTES, createApiClient, translateError } from "../src/core/api-client.js";
 import { Icons } from "../src/icons.js";
 
 import {
@@ -1242,4 +1242,102 @@ test("Task pill tier table + thinking visibility", () => {
   assert.equal(thinkingVisibleFromState(st("free")), false);
   assert.equal(thinkingVisibleFromState(st("free",{thinkingLevels:["low"]})), true);
   assert.equal(thinkingVisibleFromState(st("pro",{thinkingLevels:[]})), false);
+});
+
+test("Empty Task composer locks identical height to Chat despite wrapped placeholder scrollHeight=58 and uses UI_COPY.composer.assignTask", async () => {
+  const { doc, win } = createFakeDom();
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  let mockSingleLine = "36px";
+  globalThis.getComputedStyle = () => ({
+    getPropertyValue: (prop) => (prop === "--gem-composer-single-line" ? mockSingleLine : ""),
+  });
+
+  // Intercept textarea creation to simulate Chromium returning scrollHeight = 58 for wrapped ::placeholder
+  const origCreateElement = doc.createElement.bind(doc);
+  doc.createElement = (tagName) => {
+    const el = origCreateElement(tagName);
+    if (String(tagName).toLowerCase() === "textarea") {
+      Object.defineProperty(el, "scrollHeight", {
+        configurable: true,
+        get: () => (el.value ? 84 : 58),
+      });
+    }
+    return el;
+  };
+
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u-task-size", role: "user" },
+      mode: "chat",
+      slotStatus: { accountTier: "pro", taskModeAvailable: true },
+    },
+  });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+  const overlays = createOverlayManager({ doc, win, autoAttach: true });
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const composer = createComposer({
+    container,
+    store,
+    drafts,
+    overlays,
+    api: {
+      uploadFileStream: () => ({ uploadId: "u", promise: Promise.resolve({}), cancel: async () => {} }),
+      cancelFileUpload: async () => ({ ok: true }),
+    },
+    doc,
+    win,
+  });
+
+  try {
+    // Mobile single-line = 36px: Chat empty height
+    const chatTa = container.querySelector(".gem-composer-ta");
+    const chatPill = container.querySelector(".gem-composer-pill");
+    assert.equal(chatTa.placeholder, UI_COPY.composer.askGemini);
+    assert.equal(chatTa.style.height, "36px");
+    assert.equal(chatPill.classList.contains("is-multiline"), false);
+
+    // Switch to Task: empty height MUST stay 36px (NOT 58px!) and !is-multiline
+    composer.setMode("task");
+    const taskTa = container.querySelector(".gem-composer-ta");
+    const taskPill = container.querySelector(".gem-composer-pill");
+    assert.equal(taskTa.placeholder, UI_COPY.composer.assignTask);
+    assert.equal(taskTa.style.height, "36px", "empty Task mobile textarea must match Chat 36px");
+    assert.equal(taskPill.classList.contains("is-multiline"), false, "empty Task must not trigger is-multiline");
+
+    // Desktop single-line = 38px: Task empty stays 38px
+    mockSingleLine = "38px";
+    composer.setMode("chat");
+    assert.equal(container.querySelector(".gem-composer-ta").style.height, "38px");
+    composer.setMode("task");
+    assert.equal(container.querySelector(".gem-composer-ta").style.height, "38px");
+    assert.equal(container.querySelector(".gem-composer-pill").classList.contains("is-multiline"), false);
+
+    // Conclusive taskModeNegative flips store mode from task back to chat on new conversation
+    store.setSlotStatus({ accountTier: "pro", taskModeAvailable: false, taskModeNegative: true });
+    assert.equal(store.getState().mode, "chat");
+    assert.equal(taskModeAvailableFromState(store.getState()), false);
+
+    // Non-retryable zero-state Task error surfaces honest copy with showRetry=false
+    const tr = translateError(
+      {
+        status: 502,
+        code: "TASK_TOGGLE_UNVERIFIED",
+        reason: "zero_state_no_task_toggle",
+        showRetry: false,
+        message: "Gemini Task mode is not enabled on this Google workspace upstream (region or account setting), so nothing was sent.",
+      },
+      { role: "user" },
+    );
+    assert.equal(tr.showRetry, false);
+    assert.match(tr.message, /not enabled on this Google workspace upstream/);
+  } finally {
+    globalThis.getComputedStyle = prevGetComputedStyle;
+    composer.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
 });

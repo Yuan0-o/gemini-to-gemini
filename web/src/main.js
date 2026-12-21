@@ -4016,7 +4016,13 @@ function createAppController() {
           if (ev === "error") {
             const rawServerMsg = String(data?.message || data?.error || "").trim();
             const translated = translateError(
-              { status: data?.status || 500, code: data?.code, message: rawServerMsg },
+              {
+                status: data?.status || 500,
+                code: data?.code,
+                message: rawServerMsg,
+                reason: data?.reason,
+                showRetry: data?.showRetry,
+              },
               { role: appStore.getState().role },
             );
             const showDetailedTimeout =
@@ -4027,7 +4033,7 @@ function createAppController() {
               requestId,
               modelTurnIndex,
               showDetailedTimeout ? rawServerMsg : translated.message,
-              data,
+              { ...data, showRetry: translated.showRetry },
             );
             return;
           }
@@ -4149,7 +4155,12 @@ function createAppController() {
             : showDetailedTimeout
               ? rawErrMsg
               : translated.message;
-          handleChatStreamFailure(requestId, modelTurnIndex, displayErrMsg, err);
+          handleChatStreamFailure(requestId, modelTurnIndex, displayErrMsg, {
+            ...(err && typeof err === "object" ? err : {}),
+            code: err?.code,
+            reason: err?.reason,
+            showRetry: translated.showRetry,
+          });
         },
         onDone: () => {
           if (activeChatStream?.requestId === requestId) {
@@ -4288,15 +4299,42 @@ function createAppController() {
       };
     }
 
+    const errCodeUpper = String(meta?.code || "").toUpperCase();
+    const errReasonLower = String(meta?.reason || "").trim().toLowerCase();
+    if (
+      errCodeUpper === "TASK_TOGGLE_UNVERIFIED" &&
+      (errReasonLower === "zero_state_no_task_toggle" || errReasonLower === "task_toggle_chat_only")
+    ) {
+      const curSlot = appStore.getState().slotStatus || {};
+      appStore.setSlotStatus({
+        ...curSlot,
+        taskModeAvailable: false,
+        taskModeNegative: true,
+        health: {
+          ...(curSlot.health || {}),
+          taskModeAvailable: false,
+          taskModeNegative: true,
+        },
+      });
+      if (!failedCid) {
+        appStore.setMode("chat");
+      }
+    }
+
     const retryMode = deriveErrorRetryMode({
       retryMode: meta?.retryMode,
       code: meta?.code,
       message: message || "",
       cid: meta?.cid || failedCid,
     });
+    const allowRetry = meta?.showRetry !== false;
     chatErrorState = {
       message: message || UI_COPY.feedback.serviceUnavailable,
-      canRetry: retryMode === "fetch" ? Boolean(failedCid) : Boolean(lastFailedSubmitPayload),
+      canRetry: allowRetry
+        ? retryMode === "fetch"
+          ? Boolean(failedCid)
+          : Boolean(lastFailedSubmitPayload)
+        : false,
       retryLabel: retryMode === "fetch" ? "Retry fetch" : UI_COPY.feedback.clickToRetry,
       retryAction: () => {
         if (retryMode === "fetch" && failedCid) {
@@ -4785,6 +4823,9 @@ function createAppController() {
               ...(accountTier ? { accountTier } : {}),
               ...(typeof res?.taskModeAvailable === "boolean"
                 ? { taskModeAvailable: res.taskModeAvailable }
+                : {}),
+              ...(typeof res?.taskModeNegative === "boolean"
+                ? { taskModeNegative: res.taskModeNegative }
                 : {}),
               ...(typeof res?.taskTakeoverAvailable === "boolean"
                 ? { taskTakeoverAvailable: res.taskTakeoverAvailable }
