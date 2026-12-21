@@ -244,7 +244,11 @@ export function resolveChatToolTiming({ tools = [], timeoutMs = undefined, model
       : DEFAULT_CHAT_TIMEOUT_MS;
   const requested = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
   const effectiveTimeoutMs = Math.max(requested || DEFAULT_CHAT_TIMEOUT_MS, minimumTimeoutMs);
-  const isSlowReasoningModel = /^(?:neon|carbon|ultra|pro|thinking|deep)/i.test(String(model || "").trim());
+  // Auto (and unspecified, which resolves to Auto downstream) is served by
+  // the same slow upstream channel as Neon on paid accounts; timing it as
+  // a fast model false-stalled CC's second slot twice per send.
+  const modelKey = String(model || "").trim();
+  const isSlowReasoningModel = !modelKey || /^(?:auto|neon|carbon|ultra|pro|thinking|deep)/i.test(modelKey);
   const stallTimeoutMs = longRunning
     ? 120_000
     : list.includes("image_gen")
@@ -1829,6 +1833,11 @@ export async function runPageStreamingLoop({
 
   let hasObservedActivity = !expectChange;
   let hasObservedOutput = false;
+  // A visible Stop button means upstream accepted the send and is
+  // working, even before any extractable text arrives. (isGenerating
+  // alone has false positives — stuck spinner/aria-busy — so it does
+  // not count.)
+  let hasObservedAlive = false;
   let stableTicks = 0;
   let lastTurnIndex = activeRecord.turnIndex ?? 0;
   let lastTaskUiSig = "";
@@ -1850,7 +1859,7 @@ export async function runPageStreamingLoop({
     if (nowMs > deadline) {
       throw createRelayError(504, "UPSTREAM_TIMEOUT", "This response timed out. Click to retry.");
     }
-    if (stallTimeoutMs > 0 && !hasObservedOutput && nowMs - loopStartedAt >= stallTimeoutMs) {
+    if (stallTimeoutMs > 0 && !hasObservedOutput && !hasObservedAlive && nowMs - loopStartedAt >= stallTimeoutMs) {
       const stallErr = new Error("UPSTREAM_STREAM_STALL");
       stallErr.code = "UPSTREAM_STREAM_STALL";
       throw stallErr;
@@ -1860,6 +1869,7 @@ export async function runPageStreamingLoop({
     }
 
     const snap = await readSnapshot();
+    if (snap?.hasStopButton) hasObservedAlive = true;
     if (snap?.signInGate) {
       throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
     }
@@ -4909,6 +4919,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
 
             const streamStartedAt = Date.now();
             let x11Submitted = null;
+            let x11PromptStillInComposer = false;
             if (nativeX11Display) {
               const x11SubmitArgs = {
                 display: nativeX11Display,
@@ -4926,6 +4937,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               try {
                 const submitRes = await x11SubmitPromptOnPage(page, x11SubmitArgs);
                 x11Submitted = submitRes?.submitted !== false;
+                x11PromptStillInComposer = submitRes?.promptStillInComposer === true;
               } catch (submitErr) {
                 if (submitErr?.code !== "TOOL_ACTIVATION_FAILED" || controller.signal.aborted) throw submitErr;
                 // X11 could not verify a tool (thrown before typing): fall
@@ -4948,6 +4960,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 });
                 const retrySubmitRes = await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
                 x11Submitted = retrySubmitRes?.submitted !== false;
+                x11PromptStillInComposer = retrySubmitRes?.promptStillInComposer === true;
               }
             } else {
               await submitPromptOnPage(page, promptText, {
@@ -4972,10 +4985,13 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 onDeadlineExtended: (remainingMs) => taskControls?.extendTimeout?.(remainingMs),
                 // Stall detection everywhere on a real Gemini page,
                 // attachments included (fail fast, never auto-resend with
-                // attachments: maxSubmitAttempts stays 1 there). An
-                // unconfirmed X11 submit gets a short stall window.
+                // attachments: maxSubmitAttempts stays 1 there). The short
+                // 12s window applies only when the prompt is provably still
+                // in the composer (send never happened); an unconfirmed
+                // submit whose prompt left the composer keeps the full
+                // window — it may be generating behind a slow handshake.
                 stallTimeoutMs: isGeminiPage
-                  ? x11Submitted === false
+                  ? x11Submitted === false && x11PromptStillInComposer
                     ? Math.min(toolTiming.stallTimeoutMs, 12_000)
                     : toolTiming.stallTimeoutMs
                   : 0,
@@ -5036,7 +5052,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                 throw createRelayError(
                   504,
                   "UPSTREAM_TIMEOUT",
-                  `The Google upstream ${modelTag} model channel (processSession) did not respond twice in a row. Click retry, or switch the proxy exit / use the Auto model.`
+                  `The Google upstream ${modelTag} model channel did not respond in time. Click retry, or try another model.`
                 );
               }
               throw loopErr;

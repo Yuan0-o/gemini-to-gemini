@@ -50,6 +50,11 @@ test("resolveChatToolTiming raises route timeout floor for media/research", () =
   assert.equal(plain.stallTimeoutMs, 45_000);
   assert.equal(plain.allowStallRetry, true);
 
+  // Auto (and unspecified, which resolves to Auto) rides the slow channel.
+  assert.equal(resolveChatToolTiming({ tools: [], model: "auto" }).stallTimeoutMs, 45_000);
+  assert.equal(resolveChatToolTiming({ tools: [], model: "" }).stallTimeoutMs, 45_000);
+  assert.equal(resolveChatToolTiming({ tools: [], model: "helium" }).stallTimeoutMs, 28_000);
+
   // A larger explicit timeout is honored.
   assert.equal(resolveChatToolTiming({ tools: ["video_gen"], timeoutMs: 900_000 }).timeoutMs, 900_000);
   assert.deepEqual(expectedMediaKindsForTools(["canvas"]), []);
@@ -135,6 +140,31 @@ function plainLoopHarness(readSnapshot, extra = {}) {
     }),
   };
 }
+
+test("stop button with no text yet counts as alive, no false stall", async () => {
+  const t0 = Date.now();
+  const { run } = plainLoopHarness(async () => {
+    if (Date.now() - t0 < 200) return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: true, hasStopButton: true, hasActionBar: false, activeSpinnerCount: 1,
+      rawTurn: { role: "model", markdown: "", media: [] } };
+    return { found: true, turnIndex: 1, cid: "cid-plain", isGenerating: false, hasStopButton: false, hasActionBar: true, activeSpinnerCount: 0,
+      rawTurn: { role: "model", markdown: "Slow hello.", media: [] } };
+  }, { loop: { stallTimeoutMs: 60 } });
+  const res = await run();
+  assert.match(res.turn.markdown, /Slow hello/);
+});
+
+test("auto slow-channel guards: X11 hold, 12s cut, anti-throttling, error text", () => {
+  const x11 = fs.readFileSync(new URL("../src/x11-native-input.mjs", import.meta.url), "utf8");
+  assert.match(x11, /lowModel === "auto" \|\| lowModel === "neon"/);
+  assert.match(x11, /promptStillInComposer/);
+  const chat = fs.readFileSync(new URL("../src/slot-chat-actions.mjs", import.meta.url), "utf8");
+  assert.match(chat, /x11Submitted === false && x11PromptStillInComposer/);
+  assert.doesNotMatch(chat, /switch the proxy exit \/ use the Auto model/);
+  const pool = fs.readFileSync(new URL("../src/slot-pool.mjs", import.meta.url), "utf8");
+  for (const flag of ["--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows"]) {
+    assert.ok(pool.split(flag).length - 1 >= 2, `${flag} in native + persistent launch`);
+  }
+});
 
 test("plain chat holds for pending single-image after text+action bar, returns image", async () => {
   const t0 = Date.now();

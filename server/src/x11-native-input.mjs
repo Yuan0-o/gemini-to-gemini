@@ -1342,14 +1342,18 @@ export async function x11SubmitPromptOnPage(
     await xdo(display, ["key", "Return"], signal);
 
     const lowModel = cleanModel.toLowerCase();
+    // Auto rides the same slow preview channel as Neon/Carbon; a 600ms
+    // hold let the other slot's window steal foreground mid-handshake.
     const isPreviewWebChannel =
-      (mode === "chat" || mode === "images") && (lowModel === "neon" || lowModel === "carbon" || !lowModel);
-    // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s for Neon)
+      (mode === "chat" || mode === "images") &&
+      (lowModel === "auto" || lowModel === "neon" || lowModel === "carbon" || !lowModel);
+    // Keep foreground visibility long enough for processSession + BotGuard handshake (~3.0s)
     const minVisibleHoldMs = isPreviewWebChannel ? 3000 : 600;
     const maxConfirmMs = isPreviewWebChannel ? 3400 : 1800;
     const submitAt = Date.now();
     let submitted = false;
     let triedSendClick = false;
+    let lastEditorText = preEditorText;
 
     while (Date.now() - submitAt < maxConfirmMs) {
       await sleep(220, signal);
@@ -1383,12 +1387,14 @@ export async function x11SubmitPromptOnPage(
               mCount,
               urlChanged: String(location.href || "") !== beforeUrl,
               edEmpty: !edVal,
+              edText: edVal,
             };
           },
           { beforeCount: preModelCount, beforeUrl: prePath, sel: editorSel }
         )
         .catch(() => null);
 
+      if (st && typeof st.edText === "string") lastEditorText = st.edText;
       if (st && (st.stopVis || st.urlChanged || st.mCount > preModelCount || (hadTextBeforeEnter && st.edEmpty))) {
         submitted = true;
       }
@@ -1412,7 +1418,11 @@ export async function x11SubmitPromptOnPage(
       }
     }
 
-    return { ok: true, submitted, elapsedMs: Date.now() - submitAt, warnings };
+    // Only a prompt still sitting in the composer proves the send never
+    // happened; an unconfirmed-but-gone prompt may be generating upstream.
+    const promptStillInComposer =
+      !submitted && textStr.trim().length > 0 && promptPresentInEditor(lastEditorText, textStr);
+    return { ok: true, submitted, promptStillInComposer, elapsedMs: Date.now() - submitAt, warnings };
   };
 
   return typeof withLock === "function" ? await withLock(run, { signal }) : await run();
