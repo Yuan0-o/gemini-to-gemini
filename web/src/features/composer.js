@@ -132,6 +132,7 @@ export function tierFromComposerState(state) {
   return normalizeAccountTier(
     state?.slotStatus?.accountTier ||
       state?.slotStatus?.googleTier ||
+      state?.slotStatus?.health?.accountTier ||
       state?.slotStatus?.health?.googleTier ||
       "",
   );
@@ -145,9 +146,27 @@ export function taskModeAvailableFromState(state) {
   const policy = String(state?.slotStatus?.taskModePolicy || "").toLowerCase();
   if (policy === "disabled") return false;
   if (policy === "admin_only" && state?.role !== "admin") return false;
-  if (state?.slotStatus?.taskModeAvailable ?? state?.slotStatus?.health?.taskModeAvailable) return true;
+  if (state?.slotStatus?.taskModeNegative || state?.slotStatus?.health?.taskModeNegative) return false;
   const tier = tierFromComposerState(state);
-  return tier === "pro" || tier === "ultra";
+  if (tier === "free") return false;
+  const confirmed = Boolean(
+    state?.slotStatus?.taskModeAvailable ?? state?.slotStatus?.health?.taskModeAvailable,
+  );
+  // Plus/unknown: only when Task was actually seen upstream. Pro/Ultra
+  // presumed until a conclusive negative (send strict-verifies).
+  if (tier === "plus" || !tier) return confirmed;
+  return true;
+}
+
+// Thinking level is a Chat-only control (server drops it in Task and
+// opening the menu flips upstream back to Chat). Free hides it unless
+// upstream actually reports levels; an explicitly empty reported list
+// hides it for every tier.
+export function thinkingVisibleFromState(state) {
+  if (state?.mode === "task") return false;
+  const reported = state?.slotStatus?.thinkingLevels ?? state?.slotStatus?.health?.thinkingLevels;
+  if (Array.isArray(reported)) return reported.length > 0;
+  return tierFromComposerState(state) !== "free";
 }
 
 export const IMAGE_ASPECT_RATIOS = Object.freeze(["1:1", "9:16", "3:4", "4:3", "16:9"]);
@@ -735,6 +754,8 @@ export function createComposer(options = {}) {
       model: effectiveModel?.id || st.model || "",
       modelMeta: effectiveModel ? { ...effectiveModel } : null,
       thinkingLevel: normalizeThinkingLevel(st.thinkingLevel),
+      thinkingVisible: thinkingVisibleFromState(st),
+      modelCount: resolveAvailableModels(st.models, st.mode, tierFromComposerState(st)).length,
       tools,
       isImageMode,
       imageOptions: { ...imageOptions },
@@ -1500,6 +1521,9 @@ export function createComposer(options = {}) {
   }
 
   function openModelMenu(anchorEl = null) {
+    const st0 = store.getState();
+    const menuModels = resolveAvailableModels(st0.models, st0.mode, tierFromComposerState(st0));
+    if (menuModels.length <= 1 && !thinkingVisibleFromState(st0)) return;
     const wasOpen = openMenu === "model";
     closeAllMenus({ unregisterOverlays: true });
     if (wasOpen) return;
@@ -1541,6 +1565,7 @@ export function createComposer(options = {}) {
         pop.appendChild(btn);
       }
 
+      if (!thinkingVisibleFromState(st)) return;
       const divider = doc.createElement("div");
       divider.className = "gem-popover-divider";
       pop.appendChild(divider);
@@ -2509,12 +2534,22 @@ export function createComposer(options = {}) {
     modelBtn.setAttribute("aria-label", UI_COPY.composer.selectModel);
     modelBtn.setAttribute("aria-expanded", String(openMenu === "model"));
     const modelLabelText = snap.modelMeta?.triggerLabel || UI_COPY.composer.selectModel;
-    const thinkingLabelText = getThinkingLabel(snap.thinkingLevel);
     const modelNameSpan = createTextSpan(doc, "gem-model-name", modelLabelText);
     modelNameEl = modelNameSpan;
     modelBtn.appendChild(modelNameSpan);
-    modelBtn.appendChild(createTextSpan(doc, "gem-model-tier", thinkingLabelText));
-    modelBtn.appendChild(createIconSpan(doc, "gem-model-caret", Icons.chevronDown));
+    if (snap.thinkingVisible) {
+      modelBtn.appendChild(createTextSpan(doc, "gem-model-tier", getThinkingLabel(snap.thinkingLevel)));
+    }
+    // One-option menu (e.g. Free = Auto only) is a plain label: no
+    // dropdown arrow, no menu.
+    const modelMenuUseful = snap.modelCount > 1 || snap.thinkingVisible;
+    if (modelMenuUseful) {
+      modelBtn.appendChild(createIconSpan(doc, "gem-model-caret", Icons.chevronDown));
+    } else {
+      modelBtn.classList.add("is-static");
+      modelBtn.setAttribute("aria-disabled", "true");
+      modelBtn.removeAttribute("aria-expanded");
+    }
     modelBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
       openModelMenu(modelBtn);

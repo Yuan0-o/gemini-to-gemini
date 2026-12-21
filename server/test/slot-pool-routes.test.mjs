@@ -868,6 +868,7 @@ test("unified error classifier maps all 9 enum codes accurately and strips stack
     { err: Object.assign(new Error("Cross-slot forbidden"), { status: 403 }), code: "FORBIDDEN", status: 403 },
     { err: Object.assign(new Error("Resource not found"), { status: 404 }), code: "NOT_FOUND", status: 404 },
     { err: Object.assign(new Error("shared slot"), { status: 403, code: "SHARED_SLOT_ADMIN_ONLY" }), code: "SHARED_SLOT_ADMIN_ONLY", status: 403 },
+    { err: Object.assign(new Error("Couldn't switch Gemini to Task"), { status: 502, code: "TASK_TOGGLE_UNVERIFIED" }), code: "TASK_TOGGLE_UNVERIFIED", status: 502 },
   ];
 
   const seenCodes = new Set();

@@ -1452,6 +1452,16 @@ function createAppController() {
       });
       stepWrap.appendChild(picker.element);
 
+      // Fetch quota for ALL picker slots on login (Pudding included),
+      // not only the last-used/active one; update cards in place.
+      void api.getSlotQuotas?.().then((r) => {
+        if (submitting) return;
+        if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
+          picker.setSlots(r.allowedSlots);
+          appStore.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+        }
+      }).catch(() => {});
+
       continueBtn.disabled = !picker.getSelectedTarget();
       continueBtn.addEventListener("click", () => {
         void handleConfirm(picker.getSelectedTarget());

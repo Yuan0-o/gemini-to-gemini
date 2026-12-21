@@ -37,6 +37,7 @@ import {
   formatFileSize,
   resolveAvailableModels,
   taskModeAvailableFromState,
+  thinkingVisibleFromState,
   toPersistableAttachments,
 } from "../src/features/composer.js";
 
@@ -1226,4 +1227,19 @@ test("Task pill: Pro/Ultra tier shows pill even when capability flag stale-false
   assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"pro", taskModePolicy:"disabled", taskModeAvailable:true } }), false);
   assert.equal(taskModeAvailableFromState({ role:"user", slotStatus:{ accountTier:"pro", taskModePolicy:"admin_only" } }), false);
   assert.equal(taskModeAvailableFromState({ role:"admin", slotStatus:{ accountTier:"pro", taskModePolicy:"admin_only" } }), true);
+});
+
+test("Task pill tier table + thinking visibility", () => {
+  const st = (tier, extra={}) => ({ role:"user", mode:"chat", slotStatus:{ accountTier:tier, ...extra } });
+  assert.equal(taskModeAvailableFromState(st("free",{taskModeAvailable:true})), false);
+  assert.equal(taskModeAvailableFromState(st("plus")), false, "Plus only if confirmed");
+  assert.equal(taskModeAvailableFromState(st("plus",{taskModeAvailable:true})), true);
+  assert.equal(taskModeAvailableFromState(st("",{})), false, "unknown only if confirmed");
+  assert.equal(taskModeAvailableFromState(st("",{taskModeAvailable:true})), true);
+  assert.equal(taskModeAvailableFromState(st("pro",{taskModeNegative:true})), false);
+  assert.equal(thinkingVisibleFromState({ mode:"task", slotStatus:{accountTier:"pro"} }), false);
+  assert.equal(thinkingVisibleFromState(st("pro")), true);
+  assert.equal(thinkingVisibleFromState(st("free")), false);
+  assert.equal(thinkingVisibleFromState(st("free",{thinkingLevels:["low"]})), true);
+  assert.equal(thinkingVisibleFromState(st("pro",{thinkingLevels:[]})), false);
 });

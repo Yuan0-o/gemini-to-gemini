@@ -1201,6 +1201,38 @@ export function createServerRuntime({
     });
   });
 
+  // Picker quota for EVERY allowed local slot (not just last-used):
+  // fetched in parallel on login/picker open, 60s-cached per slot.
+  app.get("/api/auth/slots/quota", requireAuth, async (req, res) => {
+    try {
+      const entries = listAllowed(dbInstance, req.user.id);
+      const quotas = {};
+      await Promise.all(entries.map(async (entry) => {
+        if (entry.isRemote || !entry.localSlotId) return;
+        const rt = getLocalSlotRuntimeWithoutCreate(entry.localSlotId) ||
+          slotPoolInstance?.getSlotRuntime?.(entry.localSlotId, { createIfMissing: true }) || null;
+        if (!rt?.getQuota) return;
+        try {
+          const q = await rt.getQuota({ refresh: true });
+          if (q?.fiveHour) {
+            quotas[entry.target] = {
+              fiveHour: q.fiveHour, weekly: q.weekly,
+              blockedUntil: q.blockedUntil || null, fetchedAt: q.fetchedAt || null,
+            };
+          }
+        } catch {}
+      }));
+      const activeSlotTarget = String(req.user.activeSlotTarget || req.user.slotId || "");
+      res.json({
+        ok: true,
+        quotas,
+        allowedSlots: buildAllowedSlotsForUser(req.user.id, activeSlotTarget, req.user.role),
+      });
+    } catch {
+      res.status(502).json({ ok: false, code: "UPSTREAM_BUSY", error: "Usage unavailable" });
+    }
+  });
+
   app.get("/api/auth/me", requireAuth, (req, res) => {
     const remoteNodeId = String(req.user.remoteNodeId || "").trim();
     const remoteSlotId = String(req.user.remoteSlotId || "").trim();

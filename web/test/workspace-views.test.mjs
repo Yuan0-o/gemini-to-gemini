@@ -2264,6 +2264,8 @@ test("M12-17: avatar popover shows platform username, theme picker and bottom Lo
     assert.equal(quotaMenu.querySelectorAll(".gem-quota-row").length, 2, "two quota rows");
     assert.ok(quotaMenu.textContent.includes("Current usage"));
     assert.ok(quotaMenu.textContent.includes("Weekly limit"));
+    assert.equal(quotaMenu.querySelectorAll("[data-quota-loading]").length, 2, "full-size Fetching skeleton rows");
+    assert.ok(quotaMenu.textContent.includes("Fetching..."), "skeleton values read Fetching...");
     assert.equal(quotaMenu.querySelectorAll("[data-theme-mode]").length, 0, "no theme in footer popover");
     sidebar.closeSettingsMenu();
     const stylesCss = await fs.readFile(new URL("../src/styles.css", import.meta.url), "utf8");

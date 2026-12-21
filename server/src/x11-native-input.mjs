@@ -1484,7 +1484,7 @@ export async function x11SubmitPromptOnPage(
       if (preEnterMode?.cursor) cursor = preEnterMode.cursor;
       if (!preEnterMode?.active) {
         const err = new Error("Task mode was not active upstream before sending, so the message was not sent as a chat. Please retry.");
-        err.code = "TOOL_ACTIVATION_FAILED";
+        err.code = "TASK_TOGGLE_UNVERIFIED";
         err.toolId = "task";
         err.reason = "task_toggle_not_active_before_enter";
         throw err;

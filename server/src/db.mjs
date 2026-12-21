@@ -115,6 +115,7 @@ db.exec(`
     proxy_override TEXT NOT NULL DEFAULT '',
     task_mode_policy TEXT NOT NULL DEFAULT 'auto',
     task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only',
+    account_tier TEXT NOT NULL DEFAULT '',
     profile_dir TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -368,6 +369,9 @@ export function ensureTaskPolicyColumns(targetDb) {
     }
     if (!cols.has("task_takeover_policy")) {
       targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only';");
+    }
+    if (!cols.has("account_tier")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier TEXT NOT NULL DEFAULT '';");
     }
   } catch {}
 }

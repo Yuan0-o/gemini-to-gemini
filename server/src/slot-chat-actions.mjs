@@ -627,9 +627,10 @@ function normalizeActionError(
   if (err && typeof err === "object" && KNOWN_RELAY_CODES.has(err.code) && Number.isInteger(err.status)) {
     return err;
   }
-  if (err?.code === "TOOL_ACTIVATION_FAILED") {
+  if (err?.code === "TOOL_ACTIVATION_FAILED" || err?.code === "TASK_TOGGLE_UNVERIFIED") {
     const e = new Error(String(err.message || "Could not activate Task mode upstream; the message was not sent."));
-    e.code = "TOOL_ACTIVATION_FAILED";
+    e.code = err.code;
+    e.reason = err.reason || undefined;
     e.status = Number.isInteger(err.status) ? err.status : 502;
     return e;
   }
@@ -3086,6 +3087,13 @@ export async function configurePageComposer(
     preserveTools = [],
     // When false, stale-tool removal is left to the X11 submit path.
     reconcileTools = true,
+    // Native-X11 slots: DOM mode check is best-effort here; the genuine
+    // X11 click + pre-Enter gate in x11SubmitPromptOnPage is the hard
+    // check, so a missed DOM search must not kill the send first.
+    deferTaskToggleToX11 = false,
+    signal = null,
+    onTaskEvidence = null,
+    taskToggleWaitMs = 8000,
   } = {}
 ) {
   if (!page || isPageClosed(page)) return { tools: {} };
@@ -3234,68 +3242,128 @@ export async function configurePageComposer(
           const candidates = found.filter(
             (el) => !el.closest?.("bard-sidenav, side-navigation-v2, mat-nav-list, model-response, user-query, [role='menu']") && isVis(el),
           );
-          const tab = candidates.find((el) => {
+          const isDisabledEl = (el) =>
+            el.disabled === true || el.getAttribute("aria-disabled") === "true" ||
+            el.closest?.("mat-button-toggle")?.getAttribute?.("aria-disabled") === "true";
+          const matchesMode = (el, modeWanted, labelsWanted) => {
             const dm = String(el.getAttribute("data-mode") || "").toLowerCase();
-            if (el.disabled === true || el.getAttribute("aria-disabled") === "true") return false;
-            if (dm === tm || (tm === "task" && dm === "agent")) return true;
+            if (dm === modeWanted || (modeWanted === "task" && dm === "agent")) return true;
             for (const raw of [cleanText(el), el.getAttribute("aria-label"), el.getAttribute("title")]) {
-              const t = norm(raw);
-              if (/\b(upgrade|locked|ultra only|pro only|plus only)\b/.test(t)) continue;
-              if (wanted.includes(t)) return true;
+              if (labelsWanted.includes(norm(raw))) return true;
             }
             const testId = String(el.getAttribute("data-test-id") || el.getAttribute("data-testid") || "").toLowerCase();
             if (testId && !/scheduled/.test(testId) && /(mode|toggle|tab|button|switch)/.test(testId)) {
-              if (tm === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
-              if (tm === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
+              if (modeWanted === "task" && /(^|[-_])(task|agent)([-_]|$)/.test(testId)) return true;
+              if (modeWanted === "chat" && /(^|[-_])chat([-_]|$)/.test(testId)) return true;
             }
             return false;
-          });
-          if (!tab) return { found: false, active: false };
+          };
+          const matching = candidates.filter((el) => matchesMode(el, tm, wanted));
+          const tab = matching.find((el) => !isDisabledEl(el)) || null;
+          const disabledTab = !tab && matching.length > 0;
+          const chatFound = tm === "task" && candidates.some((el) =>
+            matchesMode(el, "chat", ["chat", "chat mode", "对话", "对话模式", "聊天"]));
+          const upgradeFound = tm === "task" && candidates.some((el) =>
+            /\b(upgrade|locked|ultra only|pro only|plus only)\b|升级/.test(norm(cleanText(el))) &&
+            /(task|agent|任务|智能体)/.test(norm(cleanText(el))));
+          if (!tab) return { found: false, active: false, disabled: disabledTab, chatFound, upgradeFound };
           const clickTarget = tab.tagName?.toLowerCase() === "mat-button-toggle"
             ? tab.querySelector("button") || tab
             : tab;
-          if (isActiveEl(clickTarget) || isActiveEl(tab)) return { found: true, active: true };
+          if (isActiveEl(clickTarget) || isActiveEl(tab)) return { found: true, active: true, disabled: false, chatFound, upgradeFound };
           if (doClick) clickTarget.click();
-          return { found: true, active: false, clicked: Boolean(doClick) };
+          return { found: true, active: false, clicked: Boolean(doClick), disabled: false, chatFound, upgradeFound };
         }, { tm: target, labels, click })
-        .catch(() => ({ found: false, active: false }));
+        .catch(() => ({ found: false, active: false, disabled: false, chatFound: false, upgradeFound: false }));
 
+    const reportEvidence = (ev) => { try { onTaskEvidence?.(ev); } catch {} };
     let state = await readAndClick(true);
-    // Poll up to ~2.5s when the Chat | Task pill has not hydrated yet on /app.
-    if (!state?.found) {
-      for (let w = 0; w < 10 && !state?.found; w += 1) {
+    // Wait properly for late hydration: up to ~8s on DOM slots. X11
+    // slots only probe briefly here — their real click comes later.
+    if (!state?.found && !state?.disabled) {
+      const polls = deferTaskToggleToX11 && target === "task" ? 4 : Math.max(0, Math.round((Number(taskToggleWaitMs) || 0) / 250));
+      for (let w = 0; w < polls && !state?.found && !state?.disabled; w += 1) {
+        if (signal?.aborted) break;
         await page.waitForTimeout?.(250).catch(() => {});
         state = await readAndClick(true);
       }
     }
-    if (state?.active) return;
+    // One /app reload + retry before failing (DOM slots only; an X11
+    // reload would fight the genuine-click path).
+    if (target === "task" && !state?.found && !state?.disabled && !deferTaskToggleToX11 &&
+        typeof page.goto === "function" && /gemini\.google\.com/i.test(String(page.url?.() || "")) &&
+        !signal?.aborted) {
+      try {
+        const origin = new URL(String(page.url())).origin;
+        await page.goto(`${origin}/app`, { waitUntil: "domcontentloaded", timeout: 28_000 }).catch(() => {});
+        for (let w = 0; w < 16 && !state?.found && !state?.disabled; w += 1) {
+          if (signal?.aborted) break;
+          await page.waitForTimeout?.(250).catch(() => {});
+          state = await readAndClick(true);
+        }
+      } catch {}
+    }
+    if (state?.active) {
+      if (target === "task") reportEvidence({ available: true });
+      return state;
+    }
     if (state?.clicked) {
       for (let i = 0; i < 12; i += 1) {
         await page.waitForTimeout?.(150).catch(() => {});
         state = await readAndClick(false);
-        if (state?.active) return;
+        if (state?.active) {
+          if (target === "task") reportEvidence({ available: true });
+          return state;
+        }
       }
     }
     if (target === "task") {
       // Locator fallback for late-hydrated/shadow toggles, then re-verify.
-      if (typeof page.locator === "function") {
+      if (typeof page.locator === "function" && !state?.disabled) {
         try {
           const btnLoc = page.locator('button, [role="tab"], [role="radio"]').filter({ hasText: /^\s*(?:[a-z_]+\s*)*(Task|Tasks|Task mode|Agent|Agent mode|任务|任务模式|智能体|智能体模式)(?:\s*(?:New|Beta|Preview))?\s*$/i }).first();
           if (await btnLoc.isVisible({ timeout: 1200 }).catch(() => false)) {
             await btnLoc.click({ timeout: 2500 });
+            state = { ...state, found: true, clicked: true };
             for (let i = 0; i < 12; i += 1) {
               await page.waitForTimeout?.(150).catch(() => {});
               state = await readAndClick(false);
-              if (state?.active) return;
+              if (state?.active) { reportEvidence({ available: true }); return state; }
             }
           }
         } catch {}
       }
-      const err = new Error(
-        "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat or ask an administrator to check the slot.",
-      );
-      err.code = "TOOL_ACTIVATION_FAILED";
+      // X11 slots: record and let the genuine X11 click + pre-Enter
+      // gate decide; never hard-fail here on a missed DOM search.
+      if (deferTaskToggleToX11) return state;
+      const chatOnly = Boolean(state?.chatFound && !state?.found) || Boolean(state?.upgradeFound && !state?.found);
+      if (chatOnly) reportEvidence({ available: false, conclusive: true });
+      const reason = state?.disabled
+        ? "task_toggle_disabled"
+        : chatOnly
+          ? "task_toggle_chat_only"
+          : state?.clicked
+            ? "task_toggle_clicked_not_active"
+            : "task_toggle_missing";
+      const message = state?.disabled
+        ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
+        : chatOnly
+          ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
+          : state?.clicked
+            ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
+            : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
+      try {
+        console.info("[task] toggle_unverified", {
+          reason, found: Boolean(state?.found), disabled: Boolean(state?.disabled),
+          clicked: Boolean(state?.clicked), chatFound: Boolean(state?.chatFound),
+          url: String(page.url?.() || "").slice(0, 120),
+        });
+      } catch {}
+      const err = new Error(message);
+      err.code = "TASK_TOGGLE_UNVERIFIED";
       err.status = 502;
+      err.reason = reason;
+      err.taskToggle = state;
       throw err;
     }
     // Chat fallback locator (legacy best-effort).
@@ -3308,12 +3376,15 @@ export async function configurePageComposer(
         }
       } catch {}
     }
+    return state;
   };
 
-  // 2. Force the requested mode (new conversation only; Task strict-verified)
-  await ensureComposerMode(mode);
-
   // 3. Model & Thinking level (idempotent: skip clicking if already selected; always close overlays)
+  // Task: model FIRST — upstream may grey out Task while Auto is the
+  // selected model, so searching for the switch before picking a Task
+  // model (Helium/Neon/Carbon) misses it. Thinking menu never opens
+  // in Task. Chat keeps mode-first legacy order.
+  const applyModelAndThinking = async () => {
   const cleanModel = skipModelSwitch ? "" : String(model || "").trim();
   // Upstream author: NEVER open thinking-level menu in Task mode (it
   // flips composer back to Chat).
@@ -3447,10 +3518,20 @@ export async function configurePageComposer(
         await page.waitForTimeout?.(80).catch(() => {});
       }
     }
-    if (switchRes?.changedModel) {
+    if (switchRes?.changedModel && mode !== "task") {
       // Re-verify mode toggle stayed pressed ONLY if we actually switched models
       await ensureComposerMode(mode);
     }
+  }
+  };
+
+  let taskToggleState = null;
+  if (mode === "task") {
+    await applyModelAndThinking();
+    taskToggleState = await ensureComposerMode(mode);
+  } else {
+    await ensureComposerMode(mode);
+    await applyModelAndThinking();
   }
 
   // 4. Tools: deactivate stale tools, enable each requested tool and VERIFY
@@ -3977,7 +4058,7 @@ export async function configurePageComposer(
     toolResults.image_options = optRes;
   }
 
-  return { tools: toolResults };
+  return { tools: toolResults, taskToggle: taskToggleState };
 }
 
 async function submitPromptOnPage(page, promptText, { attachmentCount = 0 } = {}) {
@@ -4848,6 +4929,9 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               imageFormat: nativeX11Display ? "" : imageFormat,
               // Task: DOM model switch (upstream author), X11 must not touch model menu.
               skipModelSwitch: Boolean(nativeX11Display && mode !== "task"),
+              deferTaskToggleToX11: Boolean(nativeX11Display),
+              signal: controller.signal,
+              onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
             });
           await configureComposerForSend();
 
@@ -4907,6 +4991,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   imageAspectRatio,
                   imageFormat,
                   skipModelSwitch: mode !== "task",
+                  signal: controller.signal,
+                  onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
                 });
               }
             }
@@ -5075,9 +5161,10 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               try {
                 const submitRes = await x11SubmitPromptOnPage(page, x11SubmitArgs);
                 x11Submitted = submitRes?.submitted !== false;
+                if (mode === "task" && x11Submitted) activeRt._applyTaskEvidence?.({ available: true });
                 x11PromptStillInComposer = submitRes?.promptStillInComposer === true;
               } catch (submitErr) {
-                if (submitErr?.code !== "TOOL_ACTIVATION_FAILED" || controller.signal.aborted) throw submitErr;
+                if ((submitErr?.code !== "TOOL_ACTIVATION_FAILED" && submitErr?.code !== "TASK_TOGGLE_UNVERIFIED") || controller.signal.aborted) throw submitErr;
                 // X11 could not verify a tool (thrown before typing): fall
                 // back once to verified DOM activation, then submit without
                 // X11 tool reconciliation. DOM failure throws a clear error.
@@ -5096,6 +5183,8 @@ export async function streamChatMessage(runtime, params = {}, emit) {
                   imageAspectRatio,
                   imageFormat,
                   skipModelSwitch: mode !== "task",
+                  signal: controller.signal,
+                  onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
                 });
                 const retrySubmitRes = await x11SubmitPromptOnPage(page, { ...x11SubmitArgs, tools: undefined });
                 x11Submitted = retrySubmitRes?.submitted !== false;

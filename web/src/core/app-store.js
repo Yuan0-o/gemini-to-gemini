@@ -154,7 +154,8 @@ function normalizePersistedModelId(id) {
 
 export function tierFromSlotStatus(slotStatus) {
   return normalizeAccountTier(
-    slotStatus?.accountTier || slotStatus?.googleTier || slotStatus?.health?.googleTier || "",
+    slotStatus?.accountTier || slotStatus?.googleTier ||
+      slotStatus?.health?.accountTier || slotStatus?.health?.googleTier || "",
   );
 }
 
@@ -379,7 +380,7 @@ export function createAppStore(options = {}) {
     if (!key) return { mode: "", model: "", byCid: {} };
     try {
       const raw = themeStorage?.getItem?.(key);
-      if (!raw) return { mode: "", model: "", byCid: {} };
+      if (!raw) return { mode: "", model: "", chatModel: "", taskModel: "", byCid: {} };
       const parsed = JSON.parse(raw);
       const rawByCid = parsed?.byCid && typeof parsed.byCid === "object" ? parsed.byCid : {};
       const byCid = {};
@@ -390,14 +391,21 @@ export function createAppStore(options = {}) {
             : entry;
       }
       const cleanMode = sanitizeChatMode(parsed?.mode);
+      const legacyModel = normalizePersistedModelId(parsed?.model);
       return {
         mode: CHAT_MODES.includes(cleanMode) ? cleanMode : "",
-        model: normalizePersistedModelId(parsed?.model),
+        model: legacyModel,
+        // Separate per-mode choices: Task's forced Neon/Carbon must not
+        // overwrite the user's Chat model (and vice versa).
+        chatModel: normalizePersistedModelId(parsed?.chatModel) ||
+          (cleanMode !== "task" ? legacyModel : ""),
+        taskModel: normalizePersistedModelId(parsed?.taskModel) ||
+          (cleanMode === "task" ? legacyModel : ""),
         thinkingLevel: normalizeThinkingLevel(parsed?.thinkingLevel),
         byCid,
       };
     } catch {
-      return { mode: "", model: "", byCid: {} };
+      return { mode: "", model: "", chatModel: "", taskModel: "", byCid: {} };
     }
   }
 
@@ -545,6 +553,9 @@ export function createAppStore(options = {}) {
     mode: CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode || "chat",
     model:
       sanitizeModelId(initial.model, tierFromSlotStatus(initial.slotStatus)) ||
+      ((CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode) === "task"
+        ? persistedPrefs.taskModel
+        : persistedPrefs.chatModel) ||
       persistedPrefs.model ||
       "",
     models: Array.isArray(initial.models)
@@ -813,7 +824,7 @@ export function createAppStore(options = {}) {
       patch.slotStatus = null;
       patch.models = [];
       patch.mode = prefs.mode || "chat";
-      patch.model = prefs.model || "";
+      patch.model = (patch.mode === "task" ? prefs.taskModel : prefs.chatModel) || prefs.model || "";
       patch.tools = [];
       patch.activeGemId = null;
       patch.activePanel = PANEL_MODES.NONE;
@@ -876,7 +887,23 @@ export function createAppStore(options = {}) {
   }
 
   function setSlotStatus(slotStatus) {
-    const next = slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus;
+    let next = slotStatus && typeof slotStatus === "object" ? { ...slotStatus } : slotStatus;
+    // Merge, don't replace, tier: a status refresh without tier fields
+    // must not wipe a known tier (that un-hid Carbon / hid Task). Only
+    // carry over for the same slot — a switch must not inherit tier.
+    if (next && typeof next === "object" && !tierFromSlotStatus(next)) {
+      const prev = state.slotStatus;
+      const prevTier = tierFromSlotStatus(prev);
+      const idOf = (s) => String(s?.slotId || s?.id || s?.target || "").trim();
+      const sameSlot = !idOf(next) || !idOf(prev) || idOf(next) === idOf(prev);
+      if (prevTier && sameSlot) {
+        next = {
+          ...next,
+          accountTier: prevTier,
+          health: { ...(next.health || {}), accountTier: prevTier },
+        };
+      }
+    }
     const tier = tierFromSlotStatus(next);
     const patch = {
       slotStatus: next,
@@ -1310,13 +1337,29 @@ export function createAppStore(options = {}) {
     }
     const prefs = readComposerPrefs();
     const patch = { mode };
+    const tier = tierFromSlotStatus(state.slotStatus);
+    // Remember the outgoing mode's model, restore the incoming mode's.
+    const outgoingModel = normalizePersistedModelId(state.model);
+    const nextPrefs = {
+      ...prefs,
+      mode,
+      ...(state.mode === "task" && outgoingModel ? { taskModel: outgoingModel } : {}),
+      ...(state.mode !== "task" && outgoingModel ? { chatModel: outgoingModel } : {}),
+    };
     if (mode === "task") {
       // Auto cannot run Task; media tools are Chat-only.
-      const taskModel = coerceTaskModel(state.model, tierFromSlotStatus(state.slotStatus));
+      const wanted = prefs.taskModel || state.model;
+      const taskModel = coerceTaskModel(wanted, tier);
       if (taskModel) patch.model = taskModel;
       patch.tools = (state.tools || []).filter((t) => !TASK_MEDIA_TOOLS.includes(t));
+      if (patch.model) nextPrefs.taskModel = patch.model;
+    } else {
+      const wanted = prefs.chatModel || "";
+      if (wanted) patch.model = sanitizeModelId(wanted, tier) || wanted;
+      if (patch.model) nextPrefs.chatModel = patch.model;
     }
-    writeComposerPrefs({ ...prefs, mode, ...(patch.model ? { model: patch.model } : {}) });
+    if (patch.model) nextPrefs.model = patch.model;
+    writeComposerPrefs(nextPrefs);
     if (state.cid) {
       recordConversationPrefs(state.cid, { mode, ...(patch.model ? { model: patch.model } : {}) });
     }
@@ -1345,7 +1388,11 @@ export function createAppStore(options = {}) {
     const cleanModel = sanitizeModelId(modelId, tierFromSlotStatus(state.slotStatus));
     if (cleanModel) {
       const prefs = readComposerPrefs();
-      writeComposerPrefs({ ...prefs, model: cleanModel });
+      writeComposerPrefs({
+        ...prefs,
+        model: cleanModel,
+        ...(state.mode === "task" ? { taskModel: cleanModel } : { chatModel: cleanModel }),
+      });
       if (state.cid) {
         recordConversationPrefs(state.cid, { model: cleanModel });
       }
@@ -1354,9 +1401,13 @@ export function createAppStore(options = {}) {
   }
 
   function setModels(models, tier = tierFromSlotStatus(state.slotStatus)) {
+    const cleanTier = normalizeAccountTier(tier);
     commit({
       models: Array.isArray(models) ? filterModelsForTier(models, tier) : [],
       ...(state.model ? { model: sanitizeModelId(state.model, tier) } : {}),
+      ...(cleanTier && state.slotStatus
+        ? { slotStatus: { ...state.slotStatus, accountTier: cleanTier } }
+        : {}),
     });
   }
 

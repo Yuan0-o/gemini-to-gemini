@@ -573,3 +573,63 @@ test("Part B share: clear per-stage errors for missing trigger vs unopened dialo
     await context.close();
   }
 });
+
+test("Task toggle: model-first un-greys Task; disabled/chat-only/defer report real reason", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // Task greyed out while Auto selected; picking Neon enables it.
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <button data-test-id="bard-mode-menu-button">Auto</button>
+      <div data-test-id="gem-mode-menu" hidden>
+        <gem-menu-item data-mode-id="neon" role="menuitem">Neon</gem-menu-item>
+      </div>
+      <button id="chat" aria-pressed="true">Chat</button>
+      <button id="task" aria-pressed="false" disabled>Task</button>
+      <script>
+        const menu=document.querySelector('[data-test-id="gem-mode-menu"]');
+        document.querySelector('[data-test-id="bard-mode-menu-button"]').addEventListener('click',()=>{menu.hidden=false;});
+        document.querySelector('[data-mode-id="neon"]').addEventListener('click',()=>{
+          document.querySelector('[data-test-id="bard-mode-menu-button"]').textContent='Neon';
+          document.getElementById('task').disabled=false; menu.hidden=true;
+        });
+        document.getElementById('task').addEventListener('click',()=>{
+          document.getElementById('task').setAttribute('aria-pressed','true');
+          document.getElementById('chat').setAttribute('aria-pressed','false');
+        });
+      </script></body></html>`);
+    const evidence = [];
+    const res = await configurePageComposer(page, {
+      cid: "", mode: "task", model: "neon", accountTier: "pro",
+      onTaskEvidence: (ev) => evidence.push(ev),
+    });
+    assert.equal(res.taskToggle.active, true, "model-first must un-grey and activate Task");
+    assert.deepEqual(evidence, [{ available: true }]);
+
+    // Disabled stays disabled -> reason-specific error, not account blame.
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <button aria-pressed="true">Chat</button>
+      <button aria-pressed="false" disabled>Task</button></body></html>`);
+    await assert.rejects(
+      () => configurePageComposer(page, { cid: "", mode: "task", model: "", skipModelSwitch: true, taskToggleWaitMs: 250 }),
+      (err) => err.code === "TASK_TOGGLE_UNVERIFIED" && err.reason === "task_toggle_disabled" && /greyed out/.test(err.message),
+    );
+
+    // Chat-only pill -> conclusive negative evidence.
+    await page.setContent(`<!DOCTYPE html><html><body><button aria-pressed="true">Chat</button></body></html>`);
+    const neg = [];
+    await assert.rejects(
+      () => configurePageComposer(page, { cid: "", mode: "task", model: "", skipModelSwitch: true, taskToggleWaitMs: 250, onTaskEvidence: (ev) => neg.push(ev) }),
+      (err) => err.code === "TASK_TOGGLE_UNVERIFIED" && err.reason === "task_toggle_chat_only",
+    );
+    assert.deepEqual(neg, [{ available: false, conclusive: true }]);
+
+    // X11 deferral: missed DOM search must not throw; X11 gate decides.
+    const deferred = await configurePageComposer(page, {
+      cid: "", mode: "task", model: "", skipModelSwitch: true, deferTaskToggleToX11: true,
+    });
+    assert.equal(deferred.taskToggle.found, false);
+  } finally {
+    await context.close();
+  }
+});

@@ -367,3 +367,33 @@ test("turn-renderer executeShare: loading state, copyable URL button, and server
   renderer.destroy();
   overlays.destroy();
 });
+
+test("tier merge + separate chat/task models + picker quota endpoint wiring", async () => {
+  const storage = memoryStorage();
+  const store = createAppStore({ doc: null, win: null, themeStorage: storage, initialState: { user: { id: "u1", username: "ZZY", role: "user" } } });
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", taskModeAvailable: true });
+  store.setSlotStatus({ slotId: "s1", ready: true }); // refresh without tier
+  assert.equal(store.getState().slotStatus.accountTier, "pro", "tier survives status refresh");
+  store.setSlotStatus({ slotId: "s2", ready: true }); // different slot: no inherit
+  assert.equal(store.getState().slotStatus.accountTier, undefined);
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", taskModeAvailable: true });
+  store.setModel("helium");
+  store.setMode("task");
+  assert.equal(store.getState().model, "helium", "task restores its own/coerced model");
+  store.setModel("neon");
+  store.setMode("chat");
+  assert.equal(store.getState().model, "helium", "chat model not overwritten by task Neon");
+  store.setMode("task");
+  assert.equal(store.getState().model, "neon", "task model remembered separately");
+
+  const mainJs = fs.readFileSync(MAIN_JS_PATH, "utf8");
+  assert.match(mainJs, /getSlotQuotas/, "picker fetches quota for all slots on login");
+  const calls = [];
+  const api = createApiClient({ fetchImpl: async (url) => {
+    calls.push(String(url));
+    return { ok: true, status: 200, headers: { get: () => "application/json" },
+      json: async () => ({ ok: true }), text: async () => '{"ok":true}' };
+  } });
+  await api.getSlotQuotas();
+  assert.match(calls[0], /\/api\/auth\/slots\/quota/);
+});

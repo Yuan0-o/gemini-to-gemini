@@ -49,6 +49,7 @@ export const RELAY_ERROR_CODES = Object.freeze([
   "FORBIDDEN",
   "NOT_FOUND",
   "SHARED_SLOT_ADMIN_ONLY",
+  "TASK_TOGGLE_UNVERIFIED",
 ]);
 
 const DEFAULT_USER_AGENT =

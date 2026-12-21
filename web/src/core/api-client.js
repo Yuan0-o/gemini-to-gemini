@@ -244,6 +244,7 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         showRetry = true;
         break;
       case "TOOL_ACTIVATION_FAILED":
+      case "TASK_TOGGLE_UNVERIFIED":
       case "ATTACHMENT_EXPIRED":
       case "CAPTCHA_REQUIRED":
       case "QUOTA_EXHAUSTED": {
@@ -1945,6 +1946,7 @@ export function createApiClient({
   const getMe = () => requestJson("/api/auth/me");
   const getGeminiStatus = () => requestJson("/api/gemini/status");
   const getQuota = () => requestJson("/api/gemini/quota?refresh=1");
+  const getSlotQuotas = () => requestJson("/api/auth/slots/quota");
   const getModels = () => requestJson("/api/gemini/models");
 
   // ===== Conversations and temporary chats =====
@@ -2559,6 +2561,7 @@ export function createApiClient({
     getMe,
     getGeminiStatus,
     getQuota,
+    getSlotQuotas,
     getModels,
     listConversations,
     getConversation,

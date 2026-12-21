@@ -5166,3 +5166,4 @@ html.dark .gem-confirm-btn-primary {
 .gem-quota-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--on-surface); }
 .gem-quota-reset { font-size: 12px; color: var(--on-surface-muted); margin-top: 2px; }
 .gem-quota-reset:empty { display: none; }
+.gem-quota-row.is-loading .gem-quota-pct, .gem-quota-row.is-loading .gem-quota-reset { color: var(--on-surface-muted); font-weight: 500; }

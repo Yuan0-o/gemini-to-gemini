@@ -262,6 +262,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   NOT_FOUND: 404,
   SHARED_SLOT_ADMIN_ONLY: 403,
   SLOT_SELECTION_REQUIRED: 409,
+  TASK_TOGGLE_UNVERIFIED: 502,
 });
 
 const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -275,6 +276,7 @@ const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
   SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
+  TASK_TOGGLE_UNVERIFIED: "Couldn't switch Gemini to Task, so nothing was sent. Please retry.",
 });
 
 const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -288,6 +290,7 @@ const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   NOT_FOUND: "The requested content was not found. It may have been deleted.",
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
   SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
+  TASK_TOGGLE_UNVERIFIED: "Couldn't switch Gemini to Task, so nothing was sent. Please retry.",
 });
 
 function createAbortError(reason = "REQUEST_ABORTED") {
@@ -955,7 +958,7 @@ export class GeminiSlotRuntime {
     this._nativeChromeChild = null;
     this._nativeCdpBrowser = null;
     this._nativeCdpPort = 0;
-    this.cachedGoogleProfile = { displayName: "", tier: "", taskModeAvailable: false };
+    this.cachedGoogleProfile = { displayName: "", tier: String(slotRow.account_tier || ""), taskModeAvailable: false };
     this.lastRunningCids = [];
     this.lastHealth = {
       online: false,
@@ -968,6 +971,7 @@ export class GeminiSlotRuntime {
       googleAccount: "",
       googleDisplayName: "",
       googleTier: "",
+      accountTier: "",
       runningCids: [],
       taskModeAvailable: false,
       currentModel: "",
@@ -986,8 +990,13 @@ export class GeminiSlotRuntime {
       evidence,
     );
     if (evidence && typeof evidence === "object") {
-      if (evidence.available === true) this.cachedGoogleProfile.taskModeNegative = false;
-      else if (evidence.conclusive === true) this.cachedGoogleProfile.taskModeNegative = true;
+      if (evidence.available === true) {
+        this.cachedGoogleProfile.taskModeNegative = false;
+        this.cachedGoogleProfile.taskModeNegativeAt = 0;
+      } else if (evidence.conclusive === true) {
+        this.cachedGoogleProfile.taskModeNegative = true;
+        this.cachedGoogleProfile.taskModeNegativeAt = this.pool.nowFn();
+      }
     }
   }
 
@@ -1000,7 +1009,14 @@ export class GeminiSlotRuntime {
     const signedIn = signedInOverride ?? this.lastHealth?.googleSignedIn;
     if (!signedIn) return false;
     if (this.cachedGoogleProfile?.taskModeAvailable) return true;
-    if (this.cachedGoogleProfile?.taskModeNegative) return false;
+    if (this.cachedGoogleProfile?.taskModeNegative) {
+      // Conclusive-negative expires after 4h so one bad check cannot
+      // block Task for good (plan/tier may change upstream).
+      const at = Number(this.cachedGoogleProfile.taskModeNegativeAt) || 0;
+      if (!at || this.pool.nowFn() - at < 4 * 60 * 60 * 1000) return false;
+      this.cachedGoogleProfile.taskModeNegative = false;
+      this.cachedGoogleProfile.taskModeNegativeAt = 0;
+    }
     const tier = this.getAccountTier();
     return tier === "pro" || tier === "ultra";
   }
@@ -1043,6 +1059,20 @@ export class GeminiSlotRuntime {
       this.cachedGoogleProfile?.tier || this.lastHealth?.googleTier || "",
       this.lastModels?.models,
     );
+  }
+
+  _persistAccountTier(tier) {
+    const clean = ["free", "plus", "pro", "ultra"].includes(String(tier || "").toLowerCase())
+      ? String(tier).toLowerCase() : "";
+    if (!clean) return;
+    if (this.lastHealth) {
+      this.lastHealth.accountTier = clean;
+      this.lastHealth.googleTier = accountTierLabel(clean);
+    }
+    try {
+      this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = ? WHERE id = ? AND account_tier != ?")
+        .run(clean, this.slotId, clean);
+    } catch {}
   }
 
   coerceModel(model) {
@@ -3161,6 +3191,7 @@ export class GeminiSlotRuntime {
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
       if (domInfo.tier && !/^\s*(upgrade|get|try)\b/i.test(domInfo.tier) && !/升级/.test(domInfo.tier)) {
         this.cachedGoogleProfile.tier = domInfo.tier;
+        this._persistAccountTier(this.getAccountTier());
       }
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
@@ -3194,6 +3225,7 @@ export class GeminiSlotRuntime {
       googleAccount: signedIn ? domInfo.googleAccount || authClass.googleAccount || "Google Account Active" : "",
       googleDisplayName: signedIn ? this.cachedGoogleProfile.displayName || "" : "",
       googleTier: signedIn ? accountTierLabel(this.getAccountTier()) : "",
+      accountTier: signedIn ? this.getAccountTier() : "",
       googleAvatarUpstreamUrl: signedIn ? this.cachedGoogleProfile.avatarUrl || "" : "",
       runningCids: signedIn ? Array.from(new Set(this.lastRunningCids)) : [],
       taskModeAvailable: this.effectiveTaskModeAvailable(signedIn),
@@ -3358,6 +3390,7 @@ export class GeminiSlotRuntime {
                 activeThinkingLevel: "balanced",
               };
 
+        this._persistAccountTier(accountTier);
         if (result.syncedFromUpstream) {
           this.lastModels = result;
           this.lastModelsAt = this.pool.nowFn();

@@ -1688,6 +1688,13 @@ export function createSidebar(options = {}) {
         onConfirm: (chosen) => confirmTarget(chosen),
       });
       activeSlotModalPicker = picker;
+      void api.getSlotQuotas?.().then((r) => {
+        if (activeSlotModalPicker !== picker) return;
+        if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
+          picker.setSlots(r.allowedSlots);
+          store.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+        }
+      }).catch(() => {});
       switchBtn.disabled = !picker.getSelectedTarget() || picker.getSelectedTarget() === activeTarget;
       switchBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -1805,9 +1812,10 @@ export function createSidebar(options = {}) {
         const usage = doc.createElement("div");
         usage.className = "gem-ws-popover-usage";
         usage.setAttribute("data-quota-rows", "true");
-        const quotaRow = (label, w, weekly) => {
+        const quotaRow = (label, w, weekly, loading = false) => {
           const row = doc.createElement("div");
-          row.className = "gem-quota-row";
+          row.className = loading ? "gem-quota-row is-loading" : "gem-quota-row";
+          if (loading) row.setAttribute("data-quota-loading", "true");
           const head = doc.createElement("div");
           head.className = "gem-quota-head";
           const name = doc.createElement("span");
@@ -1815,20 +1823,22 @@ export function createSidebar(options = {}) {
           name.textContent = label;
           const pct = doc.createElement("span");
           pct.className = "gem-quota-pct";
-          pct.textContent = w ? `${w.usedPct}% used` : "—";
+          pct.textContent = loading ? "Fetching..." : w ? `${w.usedPct}% used` : "—";
           head.appendChild(name); head.appendChild(pct);
           row.appendChild(head);
-          if (!weekly && w) {
+          if (!weekly) {
             const bar = doc.createElement("div");
             bar.className = "gem-quota-bar";
             const fill = doc.createElement("span");
             fill.className = "gem-quota-bar-fill";
-            fill.style.width = `${Math.max(0, Math.min(100, w.usedPct))}%`;
+            fill.style.width = `${w ? Math.max(0, Math.min(100, w.usedPct)) : 0}%`;
             bar.appendChild(fill); row.appendChild(bar);
           }
           const reset = doc.createElement("div");
           reset.className = "gem-quota-reset";
-          if (w?.resetAt) {
+          if (loading) {
+            reset.textContent = "Fetching...";
+          } else if (w?.resetAt) {
             const d = new Date(w.resetAt);
             const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
             reset.textContent = weekly
@@ -1838,18 +1848,32 @@ export function createSidebar(options = {}) {
           row.appendChild(reset);
           return row;
         };
-        usage.appendChild(quotaRow("Current usage", null, false));
-        usage.appendChild(quotaRow("Weekly limit", null, true));
-        api.getQuota?.().then((r) => {
-          const q = r?.quota;
+        // Full-size skeleton from first paint: same two rows/bar/reset
+        // lines as the loaded card, values read Fetching... until the
+        // on-demand quota fetch lands (no narrow-then-wide jump).
+        usage.setAttribute("aria-busy", "true");
+        usage.appendChild(quotaRow("Current usage", null, false, true));
+        usage.appendChild(quotaRow("Weekly limit", null, true, true));
+        const settleQuota = (render) => {
+          usage.removeAttribute?.("aria-busy");
           usage.textContent = "";
-          if (q?.fiveHour) {
-            usage.appendChild(quotaRow("Current usage", q.fiveHour, false));
-            usage.appendChild(quotaRow("Weekly limit", q.weekly, true));
-          } else {
-            usage.textContent = "Usage unavailable";
-          }
-        }).catch(() => { usage.textContent = "Usage unavailable"; });
+          render();
+        };
+        if (typeof api.getQuota !== "function") {
+          void Promise.resolve().then(() => settleQuota(() => { usage.textContent = "Usage unavailable"; }));
+        } else {
+          api.getQuota().then((r) => {
+            const q = r?.quota;
+            settleQuota(() => {
+              if (q?.fiveHour) {
+                usage.appendChild(quotaRow("Current usage", q.fiveHour, false));
+                usage.appendChild(quotaRow("Weekly limit", q.weekly, true));
+              } else {
+                usage.textContent = "Usage unavailable";
+              }
+            });
+          }).catch(() => settleQuota(() => { usage.textContent = "Usage unavailable"; }));
+        }
         sections.push([accountHeader, usage]);
       }
 
