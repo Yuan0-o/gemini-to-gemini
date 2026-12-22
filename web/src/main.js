@@ -51,7 +51,7 @@ import {
   extractStreamErrorMessage,
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
-import { createComposer, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
+import { createComposer, MAX_ATTACHMENTS_PER_MESSAGE, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
 import { coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
@@ -5083,6 +5083,8 @@ function createAppController() {
         // Ignore individual broken share items
       }
     }
+    const beforeCount = composerCtrl.getState?.()?.attachments?.length ?? 0;
+    const acceptedCount = Math.max(0, Math.min(builtFiles.length, MAX_ATTACHMENTS_PER_MESSAGE - beforeCount));
     if (builtFiles.length > 0 && typeof composerCtrl.enqueueFiles === "function") {
       composerCtrl.enqueueFiles(builtFiles);
     }
@@ -5093,8 +5095,8 @@ function createAppController() {
       composerCtrl.setText(merged, { syncDraft: true });
     }
     dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
-    if (builtFiles.length > 0) {
-      overlayManager.toast(`Imported ${builtFiles.length} shared file(s)`, { type: "info" });
+    if (acceptedCount > 0) {
+      overlayManager.toast(`Imported ${acceptedCount} shared file(s)`, { type: "info" });
     }
     return true;
   }

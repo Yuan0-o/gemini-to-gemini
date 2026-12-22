@@ -31,7 +31,7 @@ export const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024; // 64 KiB cap for tiny Google uploadPath response
 export const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB per-file in-memory staging cap (zero disk writes)
 export const MAX_STAGED_TOTAL_BYTES = 160 * 1024 * 1024; // 160 MiB total in-memory staging cap across all users
-export const MAX_STAGED_FILES_PER_USER = MAX_ATTACHMENTS_PER_MESSAGE * 3; // 27 across distinct draft batches
+export const MAX_STAGED_FILES_PER_USER = MAX_ATTACHMENTS_PER_MESSAGE * 3; // 30 across distinct draft batches
 export const STAGED_FILE_TTL_MS = 20 * 60 * 1000; // 20 min ephemeral RAM TTL
 
 const VALID_UPLOAD_BATCH_RE = /^[a-zA-Z0-9._-]{1,80}$/;
@@ -615,7 +615,7 @@ export function createUploadStreamRelay({
       createdAt: created,
     });
     stagedTotalBytes += buffer.length;
-    // Multi-batch RAM abuse guard: if a single user accumulates >27 staged files
+    // Multi-batch RAM abuse guard: if a single user accumulates >30 staged files
     // across distinct batches, evict oldest entries from OTHER batches only —
     // never evict from the active batch.
     let userCount = 0;
@@ -838,9 +838,9 @@ export function createUploadStreamRelay({
       return;
     }
 
-    // Per-batch attachment cap (9 per message): checked BEFORE inserting into
+    // Per-batch attachment cap (10 per message): checked BEFORE inserting into
     // activeUploads, calling initUpload, or mutating any existing staged files
-    // so the first 9 staged files remain 100% intact and resendable.
+    // so the first 10 staged files remain 100% intact and resendable.
     pruneStagedFiles();
     let inBatchCount = 0;
     for (const item of stagedFiles.values()) {
@@ -857,7 +857,7 @@ export function createUploadStreamRelay({
       sendJson(res, 400, {
         ok: false,
         code: "UNSUPPORTED_FILE",
-        error: "You can attach up to 9 files per message.",
+        error: "You can attach up to 10 files per message.",
       });
       return;
     }

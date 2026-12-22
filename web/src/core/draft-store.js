@@ -77,7 +77,7 @@ function sanitizeAttachment(raw) {
   return clean;
 }
 
-const MAX_DRAFT_ATTACHMENTS = 9;
+export const MAX_DRAFT_ATTACHMENTS = 10;
 const VALID_UPLOAD_BATCH_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 
 function sanitizeUploadBatchId(raw) {

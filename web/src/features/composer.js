@@ -203,7 +203,7 @@ export const DEFAULT_IGNORED_FOLDER_SEGMENTS = Object.freeze([
   "Thumbs.db",
 ]);
 
-export const MAX_ATTACHMENTS_PER_MESSAGE = 9;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 export const DEFAULT_MAX_FOLDER_FILES = MAX_ATTACHMENTS_PER_MESSAGE;
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)$/i;

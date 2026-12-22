@@ -29,7 +29,11 @@ const { createSlotPool, compareConversationOrder, prepareConversationsForChronol
   await import("../src/slot-pool.mjs");
 const { createConversationMigrationManager } = await import("../src/conversation-migration.mjs");
 const { createWorkspaceRouter } = await import("../src/workspace-routes.mjs");
-const { createUploadStreamRelay, MAX_ATTACHMENTS_PER_MESSAGE } = await import("../src/upload-stream-relay.mjs");
+const {
+  createUploadStreamRelay,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_STAGED_FILES_PER_USER,
+} = await import("../src/upload-stream-relay.mjs");
 const { createMediaStreamRelay } = await import("../src/media-stream-relay.mjs");
 const { signMediaToken } = await import("../src/relay-provider.mjs");
 const { UserAssetStore, assetStreamUrl } = await import("../src/user-asset-store.mjs");
@@ -1168,14 +1172,15 @@ describe("Issue 4: Task-mode attachment extraction, CDP blob:/native capture, ar
 });
 
 // ============================================================================
-// Issue 5 — Max 9 Attachments Per Message (Server Staging, Send & RPC Enforcement)
+// Issue 5 — Max 10 Attachments Per Message (Server Staging, Send & RPC Enforcement)
 // ============================================================================
-describe("Issue 5: server max 9 attachments per message enforcement", () => {
+describe("Issue 5: server max 10 attachments per message enforcement", () => {
   let pool;
   let uploadRelay;
   let server;
   let base;
   let streamChatCalls = 0;
+  let lastStreamUploadCount = 0;
 
   before(async () => {
     setupBaseDb();
@@ -1206,8 +1211,6 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
         return { uploadPath: `/contrib_service/files/mock_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
       },
     });
-    // Force staging in RAM even with custom streamPut by using direct staging mode or storing directly
-    const origHandle = uploadRelay.handleUploadStream;
     const app = express();
     app.use(
       createWorkspaceRouter({
@@ -1225,9 +1228,10 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
         chatActionsMod: {
           streamChatMessage: async (_rt, opts, emit) => {
             streamChatCalls += 1;
+            lastStreamUploadCount = Array.isArray(opts.uploads) ? opts.uploads.length : 0;
             const cid = opts.cid || "conv_i5_ok";
-            emit("done", { cid, turn: { turnIndex: 1, role: "model", markdown: `ok ${opts.uploads.length}` } });
-            return { cid, stopped: false, turn: { turnIndex: 1, role: "model", markdown: `ok ${opts.uploads.length}` } };
+            emit("done", { cid, turn: { turnIndex: 1, role: "model", markdown: `ok ${lastStreamUploadCount}` } });
+            return { cid, stopped: false, turn: { turnIndex: 1, role: "model", markdown: `ok ${lastStreamUploadCount}` } };
           },
         },
         workspaceFeaturesMod: {},
@@ -1259,8 +1263,9 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
     });
   }
 
-  it("enforces 9-file cap per batch in upload staging (including default batch), keeps first 9 intact, allows DELETE replacement & fresh batch", async () => {
-    assert.equal(MAX_ATTACHMENTS_PER_MESSAGE, 9);
+  it("enforces 10-file cap per batch in upload staging (including default batch) and 30-file multi-batch eviction preserving active batch", async () => {
+    assert.equal(MAX_ATTACHMENTS_PER_MESSAGE, 10);
+    assert.equal(MAX_STAGED_FILES_PER_USER, 30);
 
     // Stage 6 files in an abandoned batch 'batch-old'
     for (let i = 1; i <= 6; i += 1) {
@@ -1274,7 +1279,7 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
       });
     }
 
-    // Now upload 9 files in 'batch-new' (abandoned batch-old must NOT block!)
+    // Stage 9 files in 'batch-new', verify 10th HTTP upload succeeds (abandoned batch-old must NOT block!)
     const batchNewIds = [];
     for (let i = 1; i <= 9; i += 1) {
       const uid = `bnew_${i}`;
@@ -1288,26 +1293,37 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
         buffer: Buffer.from(`data-${i}`),
       });
     }
+    const tenthRes = await uploadOne("bnew_10", "batch-new", "data-10");
+    assert.equal(tenthRes.status, 200, "10th upload in batch-new must succeed");
+    batchNewIds.push("bnew_10");
+    uploadRelay.storeStagedFile({
+      uploadId: "bnew_10",
+      userId: "u_alice",
+      batchId: "batch-new",
+      name: "bnew_10.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("data-10"),
+    });
 
-    // 10th upload in 'batch-new' MUST return 400 UNSUPPORTED_FILE with exact copy
-    const tenthRes = await uploadOne("bnew_10", "batch-new");
-    assert.equal(tenthRes.status, 400);
-    const tenthJson = await tenthRes.json();
-    assert.equal(tenthJson.code, "UNSUPPORTED_FILE");
-    assert.equal(tenthJson.error, "You can attach up to 9 files per message.");
+    // 11th upload in 'batch-new' MUST return 400 UNSUPPORTED_FILE with exact copy
+    const eleventhRes = await uploadOne("bnew_11", "batch-new");
+    assert.equal(eleventhRes.status, 400);
+    const eleventhJson = await eleventhRes.json();
+    assert.equal(eleventhJson.code, "UNSUPPORTED_FILE");
+    assert.equal(eleventhJson.error, "You can attach up to 10 files per message.");
 
-    // First 9 staged files remain 100% intact!
+    // First 10 staged files remain 100% intact!
     const val = uploadRelay.validateStagedFiles("u_alice", batchNewIds);
-    assert.equal(val.ok, true, "All first 9 staged files must remain intact after 10th is rejected");
+    assert.equal(val.ok, true, "All first 10 staged files must remain intact after 11th is rejected");
 
-    // DELETE #9 -> next upload succeeds
-    const delRes = await fetch(`${base}/api/gemini/upload/bnew_9`, { method: "DELETE" });
+    // DELETE #10 -> replacement #10b succeeds
+    const delRes = await fetch(`${base}/api/gemini/upload/bnew_10`, { method: "DELETE" });
     assert.ok(delRes.status === 200 || delRes.status === 404);
-    const replacementRes = await uploadOne("bnew_9b", "batch-new");
-    assert.equal(replacementRes.status, 200, "Replacing deleted #9 must succeed");
+    const replacementRes = await uploadOne("bnew_10b", "batch-new");
+    assert.equal(replacementRes.status, 200, "Replacing deleted #10 must succeed");
 
     // Also test default no-header batch
-    for (let i = 1; i <= 9; i += 1) {
+    for (let i = 1; i <= 10; i += 1) {
       uploadRelay.storeStagedFile({
         uploadId: `def_${i}`,
         userId: "u_alice",
@@ -1316,22 +1332,49 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
         buffer: Buffer.from(`def-${i}`),
       });
     }
-    const defTenth = await uploadOne("def_10", "");
-    assert.equal(defTenth.status, 400);
-    const defTenthJson = await defTenth.json();
-    assert.equal(defTenthJson.code, "UNSUPPORTED_FILE");
-    assert.equal(defTenthJson.error, "You can attach up to 9 files per message.");
+    const defEleventh = await uploadOne("def_11", "");
+    assert.equal(defEleventh.status, 400);
+    const defEleventhJson = await defEleventh.json();
+    assert.equal(defEleventhJson.code, "UNSUPPORTED_FILE");
+    assert.equal(defEleventhJson.error, "You can attach up to 10 files per message.");
+
+    // Multi-batch eviction guard (>30 across 4 batches): evicts oldest OTHER batches only, preserving all 10 in active batch
+    const activeBatchIds = [];
+    for (const batchName of ["evict-b1", "evict-b2", "evict-b3", "evict-b4-active"]) {
+      for (let i = 1; i <= 10; i += 1) {
+        const uid = `${batchName}_${i}`;
+        if (batchName === "evict-b4-active") activeBatchIds.push(uid);
+        uploadRelay.storeStagedFile({
+          uploadId: uid,
+          userId: "u_evict_test",
+          batchId: batchName,
+          name: `${uid}.txt`,
+          mimeType: "text/plain",
+          buffer: Buffer.from(`payload-${uid}`),
+        });
+      }
+    }
+    assert.equal(
+      uploadRelay.validateStagedFiles("u_evict_test", activeBatchIds).ok,
+      true,
+      "All 10 files in the active 4th batch must survive >30 cross-batch eviction"
+    );
+    assert.equal(
+      uploadRelay.peekStagedFile("u_evict_test", "evict-b1_1"),
+      null,
+      "Oldest files from other batches must be evicted when >30"
+    );
   });
 
-  it("POST /conversations with 10 uploads returns 400 WITHOUT consuming first 9; resending 9 succeeds; direct slot & RPC throw 400", async () => {
+  it("POST /chat/stream with 11 uploads (all staged OR 10 staged + 1 unstaged) returns 400 WITHOUT consuming first 10; resending 10 succeeds; direct slot & RPC enforce 10 with dedupe", async () => {
     const ids = [];
-    for (let i = 1; i <= 10; i += 1) {
+    for (let i = 1; i <= 11; i += 1) {
       const uid = `send_cap_${i}`;
       ids.push(uid);
       uploadRelay.storeStagedFile({
         uploadId: uid,
         userId: "u_alice",
-        batchId: i <= 9 ? "batch-send-a" : "batch-send-b",
+        batchId: i <= 10 ? "batch-send-a" : "batch-send-b",
         name: `f${i}.txt`,
         mimeType: "text/plain",
         buffer: Buffer.from(`content-${i}`),
@@ -1347,6 +1390,7 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
     });
 
     const beforeCalls = streamChatCalls;
+    // Case A: all 11 staged across batches -> 400 UNSUPPORTED_FILE
     const rej = await fetch(`${base}/api/gemini/chat/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1358,47 +1402,82 @@ describe("Issue 5: server max 9 attachments per message enforcement", () => {
     assert.equal(rej.status, 400);
     const rejJson = await rej.json();
     assert.equal(rejJson.code, "UNSUPPORTED_FILE");
-    assert.equal(rejJson.error, "You can attach up to 9 files per message.");
-    assert.equal(streamChatCalls, beforeCalls, "10-upload send must not reach streamChatMessage");
+    assert.equal(rejJson.error, "You can attach up to 10 files per message.");
+    assert.equal(streamChatCalls, beforeCalls, "11-upload send must not reach streamChatMessage");
 
-    // Verify NONE of the first 9 staged buffers were consumed
-    const intact = uploadRelay.validateStagedFiles("u_alice", ids.slice(0, 9));
-    assert.equal(intact.ok, true, "First 9 staged files must remain unconsumed after 400");
+    // Case B: 10 staged + 1 unstaged staged:// -> must return 400 (NOT 410) and keep first 10 intact
+    const rejMixed = await fetch(`${base}/api/gemini/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: "10 staged + 1 unstaged",
+        uploads: [...ids.slice(0, 10).map(makeUploadObj), makeUploadObj("never_staged_11")],
+      }),
+    });
+    assert.equal(rejMixed.status, 400, "10 staged + 1 unstaged must return 400 cap error, not 410");
+    const rejMixedJson = await rejMixed.json();
+    assert.equal(rejMixedJson.code, "UNSUPPORTED_FILE");
+    assert.equal(rejMixedJson.error, "You can attach up to 10 files per message.");
+    assert.equal(streamChatCalls, beforeCalls);
 
-    // Resending with first 9 succeeds immediately!
+    // Verify NONE of the first 10 staged buffers were consumed
+    const intact = uploadRelay.validateStagedFiles("u_alice", ids.slice(0, 10));
+    assert.equal(intact.ok, true, "First 10 staged files must remain unconsumed after 400");
+
+    // Resending with first 10 succeeds immediately!
     const okRes = await fetch(`${base}/api/gemini/chat/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        prompt: "Now 9 files",
-        uploads: ids.slice(0, 9).map(makeUploadObj),
+        prompt: "Now 10 files",
+        uploads: ids.slice(0, 10).map(makeUploadObj),
       }),
     });
     assert.equal(okRes.status, 200);
     await okRes.text();
     assert.equal(streamChatCalls, beforeCalls + 1);
+    assert.equal(lastStreamUploadCount, 10);
 
-    // Direct buildStreamGenerateRequest with 10 uploads throws 400 UNSUPPORTED_FILE
+    // Direct buildStreamGenerateRequest: 10 unique succeeds; 10 unique + 1 duplicate dedupes to 10 and succeeds; 11 unique throws 400
     const tenRpcUploads = Array.from({ length: 10 }, (_, i) => ({
+      uploadId: `rpc_id_${i + 1}`,
       uploadPath: `/contrib_service/files/rpc_${i + 1}`,
       name: `rpc_${i + 1}.txt`,
       mimeType: "text/plain",
       size: 12,
     }));
+    const req10 = buildStreamGenerateRequest({ prompt: "hi", uploads: tenRpcUploads });
+    assert.ok(req10);
+    const req10WithDup = buildStreamGenerateRequest({
+      prompt: "hi",
+      uploads: [...tenRpcUploads, { ...tenRpcUploads[0] }],
+    });
+    assert.ok(req10WithDup, "10 unique + 1 duplicate upload must dedupe to 10 and succeed in buildStreamGenerateRequest");
+
+    const elevenRpcUploads = [
+      ...tenRpcUploads,
+      {
+        uploadId: "rpc_id_11",
+        uploadPath: "/contrib_service/files/rpc_11",
+        name: "rpc_11.txt",
+        mimeType: "text/plain",
+        size: 12,
+      },
+    ];
     assert.throws(
-      () => buildStreamGenerateRequest({ prompt: "hi", uploads: tenRpcUploads }),
-      (err) => err?.status === 400 && err?.code === "UNSUPPORTED_FILE" && /up to 9 files/i.test(err?.message || "")
+      () => buildStreamGenerateRequest({ prompt: "hi", uploads: elevenRpcUploads }),
+      (err) => err?.status === 400 && err?.code === "UNSUPPORTED_FILE" && /up to 10 files/i.test(err?.message || "")
     );
 
-    // Direct streamChatMessage with 10 uploads rejects 400 UNSUPPORTED_FILE
+    // Direct streamChatMessage with 11 unique uploads rejects 400 UNSUPPORTED_FILE
     await assert.rejects(
       () =>
         streamChatMessage(
           { slotId: "slot-1" },
-          { userId: "u_alice", prompt: "hi", uploads: tenRpcUploads },
+          { userId: "u_alice", prompt: "hi", uploads: elevenRpcUploads },
           () => {}
         ),
-      (err) => err?.status === 400 && err?.code === "UNSUPPORTED_FILE" && /up to 9 files/i.test(err?.message || "")
+      (err) => err?.status === 400 && err?.code === "UNSUPPORTED_FILE" && /up to 10 files/i.test(err?.message || "")
     );
   });
 });

@@ -808,7 +808,7 @@ function normalizeUploadList(uploads) {
     });
   }
   if (normalized.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 10 files per message.");
   }
   return normalized;
 }

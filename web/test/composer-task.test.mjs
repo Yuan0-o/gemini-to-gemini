@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { UI_COPY, formatQueueWaiting, formatUploadProgress } from "../src/core/ui-copy.js";
 import { PANEL_MODES, createAppStore } from "../src/core/app-store.js";
-import { createDraftStore } from "../src/core/draft-store.js";
+import { MAX_DRAFT_ATTACHMENTS, createDraftStore } from "../src/core/draft-store.js";
 import { OVERLAY_TYPES, createOverlayManager } from "../src/core/overlay-manager.js";
 import { ApiError, MAX_UPLOAD_BYTES, createApiClient, translateError } from "../src/core/api-client.js";
 import { Icons } from "../src/icons.js";
@@ -29,6 +29,8 @@ import {
   COMPOSER_PLUS_OVERLAY_ID,
   COMPOSER_TOOL_ITEMS,
   COMPOSER_UPLOAD_ACTIONS,
+  DEFAULT_MAX_FOLDER_FILES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   THINKING_LEVEL_OPTIONS,
   classifyAttachmentKind,
   createComposer,
@@ -1685,11 +1687,25 @@ test("Issue 1: mobile Enter/newline does not submit, desktop touchscreen laptop 
 });
 
 // ============================================================================
-// Issue 5: Max 9 Attachments Per Message (Client Enforcement & Partial Batch Preservation)
+// Issue 5: Max 10 Attachments Per Message (Client Enforcement & Partial Batch Preservation)
 // ============================================================================
-test("Issue 5: composer enforces max 9 attachments per message without dropping first 9", async () => {
+test("Issue 5: composer enforces max 10 attachments per message without dropping first 10", async () => {
+  assert.equal(MAX_ATTACHMENTS_PER_MESSAGE, 10);
+  assert.equal(DEFAULT_MAX_FOLDER_FILES, 10);
+  assert.equal(MAX_DRAFT_ATTACHMENTS, 10);
+  assert.equal(UI_COPY.composer.maxAttachmentsReached, "You can attach up to 10 files per message.");
+
   const { doc, win } = createFakeDom();
-  const store = createAppStore({ doc, win, themeStorage: createMemoryStorage() });
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u_att10", username: "att10", role: "user" },
+      taskModePolicy: "enabled",
+      taskModeAvailable: true,
+    },
+  });
   const drafts = createDraftStore({ storage: createMemoryStorage() });
   const overlays = createOverlayManager({ doc, win, autoAttach: true });
   const container = doc.createElement("div");
@@ -1759,7 +1775,7 @@ test("Issue 5: composer enforces max 9 attachments per message without dropping 
   });
 
   try {
-    // 1) Attach 7 files, then drop/pick 5 files -> first 2 accepted (reaching 9), 3 rejected with 0 network calls
+    // 1) Attach 7 files, then drop 5 files -> first 3 accepted (reaching 10), 2 rejected with 0 network calls
     const first7 = Array.from({ length: 7 }, (_, i) => makeFile(`doc-${i + 1}.txt`));
     await composer.enqueueFiles(first7, { source: "picker" });
     assert.equal(composer.getState().attachments.length, 7);
@@ -1770,67 +1786,124 @@ test("Issue 5: composer enforces max 9 attachments per message without dropping 
 
     const next5 = Array.from({ length: 5 }, (_, i) => makeFile(`extra-${i + 1}.txt`));
     await composer.enqueueFiles(next5, { source: "drop" });
-    const snapAt9 = composer.getState();
-    assert.equal(snapAt9.attachments.length, 9, "Must cap strictly at 9 attachments");
-    assert.equal(uploadCalls.length, 9, "Excess 3 files must trigger 0 network upload calls");
+    const snapAt10 = composer.getState();
+    assert.equal(snapAt10.attachments.length, 10, "Must cap strictly at 10 attachments");
+    assert.equal(uploadCalls.length, 10, "Excess 2 files must trigger 0 network upload calls");
     assert.deepEqual(
-      snapAt9.attachments.map((a) => a.name),
+      snapAt10.attachments.map((a) => a.name),
       [
         "doc-1.txt", "doc-2.txt", "doc-3.txt", "doc-4.txt", "doc-5.txt",
-        "doc-6.txt", "doc-7.txt", "extra-1.txt", "extra-2.txt",
+        "doc-6.txt", "doc-7.txt", "extra-1.txt", "extra-2.txt", "extra-3.txt",
       ],
     );
-    assert.equal(snapAt9.canSubmit, true, "First 9 attachments must remain intact and submittable");
+    assert.equal(snapAt10.canSubmit, true, "First 10 attachments must remain intact and submittable");
     assert.ok(
-      toasts.some((t) => t.msg === UI_COPY.composer.maxAttachmentsReached && t.opts?.type === "warning"),
+      toasts.some((t) => t.msg === "You can attach up to 10 files per message." && t.opts?.type === "warning"),
       "Must toast exact maxAttachmentsReached warning",
     );
 
-    // 2) With 9 files attached, adding a 10th via picker/paste/folder rejects cleanly without mutating 1..9
-    const prevToastCount = toasts.length;
-    await composer.enqueueFiles([makeFile("tenth.pdf", 256, "application/pdf")], { source: "paste" });
-    assert.equal(composer.getState().attachments.length, 9);
-    assert.equal(uploadCalls.length, 9);
-    assert.equal(toasts.length, prevToastCount + 1);
+    // 2) With 10 files attached, 11th via picker, paste, drop, camera, or enqueueCodeFolder rejects cleanly without mutating 1..10
+    for (const source of ["picker", "paste", "drop", "camera"]) {
+      const prevToastCount = toasts.length;
+      await composer.enqueueFiles([makeFile(`eleventh-${source}.pdf`, 256, "application/pdf")], { source });
+      assert.equal(composer.getState().attachments.length, 10);
+      assert.equal(uploadCalls.length, 10);
+      assert.equal(toasts.length, prevToastCount + 1);
+    }
 
+    const prevFolderToasts = toasts.length;
     await composer.enqueueCodeFolder([
       { name: "a.js", webkitRelativePath: "proj/a.js", size: 64, type: "text/javascript" },
       { name: "b.js", webkitRelativePath: "proj/b.js", size: 64, type: "text/javascript" },
     ]);
-    assert.equal(composer.getState().attachments.length, 9);
-    assert.equal(uploadCalls.length, 9);
+    assert.equal(composer.getState().attachments.length, 10);
+    assert.equal(uploadCalls.length, 10);
+    assert.equal(toasts.length, prevFolderToasts + 1);
 
-    // 3) Removing 1 attachment frees a slot and triggers DELETE; adding a replacement (with retry) succeeds back to 9
-    const victim = composer.getState().attachments[8];
+    // 3) Removing 1 attachment frees a slot and triggers DELETE; adding a replacement (with retry) succeeds back to 10
+    const victim = composer.getState().attachments[9];
     await composer.cancelAttachment(victim.itemId);
-    assert.equal(composer.getState().attachments.length, 8);
+    assert.equal(composer.getState().attachments.length, 9);
     assert.ok(cancelCalls.includes(victim.uploadId), "Removing an attachment must cancel/DELETE its uploadId");
 
     failOnceForName = "replacement.png";
     await composer.enqueueFiles([makeFile("replacement.png", 512, "image/png")], { source: "picker" });
-    assert.equal(composer.getState().attachments.length, 9);
+    assert.equal(composer.getState().attachments.length, 10);
     const failedRepl = composer.getState().attachments.find((a) => a.name === "replacement.png");
     assert.equal(failedRepl.status, "failed");
-    // Retry failed item among 9 succeeds in-place (count stays 9)
+    // Retry failed item among 10 succeeds in-place (count stays 10)
     await composer.retryAttachment(failedRepl.itemId);
     const snapRetried = composer.getState();
-    assert.equal(snapRetried.attachments.length, 9);
-    assert.equal(snapRetried.uploadedCount, 9);
+    assert.equal(snapRetried.attachments.length, 10);
+    assert.equal(snapRetried.uploadedCount, 10);
     assert.equal(snapRetried.canSubmit, true);
 
-    // 4) Submitting 9 files succeeds and rotates batchId for the next message
-    composer.setText("Analyze all 9 files");
+    // 4) Submitting 10 files in Chat mode succeeds and rotates batchId for the next message
+    composer.setText("Analyze all 10 files");
     const subRes = await composer.submit();
     assert.equal(subRes.submitted, true);
     assert.equal(submitted.length, 1);
-    assert.equal(submitted[0].uploads.length, 9);
+    assert.equal(submitted[0].mode, "chat");
+    assert.equal(submitted[0].uploads.length, 10);
 
-    // Next upload uses a fresh batchId
-    await composer.enqueueFiles([makeFile("after-submit.txt")], { source: "picker" });
+    // Next upload uses a fresh batchId; verify 12-file folder into empty composer imports 10 and toasts ONCE
+    const beforeEmptyFolderToasts = toasts.length;
+    const folder12 = Array.from({ length: 12 }, (_, i) => ({
+      name: `f${i + 1}.js`,
+      webkitRelativePath: `repo/f${i + 1}.js`,
+      size: 64,
+      type: "text/javascript",
+    }));
+    await composer.enqueueCodeFolder(folder12);
+    assert.equal(composer.getState().attachments.length, 10, "12-file folder into empty composer imports 10");
+    assert.equal(
+      toasts.length - beforeEmptyFolderToasts,
+      1,
+      "12-file folder into empty composer must toast exactly once",
+    );
     const nextBatchId = uploadCalls[uploadCalls.length - 1].batchId;
     assert.notEqual(nextBatchId, firstBatchId, "batchId must rotate after submit");
 
-    // 5) Restoring a draft containing >9 attachments caps cleanly at 9
+    // Verify Task mode submit with 10 files succeeds
+    composer.setMode("task");
+    composer.setText("Run task on 10 files");
+    const taskSub = await composer.submit();
+    assert.equal(taskSub.submitted, true);
+    assert.equal(submitted.length, 2);
+    assert.equal(submitted[1].mode, "task");
+    assert.equal(submitted[1].uploads.length, 10);
+
+    // Verify 12-file folder into composer with 6 existing imports 4 and toasts ONCE (no double-toast)
+    composer.setMode("chat");
+    await composer.enqueueFiles(Array.from({ length: 6 }, (_, i) => makeFile(`pre-${i + 1}.txt`)), { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 6);
+    const beforePartialFolderToasts = toasts.length;
+    await composer.enqueueCodeFolder(folder12);
+    assert.equal(composer.getState().attachments.length, 10, "6 existing + 12-file folder must import 4 to reach 10");
+    assert.equal(
+      toasts.length - beforePartialFolderToasts,
+      1,
+      "Partial folder overflow must toast once (no double-toast)",
+    );
+
+    // Clear via submit and verify Temporary chat mode allows 10 and rejects 11th non-destructively
+    composer.setText("Clear before temp");
+    await composer.submit();
+    store.setActiveConversation("", { isTemporary: true });
+    await composer.enqueueFiles(Array.from({ length: 10 }, (_, i) => makeFile(`temp-${i + 1}.txt`)), { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 10);
+    const beforeTemp11Uploads = uploadCalls.length;
+    await composer.enqueueFiles([makeFile("temp-11.txt")], { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 10);
+    assert.equal(uploadCalls.length, beforeTemp11Uploads);
+    composer.setText("Temp 10 files");
+    const tempSub = await composer.submit();
+    assert.equal(tempSub.submitted, true);
+    assert.equal(submitted[submitted.length - 1].temporary, true);
+    assert.equal(submitted[submitted.length - 1].uploads.length, 10);
+    store.setActiveConversation("", { isTemporary: false });
+
+    // 5) Draft store & composer restoreFromDraftStore cap 12-attachment payload at 10; mixed 4 restored + 8 new -> 10
     const oversizedDraftAtts = Array.from({ length: 12 }, (_, i) => ({
       uploadId: `upl_draft_${i + 1}`,
       uploadPath: `staged://upl_draft_${i + 1}`,
@@ -1839,11 +1912,155 @@ test("Issue 5: composer enforces max 9 attachments per message without dropping 
       size: 64,
       kind: "file",
     }));
-    drafts.saveDraft("conv-cap-9", { text: "Draft text", attachments: oversizedDraftAtts });
-    const loadedDraft = drafts.loadDraft("conv-cap-9");
-    assert.equal(loadedDraft.attachments.length, 9, "draft-store sanitizeAttachmentsList must cap at 9");
+    drafts.saveDraft("conv-cap-10", { text: "Draft text", attachments: oversizedDraftAtts });
+    const loadedDraft = drafts.loadDraft("conv-cap-10");
+    assert.equal(loadedDraft.attachments.length, 10, "draft-store sanitizeAttachmentsList must cap at 10");
+
+    store.setActiveConversation("conv-cap-10");
+    assert.equal(composer.getState().attachments.length, 10, "restoreFromDraftStore must cap at 10");
+
+    // Mixed 4 restored + 8 newly picked -> accepts 6 to reach 10
+    drafts.saveDraft("conv-mix-4", {
+      text: "Mix draft",
+      attachments: oversizedDraftAtts.slice(0, 4),
+    });
+    store.setActiveConversation("conv-mix-4");
+    assert.equal(composer.getState().attachments.length, 4);
+    const uploadsBeforeMix = uploadCalls.length;
+    await composer.enqueueFiles(Array.from({ length: 8 }, (_, i) => makeFile(`mix-new-${i + 1}.txt`)), { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 10, "4 restored + 8 new must accept 6 to reach 10");
+    assert.equal(uploadCalls.length - uploadsBeforeMix, 6, "Exactly 6 new uploads must fire");
   } finally {
     composer.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
+});
+
+test("Issue 5 sibling: Image Studio isolates studioUploadBatchId and cancels removed uploads across add/remove cycles", async () => {
+  const { doc, win } = createFakeDom();
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: createMemoryStorage(),
+    initialState: {
+      user: { id: "u_studio", username: "studio", role: "user" },
+      view: "images",
+    },
+  });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+
+  // Enforce real per-batch cap (10) in mock server to prove Studio never hits 400 on add/remove cycles
+  const stagedByBatch = new Map();
+  const uploadCalls = [];
+  const cancelCalls = [];
+
+  const api = {
+    getImagesGallery: async () => ({ items: [], templates: [] }),
+    uploadFileStream: (file, opts) => {
+      const batchId = opts.batchId || "__default__";
+      uploadCalls.push({ name: file.name, uploadId: opts.uploadId, batchId });
+      const activeSet = stagedByBatch.get(batchId) || new Set();
+      if (activeSet.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
+        return {
+          uploadId: opts.uploadId,
+          promise: Promise.reject(
+            new ApiError("You can attach up to 10 files per message.", { status: 400, code: "UNSUPPORTED_FILE" }),
+          ),
+          cancel: async () => {},
+        };
+      }
+      activeSet.add(opts.uploadId);
+      stagedByBatch.set(batchId, activeSet);
+      return {
+        uploadId: opts.uploadId,
+        promise: Promise.resolve({
+          ok: true,
+          uploadId: opts.uploadId,
+          uploadPath: `staged://${opts.uploadId}`,
+          name: file.name,
+          mimeType: file.type,
+          size: file.size,
+        }),
+        cancel: async () => {
+          cancelCalls.push(opts.uploadId);
+          activeSet.delete(opts.uploadId);
+        },
+      };
+    },
+    cancelFileUpload: async (uploadId) => {
+      cancelCalls.push(uploadId);
+      for (const set of stagedByBatch.values()) {
+        set.delete(uploadId);
+      }
+      return { ok: true };
+    },
+  };
+
+  let handoffCount = 0;
+  const sv = createSecondaryViews({
+    container,
+    store,
+    drafts,
+    overlays,
+    api,
+    doc,
+    win,
+    initialView: "images",
+    autoLoad: false,
+    onSubmitToChat: async () => {
+      handoffCount += 1;
+      return { ok: true };
+    },
+  });
+
+  try {
+    // Add 6 uploaded references
+    for (let i = 1; i <= 6; i += 1) {
+      const res = await sv.uploadReferenceFile({ name: `ref-${i}.png`, type: "image/png", size: 256 });
+      assert.equal(res.ok, true, `ref-${i} must upload cleanly`);
+    }
+    assert.equal(sv.getState().images.references.length, 6);
+    const firstStudioBatch = uploadCalls[0].batchId;
+    assert.ok(/^batch_studio_/.test(firstStudioBatch), "Studio must use isolated batch_studio_* batchId");
+    assert.ok(uploadCalls.every((c) => c.batchId === firstStudioBatch));
+
+    // Remove 4 uploaded references -> must invoke cancelFileUpload for each
+    const toRemove = sv.getState().images.references.slice(0, 4).map((r) => ({ refKey: r.refKey, uploadId: r.uploadId }));
+    for (const r of toRemove) {
+      sv.removeReferenceItem(r.refKey);
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sv.getState().images.references.length, 2);
+    for (const r of toRemove) {
+      assert.ok(cancelCalls.includes(r.uploadId), `Removing uploaded ref ${r.uploadId} must call cancelFileUpload`);
+    }
+
+    // Add 6 more (total 8 active, 12 cumulative) -> all succeed without hitting server 10-cap 400
+    for (let i = 7; i <= 12; i += 1) {
+      const res = await sv.uploadReferenceFile({ name: `ref-${i}.png`, type: "image/png", size: 256 });
+      assert.equal(res.ok, true, `ref-${i} must upload cleanly after cancellations`);
+    }
+    assert.equal(sv.getState().images.references.length, 8);
+    assert.equal(uploadCalls.length, 12);
+
+    // Handoff clears references and rotates studioUploadBatchId
+    sv.setStudioPrompt("Generate from refs");
+    const genRes = await sv.generateImage();
+    assert.equal(genRes.ok, true);
+    assert.equal(handoffCount, 1);
+    assert.equal(sv.getState().images.references.length, 0);
+
+    const postHandoffRes = await sv.uploadReferenceFile({ name: "ref-next-session.png", type: "image/png", size: 128 });
+    assert.equal(postHandoffRes.ok, true);
+    const secondStudioBatch = uploadCalls[uploadCalls.length - 1].batchId;
+    assert.ok(/^batch_studio_/.test(secondStudioBatch));
+    assert.notEqual(secondStudioBatch, firstStudioBatch, "studioUploadBatchId must rotate after handoff");
+  } finally {
+    sv.destroy();
     overlays.destroy();
     store.destroy();
   }

@@ -4934,6 +4934,24 @@ export function createWorkspaceRouter({
       ? Math.max(resolveChatTimeoutMs(routeTools), 600_000)
       : resolveChatTimeoutMs(routeTools);
     const uploadPlan = planStagedAttachments(ctx.userId, body.uploads);
+    const dedupedUploads = [];
+    {
+      const seenUploadKeys = new Set();
+      for (const entry of uploadPlan.entries) {
+        const key = entry.uploadId || entry.uploadPath;
+        if (key && seenUploadKeys.has(key)) continue;
+        if (key) seenUploadKeys.add(key);
+        dedupedUploads.push(entry.raw);
+      }
+    }
+    if (dedupedUploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "UNSUPPORTED_FILE", "You can attach up to 10 files per message.")
+      );
+      return;
+    }
     if (uploadPlan.missingStagedOnly.length > 0) {
       sendWorkspaceError(req, res, stagedMissingError(uploadPlan.missingStagedOnly));
       return;
@@ -4972,24 +4990,6 @@ export function createWorkspaceRouter({
       assertUploadEntriesOwned(ctx.userId, uploadPlan.entries);
     } catch (err) {
       sendWorkspaceError(req, res, err);
-      return;
-    }
-    const dedupedUploads = [];
-    {
-      const seenUploadKeys = new Set();
-      for (const entry of uploadPlan.entries) {
-        const key = entry.uploadId || entry.uploadPath;
-        if (key && seenUploadKeys.has(key)) continue;
-        if (key) seenUploadKeys.add(key);
-        dedupedUploads.push(entry.raw);
-      }
-    }
-    if (dedupedUploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-      sendWorkspaceError(
-        req,
-        res,
-        createSlotError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.")
-      );
       return;
     }
 
@@ -5034,7 +5034,7 @@ export function createWorkspaceRouter({
       localConvId: normalizeCid(ctx.logicalConv?.localConvId || ctx.cid),
       upstreamCid: normalizeCid(ctx.logicalConv?.upstreamConvId || ctx.cid),
       prompt: String(body.prompt || "").trim(),
-      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, [], assetOwnerId),
+      attachmentsMeta: buildTurnAttachmentsMeta(dedupedUploads, [], assetOwnerId),
       provisionalTitle,
       mode: effectiveMode,
       model: String(requestedModel || ""),
@@ -5119,7 +5119,7 @@ export function createWorkspaceRouter({
                 prompt: body.prompt,
                 mode: effectiveMode,
                 model: requestedModel || "",
-                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId),
+                userAttachments: buildTurnAttachmentsMeta(dedupedUploads, stagedFiles, assetOwnerId),
               });
             }
             emitUserWorkspaceEvent(ctx.userId, {
@@ -5182,7 +5182,7 @@ export function createWorkspaceRouter({
           );
         }
         stagedFiles = consumed.files;
-        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId);
+        job.attachmentsMeta = buildTurnAttachmentsMeta(dedupedUploads, stagedFiles, assetOwnerId);
       }
 
       let deferredDonePayload = null;
@@ -5277,7 +5277,7 @@ export function createWorkspaceRouter({
           } catch {}
         }
 
-        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+        const turnAttachmentsMeta = buildTurnAttachmentsMeta(dedupedUploads, stagedFiles, assetOwnerId, {
           turnIndex: 0,
         });
         const migOutcome = await migrationManager.executeLazyMigrationOrSend({
@@ -5393,7 +5393,7 @@ export function createWorkspaceRouter({
                 result?.turn,
                 !ctx.cid
               );
-              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+              const turnAttachmentsMeta = buildTurnAttachmentsMeta(dedupedUploads, stagedFiles, assetOwnerId, {
                 turnIndex: directSentUserTurnIndex,
               });
               migrationManager.appendCleanTurn(resolvedLocalCid, {
@@ -5514,7 +5514,7 @@ export function createWorkspaceRouter({
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
             mediaUrlMap,
-            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+            userAttachments: buildTurnAttachmentsMeta(dedupedUploads, stagedFiles, assetOwnerId, {
               turnIndex: sentUserTurnIndex,
             }),
           });
@@ -7229,6 +7229,24 @@ export function createWorkspaceRouter({
         !String(u.mediaToken || "").trim()
     );
     const studioPlan = planStagedAttachments(ctx.userId, studioUploadEntries);
+    {
+      const seenStudioUploadKeys = new Set();
+      let dedupedStudioUploadCount = 0;
+      for (const entry of studioPlan.entries) {
+        const key = entry.uploadId || entry.uploadPath;
+        if (key && seenStudioUploadKeys.has(key)) continue;
+        if (key) seenStudioUploadKeys.add(key);
+        dedupedStudioUploadCount += 1;
+      }
+      if (dedupedStudioUploadCount > MAX_ATTACHMENTS_PER_MESSAGE) {
+        sendWorkspaceError(
+          req,
+          res,
+          createSlotError(400, "UNSUPPORTED_FILE", "You can attach up to 10 files per message.")
+        );
+        return;
+      }
+    }
     if (studioPlan.canPeek || !resolvedUploadRelay) {
       // The studio browser path attaches references from staged memory only;
       // a reference that is not staged (expired, evicted, or >50MiB direct

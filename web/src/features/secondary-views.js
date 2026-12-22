@@ -377,6 +377,14 @@ export function createSecondaryViews(options = {}) {
   let studioUploadInputEl = null;
   let activeStopMarker = null;
 
+  function generateStudioUploadBatchId() {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      return `batch_studio_${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    }
+    return `batch_studio_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  let studioUploadBatchId = generateStudioUploadBatchId();
+
   function getRole() {
     return store.getState().user?.role === "admin" ? "admin" : "user";
   }
@@ -649,6 +657,7 @@ export function createSecondaryViews(options = {}) {
 
     const uploadHandle = api.uploadFileStream(file, {
       uploadId,
+      batchId: studioUploadBatchId,
       filename: entry.name,
       mimeType: entry.mimeType,
       size: entry.size,
@@ -758,6 +767,9 @@ export function createSecondaryViews(options = {}) {
       return;
     }
     studioState.references.splice(idx, 1);
+    if (entry.source === "upload" && entry.uploadId && typeof api.cancelFileUpload === "function") {
+      Promise.resolve(api.cancelFileUpload(entry.uploadId)).catch(() => {});
+    }
     lastConsumedRefSignature = "";
     render();
     emitStateChange();
@@ -997,6 +1009,7 @@ export function createSecondaryViews(options = {}) {
       if (handoffRes && handoffRes.ok !== false) {
         studioState.prompt = "";
         studioState.references = [];
+        studioUploadBatchId = generateStudioUploadBatchId();
         studioState.selectedTemplateKey = "";
         studioState.selectedTemplateLabel = "";
         studioState.generationError = null;
@@ -1265,6 +1278,7 @@ export function createSecondaryViews(options = {}) {
       return { ok: false, requestId, images: [], error };
     }
 
+    studioUploadBatchId = generateStudioUploadBatchId();
     return {
       ok: true,
       requestId,

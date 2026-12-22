@@ -169,12 +169,17 @@ export function googleWireUnsupportedFeatures({
 function normalizeUploadEntries(uploads) {
   if (!Array.isArray(uploads)) return [];
   const out = [];
+  const seenKeys = new Set();
   for (const u of uploads) {
     if (!u || typeof u !== "object") continue;
     const uploadPath = String(u.uploadPath || u.remoteFileId || "").trim();
     if (!uploadPath) continue;
+    const uploadId = String(u.uploadId || "").trim();
+    const dedupeKey = uploadId || uploadPath;
+    if (dedupeKey && seenKeys.has(dedupeKey)) continue;
+    if (dedupeKey) seenKeys.add(dedupeKey);
     out.push({
-      uploadId: String(u.uploadId || "").trim(),
+      uploadId,
       uploadPath,
       name: sanitizeMediaFilename(u.name || u.filename || "upload.bin", "upload.bin"),
       mimeType: sanitizeMimeType(u.mimeType || u.ct, "application/octet-stream"),
@@ -212,7 +217,7 @@ export function buildStreamGenerateRequest({
   const normTools = normalizeRpcTools(tools);
   const normUploads = normalizeUploadEntries(uploads);
   if (normUploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
-    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.");
+    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 10 files per message.");
   }
   const normGemId = String(gemId || "").trim();
   const isTemporary = Boolean(temporary);

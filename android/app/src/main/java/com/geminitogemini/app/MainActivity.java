@@ -73,7 +73,7 @@ public class MainActivity extends Activity {
     private static final int REQ_EXPORT_SAF = 1003;
     private static final long MAX_SHARE_FILE_BYTES = 20L * 1024L * 1024L;
     private static final long MAX_SHARE_TOTAL_BYTES = 25L * 1024L * 1024L;
-    private static final int MAX_SHARE_FILES = 9;
+    private static final int MAX_SHARE_FILES = 10;
     private static final int MAX_SHARE_QUEUE_ITEMS = 10;
     private static final long MAX_SHARE_QUEUE_TOTAL_BYTES = 32L * 1024L * 1024L;
     private static final long MAX_DOWNLOAD_BYTES = 25L * 1024L * 1024L;

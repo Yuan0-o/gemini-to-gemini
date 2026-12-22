@@ -26,7 +26,7 @@ export const RELAY_MODE_LOCAL_10808 = "local-10808-stream";
 export const DEFAULT_LOCAL_PROXY_URL = "direct";
 export const MEDIA_TOKEN_TTL_MS = 15 * 60 * 1000;
 export const GOOGLE_RESUMABLE_UPLOAD_URL = "https://push.clients6.google.com/upload/";
-export const MAX_ATTACHMENTS_PER_MESSAGE = 9;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 
 export const ALLOWED_GOOGLE_ROOT_DOMAINS = Object.freeze([
   "google.com",
