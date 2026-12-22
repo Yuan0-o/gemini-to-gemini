@@ -31,10 +31,13 @@ import { createLightbox } from "../src/features/lightbox.js";
 import { Icons } from "../src/icons.js";
 
 import {
+  DEFAULT_SIDEBAR_SECTION_COLLAPSED,
   SIDEBAR_DRAWER_OVERLAY_ID,
   SIDEBAR_ITEM_MENU_OVERLAY_ID,
   SIDEBAR_NAV_ITEMS,
+  SIDEBAR_RECENT_WINDOW_MS,
   SIDEBAR_RENAME_MODAL_OVERLAY_ID,
+  SIDEBAR_SECTIONS_STORAGE_KEY,
   SIDEBAR_SETTINGS_MENU_OVERLAY_ID,
   SIDEBAR_SLOT_MODAL_OVERLAY_ID,
   SIDEBAR_THEME_OPTIONS,
@@ -42,6 +45,7 @@ import {
   getVisibleNavItems,
   isAdminRole,
   partitionConversations,
+  resolveConversationTimestampMs,
   resolveNavTargetView,
 } from "../src/features/sidebar.js";
 
@@ -608,9 +612,11 @@ test("M12-1: 侧边栏游标分页超 40 条、分页失败保留既有列表与
   const ordered = partitionConversations(
     [{ cid: "p1", title: "P1", updatedAt: 100 }, { cid: "p2", title: "P2", updatedAt: 300 }],
     [{ cid: "r1", title: "R1", updatedAt: 200 }, { cid: "r2", title: "R2", updatedAt: 400 }, { cid: "r3", title: "R3", updatedAt: 50 }],
+    { now: 1_000 },
   );
   assert.deepEqual(ordered.pinned.map((i) => i.cid), ["p2", "p1"]);
   assert.deepEqual(ordered.recent.map((i) => i.cid), ["r2", "r1", "r3"]);
+  assert.deepEqual(ordered.unpinned.map((i) => i.cid), ["r2", "r1", "r3"]);
 
   sidebar.destroy();
   h.overlays.destroy();
@@ -2624,6 +2630,295 @@ test("M12-20: sidebar popover workspace switcher (hidden at 1 slot, inline at <=
   assert.equal(h.overlays.has(SIDEBAR_SLOT_MODAL_OVERLAY_ID), false);
 
   sidebar.destroy();
+  h.overlays.destroy();
+  h.store.destroy();
+});
+
+test("M12-21: Sidebar Recent & Earlier 3-day sections, collapse, persistence, search, pinned, active-in-collapsed, skeleton", async () => {
+  assert.equal(SIDEBAR_RECENT_WINDOW_MS, 259_200_000);
+  assert.equal(SIDEBAR_SECTIONS_STORAGE_KEY, "gem_ui_sidebar_sections_v1");
+  assert.deepEqual(DEFAULT_SIDEBAR_SECTION_COLLAPSED, { recent: false, earlier: true });
+
+  const NOW = Date.UTC(2026, 11, 22, 10, 0, 0); // 1_797_933_600_000
+  const DAY = 86_400_000;
+
+  // 1) Exact 3-day boundary (259_200_000 ms), clock skew, Unix seconds, ISO strings, multi-slot Chat+Task interleaving, and MaZiqc rank clamping
+  assert.equal(resolveConversationTimestampMs({ updatedAt: Math.floor((NOW - DAY) / 1000) }), Math.floor((NOW - DAY) / 1000) * 1000);
+  assert.equal(resolveConversationTimestampMs({ lastMessageAt: new Date(NOW - 2 * DAY).toISOString() }), NOW - 2 * DAY);
+
+  const boundaryPart = partitionConversations(
+    [],
+    [
+      { cid: "c_skew", title: "Skew", updatedAt: NOW + 2_000 },
+      { cid: "c_now", title: "Now", updatedAt: NOW },
+      { cid: "c_3d_minus_1ms", title: "3d - 1ms", updatedAt: NOW - 259_199_999 },
+      { cid: "c_exact_3d", title: "Exact 3d", updatedAt: NOW - 259_200_000 },
+      { cid: "c_3d_plus_1ms", title: "3d + 1ms", updatedAt: NOW - 259_200_001 },
+      { cid: "c_10d", title: "10d", updatedAt: NOW - 10 * DAY },
+      { cid: "c_sec_1d", title: "Sec 1d", updatedAt: Math.floor((NOW - DAY) / 1000) },
+      { cid: "c_sec_4d", title: "Sec 4d", updatedAt: Math.floor((NOW - 4 * DAY) / 1000) },
+    ],
+    { now: NOW },
+  );
+  assert.deepEqual(
+    boundaryPart.recent.map((i) => i.cid),
+    ["c_skew", "c_now", "c_sec_1d", "c_3d_minus_1ms", "c_exact_3d"],
+  );
+  assert.deepEqual(
+    boundaryPart.earlier.map((i) => i.cid),
+    ["c_3d_plus_1ms", "c_sec_4d", "c_10d"],
+  );
+
+  // Interleaved Chat+Task across slots + MaZiqc rank clamping (_sortTs)
+  const syncedAt = NOW - 60_000;
+  const interleavedPart = partitionConversations(
+    [],
+    [
+      { cid: "rank0_unassigned", title: "Top unassigned", updatedAt: 0, originSlotId: "slot-1", upstreamRank: 0, upstreamRankSyncedAt: syncedAt },
+      { cid: "rank1_2d", title: "Chat 2d", mode: "chat", originSlotId: "slot-1", updatedAt: NOW - 2 * DAY, upstreamRank: 1, upstreamRankSyncedAt: syncedAt },
+      { cid: "task_1d_s2", title: "Task 1d", mode: "task", hasTask: true, originSlotId: "slot-2", updatedAt: NOW - DAY },
+      { cid: "rank2_5d", title: "Chat 5d", mode: "chat", originSlotId: "slot-1", updatedAt: NOW - 5 * DAY, upstreamRank: 2, upstreamRankSyncedAt: syncedAt },
+      { cid: "rank3_poisoned", title: "Poisoned low-rank", mode: "chat", originSlotId: "slot-1", updatedAt: NOW - 2.5 * DAY, upstreamRank: 3, upstreamRankSyncedAt: syncedAt },
+      { cid: "task_6d_s2", title: "Task 6d", mode: "task", hasTask: true, originSlotId: "slot-2", updatedAt: NOW - 6 * DAY },
+    ],
+    { now: NOW },
+  );
+  assert.deepEqual(
+    interleavedPart.recent.map((i) => i.cid),
+    ["task_1d_s2", "rank0_unassigned", "rank1_2d"],
+    "Unassigned high-rank row inherits 2d suffixMax -> Recent; Chat+Task interleave chronologically",
+  );
+  assert.deepEqual(
+    interleavedPart.earlier.map((i) => i.cid),
+    ["rank2_5d", "rank3_poisoned", "task_6d_s2"],
+    "Poisoned-timestamp low-rank row clamps to 5d -> Earlier",
+  );
+
+  // 2) Full interactive sidebar lifecycle: defaults, ARIA, zero badges, toggle + focus, mobile drawer, persistence, cross-tab sync, search, pinned, active-in-collapsed, promotion, skeleton
+  const h = createHarness({ role: "user", userId: "u_sec_21" });
+  const secStorage = createMemoryStorage();
+  let currentNow = NOW;
+
+  let serverPinned = [
+    { cid: "pin_recent_1d", title: "Pinned 1d", pinned: true, updatedAt: NOW - DAY },
+    { cid: "pin_old_5d", title: "Pinned 5d", pinned: true, updatedAt: NOW - 5 * DAY },
+  ];
+  let serverItems = [
+    { cid: "rec_1h", title: "Fresh chat", updatedAt: NOW - 3_600_000 },
+    { cid: "rec_2d", title: "Two day chat", updatedAt: NOW - 2 * DAY },
+    { cid: "old_4d", title: "Legacy four day chat", updatedAt: NOW - 4 * DAY },
+    { cid: "old_9d", title: "Legacy nine day chat", updatedAt: NOW - 9 * DAY },
+  ];
+  let nextCursor = "cur_page_2";
+  let hasMore = true;
+
+  const api = {
+    async listConversations({ q = "" } = {}) {
+      const needle = String(q || "").trim().toLowerCase();
+      const match = (it) => !needle || it.title.toLowerCase().includes(needle);
+      return {
+        pinnedItems: serverPinned.filter(match),
+        items: serverItems.filter(match),
+        nextCursor: needle ? null : nextCursor,
+        hasMore: needle ? false : hasMore,
+      };
+    },
+    async pinConversation(cid, pinned) {
+      if (!pinned) {
+        const idx = serverPinned.findIndex((p) => p.cid === cid);
+        if (idx >= 0) {
+          const [moved] = serverPinned.splice(idx, 1);
+          serverItems.push({ ...moved, pinned: false });
+        }
+      }
+      return { ok: true, cid, pinned };
+    },
+    async logout() {
+      return { ok: true };
+    },
+  };
+
+  const sidebar = createSidebar({
+    container: h.container,
+    bannerContainer: h.bannerContainer,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api,
+    doc: h.doc,
+    win: h.win,
+    storage: secStorage,
+    nowFn: () => currentNow,
+    autoLoad: true,
+  });
+
+  await sidebar.mount();
+
+  // Defaults: Pinned static (no toggle button), Recent expanded, Earlier collapsed with 0 rendered rows
+  const pinnedSec = h.container.querySelector('[data-section="pinned"]');
+  assert.ok(pinnedSec);
+  assert.equal(pinnedSec.querySelector('[data-section-toggle]'), null, "Pinned section must be non-collapsible");
+  assert.equal(pinnedSec.querySelectorAll(".gem-ws-conv-item").length, 2);
+
+  const recentSec = h.container.querySelector('[data-section="recent"]');
+  const recentToggle = h.container.querySelector('[data-section-toggle="recent"]');
+  const recentBody = recentSec.querySelector(".gem-ws-section-body");
+  assert.equal(recentSec.getAttribute("data-collapsed"), "false");
+  assert.equal(recentToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(recentToggle.getAttribute("aria-controls"), recentBody.id);
+  assert.equal(recentToggle.querySelector(".gem-ws-section-label").textContent, "Recent");
+  assert.equal(recentBody.hidden, false);
+  assert.equal(recentBody.querySelectorAll(".gem-ws-conv-item").length, 2);
+
+  const earlierSec = h.container.querySelector('[data-section="earlier"]');
+  const earlierToggle = h.container.querySelector('[data-section-toggle="earlier"]');
+  const earlierBody = earlierSec.querySelector(".gem-ws-section-body");
+  assert.equal(earlierSec.getAttribute("data-collapsed"), "true");
+  assert.equal(earlierToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(earlierToggle.getAttribute("aria-controls"), earlierBody.id);
+  assert.equal(earlierToggle.querySelector(".gem-ws-section-label").textContent, "Earlier");
+  assert.equal(earlierBody.hidden, true);
+  assert.equal(earlierBody.querySelectorAll(".gem-ws-conv-item").length, 0, "Collapsed Earlier body must omit child rows");
+
+  // Load more chats hidden while tail section (Earlier) is collapsed
+  assert.equal(h.container.querySelector('[data-sidebar-load-more="true"]'), null);
+  assert.equal(sidebar.getState().recentCollapsed, false);
+  assert.equal(sidebar.getState().earlierCollapsed, true);
+  assert.equal(sidebar.getState().recentCount, 2);
+  assert.equal(sidebar.getState().earlierCount, 2);
+
+  // Active conversation inside collapsed Earlier: stays collapsed, marks toggle with has-active-conv + data-has-active="true"
+  h.store.setActiveConversation("old_4d");
+  const earlierToggleAfterActive = h.container.querySelector('[data-section-toggle="earlier"]');
+  assert.equal(earlierToggleAfterActive.getAttribute("aria-expanded"), "false");
+  assert.equal(earlierToggleAfterActive.getAttribute("data-has-active"), "true");
+  assert.ok(earlierToggleAfterActive.classList.contains("has-active-conv"));
+  assert.equal(h.container.querySelector('[data-section="earlier"]').querySelectorAll(".gem-ws-conv-item").length, 0);
+
+  // Focus Earlier toggle, click to expand -> focus stays on Earlier toggle, rows mount, Load more appears
+  earlierToggleAfterActive.focus();
+  assert.equal(h.doc.activeElement, earlierToggleAfterActive);
+  earlierToggleAfterActive.click();
+  const expandedEarlierToggle = h.container.querySelector('[data-section-toggle="earlier"]');
+  assert.equal(expandedEarlierToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.doc.activeElement, expandedEarlierToggle, "Focus must stay on toggle button across re-render");
+  assert.equal(h.container.querySelector('[data-section="earlier"]').querySelectorAll(".gem-ws-conv-item").length, 2);
+  assert.ok(h.container.querySelector('[data-sidebar-load-more="true"]'), "Load more visible once Earlier expanded");
+
+  // Mobile drawer stays open when toggling Recent/Earlier
+  sidebar.setMobileDrawerOpen(true);
+  assert.equal(h.store.getState().mobileDrawerOpen, true);
+  h.container.querySelector('[data-section-toggle="recent"]').click();
+  assert.equal(h.store.getState().mobileDrawerOpen, true, "Toggling section must never close mobile drawer");
+  assert.equal(h.container.querySelector('[data-section-toggle="recent"]').getAttribute("aria-expanded"), "false");
+  assert.equal(h.container.querySelector('[data-section="recent"]').querySelectorAll(".gem-ws-conv-item").length, 0);
+
+  // Per-device localStorage persistence
+  assert.deepEqual(
+    JSON.parse(secStorage.getItem(SIDEBAR_SECTIONS_STORAGE_KEY)),
+    { v: 1, recentCollapsed: true, earlierCollapsed: false },
+  );
+
+  // Destroy and remount new sidebar -> restores persisted collapse state on first paint
+  sidebar.destroy();
+  const sidebar2 = createSidebar({
+    container: h.container,
+    bannerContainer: h.bannerContainer,
+    store: h.store,
+    drafts: h.drafts,
+    overlays: h.overlays,
+    api,
+    doc: h.doc,
+    win: h.win,
+    storage: secStorage,
+    nowFn: () => currentNow,
+    autoLoad: false,
+  });
+  await sidebar2.mount();
+  assert.equal(sidebar2.getState().recentCollapsed, true);
+  assert.equal(sidebar2.getState().earlierCollapsed, false);
+  assert.equal(h.container.querySelector('[data-section-toggle="recent"]').getAttribute("aria-expanded"), "false");
+  assert.equal(h.container.querySelector('[data-section-toggle="earlier"]').getAttribute("aria-expanded"), "true");
+
+  // Cross-tab storage event sync
+  secStorage.setItem(SIDEBAR_SECTIONS_STORAGE_KEY, JSON.stringify({ v: 1, recentCollapsed: false, earlierCollapsed: true }));
+  h.win.dispatchEvent("storage", { key: SIDEBAR_SECTIONS_STORAGE_KEY });
+  assert.equal(sidebar2.getState().recentCollapsed, false);
+  assert.equal(sidebar2.getState().earlierCollapsed, true);
+  assert.equal(h.container.querySelector('[data-section-toggle="recent"]').getAttribute("aria-expanded"), "true");
+  assert.equal(h.container.querySelector('[data-section-toggle="earlier"]').getAttribute("aria-expanded"), "false");
+
+  // Search auto-expands matching Earlier without mutating localStorage; empty Recent hidden; manual toggle during search is temporary; clearing search restores persisted state
+  await sidebar2.setSearchQuery("legacy", { immediate: true });
+  assert.equal(h.container.querySelector('[data-section="recent"]'), null, "Empty Recent section hidden during search");
+  const searchEarlierToggle = h.container.querySelector('[data-section-toggle="earlier"]');
+  assert.ok(searchEarlierToggle);
+  assert.equal(searchEarlierToggle.getAttribute("aria-expanded"), "true", "Earlier auto-expands during search");
+  assert.equal(h.container.querySelector('[data-section="earlier"]').querySelectorAll(".gem-ws-conv-item").length, 2);
+  assert.deepEqual(
+    JSON.parse(secStorage.getItem(SIDEBAR_SECTIONS_STORAGE_KEY)),
+    { v: 1, recentCollapsed: false, earlierCollapsed: true },
+    "Search auto-expand must not overwrite persisted localStorage",
+  );
+  // Temporary manual collapse during search
+  searchEarlierToggle.click();
+  assert.equal(h.container.querySelector('[data-section-toggle="earlier"]').getAttribute("aria-expanded"), "false");
+  assert.deepEqual(
+    JSON.parse(secStorage.getItem(SIDEBAR_SECTIONS_STORAGE_KEY)),
+    { v: 1, recentCollapsed: false, earlierCollapsed: true },
+  );
+  // Clear search -> restores persisted Recent expanded, Earlier collapsed
+  await sidebar2.setSearchQuery("", { immediate: true });
+  assert.equal(h.container.querySelector('[data-section-toggle="recent"]').getAttribute("aria-expanded"), "true");
+  assert.equal(h.container.querySelector('[data-section-toggle="earlier"]').getAttribute("aria-expanded"), "false");
+
+  // Unpinning a 5-day-old pinned chat moves it into Earlier; unpinning a 1-day-old pinned chat moves it into Recent
+  await sidebar2.togglePinConversation("pin_old_5d", false);
+  await sidebar2.togglePinConversation("pin_recent_1d", false);
+  assert.equal(h.container.querySelector('[data-section="pinned"]'), null, "Empty Pinned section hidden");
+  assert.equal(sidebar2.getState().recentCount, 3);
+  assert.equal(sidebar2.getState().earlierCount, 3);
+
+  // Single-item Earlier -> Recent promotion when updatedAt jumps in place (computeSidebarStructureSignature detects updatedAt change!)
+  h.store.setConversations({
+    pinnedItems: [],
+    items: [{ cid: "solo_old", title: "Solo Old", updatedAt: NOW - 5 * DAY }],
+    nextCursor: null,
+    hasMore: false,
+    append: false,
+  });
+  assert.equal(h.container.querySelector('[data-section="recent"]'), null, "Only >3d -> Recent hidden");
+  assert.ok(h.container.querySelector('[data-section="earlier"]'));
+  assert.equal(h.container.querySelector('[data-section-toggle="earlier"]').getAttribute("aria-expanded"), "false");
+  // Simulate new send bumping updatedAt to NOW
+  h.store.setConversations({
+    pinnedItems: [],
+    items: [{ cid: "solo_old", title: "Solo Old", updatedAt: NOW }],
+    nextCursor: null,
+    hasMore: false,
+    append: false,
+  });
+  assert.equal(h.container.querySelector('[data-section="earlier"]'), null, "Only <3d -> Earlier hidden");
+  assert.ok(h.container.querySelector('[data-section="recent"]'));
+  assert.equal(h.container.querySelector('[data-section="recent"]').querySelectorAll(".gem-ws-conv-item").length, 1);
+
+  // Loading skeleton when total === 0 && conversationsLoading === true; disappears to empty state with zero section headers
+  h.store.setConversations({ pinnedItems: [], items: [], nextCursor: null, hasMore: false, append: false });
+  h.store.setConversationsLoading(true, null);
+  const skel = h.container.querySelector('[data-sidebar-skeleton="true"]');
+  assert.ok(skel, "Loading skeleton must render when total === 0 and loading");
+  assert.equal(skel.getAttribute("aria-busy"), "true");
+  assert.equal(h.container.querySelector('[data-section="recent"]'), null);
+  assert.equal(h.container.querySelector('[data-section="earlier"]'), null);
+
+  h.store.setConversationsLoading(false, null);
+  assert.equal(h.container.querySelector('[data-sidebar-skeleton="true"]'), null);
+  const emptyHist = h.container.querySelector('[data-sidebar-empty="history"]');
+  assert.ok(emptyHist, "Empty history state must render with zero section headers");
+  assert.equal(h.container.querySelector('[data-section="recent"]'), null);
+  assert.equal(h.container.querySelector('[data-section="earlier"]'), null);
+
+  sidebar2.destroy();
   h.overlays.destroy();
   h.store.destroy();
 });

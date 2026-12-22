@@ -57,6 +57,8 @@ export const UI_COPY = deepFreeze({
     adminConsole: "Admin console",
     pinnedSection: "Pinned",
     recentSection: "Recent",
+    earlierSection: "Earlier",
+    loadingChats: "Loading chats",
     loadMoreChats: "Load more chats",
     rename: "Rename",
     pin: "Pin",

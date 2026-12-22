@@ -55,7 +55,7 @@ test("preview falls back to fileType badge for extensionless docx/xlsx/doc/xls",
 
 test("sidebar partition respects upstream rank, unassigned position, newer local send", () => {
   const syncedAt = 10_000;
-  const { recent, pinned } = partitionConversations(
+  const { recent, earlier, unpinned, pinned } = partitionConversations(
     [
       { cid: "pin-old", title: "Pin old", updatedAt: 9_999, upstreamRank: 1, upstreamRankSyncedAt: syncedAt },
       { cid: "pin-new", title: "Pin new", updatedAt: 100, upstreamRank: 0, upstreamRankSyncedAt: syncedAt },
@@ -66,13 +66,32 @@ test("sidebar partition respects upstream rank, unassigned position, newer local
       { cid: "newest", title: "Newest", updatedAt: 100, upstreamRank: 0, upstreamRankSyncedAt: syncedAt },
       { cid: "local-send", title: "Local", updatedAt: 20_000, upstreamRank: 5, upstreamRankSyncedAt: syncedAt },
       { cid: "unranked-old", title: "Unranked", updatedAt: 500, upstreamRank: null, upstreamRankSyncedAt: syncedAt },
-    ]
+    ],
+    { now: 25_000 }
   );
   assert.deepEqual(pinned.map((i) => i.cid), ["pin-new", "pin-old"]);
   assert.deepEqual(
     recent.map((i) => i.cid),
     ["local-send", "newest", "unassigned", "old-poisoned", "unranked-old"]
   );
+  assert.deepEqual(earlier, []);
+  assert.deepEqual(unpinned.map((i) => i.cid), recent.map((i) => i.cid));
+
+  // Explicit 3-day split with real timestamps + rank clamping
+  const realNow = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const THREE_DAYS = 3 * 24 * 60 * 60 * 1000;
+  const split = partitionConversations(
+    [],
+    [
+      { cid: "exact-3d", title: "Exact 3d", updatedAt: realNow - THREE_DAYS },
+      { cid: "over-3d", title: "Over 3d", updatedAt: realNow - THREE_DAYS - 1 },
+      { cid: "fresh-1h", title: "Fresh", updatedAt: realNow - 3_600_000 },
+    ],
+    { now: realNow }
+  );
+  assert.deepEqual(split.recent.map((i) => i.cid), ["fresh-1h", "exact-3d"]);
+  assert.deepEqual(split.earlier.map((i) => i.cid), ["over-3d"]);
+
   // No rank info at all: plain chronological fallback still works.
   const plain = [
     { cid: "a", updatedAt: 100 },
@@ -92,7 +111,8 @@ test("sidebar partition respects upstream rank, unassigned position, newer local
       { cid: "chat-c", title: "Chat C", mode: "chat", originSlotId: "slot-1", updatedAt: 3000, upstreamRank: 0, upstreamRankSyncedAt: 10_000 },
       { cid: "task-d", title: "Task D", mode: "task", hasTask: true, originSlotId: "slot-2", updatedAt: 4000, upstreamRank: null, upstreamRankSyncedAt: 0 },
       { cid: "chat-e-s2", title: "Chat E", mode: "chat", originSlotId: "slot-2", updatedAt: 2500, upstreamRank: 0, upstreamRankSyncedAt: 10_000 },
-    ]
+    ],
+    { now: 25_000 }
   );
   assert.deepEqual(interleavedPinned.map((i) => i.cid), ["pin-task-s2", "pin-chat-s1"]);
   assert.deepEqual(

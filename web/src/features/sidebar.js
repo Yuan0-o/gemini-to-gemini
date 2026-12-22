@@ -36,6 +36,14 @@ export const SIDEBAR_RENAME_MODAL_OVERLAY_ID = "gem-sidebar-rename-modal";
 export const SIDEBAR_SLOT_MODAL_OVERLAY_ID = "gem-sidebar-slot-modal";
 export const SIDEBAR_DEFAULT_PAGE_LIMIT = 40;
 export const SIDEBAR_SEARCH_DEBOUNCE_MS = 220;
+export const SIDEBAR_RECENT_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
+export const SIDEBAR_SECTIONS_STORAGE_KEY = "gem_ui_sidebar_sections_v1";
+export const DEFAULT_SIDEBAR_SECTION_COLLAPSED = Object.freeze({
+  recent: false,
+  earlier: true,
+});
+
+let sidebarInstanceUid = 0;
 
 export const SIDEBAR_NAV_ITEMS = Object.freeze([
   Object.freeze({
@@ -126,6 +134,45 @@ export function getVisibleNavItems(userOrRole) {
   );
 }
 
+function parseTimestampMs(raw) {
+  if (raw === null || raw === undefined || raw === "") return 0;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    if (raw >= 1e9 && raw < 1e12) return Math.trunc(raw * 1000);
+    return Math.trunc(raw);
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      if (n >= 1e9 && n < 1e12) return Math.trunc(n * 1000);
+      return Math.trunc(n);
+    }
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed);
+  }
+  return 0;
+}
+
+export function resolveConversationTimestampMs(item) {
+  if (!item || typeof item !== "object") return 0;
+  const candidates = [
+    item.lastMessageAt,
+    item.last_message_at,
+    item.updatedAt,
+    item.updated_at,
+    item.createdAt,
+    item.created_at,
+  ];
+  for (const cand of candidates) {
+    const ts = parseTimestampMs(cand);
+    if (ts > 0) return ts;
+  }
+  return 0;
+}
+
 function isTaskConversationItem(it) {
   if (!it || typeof it !== "object") return false;
   if (String(it.mode || "").trim().toLowerCase() === "task") return true;
@@ -171,7 +218,7 @@ export function prepareConversationsForChronologicalSort(items) {
     const chronological = [];
 
     for (const it of slotItems) {
-      const updatedAt = Number(it.updatedAt) || 0;
+      const updatedAt = resolveConversationTimestampMs(it);
       const syncedAt = Number(it.upstreamRankSyncedAt) || 0;
       const isTask = isTaskConversationItem(it);
       const rank = rankOf(it);
@@ -280,10 +327,14 @@ export function compareConversationOrder(a, b) {
   return bUpdated - aUpdated;
 }
 
-export function partitionConversations(pinnedItems = [], recentItems = [], { query = "" } = {}) {
+export function partitionConversations(
+  pinnedItems = [],
+  recentItems = [],
+  { query = "", now = Date.now() } = {},
+) {
   const needle = normalizeText(query).toLowerCase();
   const pinned = [];
-  const recent = [];
+  const unpinned = [];
   const seenCids = new Set();
 
   if (Array.isArray(pinnedItems)) {
@@ -307,27 +358,63 @@ export function partitionConversations(pinnedItems = [], recentItems = [], { que
           pinned.push({ ...item, pinned: true });
         }
       } else if (matchesConversationQuery(item, needle)) {
-        recent.push({ ...item, pinned: false });
+        unpinned.push({ ...item, pinned: false });
       }
     }
   }
 
   prepareConversationsForChronologicalSort(pinned);
-  prepareConversationsForChronologicalSort(recent);
+  prepareConversationsForChronologicalSort(unpinned);
   pinned.sort(compareConversationOrder);
-  recent.sort(compareConversationOrder);
+  unpinned.sort(compareConversationOrder);
+
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const cutoffMs = nowMs - SIDEBAR_RECENT_WINDOW_MS;
+  const recent = [];
+  const earlier = [];
+  let seenEarlier = false;
+
+  for (const item of unpinned) {
+    const isActivePending =
+      item.isPending === true ||
+      item.isGenerating === true ||
+      String(item.cid || "").startsWith("__pending__");
+    if (isActivePending) {
+      recent.push(item);
+      continue;
+    }
+    const effectiveTs =
+      Number(item._sortTs) > 0
+        ? Number(item._sortTs)
+        : resolveConversationTimestampMs(item);
+    if (effectiveTs > 0) {
+      if (effectiveTs >= cutoffMs) {
+        recent.push(item);
+      } else {
+        seenEarlier = true;
+        earlier.push(item);
+      }
+    } else if (seenEarlier) {
+      earlier.push(item);
+    } else {
+      recent.push(item);
+    }
+  }
+
   for (const it of pinned) {
     delete it._sortTs;
     delete it._sortSubGroup;
   }
-  for (const it of recent) {
+  for (const it of unpinned) {
     delete it._sortTs;
     delete it._sortSubGroup;
   }
   return {
     pinned,
     recent,
-    total: pinned.length + recent.length,
+    earlier,
+    unpinned,
+    total: pinned.length + unpinned.length,
   };
 }
 
@@ -349,6 +436,8 @@ export function createSidebar(options = {}) {
     api = defaultApiClient,
     doc = globalThis.document ?? null,
     win = globalThis.window ?? null,
+    storage: explicitStorage,
+    nowFn = () => Date.now(),
     pageLimit = SIDEBAR_DEFAULT_PAGE_LIMIT,
     searchDebounceMs = SIDEBAR_SEARCH_DEBOUNCE_MS,
     autoLoad = true,
@@ -464,8 +553,110 @@ export function createSidebar(options = {}) {
   let lastSidebarStructureSig = "";
   let pagehideBound = false;
   let resizeBound = false;
+  let storageBound = false;
   let searchExpanded = false;
   let moreExpanded = false;
+
+  const instanceId = ++sidebarInstanceUid;
+  const sectionStorage =
+    explicitStorage !== undefined
+      ? explicitStorage
+      : win && win.localStorage
+        ? win.localStorage
+        : options?.win === undefined
+          ? (globalThis.localStorage ?? null)
+          : null;
+
+  function readPersistedSectionCollapsed(stStore) {
+    const fallback = {
+      recent: DEFAULT_SIDEBAR_SECTION_COLLAPSED.recent,
+      earlier: DEFAULT_SIDEBAR_SECTION_COLLAPSED.earlier,
+    };
+    if (!stStore || typeof stStore.getItem !== "function") return fallback;
+    try {
+      const raw = stStore.getItem(SIDEBAR_SECTIONS_STORAGE_KEY);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(String(raw));
+      if (!parsed || typeof parsed !== "object") return fallback;
+      return {
+        recent: typeof parsed.recentCollapsed === "boolean" ? parsed.recentCollapsed : fallback.recent,
+        earlier: typeof parsed.earlierCollapsed === "boolean" ? parsed.earlierCollapsed : fallback.earlier,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writePersistedSectionCollapsed(stStore, next) {
+    if (!stStore || typeof stStore.setItem !== "function") return;
+    try {
+      stStore.setItem(
+        SIDEBAR_SECTIONS_STORAGE_KEY,
+        JSON.stringify({
+          v: 1,
+          recentCollapsed: Boolean(next?.recent),
+          earlierCollapsed: Boolean(next?.earlier),
+        }),
+      );
+    } catch {
+      // Ignore storage quota/privacy-mode errors
+    }
+  }
+
+  let sectionCollapsed = readPersistedSectionCollapsed(sectionStorage);
+  let lastWasSearching = Boolean(normalizeText(store.getState().conversationsQuery));
+  let searchCollapseOverrides = { recent: null, earlier: null };
+
+  function isSearchActive(st) {
+    return Boolean(normalizeText(st?.conversationsQuery));
+  }
+
+  function syncSearchOverrideLifecycle(searching) {
+    const nextSearching = Boolean(searching);
+    if (nextSearching !== lastWasSearching) {
+      searchCollapseOverrides = { recent: null, earlier: null };
+      lastWasSearching = nextSearching;
+    }
+  }
+
+  function isSectionEffectiveCollapsed(sectionKey, st) {
+    const searching = isSearchActive(st);
+    syncSearchOverrideLifecycle(searching);
+    if (searching) {
+      return searchCollapseOverrides[sectionKey] !== null
+        ? Boolean(searchCollapseOverrides[sectionKey])
+        : false;
+    }
+    return Boolean(sectionCollapsed[sectionKey]);
+  }
+
+  function toggleSectionCollapsed(sectionKey) {
+    if (sectionKey !== "recent" && sectionKey !== "earlier") return false;
+    const st = store.getState();
+    const searching = isSearchActive(st);
+    syncSearchOverrideLifecycle(searching);
+    const nextCollapsed = !isSectionEffectiveCollapsed(sectionKey, st);
+    if (searching) {
+      searchCollapseOverrides[sectionKey] = nextCollapsed;
+    } else {
+      sectionCollapsed = {
+        ...sectionCollapsed,
+        [sectionKey]: nextCollapsed,
+      };
+      writePersistedSectionCollapsed(sectionStorage, sectionCollapsed);
+    }
+    render();
+    emitStateChange();
+    return nextCollapsed;
+  }
+
+  function handleWindowStorage(ev) {
+    if (destroyed) return;
+    if (ev && ev.key && ev.key !== SIDEBAR_SECTIONS_STORAGE_KEY) return;
+    sectionCollapsed = readPersistedSectionCollapsed(sectionStorage);
+    render();
+    emitStateChange();
+  }
 
   function computeSidebarStructureSignature(st) {
     if (!st || typeof st !== "object") return "";
@@ -480,7 +671,7 @@ export function createSidebar(options = {}) {
         ? arr
             .map(
               (c) =>
-                `${c?.cid || ""}:${c?.title || ""}:${c?.pinned ? 1 : 0}:${c?.isGenerating ? 1 : 0}:${c?.pendingConfirmation ? 1 : 0}:${c?.hasTask ? 1 : 0}:${c?.activeRequestId || ""}`,
+                `${c?.cid || ""}:${c?.title || ""}:${c?.pinned ? 1 : 0}:${c?.isGenerating ? 1 : 0}:${c?.pendingConfirmation ? 1 : 0}:${c?.hasTask ? 1 : 0}:${c?.activeRequestId || ""}:${Number(c?.updatedAt) || 0}:${c?.upstreamRank ?? ""}`,
             )
             .join(",")
         : "";
@@ -501,6 +692,8 @@ export function createSidebar(options = {}) {
       st.conversationsQuery || "",
       hasAnyConversations ? 0 : st.conversationsLoading ? 1 : 0,
       st.conversationsHasMore ? 1 : 0,
+      isSectionEffectiveCollapsed("recent", st) ? 1 : 0,
+      isSectionEffectiveCollapsed("earlier", st) ? 1 : 0,
       u,
       slot,
       updateSig,
@@ -538,6 +731,39 @@ export function createSidebar(options = {}) {
       const rowCid = row.getAttribute?.("data-cid") || "";
       const active = !state.isTemporary && state.view === "chat" && Boolean(rowCid && rowCid === state.cid);
       row.className = active ? "gem-ws-conv-item is-active" : "gem-ws-conv-item";
+    }
+    const partitioned = partitionConversations(
+      state.pinnedConversations,
+      state.conversations,
+      { query: state.conversationsQuery, now: nowFn() },
+    );
+    const activeChatCid = !state.isTemporary && state.view === "chat" && state.cid ? state.cid : "";
+    for (const sectionKey of ["recent", "earlier"]) {
+      const toggleBtn = rootEl.querySelector?.(`[data-section-toggle="${sectionKey}"]`);
+      if (!toggleBtn) continue;
+      const isCollapsed = isSectionEffectiveCollapsed(sectionKey, state);
+      const hasActiveInside = Boolean(
+        isCollapsed &&
+          activeChatCid &&
+          partitioned[sectionKey].some((it) => it.cid === activeChatCid),
+      );
+      toggleBtn.className = hasActiveInside
+        ? "gem-ws-section-toggle has-active-conv"
+        : "gem-ws-section-toggle";
+      toggleBtn.setAttribute("data-has-active", hasActiveInside ? "true" : "false");
+      if (hasActiveInside) {
+        toggleBtn.setAttribute("title", "Contains current chat");
+      } else {
+        toggleBtn.removeAttribute?.("title");
+      }
+      const activeDot = toggleBtn.querySelector?.(".gem-ws-section-active-dot");
+      if (activeDot) {
+        activeDot.hidden = !hasActiveInside;
+      }
+      const srNote = toggleBtn.querySelector?.(".gem-ws-sr-only");
+      if (srNote) {
+        srNote.textContent = hasActiveInside ? " (contains current chat)" : "";
+      }
     }
     return true;
   }
@@ -856,12 +1082,12 @@ export function createSidebar(options = {}) {
         }
       }
 
-      const partitioned = partitionConversations(rawPinned, rawItems, { query: "" });
+      const partitioned = partitionConversations(rawPinned, rawItems, { query: "", now: nowFn() });
       const nextCursor = res?.nextCursor ? String(res.nextCursor) : null;
       const hasMore = Boolean(res?.hasMore && nextCursor);
 
       store.setConversations({
-        items: partitioned.recent,
+        items: partitioned.unpinned,
         pinnedItems: partitioned.pinned,
         nextCursor,
         hasMore,
@@ -880,7 +1106,7 @@ export function createSidebar(options = {}) {
 
       return {
         ok: true,
-        items: partitioned.recent,
+        items: partitioned.unpinned,
         pinnedItems: partitioned.pinned,
         hasMore,
         nextCursor,
@@ -2473,10 +2699,12 @@ export function createSidebar(options = {}) {
     const collapsed = Boolean(state.sidebarCollapsed);
     const mobileOpen = Boolean(state.mobileDrawerOpen);
     const visibleNav = getVisibleNavItems(state.user);
+    const searching = isSearchActive(state);
+    syncSearchOverrideLifecycle(searching);
     const partitioned = partitionConversations(
       state.pinnedConversations,
       state.conversations,
-      { query: state.conversationsQuery },
+      { query: state.conversationsQuery, now: nowFn() },
     );
 
     const prevActive = doc.activeElement;
@@ -2485,6 +2713,7 @@ export function createSidebar(options = {}) {
         (prevActive === searchInputEl ||
           prevActive.getAttribute?.("data-sidebar-search") === "true"),
     );
+    const focusedToggleKey = prevActive?.getAttribute?.("data-section-toggle") || "";
     const prevSelStart = wasSearchFocused ? prevActive.selectionStart : null;
     const prevSelEnd = wasSearchFocused ? prevActive.selectionEnd : null;
 
@@ -2763,7 +2992,7 @@ export function createSidebar(options = {}) {
     }
 
 
-    // History scroll area: pinned + recent + pagination and error retry bar
+    // History scroll area: pinned + collapsible Recent & Earlier + skeleton/empty + pagination and error retry bar
     const scrollArea = doc.createElement("div");
     scrollArea.className = "gem-ws-conv-scroll";
 
@@ -2772,47 +3001,140 @@ export function createSidebar(options = {}) {
       pinnedSec.className = "gem-ws-conv-section";
       pinnedSec.setAttribute("data-section", "pinned");
       const heading = doc.createElement("h4");
-      heading.className = "gem-ws-section-title";
+      heading.className = "gem-ws-section-title gem-ws-section-static-title";
       heading.textContent = UI_COPY.nav.pinnedSection;
       pinnedSec.appendChild(heading);
 
+      const pinnedBody = doc.createElement("div");
+      pinnedBody.className = "gem-ws-section-body";
+      pinnedBody.setAttribute("role", "group");
+      pinnedBody.setAttribute("aria-label", UI_COPY.nav.pinnedSection);
       for (const item of partitioned.pinned) {
-        pinnedSec.appendChild(renderConversationRow(item, true, state.cid));
+        pinnedBody.appendChild(renderConversationRow(item, true, state.cid));
       }
+      pinnedSec.appendChild(pinnedBody);
       scrollArea.appendChild(pinnedSec);
     }
 
-    const recentSec = doc.createElement("section");
-    recentSec.className = "gem-ws-conv-section";
-    recentSec.setAttribute("data-section", "recent");
-    const recentHeadRow = doc.createElement("div");
-    recentHeadRow.className = "gem-ws-section-head-row";
-    const recentHeading = doc.createElement("h4");
-    recentHeading.className = "gem-ws-section-title gem-ws-section-chevron-row";
-    const recentLbl = doc.createElement("span");
-    recentLbl.textContent = UI_COPY.nav.recentSection;
-    const recentChev = doc.createElement("span");
-    recentChev.className = "gem-ws-section-chev";
-    setIconHtml(recentChev, Icons.chevronDown);
-    recentHeading.appendChild(recentLbl);
-    recentHeading.appendChild(recentChev);
-    recentHeadRow.appendChild(recentHeading);
-    recentSec.appendChild(recentHeadRow);
+    const activeChatCid = !state.isTemporary && state.view === "chat" && state.cid ? state.cid : "";
+    const renderCollapsibleHistorySection = (sectionKey, label, items) => {
+      const isCollapsed = isSectionEffectiveCollapsed(sectionKey, state);
+      const hasActiveInside = Boolean(
+        isCollapsed && activeChatCid && items.some((it) => it.cid === activeChatCid),
+      );
+      const bodyId = `gem-ws-sec-${instanceId}-${sectionKey}`;
+
+      const sec = doc.createElement("section");
+      sec.className = "gem-ws-conv-section";
+      sec.setAttribute("data-section", sectionKey);
+      sec.setAttribute("data-collapsed", isCollapsed ? "true" : "false");
+
+      const heading = doc.createElement("h4");
+      heading.className = "gem-ws-section-heading";
+
+      const toggleBtn = doc.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = hasActiveInside
+        ? "gem-ws-section-toggle has-active-conv"
+        : "gem-ws-section-toggle";
+      toggleBtn.setAttribute("data-section-toggle", sectionKey);
+      toggleBtn.setAttribute("data-has-active", hasActiveInside ? "true" : "false");
+      toggleBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+      toggleBtn.setAttribute("aria-controls", bodyId);
+      if (hasActiveInside) {
+        toggleBtn.setAttribute("title", "Contains current chat");
+      }
+
+      const labelSpan = doc.createElement("span");
+      labelSpan.className = "gem-ws-section-label";
+      labelSpan.textContent = label;
+
+      const srNote = doc.createElement("span");
+      srNote.className = "gem-ws-sr-only";
+      srNote.textContent = hasActiveInside ? " (contains current chat)" : "";
+
+      const trail = doc.createElement("span");
+      trail.className = "gem-ws-section-trail";
+
+      const activeDot = doc.createElement("span");
+      activeDot.className = "gem-ws-section-active-dot";
+      activeDot.setAttribute("aria-hidden", "true");
+      activeDot.hidden = !hasActiveInside;
+
+      const chev = doc.createElement("span");
+      chev.className = "gem-ws-section-chev";
+      chev.setAttribute("aria-hidden", "true");
+      setIconHtml(chev, Icons.chevronDown);
+
+      trail.appendChild(activeDot);
+      trail.appendChild(chev);
+      toggleBtn.appendChild(labelSpan);
+      toggleBtn.appendChild(srNote);
+      toggleBtn.appendChild(trail);
+      toggleBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation?.();
+        toggleSectionCollapsed(sectionKey);
+      });
+
+      heading.appendChild(toggleBtn);
+      sec.appendChild(heading);
+
+      const body = doc.createElement("div");
+      body.className = "gem-ws-section-body";
+      body.id = bodyId;
+      body.setAttribute("id", bodyId);
+      body.setAttribute("role", "group");
+      body.setAttribute("aria-label", label);
+      body.hidden = isCollapsed;
+      if (!isCollapsed) {
+        for (const item of items) {
+          body.appendChild(renderConversationRow(item, false, state.cid));
+        }
+      }
+      sec.appendChild(body);
+      scrollArea.appendChild(sec);
+    };
 
     if (partitioned.recent.length > 0) {
-      for (const item of partitioned.recent) {
-        recentSec.appendChild(renderConversationRow(item, false, state.cid));
-      }
-    } else if (partitioned.total === 0 && !state.conversationsLoading) {
-      const emptyEl = doc.createElement("p");
-      emptyEl.className = "gem-ws-conv-empty";
-      emptyEl.setAttribute("data-sidebar-empty", normalizeText(state.conversationsQuery) ? "search" : "history");
-      emptyEl.textContent = normalizeText(state.conversationsQuery)
-        ? UI_COPY.emptyStates.noSearchMatch
-        : UI_COPY.emptyStates.noHistory;
-      recentSec.appendChild(emptyEl);
+      renderCollapsibleHistorySection("recent", UI_COPY.nav.recentSection, partitioned.recent);
     }
-    scrollArea.appendChild(recentSec);
+    if (partitioned.earlier.length > 0) {
+      renderCollapsibleHistorySection("earlier", UI_COPY.nav.earlierSection, partitioned.earlier);
+    }
+
+    if (partitioned.total === 0) {
+      if (state.conversationsLoading) {
+        const skel = doc.createElement("div");
+        skel.className = "gem-ws-conv-skeleton";
+        skel.setAttribute("data-sidebar-skeleton", "true");
+        skel.setAttribute("role", "status");
+        skel.setAttribute("aria-busy", "true");
+        skel.setAttribute("aria-label", UI_COPY.nav.loadingChats);
+
+        const skelHead = doc.createElement("div");
+        skelHead.className = "gem-ws-conv-skeleton-head";
+        skel.appendChild(skelHead);
+
+        for (const pct of ["78%", "62%", "84%", "54%"]) {
+          const skelRow = doc.createElement("div");
+          skelRow.className = "gem-ws-conv-skeleton-row";
+          const skelBar = doc.createElement("span");
+          skelBar.className = "gem-ws-conv-skeleton-bar";
+          skelBar.style?.setProperty?.("width", pct);
+          skelRow.appendChild(skelBar);
+          skel.appendChild(skelRow);
+        }
+        scrollArea.appendChild(skel);
+      } else {
+        const emptyEl = doc.createElement("p");
+        emptyEl.className = "gem-ws-conv-empty";
+        emptyEl.setAttribute("data-sidebar-empty", searching ? "search" : "history");
+        emptyEl.textContent = searching
+          ? UI_COPY.emptyStates.noSearchMatch
+          : UI_COPY.emptyStates.noHistory;
+        scrollArea.appendChild(emptyEl);
+      }
+    }
 
     // Bottom cursor pagination and gentle error retry bar (pagination failures keep the existing list)
     const activeErr = paginationError || listError;
@@ -2841,7 +3163,11 @@ export function createSidebar(options = {}) {
       scrollArea.appendChild(errStrip);
     }
 
-    if (state.conversationsHasMore && state.conversationsCursor) {
+    const tailSectionExpanded =
+      partitioned.earlier.length > 0
+        ? !isSectionEffectiveCollapsed("earlier", state)
+        : !isSectionEffectiveCollapsed("recent", state);
+    if (state.conversationsHasMore && state.conversationsCursor && tailSectionExpanded) {
       const moreBtn = doc.createElement("button");
       moreBtn.type = "button";
       moreBtn.className = "gem-ws-load-more-btn";
@@ -3004,6 +3330,8 @@ export function createSidebar(options = {}) {
           // Ignore selection-restore errors for non-text controls
         }
       }
+    } else if (focusedToggleKey) {
+      rootEl.querySelector?.(`[data-section-toggle="${focusedToggleKey}"]`)?.focus?.();
     }
   }
 
@@ -3066,6 +3394,10 @@ export function createSidebar(options = {}) {
       win.addEventListener("resize", handleWindowResize);
       resizeBound = true;
     }
+    if (!storageBound && win && typeof win.addEventListener === "function") {
+      win.addEventListener("storage", handleWindowStorage);
+      storageBound = true;
+    }
 
     mounted = true;
     render();
@@ -3079,7 +3411,7 @@ export function createSidebar(options = {}) {
     const partitioned = partitionConversations(
       s.pinnedConversations,
       s.conversations,
-      { query: s.conversationsQuery },
+      { query: s.conversationsQuery, now: nowFn() },
     );
     return Object.freeze({
       mounted,
@@ -3096,7 +3428,10 @@ export function createSidebar(options = {}) {
       visibleNavKeys: Object.freeze(getVisibleNavItems(s.user).map((i) => i.key)),
       pinnedCount: partitioned.pinned.length,
       recentCount: partitioned.recent.length,
+      earlierCount: partitioned.earlier.length,
       totalCount: partitioned.total,
+      recentCollapsed: isSectionEffectiveCollapsed("recent", s),
+      earlierCollapsed: isSectionEffectiveCollapsed("earlier", s),
       hasMore: Boolean(s.conversationsHasMore),
       cursor: s.conversationsCursor ?? null,
       query: s.conversationsQuery,
@@ -3141,6 +3476,10 @@ export function createSidebar(options = {}) {
       win.removeEventListener("resize", handleWindowResize);
       resizeBound = false;
     }
+    if (storageBound && win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("storage", handleWindowStorage);
+      storageBound = false;
+    }
     if (containerEl) {
       containerEl.innerHTML = "";
     }
@@ -3164,6 +3503,7 @@ export function createSidebar(options = {}) {
     selectConversation,
     navigateToView,
     toggleCollapse,
+    toggleSectionCollapsed,
     setMobileDrawerOpen,
     openConversationMenu,
     closeConversationMenu,

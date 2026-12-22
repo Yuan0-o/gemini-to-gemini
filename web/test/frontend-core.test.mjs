@@ -193,7 +193,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
     "New chat", "Temporary chat", "Search chats", "Expand sidebar",
     "Collapse sidebar", "Create images", "Gems", "Daily brief",
     "Extensions", "Personalization", "Saved info", "Admin console",
-    "Pinned", "Recent", "Load more chats", "Rename",
+    "Pinned", "Recent", "Earlier", "Loading chats", "Load more chats", "Rename",
     "Pin", "Unpin", "Delete chat", "Light",
     "Dark", "System", "Rose Blush", "Jade Ink", "Log out",
     // Composer and streaming upload (24)

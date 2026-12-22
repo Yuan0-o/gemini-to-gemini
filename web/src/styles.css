@@ -4214,13 +4214,6 @@ html.dark .gem-ws-nav-item.is-active {
   display: flex;
 }
 
-.gem-ws-section-head-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-right: 6px;
-}
-
 .gem-ws-conv-select {
   height: 34px;
   font-size: 13.5px;
@@ -4765,18 +4758,6 @@ html.dark .workspace-split.has-canvas {
   justify-content: center;
 }
 
-.gem-ws-section-chevron-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.gem-ws-section-chev {
-  display: inline-flex;
-  align-items: center;
-  opacity: 0.7;
-}
-
 #app .gem-ws-new-chat-btn {
   background: transparent;
   border: none;
@@ -4842,6 +4823,40 @@ html.dark .workspace-split.has-canvas {
     padding: 0 16px;
     gap: 12px;
     font-size: 15px;
+  }
+
+  #app .gem-ws-section-static-title {
+    height: 34px;
+    padding: 0 16px;
+    font-size: 13.5px;
+    line-height: 18px;
+  }
+
+  #app .gem-ws-section-toggle {
+    height: 40px;
+    min-height: 40px;
+    padding: 0 16px;
+    font-size: 13.5px;
+    line-height: 18px;
+  }
+
+  #app .gem-ws-section-chev svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  #app .gem-ws-conv-item {
+    contain-intrinsic-size: auto 44px;
+  }
+
+  #app .gem-ws-conv-skeleton-row {
+    height: 44px;
+    padding: 0 16px;
+  }
+
+  #app .gem-ws-conv-skeleton-head {
+    margin-left: 16px;
+    margin-right: 16px;
   }
 
   #app .gem-ws-conv-select {
