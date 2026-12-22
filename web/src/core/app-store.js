@@ -159,6 +159,37 @@ export function tierFromSlotStatus(slotStatus) {
   );
 }
 
+export function effectiveTierFromState(state) {
+  if (state?.cid && !state?.isTemporary) {
+    const convTier = normalizeAccountTier(state.activeConvSlotTier || "");
+    if (convTier) return convTier;
+    if (state.activeConvOriginSlotId && Array.isArray(state.allowedSlots)) {
+      const origin = String(state.activeConvOriginSlotId || "").trim();
+      const match = state.allowedSlots.find((s) => {
+        const t = String(s?.target || "").trim();
+        return t === origin || t === `local:${origin}`;
+      });
+      const slotTier = normalizeAccountTier(match?.tier || "");
+      if (slotTier) return slotTier;
+    }
+  }
+  return tierFromSlotStatus(state?.slotStatus);
+}
+
+function slotBlocksNewTask(slotStatus, role, tier) {
+  const policy = String(slotStatus?.taskModePolicy ?? "").toLowerCase();
+  const isShared = Boolean(slotStatus?.isSharedSlot);
+  const forceEnabled = policy === "enabled";
+  const policyBlocks =
+    policy === "disabled" ||
+    (policy === "admin_only" && role !== "admin") ||
+    (policy === "dedicated_only" && isShared && role !== "admin");
+  const negative = !forceEnabled && Boolean(slotStatus?.taskModeNegative || slotStatus?.health?.taskModeNegative);
+  const available = slotStatus?.taskModeAvailable ?? slotStatus?.health?.taskModeAvailable;
+  const conclusiveNonProTier = !forceEnabled && (tier === "free" || tier === "plus");
+  return policyBlocks || negative || (available === false && conclusiveNonProTier);
+}
+
 function sanitizeChatMode(mode) {
   const s = String(mode ?? "").trim().toLowerCase();
   if (s === "task" || s === "agent" || s === "computer") return "task";
@@ -511,6 +542,19 @@ export function createAppStore(options = {}) {
   }
 
   const persistedPrefs = readComposerPrefs();
+  const initialModeValue = CHAT_MODES.includes(sanitizeChatMode(initial.mode))
+    ? sanitizeChatMode(initial.mode)
+    : persistedPrefs.mode || "chat";
+  const initialModelValue =
+    sanitizeModelId(initial.model, tierFromSlotStatus(initial.slotStatus)) ||
+    (initialModeValue === "task" ? persistedPrefs.taskModel : persistedPrefs.chatModel) ||
+    persistedPrefs.model ||
+    "";
+  let memoryZeroPrefs = {
+    mode: persistedPrefs.mode || initialModeValue || "chat",
+    chatModel: persistedPrefs.chatModel || (initialModeValue !== "task" ? normalizePersistedModelId(initialModelValue) : ""),
+    taskModel: persistedPrefs.taskModel || (initialModeValue === "task" ? normalizePersistedModelId(initialModelValue) : ""),
+  };
 
   const initialUser = initial.user ?? null;
   const initialOwnedCids = activeComposerUserId
@@ -525,6 +569,8 @@ export function createAppStore(options = {}) {
     slotRevoked: Boolean(initial.slotRevoked),
     updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
     slotStatus: initial.slotStatus ?? null,
+    activeConvSlotTier: normalizeAccountTier(initial.activeConvSlotTier || ""),
+    activeConvOriginSlotId: normalizeId(initial.activeConvOriginSlotId),
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
     resolvedTheme: resolveTheme(initialThemeMode),
@@ -550,14 +596,8 @@ export function createAppStore(options = {}) {
     conversationsError: initial.conversationsError ?? null,
     activeStream: createIdleStream(0),
     queueState: null,
-    mode: CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode || "chat",
-    model:
-      sanitizeModelId(initial.model, tierFromSlotStatus(initial.slotStatus)) ||
-      ((CHAT_MODES.includes(sanitizeChatMode(initial.mode)) ? sanitizeChatMode(initial.mode) : persistedPrefs.mode) === "task"
-        ? persistedPrefs.taskModel
-        : persistedPrefs.chatModel) ||
-      persistedPrefs.model ||
-      "",
+    mode: initialModeValue,
+    model: initialModelValue,
     models: Array.isArray(initial.models)
       ? filterModelsForTier(initial.models, tierFromSlotStatus(initial.slotStatus))
       : [],
@@ -822,9 +862,16 @@ export function createAppStore(options = {}) {
       patch.viewParams = {};
       patch.mobileDrawerOpen = false;
       patch.slotStatus = null;
+      patch.activeConvSlotTier = "";
+      patch.activeConvOriginSlotId = "";
       patch.models = [];
       patch.mode = prefs.mode || "chat";
       patch.model = (patch.mode === "task" ? prefs.taskModel : prefs.chatModel) || prefs.model || "";
+      memoryZeroPrefs = {
+        mode: patch.mode,
+        chatModel: prefs.chatModel || "",
+        taskModel: prefs.taskModel || "",
+      };
       patch.tools = [];
       patch.activeGemId = null;
       patch.activePanel = PANEL_MODES.NONE;
@@ -938,38 +985,45 @@ export function createAppStore(options = {}) {
       }
     }
     const tier = tierFromSlotStatus(next);
+    const nextStatePreview = { ...state, slotStatus: next };
+    const effectiveTier = effectiveTierFromState(nextStatePreview);
+    const savedCidPref = state.cid && !state.isTemporary ? getConversationPrefs(state.cid) : null;
+    const savedModelCandidate =
+      savedCidPref?.model && (!savedCidPref.mode || savedCidPref.mode === state.mode)
+        ? savedCidPref.model
+        : "";
+    let nextModel = state.model;
+    if (effectiveTier) {
+      if (state.mode === "task") {
+        const policy = String(next?.taskModePolicy ?? state.slotStatus?.taskModePolicy ?? "").toLowerCase();
+        const forceEnabled = policy === "enabled";
+        const wanted =
+          savedModelCandidate === "carbon" && effectiveTier === "ultra"
+            ? "carbon"
+            : state.model || savedModelCandidate;
+        nextModel =
+          coerceTaskModel(wanted, effectiveTier) ||
+          (forceEnabled ? coerceTaskModel(wanted, "plus") : "") ||
+          state.model;
+      } else if (savedModelCandidate === "carbon" && effectiveTier === "ultra") {
+        nextModel = "carbon";
+      } else if (state.model) {
+        nextModel = sanitizeModelId(state.model, effectiveTier);
+      }
+    }
     const patch = {
       slotStatus: next,
-      ...(tier
-        ? {
-            models: filterModelsForTier(state.models, tier),
-            model: state.model ? sanitizeModelId(state.model, tier) : state.model,
-          }
-        : {}),
+      ...(tier ? { models: filterModelsForTier(state.models, tier) } : {}),
+      ...(effectiveTier && nextModel !== state.model ? { model: nextModel } : {}),
     };
     if (state.mode === "task") {
-      const effectiveTier = tier || tierFromSlotStatus(state.slotStatus);
-      // Align with taskModeAvailableFromState: a stale taskModeAvailable:false
-      // on a Pro/Ultra slot must NOT silently flip Task back to Chat. Only
-      // reset on a new conversation when policy explicitly restricts Task,
-      // upstream conclusively reports taskModeNegative (unless policy is
-      // "enabled"), or tier is conclusively Free/Plus with available === false
-      // (unless policy is "enabled").
       const policy = String(next?.taskModePolicy ?? state.slotStatus?.taskModePolicy ?? "").toLowerCase();
-      const isShared = Boolean(next?.isSharedSlot ?? state.slotStatus?.isSharedSlot);
       const forceEnabled = policy === "enabled";
       const taskModel =
         coerceTaskModel(patch.model || state.model, effectiveTier) ||
         (forceEnabled ? coerceTaskModel(patch.model || state.model, "plus") : null);
       if (taskModel) patch.model = taskModel;
-      const policyBlocks =
-        policy === "disabled" ||
-        (policy === "admin_only" && state.role !== "admin") ||
-        (policy === "dedicated_only" && isShared && state.role !== "admin");
-      const negative = !forceEnabled && Boolean(next?.taskModeNegative || next?.health?.taskModeNegative);
-      const available = next?.taskModeAvailable ?? next?.health?.taskModeAvailable;
-      const conclusiveNonProTier = !forceEnabled && (effectiveTier === "free" || effectiveTier === "plus");
-      const shouldResetToChat = policyBlocks || negative || (available === false && conclusiveNonProTier);
+      const shouldResetToChat = slotBlocksNewTask(next || state.slotStatus, state.role, tier || tierFromSlotStatus(state.slotStatus));
       if (shouldResetToChat && !state.cid && (state.activeTurns || []).length === 0) {
         patch.mode = "chat";
       }
@@ -1026,6 +1080,7 @@ export function createAppStore(options = {}) {
     closeCanvasPanel({ reason: "logout" });
     activeComposerUserId = "";
     streamEpoch += 1;
+    memoryZeroPrefs = { mode: "chat", chatModel: "", taskModel: "" };
     commit({
       user: null,
       role: "guest",
@@ -1035,6 +1090,8 @@ export function createAppStore(options = {}) {
       slotRevoked: false,
       updateInfo: null,
       slotStatus: null,
+      activeConvSlotTier: "",
+      activeConvOriginSlotId: "",
       view: "chat",
       viewParams: {},
       cid: "",
@@ -1127,7 +1184,13 @@ export function createAppStore(options = {}) {
     streamEpoch += 1;
     const patch = {
       cid: nextCid,
-      ...(cidChanged ? { taskPanelState: createInitialTaskPanelState() } : {}),
+      ...(cidChanged
+        ? {
+            taskPanelState: createInitialTaskPanelState(),
+            activeConvSlotTier: "",
+            activeConvOriginSlotId: "",
+          }
+        : {}),
       ...(nextTemp && state.mode === "task" ? { mode: "chat" } : {}),
       isTemporary: nextTemp,
       tempId: nextTempId,
@@ -1148,6 +1211,35 @@ export function createAppStore(options = {}) {
     }
     const isTemp = Boolean(temporary);
     const resolvedTempId = isTemp ? (normalizeId(tempId) || generateFallbackId("temp")) : null;
+    const prefs = readComposerPrefs();
+    const tier = tierFromSlotStatus(state.slotStatus);
+    const prefMode = prefs.mode || memoryZeroPrefs.mode || "chat";
+    const prefChatModel = prefs.chatModel || memoryZeroPrefs.chatModel || "";
+    const prefTaskModel = prefs.taskModel || memoryZeroPrefs.taskModel || "";
+    let nextMode;
+    let nextModel;
+    if (isTemp) {
+      nextMode = "chat";
+      const wantedChat = prefChatModel || "auto";
+      nextModel = (tier ? sanitizeModelId(wantedChat, tier) : wantedChat) || "auto";
+    } else {
+      nextMode = prefMode === "task" ? "task" : "chat";
+      if (nextMode === "task" && slotBlocksNewTask(state.slotStatus, state.role, tier)) {
+        nextMode = "chat";
+      }
+      if (nextMode === "task") {
+        const forceEnabled = String(state.slotStatus?.taskModePolicy ?? "").toLowerCase() === "enabled";
+        const wantedTask = prefTaskModel || (state.mode === "task" ? state.model : "");
+        nextModel =
+          coerceTaskModel(wantedTask, tier) ||
+          (forceEnabled ? coerceTaskModel(wantedTask, "plus") : "") ||
+          coerceTaskModel("neon", tier || "pro") ||
+          "helium";
+      } else {
+        const wantedChat = prefChatModel || "auto";
+        nextModel = (tier ? sanitizeModelId(wantedChat, tier) : wantedChat) || "auto";
+      }
+    }
     streamEpoch += 1;
     commit({
       view: "chat",
@@ -1155,12 +1247,18 @@ export function createAppStore(options = {}) {
       cid: "",
       isTemporary: isTemp,
       tempId: resolvedTempId,
+      activeConvSlotTier: "",
+      activeConvOriginSlotId: "",
       activeTurns: [],
       activeStream: createIdleStream(streamEpoch),
       queueState: null,
       mobileDrawerOpen: false,
       taskPanelState: createInitialTaskPanelState(),
-      ...(isTemp && state.mode === "task" ? { mode: "chat" } : {}),
+      mode: nextMode,
+      model: nextModel,
+      ...(nextMode === "task"
+        ? { tools: (state.tools || []).filter((t) => !TASK_MEDIA_TOOLS.includes(t)) }
+        : {}),
     });
   }
 
@@ -1379,7 +1477,7 @@ export function createAppStore(options = {}) {
     }
     const prefs = readComposerPrefs();
     const patch = { mode };
-    const tier = tierFromSlotStatus(state.slotStatus);
+    const tier = effectiveTierFromState(state);
     // Remember the outgoing mode's model, restore the incoming mode's.
     const outgoingModel = normalizePersistedModelId(state.model);
     const nextPrefs = {
@@ -1390,22 +1488,100 @@ export function createAppStore(options = {}) {
     };
     if (mode === "task") {
       // Auto cannot run Task; media tools are Chat-only.
-      const wanted = prefs.taskModel || state.model;
-      const taskModel = coerceTaskModel(wanted, tier);
+      const wanted = prefs.taskModel || memoryZeroPrefs.taskModel || state.model;
+      const forceEnabled = String(state.slotStatus?.taskModePolicy ?? "").toLowerCase() === "enabled";
+      const taskModel = coerceTaskModel(wanted, tier) || (forceEnabled ? coerceTaskModel(wanted, "plus") : null);
       if (taskModel) patch.model = taskModel;
       patch.tools = (state.tools || []).filter((t) => !TASK_MEDIA_TOOLS.includes(t));
       if (patch.model) nextPrefs.taskModel = patch.model;
     } else {
-      const wanted = prefs.chatModel || "";
+      const wanted = prefs.chatModel || memoryZeroPrefs.chatModel || "";
       if (wanted) patch.model = sanitizeModelId(wanted, tier) || wanted;
       if (patch.model) nextPrefs.chatModel = patch.model;
     }
     if (patch.model) nextPrefs.model = patch.model;
+    memoryZeroPrefs = {
+      mode,
+      chatModel: nextPrefs.chatModel || memoryZeroPrefs.chatModel || "",
+      taskModel: nextPrefs.taskModel || memoryZeroPrefs.taskModel || "",
+    };
     writeComposerPrefs(nextPrefs);
     if (state.cid) {
       recordConversationPrefs(state.cid, { mode, ...(patch.model ? { model: patch.model } : {}) });
     }
     commit(patch);
+  }
+
+  function applyConversationContext({
+    cid = "",
+    mode = "",
+    model = "",
+    accountTier = "",
+    originSlotId = "",
+    persistCidPrefs = true,
+  } = {}) {
+    const cleanCid = normalizeId(cid || state.cid);
+    const sameCid = Boolean(cleanCid && cleanCid === state.cid);
+    const cleanOriginSlotId =
+      normalizeId(originSlotId) || (sameCid ? state.activeConvOriginSlotId : "");
+    const cleanConvTier =
+      normalizeAccountTier(accountTier) || (sameCid ? state.activeConvSlotTier : "");
+
+    const lookupAllowedSlotTier = (slotId) => {
+      if (!slotId || !Array.isArray(state.allowedSlots)) return "";
+      const match = state.allowedSlots.find((s) => {
+        const t = String(s?.target || "").trim();
+        return t === slotId || t === `local:${slotId}`;
+      });
+      return normalizeAccountTier(match?.tier || "");
+    };
+    const tier = cleanConvTier || lookupAllowedSlotTier(cleanOriginSlotId) || tierFromSlotStatus(state.slotStatus);
+
+    const parsedMode = sanitizeChatMode(mode);
+    const nextMode =
+      parsedMode === "task"
+        ? "task"
+        : parsedMode === "chat"
+          ? "chat"
+          : state.mode;
+
+    const prefs = readComposerPrefs();
+    const savedCid = cleanCid ? getConversationPrefs(cleanCid) : null;
+    const rawIncomingModel = normalizePersistedModelId(model);
+    const rawWanted =
+      rawIncomingModel ||
+      (savedCid && (!savedCid.mode || savedCid.mode === nextMode) ? savedCid.model : "");
+
+    let nextModel;
+    let nextTools = state.tools;
+    if (nextMode === "task") {
+      const wantedTask =
+        (rawWanted && rawWanted !== "auto" ? rawWanted : "") ||
+        prefs.taskModel ||
+        memoryZeroPrefs.taskModel ||
+        (state.mode === "task" && state.model !== "auto" ? state.model : "");
+      nextModel =
+        coerceTaskModel(wantedTask, tier) ||
+        coerceTaskModel("neon", tier || "pro") ||
+        "helium";
+      nextTools = (state.tools || []).filter((t) => !TASK_MEDIA_TOOLS.includes(t));
+    } else {
+      const wantedChat = rawWanted || prefs.chatModel || memoryZeroPrefs.chatModel || "auto";
+      nextModel = (tier ? sanitizeModelId(wantedChat, tier) : wantedChat) || "auto";
+    }
+
+    if (persistCidPrefs && cleanCid && !state.isTemporary) {
+      const modelToPersist = !tier && rawWanted === "carbon" ? "carbon" : nextModel;
+      recordConversationPrefs(cleanCid, { mode: nextMode, model: modelToPersist });
+    }
+
+    commit({
+      mode: nextMode,
+      model: nextModel,
+      activeConvSlotTier: cleanConvTier,
+      activeConvOriginSlotId: cleanOriginSlotId,
+      tools: nextTools,
+    });
   }
 
   function setTaskPanelState(patch = {}) {
@@ -1427,9 +1603,20 @@ export function createAppStore(options = {}) {
   }
 
   function setModel(modelId) {
-    const cleanModel = sanitizeModelId(modelId, tierFromSlotStatus(state.slotStatus));
+    const tier = effectiveTierFromState(state);
+    const forceEnabled = String(state.slotStatus?.taskModePolicy ?? "").toLowerCase() === "enabled";
+    const cleanModel =
+      state.mode === "task"
+        ? coerceTaskModel(modelId, tier) ||
+          (forceEnabled ? coerceTaskModel(modelId, "plus") : "") ||
+          sanitizeModelId(modelId, tier)
+        : sanitizeModelId(modelId, tier);
     if (cleanModel) {
       const prefs = readComposerPrefs();
+      memoryZeroPrefs = {
+        ...memoryZeroPrefs,
+        ...(state.mode === "task" ? { taskModel: cleanModel } : { chatModel: cleanModel }),
+      };
       writeComposerPrefs({
         ...prefs,
         model: cleanModel,
@@ -1444,12 +1631,41 @@ export function createAppStore(options = {}) {
 
   function setModels(models, tier = tierFromSlotStatus(state.slotStatus)) {
     const cleanTier = normalizeAccountTier(tier);
+    const nextSlotStatus =
+      cleanTier && state.slotStatus
+        ? { ...state.slotStatus, accountTier: cleanTier }
+        : state.slotStatus;
+    const effectiveTier = effectiveTierFromState({
+      ...state,
+      slotStatus: nextSlotStatus,
+    }) || cleanTier;
+    const savedCidPref = state.cid && !state.isTemporary ? getConversationPrefs(state.cid) : null;
+    const savedModelCandidate =
+      savedCidPref?.model && (!savedCidPref.mode || savedCidPref.mode === state.mode)
+        ? savedCidPref.model
+        : "";
+    let nextModel = state.model;
+    if (effectiveTier) {
+      if (state.mode === "task") {
+        const forceEnabled = String(nextSlotStatus?.taskModePolicy ?? "").toLowerCase() === "enabled";
+        const wanted =
+          savedModelCandidate === "carbon" && effectiveTier === "ultra"
+            ? "carbon"
+            : state.model || savedModelCandidate;
+        nextModel =
+          coerceTaskModel(wanted, effectiveTier) ||
+          (forceEnabled ? coerceTaskModel(wanted, "plus") : "") ||
+          state.model;
+      } else if (savedModelCandidate === "carbon" && effectiveTier === "ultra") {
+        nextModel = "carbon";
+      } else if (state.model) {
+        nextModel = sanitizeModelId(state.model, effectiveTier);
+      }
+    }
     commit({
       models: Array.isArray(models) ? filterModelsForTier(models, tier) : [],
-      ...(state.model ? { model: sanitizeModelId(state.model, tier) } : {}),
-      ...(cleanTier && state.slotStatus
-        ? { slotStatus: { ...state.slotStatus, accountTier: cleanTier } }
-        : {}),
+      ...(nextModel !== state.model ? { model: nextModel } : {}),
+      ...(cleanTier && state.slotStatus ? { slotStatus: nextSlotStatus } : {}),
     });
   }
 
@@ -1621,6 +1837,7 @@ export function createAppStore(options = {}) {
     markQueueCancelError,
     clearQueueState,
     setMode,
+    applyConversationContext,
     setTaskPanelState,
     setModel,
     setModels,

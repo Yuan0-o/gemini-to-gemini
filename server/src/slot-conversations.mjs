@@ -20,6 +20,7 @@ import {
 } from "./turn-extractor.mjs";
 import { StreamGenerateFrameDecoder } from "./stream-rpc-parser.mjs";
 import { isGeminiAppUrl, isGoogleAuthUrl } from "./gemini-auth-state.mjs";
+import { hasTaskTurnSignals } from "./task-policy.mjs";
 
 /**
  * Conversation Pagination, Pinning, Search, Reading, Mutation, Media Token Refresh & Temporary Chat Engine (M03).
@@ -2163,6 +2164,11 @@ async function extractRawConversationFromUpstream(
             const planStatusText = planPillEl
               ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
               : "";
+            const hasRemyDom = Boolean(
+              document.querySelector(
+                "remy-plan-pill, .remy-plan-pill, remy-goal-status-footer, [data-test-id='remy-goal-status-footer'], spark-thinking-steps, remy-elicitation-card, remy-confirmation-card-v2, remy-confirmation-card, remy-output-artifact-card, remy-artifact-card, remy-scheduled-task-chip, remy-task-card"
+              )
+            );
             // Detect active model label from Gemini's composer model pill (e.g. "Neon", "Helium", "Auto")
             const modeBtn =
               document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
@@ -2187,9 +2193,20 @@ async function extractRawConversationFromUpstream(
               .trim();
             const pathname = String(location.pathname || "");
             const m = pathname.match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
+            const pageCid = m ? m[1] : "";
+            const cleanPageCid = pageCid.replace(/^c_/, "");
+            const sidebarIsAgentLink = Boolean(
+              cleanPageCid &&
+                Array.from(document.querySelectorAll('a[href*="/agent/"]')).some((a) => {
+                  const h = String(a.getAttribute("href") || "");
+                  return h.includes(`/agent/${pageCid}`) || h.includes(`/agent/${cleanPageCid}`);
+                })
+            );
             return {
-              pageCid: m ? m[1] : "",
+              pageCid,
               isAgentRoute: /^\/(?:u\/\d+\/)?agent\//i.test(pathname),
+              hasRemyDom,
+              sidebarIsAgentLink,
               title: rawTitle || "Gemini",
               isUpstreamGenerating: stopVisible,
               hasComputerUse: Boolean(compVisible),
@@ -2239,6 +2256,11 @@ async function extractRawConversationFromUpstream(
               const planStatusText = planPillEl
                 ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
                 : "";
+              const hasRemyDom = Boolean(
+                document.querySelector(
+                  "remy-plan-pill, .remy-plan-pill, remy-goal-status-footer, [data-test-id='remy-goal-status-footer'], spark-thinking-steps, remy-elicitation-card, remy-confirmation-card-v2, remy-confirmation-card, remy-output-artifact-card, remy-artifact-card, remy-scheduled-task-chip, remy-task-card"
+                )
+              );
               const modeBtn =
                 document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
                 document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn") ||
@@ -2262,9 +2284,20 @@ async function extractRawConversationFromUpstream(
                 .trim();
               const pathname = String(location.pathname || "");
               const m = pathname.match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
+              const pageCid = m ? m[1] : "";
+              const cleanPageCid = pageCid.replace(/^c_/, "");
+              const sidebarIsAgentLink = Boolean(
+                cleanPageCid &&
+                  Array.from(document.querySelectorAll('a[href*="/agent/"]')).some((a) => {
+                    const h = String(a.getAttribute("href") || "");
+                    return h.includes(`/agent/${pageCid}`) || h.includes(`/agent/${cleanPageCid}`);
+                  })
+              );
               return {
-                pageCid: m ? m[1] : "",
+                pageCid,
                 isAgentRoute: /^\/(?:u\/\d+\/)?agent\//i.test(pathname),
+                hasRemyDom,
+                sidebarIsAgentLink,
                 title: rawTitle || "Gemini",
                 isUpstreamGenerating: stopVisible,
                 hasComputerUse: Boolean(compVisible),
@@ -2401,17 +2434,31 @@ async function extractRawConversationFromUpstream(
           }
         }
         const realHasComputerUse = Boolean(extracted?.hasComputerUse);
-        const activeModel = String(extracted?.activeModel || "").trim();
+        const turnGoalLabel =
+          [...rawTurns]
+            .reverse()
+            .find((t) => t?.role === "model" && t?.goalStatus?.label)?.goalStatus?.label || "";
+        const effectivePlanStatus = planStatusStr || String(turnGoalLabel || "").trim();
         const detectedMode =
-          Boolean(extracted?.isAgentRoute) || realHasComputerUse || Boolean(planStatusStr)
+          knownTaskCid ||
+          Boolean(extracted?.isAgentRoute) ||
+          Boolean(extracted?.hasRemyDom) ||
+          Boolean(extracted?.sidebarIsAgentLink) ||
+          realHasComputerUse ||
+          Boolean(effectivePlanStatus) ||
+          hasTaskTurnSignals(rawTurns)
             ? "task"
             : "chat";
+        let activeModel = String(extracted?.activeModel || "").trim();
+        if (detectedMode === "task" && activeModel.toLowerCase() === "auto") {
+          activeModel = "";
+        }
         if (detectedMode === "task") {
           rt?.rememberTaskCid?.(cid);
         }
         const taskMeta = {
           hasComputerUse: realHasComputerUse,
-          planStatusText: planStatusStr,
+          planStatusText: effectivePlanStatus,
           pendingConfirmation,
           ...(activeModel ? { model: activeModel } : {}),
           mode: detectedMode,
@@ -3838,6 +3885,19 @@ export async function extractLiveConversationFromOpenPage(
       const planStatusText = planPillEl
         ? String(planPillEl.textContent || "").replace(/\s+/g, " ").trim()
         : "";
+      const hasRemyDom = Boolean(
+        document.querySelector(
+          "remy-plan-pill, .remy-plan-pill, remy-goal-status-footer, [data-test-id='remy-goal-status-footer'], spark-thinking-steps, remy-elicitation-card, remy-confirmation-card-v2, remy-confirmation-card, remy-output-artifact-card, remy-artifact-card, remy-scheduled-task-chip, remy-task-card"
+        )
+      );
+      const cleanPageCid = pageCid.replace(/^c_/, "");
+      const sidebarIsAgentLink = Boolean(
+        cleanPageCid &&
+          Array.from(document.querySelectorAll('a[href*="/agent/"]')).some((a) => {
+            const h = String(a.getAttribute("href") || "");
+            return h.includes(`/agent/${pageCid}`) || h.includes(`/agent/${cleanPageCid}`);
+          })
+      );
       const modeBtn =
         document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
         document.querySelector("bard-mode-switcher button, .model-selector-button, input-area-v2 .logo-pill-btn");
@@ -3859,6 +3919,8 @@ export async function extractLiveConversationFromOpenPage(
         __g2gLiveExtract: true,
         pageCid,
         isAgentRoute,
+        hasRemyDom,
+        sidebarIsAgentLink,
         title: rawTitle || "Gemini",
         isUpstreamGenerating: stopVisible,
         hasComputerUse: Boolean(compVisible),
@@ -3897,19 +3959,34 @@ export async function extractLiveConversationFromOpenPage(
       Boolean(rt?.waitingForUser?.active)
   );
   const planStatusStr = String(extracted.planStatusText || "").trim();
+  const turnGoalLabel =
+    [...rawTurns]
+      .reverse()
+      .find((t) => t?.role === "model" && t?.goalStatus?.label)?.goalStatus?.label || "";
+  const effectivePlanStatus = planStatusStr || String(turnGoalLabel || "").trim();
   const isUpstreamGenerating = Boolean(extracted.isUpstreamGenerating && !pendingConfirmation);
   const realHasComputerUse = Boolean(extracted.hasComputerUse);
-  const activeModel = String(extracted.activeModel || "").trim();
+  const knownTaskCid = Boolean(runtime?.isKnownTaskCid?.(normCid));
   const detectedMode =
-    Boolean(extracted.isAgentRoute) || realHasComputerUse || Boolean(planStatusStr)
+    knownTaskCid ||
+    Boolean(extracted.isAgentRoute) ||
+    Boolean(extracted.hasRemyDom) ||
+    Boolean(extracted.sidebarIsAgentLink) ||
+    realHasComputerUse ||
+    Boolean(effectivePlanStatus) ||
+    hasTaskTurnSignals(rawTurns)
       ? "task"
       : "chat";
+  let activeModel = String(extracted.activeModel || "").trim();
+  if (detectedMode === "task" && activeModel.toLowerCase() === "auto") {
+    activeModel = "";
+  }
   if (detectedMode === "task") {
     runtime?.rememberTaskCid?.(normCid);
   }
   const taskMeta = {
     hasComputerUse: realHasComputerUse,
-    planStatusText: planStatusStr,
+    planStatusText: effectivePlanStatus,
     pendingConfirmation,
     ...(activeModel ? { model: activeModel } : {}),
     mode: detectedMode,

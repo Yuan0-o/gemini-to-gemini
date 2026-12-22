@@ -50,6 +50,7 @@ import {
   refreshMediaTokens,
 } from "./slot-conversations.mjs";
 import { createLocalTextCacheStore } from "./local-text-cache.mjs";
+import { hasTaskTurnSignals } from "./task-policy.mjs";
 import {
   streamChatMessage,
   stopGeneration,
@@ -2020,7 +2021,8 @@ export class GeminiSlotRuntime {
         rawRec &&
         (String(rawRec.mode || "").trim().toLowerCase() === "task" ||
           String(rawRec.taskMeta?.mode || "").trim().toLowerCase() === "task" ||
-          rawRec.taskMeta?.hasComputerUse === true)
+          rawRec.taskMeta?.hasComputerUse === true ||
+          hasTaskTurnSignals(rawRec.turns, rawRec.taskMeta))
       ) {
         this.rememberTaskCid(normCid);
         return true;
@@ -4828,18 +4830,22 @@ export class SlotPoolManager extends EventEmitter {
     else if (ownerFilterUserId === "__unowned__") { where.push("(uc.user_id = '' OR uc.user_id IS NULL)"); }
     else if (ownerFilterUserId) { where.push("uc.user_id = ?"); params.push(String(ownerFilterUserId)); }
     if (pinnedOnly) where.push("uc.is_pinned = 1");
+    let hasCacheTable = false;
+    let hasSearchText = false;
+    try {
+      hasCacheTable = Boolean(
+        this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cached_conversation_texts'").get()
+      );
+      if (hasCacheTable) {
+        hasSearchText = this.db
+          .prepare("PRAGMA table_info(cached_conversation_texts)")
+          .all()
+          .some((c) => c.name === "search_text");
+      }
+    } catch {}
     const q = String(query || "").trim();
     if (q) {
       const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
-      let hasCacheTable = false;
-      let hasSearchText = false;
-      try {
-        hasCacheTable = Boolean(this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='cached_conversation_texts'").get());
-        if (hasCacheTable) {
-          hasSearchText = this.db.prepare("PRAGMA table_info(cached_conversation_texts)").all()
-            .some((c) => c.name === "search_text");
-        }
-      } catch {}
       if (hasCacheTable && hasSearchText) {
         where.push(`(uc.title LIKE ? ESCAPE '\\' OR uc.snippet LIKE ? ESCAPE '\\' OR EXISTS (
           SELECT 1 FROM cached_conversation_texts c WHERE c.slot_id = uc.slot_id AND c.cid = uc.cid AND c.search_text LIKE ? ESCAPE '\\'))`);
@@ -4860,9 +4866,34 @@ export class SlotPoolManager extends EventEmitter {
           this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='logical_conversations'").get()
         );
       } catch {}
-      const modeExpr = hasLogicalTable
-        ? `COALESCE(NULLIF(uc.mode, ''), (SELECT l.mode FROM logical_conversations l WHERE (uc.local_conv_id <> '' AND l.local_conv_id = uc.local_conv_id) OR (l.active_slot_id = uc.slot_id AND l.upstream_conv_id = uc.cid) LIMIT 1), '')`
-        : `COALESCE(uc.mode, '')`;
+      const logicalTaskClause = hasLogicalTable
+        ? `WHEN EXISTS (
+             SELECT 1 FROM logical_conversations l
+              WHERE ((uc.local_conv_id <> '' AND l.local_conv_id = uc.local_conv_id)
+                     OR (l.active_slot_id = uc.slot_id AND l.upstream_conv_id = uc.cid))
+                AND l.mode = 'task'
+           ) THEN 'task'`
+        : "";
+      const cacheTaskClause = hasCacheTable
+        ? `WHEN EXISTS (
+             SELECT 1 FROM cached_conversation_texts c
+              WHERE c.slot_id = uc.slot_id AND c.cid = uc.cid
+                AND (c.task_meta_json LIKE '%"mode":"task"%'
+                     OR c.task_meta_json LIKE '%"hasComputerUse":true%'
+                     OR (c.task_meta_json LIKE '%"planStatusText":"%' AND c.task_meta_json NOT LIKE '%"planStatusText":""%')
+                     OR c.task_meta_json LIKE '%"pendingConfirmation":true%'
+                     OR c.turns_json LIKE '%"goalStatus":{%"%'
+                     OR (c.turns_json LIKE '%"steps":[{%' AND json_valid(c.turns_json) AND EXISTS (
+                       SELECT 1 FROM json_each(c.turns_json) jt
+                        WHERE json_array_length(json_extract(jt.value, '$.thinking.steps')) > 0
+                     ))
+                     OR c.turns_json LIKE '%"actionConfirmation":{%"%'
+                     OR c.turns_json LIKE '%"waitingForUser":{"active":true%'
+                     OR c.turns_json LIKE '%"source":"artifact"%'
+                     OR c.turns_json LIKE '%"remy-%')
+           ) THEN 'task'`
+        : "";
+      const modeExpr = `CASE WHEN uc.mode = 'task' THEN 'task' ${logicalTaskClause} ${cacheTaskClause} ELSE COALESCE(uc.mode, '') END`;
       const fetchLimit = Math.min(2000, Math.max(500, off + lim + 250));
       const rows = this.db.prepare(
         `SELECT uc.cid, uc.slot_id, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
@@ -4875,7 +4906,7 @@ export class SlotPoolManager extends EventEmitter {
             CASE
               WHEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > COALESCE(uc.upstream_rank_synced_at, 0)
                 AND COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > 0 THEN 0
-              WHEN uc.mode = 'task' OR uc.upstream_rank IS NOT NULL THEN 1
+              WHEN (${modeExpr}) = 'task' OR uc.upstream_rank IS NOT NULL THEN 1
               ELSE 2
             END ASC,
             COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC,

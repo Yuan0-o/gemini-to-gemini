@@ -339,7 +339,7 @@ export function createServerRuntime({
         let slotRow = null;
         try {
           slotRow = dbInstance
-            .prepare("SELECT id, name, description, enabled FROM gemini_slots WHERE id = ?")
+            .prepare("SELECT id, name, description, enabled, account_tier FROM gemini_slots WHERE id = ?")
             .get(entry.localSlotId);
         } catch {}
         const enabled = Boolean(slotRow?.enabled);
@@ -357,6 +357,7 @@ export function createServerRuntime({
           (typeof rt?.getAccountTier === "function" ? rt.getAccountTier() : "") ||
           rt?.lastHealth?.googleTier ||
           rt?.cachedGoogleProfile?.tier ||
+          slotRow?.account_tier ||
           "";
         out.push({
           target: entry.target,

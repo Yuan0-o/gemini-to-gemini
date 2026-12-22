@@ -51,7 +51,7 @@ import {
   extractStreamErrorMessage,
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
-import { createComposer, resolveAvailableModels, tierFromComposerState } from "./features/composer.js";
+import { createComposer, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
 import { coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
@@ -678,6 +678,8 @@ function createAppController() {
             cid: realCid,
             replaceCid: `__pending__${reqId}`,
             title: entry.title || statusRes?.provisionalTitle || "New chat",
+            mode: statusRes?.mode || entry.mode || "",
+            model: statusRes?.model || entry.model || "",
             isGenerating: Boolean(statusRes?.isGenerating),
             activeRequestId: statusRes?.isGenerating ? reqId : "",
             moveToTop: false,
@@ -2282,6 +2284,7 @@ function createAppController() {
       mobileBrandSpan,
       mobileModelSubWrap,
       mobileModelNameSpan,
+      mobileModelCaretSpan,
       mobileTempBtn,
       mobileNewChatBtn,
       mobileStepPillEl,
@@ -2646,12 +2649,21 @@ function createAppController() {
     if (dom.mobileModelSubWrap && dom.mobileModelNameSpan) {
       const availableModels = resolveAvailableModels(state.models, state.mode, tierFromComposerState(state));
       const activeModel =
-        availableModels.find((m) => m.id === state.model) ||
-        availableModels.find((m) => m.id === "neon") ||
-        availableModels[0] ||
-        null;
-      dom.mobileModelNameSpan.textContent = activeModel?.triggerLabel || "Neon";
+        state.mode === "task"
+          ? availableModels.find((m) => m.id === state.model) || availableModels[availableModels.length - 1] || null
+          : availableModels.find((m) => m.id === state.model) ||
+            availableModels.find((m) => m.id === "auto") ||
+            availableModels[0] ||
+            null;
+      const modelMenuUseful = availableModels.length > 1 || thinkingVisibleFromState(state);
+      dom.mobileModelNameSpan.textContent = activeModel?.triggerLabel || (state.mode === "task" ? "Neon" : "Auto");
       dom.mobileModelSubWrap.hidden = !(isChat || isImages);
+      if (dom.mobileModelCaretSpan) {
+        dom.mobileModelCaretSpan.hidden = !modelMenuUseful;
+      }
+      if (dom.mobileTitleBtn) {
+        dom.mobileTitleBtn.setAttribute("aria-disabled", String((isChat || isImages) && !modelMenuUseful));
+      }
     }
 
     syncMobileAvatar(state);
@@ -2797,6 +2809,7 @@ function createAppController() {
   }
 
   function resetToNewChat({ isTemporary = false, tempId = null, keepGem = false, fromHistory = false } = {}) {
+    activeShareToken = "";
     taskPanelCtrl?.close?.({ reason: "conversation_switch" });
     const prevView = appStore.getState().view;
     abortActiveChatStreamOnly({ keepRunningInBackground: Boolean(activeChatStream) });
@@ -2837,7 +2850,14 @@ function createAppController() {
   }
 
   let activeShareToken = "";
-  async function openConversation(cid, { fromHistory = false, shareToken = null, silent = false } = {}) {
+  const isSidebarTask = (it) =>
+    Boolean(
+      it &&
+        (String(it.mode || "").trim().toLowerCase() === "task" ||
+          it.hasTask === true ||
+          /\/agent\//i.test(String(it.url || ""))),
+    );
+  async function openConversation(cid, { fromHistory = false, shareToken = null, silent = false, sidebarItem = null } = {}) {
     if (shareToken !== null && shareToken !== undefined) {
       activeShareToken = String(shareToken || "").trim();
     }
@@ -2884,6 +2904,8 @@ function createAppController() {
               cid: resolvedCid,
               replaceCid: cleanCid,
               title: detachedMeta?.title || statusRes?.provisionalTitle || "New chat",
+              mode: statusRes?.mode || detachedMeta?.mode || "",
+              model: statusRes?.model || detachedMeta?.model || "",
               isGenerating: Boolean(statusRes?.isGenerating),
               activeRequestId: statusRes?.isGenerating ? reqId : "",
               moveToTop: false,
@@ -2988,6 +3010,11 @@ function createAppController() {
     if (!isSilentInPlace) convLoading = true;
 
     const curSt = appStore.getState();
+    const knownSidebarItem =
+      sidebarItem ||
+      [...(curSt.pinnedConversations || []), ...(curSt.conversations || [])].find((c) => c?.cid === cleanCid) ||
+      null;
+    const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
     const prevView = curSt.view;
     if (curSt.view !== "chat") {
       appStore.setView("chat");
@@ -2997,6 +3024,23 @@ function createAppController() {
     }
     if (curSt.cid !== cleanCid || curSt.isTemporary) {
       appStore.setActiveConversation(cleanCid, { isTemporary: false, tempId: null });
+    }
+    if (!isSilentInPlace && (knownSidebarItem || savedPrefs)) {
+      const preMode =
+        isSidebarTask(knownSidebarItem) || savedPrefs?.mode === "task"
+          ? "task"
+          : String(knownSidebarItem?.mode || "").trim().toLowerCase() === "chat" || savedPrefs?.mode === "chat"
+            ? "chat"
+            : "";
+      if (preMode || knownSidebarItem?.originSlotId || savedPrefs?.model) {
+        appStore.applyConversationContext?.({
+          cid: cleanCid,
+          mode: preMode,
+          model: knownSidebarItem?.model || savedPrefs?.model || "",
+          originSlotId: knownSidebarItem?.originSlotId || "",
+          persistCidPrefs: false,
+        });
+      }
     }
     updateHashSilently(buildAppHash("chat", cleanCid, activeShareToken), { push: !fromHistory });
     if (!isSilentInPlace) {
@@ -3038,25 +3082,26 @@ function createAppController() {
           }
         : null;
 
-      // Restore conversation's real model & mode (fixes Bug #1: Task/Neon resetting to Hydrogen on refresh!)
-      const savedPrefs = appStore.getConversationPrefs?.(cleanCid) || null;
-      const rawDetectedMode = String(
-        data?.mode || data?.taskMeta?.mode || savedPrefs?.mode || (hasComputerUse ? "task" : ""),
-      ).trim();
-      const detectedMode = rawDetectedMode === "task" ? "task" : rawDetectedMode === "chat" ? "chat" : "";
-      const detectedModel = sanitizeModelId(
-        data?.model || data?.taskMeta?.model || savedPrefs?.model || "",
-        tierFromComposerState(appStore.getState()),
+      // Restore conversation's real model, mode, and origin slot tier authoritatively without polluting global zero-state prefs.
+      const isAuthoritativeTask = Boolean(
+        String(data?.mode || "").trim().toLowerCase() === "task" ||
+          String(data?.taskMeta?.mode || "").trim().toLowerCase() === "task" ||
+          hasTaskSignals ||
+          isSidebarTask(knownSidebarItem) ||
+          savedPrefs?.mode === "task",
       );
-      if (detectedMode && appStore.getState().mode !== detectedMode) {
-        appStore.setMode(detectedMode);
-      }
-      if (detectedModel && appStore.getState().model !== detectedModel) {
-        appStore.setModel(detectedModel);
-      }
-      if (detectedMode || detectedModel) {
-        appStore.recordConversationPrefs?.(cleanCid, { mode: detectedMode, model: detectedModel });
-      }
+      const detectedMode = isAuthoritativeTask ? "task" : "chat";
+      const rawModelCandidate =
+        data?.model || data?.taskMeta?.model || savedPrefs?.model || knownSidebarItem?.model || "";
+      appStore.applyConversationContext?.({
+        cid: cleanCid,
+        mode: detectedMode,
+        model: rawModelCandidate,
+        accountTier: data?.accountTier || "",
+        originSlotId: data?.originSlotId || knownSidebarItem?.originSlotId || "",
+        persistCidPrefs: !data?.readOnlyShared,
+      });
+      const detectedModel = appStore.getState().model || "";
 
       if (!data?.readOnlyShared) {
         appStore.recordOwnedCid?.(cleanCid);
@@ -3073,7 +3118,7 @@ function createAppController() {
           ),
       );
       const isMobileViewport = typeof window !== "undefined" && Number(window.innerWidth) <= 768;
-      if (hasGeneratedImages && !isMobileViewport) {
+      if (detectedMode !== "task" && hasGeneratedImages && !isMobileViewport) {
         if (!appStore.getState().tools.includes("image_gen")) {
           autoImageToolActive = true;
           appStore.setTools([...appStore.getState().tools, "image_gen"]);
@@ -3227,6 +3272,8 @@ function createAppController() {
     cid = "",
     replaceCid = "",
     title = "",
+    mode = "",
+    model = "",
     isGenerating = false,
     activeRequestId = "",
     moveToTop = true,
@@ -3238,14 +3285,23 @@ function createAppController() {
     const pinned = Array.isArray(st.pinnedConversations) ? [...st.pinnedConversations] : [];
     const items = Array.isArray(st.conversations) ? [...st.conversations] : [];
     const oldCid = String(replaceCid || "").trim();
+    const incomingMode = String(mode || "").trim().toLowerCase();
+    const resolveItemMode = (prev) => {
+      if (incomingMode === "task" || isSidebarTask(prev)) return "task";
+      if (incomingMode === "chat") return "chat";
+      return String(prev?.mode || "").trim().toLowerCase() === "chat" ? "chat" : "";
+    };
 
     const pinnedIdx = pinned.findIndex((c) => c?.cid === targetCid || (oldCid && c?.cid === oldCid));
     if (pinnedIdx >= 0) {
       const prev = pinned[pinnedIdx];
+      const resolvedMode = resolveItemMode(prev);
       pinned[pinnedIdx] = {
         ...prev,
         cid: targetCid,
         title: title && (!prev.title || /^(untitled chat|new chat|未命名对话|新对话)$/i.test(prev.title)) ? title : prev.title,
+        ...(resolvedMode ? { mode: resolvedMode, hasTask: resolvedMode === "task" } : {}),
+        ...(model ? { model } : {}),
         isGenerating: Boolean(isGenerating),
         activeRequestId: isGenerating ? activeRequestId || prev.activeRequestId || "" : "",
       };
@@ -3261,6 +3317,7 @@ function createAppController() {
 
     const existingIdx = items.findIndex((c) => c?.cid === targetCid || (oldCid && c?.cid === oldCid));
     const prev = existingIdx >= 0 ? items[existingIdx] : null;
+    const resolvedMode = resolveItemMode(prev);
     const nextItem = {
       ...(prev || {}),
       cid: targetCid,
@@ -3270,6 +3327,8 @@ function createAppController() {
           ? prev.title
           : title || prev?.title || "New chat",
       pinned: false,
+      ...(resolvedMode ? { mode: resolvedMode, hasTask: resolvedMode === "task" } : {}),
+      ...(model ? { model } : {}),
       updatedAt: moveToTop ? Date.now() : (prev?.updatedAt || Date.now()),
       isGenerating: Boolean(isGenerating),
       activeRequestId: isGenerating ? activeRequestId || prev?.activeRequestId || "" : "",
@@ -3322,7 +3381,15 @@ function createAppController() {
         ? rawTaskMeta.hasComputerUse
         : activeConvTaskMeta?.hasComputerUse,
     );
-    if (hasComputerUse || planStatusText || hasPendingCard || hasSteps) {
+    const syncIsTask = Boolean(
+      String(syncData.mode || "").trim().toLowerCase() === "task" ||
+        String(rawTaskMeta?.mode || "").trim().toLowerCase() === "task" ||
+        hasComputerUse ||
+        planStatusText ||
+        hasPendingCard ||
+        hasSteps,
+    );
+    if (syncIsTask) {
       activeConvTaskMeta = {
         ...(activeConvTaskMeta || {}),
         ...(rawTaskMeta || {}),
@@ -3334,12 +3401,23 @@ function createAppController() {
             : planStatusText || "Complete",
         pendingConfirmation: Boolean(rawTaskMeta?.pendingConfirmation || hasPendingCard),
       };
+      if (appStore.getState().mode !== "task") {
+        appStore.applyConversationContext?.({
+          cid: targetCid,
+          mode: "task",
+          model: syncData.model || rawTaskMeta?.model || "",
+          accountTier: syncData.accountTier || "",
+          originSlotId: syncData.originSlotId || "",
+        });
+      }
     }
 
     if (isGenerating) {
       upsertSidebarOptimisticItem({
         cid: targetCid,
         title: String(syncData.title || "").trim(),
+        mode: syncIsTask ? "task" : String(syncData.mode || "").trim(),
+        model: String(syncData.model || rawTaskMeta?.model || "").trim(),
         isGenerating: true,
         activeRequestId: String(syncData.requestId || activeWatchStream?.requestId || "").trim(),
         moveToTop: false,
@@ -3494,6 +3572,8 @@ function createAppController() {
     upsertSidebarOptimisticItem({
       cid: pendingSidebarCid,
       title: provisionalTitle,
+      mode: mode || appStore.getState().mode || "",
+      model: model || appStore.getState().model || "",
       isGenerating: true,
       activeRequestId: reqId,
       moveToTop: !cleanCid,
@@ -3530,6 +3610,8 @@ function createAppController() {
               cid: currentStreamCid,
               replaceCid: pendingSidebarCid,
               title: provisionalTitle,
+              mode: mode || appStore.getState().mode || "",
+              model: model || appStore.getState().model || "",
               isGenerating: true,
               activeRequestId: reqId,
               moveToTop: false,
@@ -3882,6 +3964,8 @@ function createAppController() {
       upsertSidebarOptimisticItem({
         cid: pendingSidebarCid,
         title: provisionalTitle,
+        mode: payload.mode || appStore.getState().mode || "",
+        model: payload.model || appStore.getState().model || "",
         isGenerating: true,
         activeRequestId: requestId,
       });
@@ -3955,6 +4039,8 @@ function createAppController() {
                   cid: currentStreamCid,
                   replaceCid: pendingSidebarCid,
                   title: provisionalTitle,
+                  mode: payload.mode || appStore.getState().mode || "",
+                  model: payload.model || appStore.getState().model || "",
                   isGenerating: true,
                   activeRequestId: requestId,
                 });
@@ -4245,6 +4331,8 @@ function createAppController() {
         cid,
         replaceCid: `__pending__${requestId}`,
         title: provisionalTitle,
+        mode: appStore.getState().mode || "",
+        model: appStore.getState().model || "",
         isGenerating: false,
         activeRequestId: "",
         moveToTop: false,
@@ -4582,7 +4670,8 @@ function createAppController() {
         autoLoad: false,
         onSelectConversation: (payload) => {
           const targetCid = typeof payload === "string" ? payload : payload?.cid;
-          return openConversation(targetCid);
+          const item = typeof payload === "object" && payload ? payload.item || null : null;
+          return openConversation(targetCid, { sidebarItem: item, shareToken: "" });
         },
         onNewChat: (payload = {}) => {
           const isTemporary = Boolean(payload?.temporary ?? payload?.isTemporary);
@@ -4841,33 +4930,36 @@ function createAppController() {
             });
           }
           const stNow = appStore.getState();
+          const effectiveTier = tierFromComposerState(stNow) || accountTier;
+          const availForCurrent = resolveAvailableModels(fetchedModels, stNow.mode, effectiveTier);
           const currentModel = String(stNow.model || "").trim();
-          const currentInFetched =
-            !fetchedModels.length ||
-            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === currentModel.toLowerCase());
-          const hasAuto =
-            !fetchedModels.length ||
-            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "auto");
-          const hasNeon =
-            !fetchedModels.length ||
-            fetchedModels.some((m) => String(m?.id || "").toLowerCase() === "neon");
+          const currentInAvail =
+            availForCurrent.length === 0 ||
+            availForCurrent.some((m) => String(m?.id || "").toLowerCase() === currentModel.toLowerCase());
+          const hasAuto = availForCurrent.some((m) => String(m?.id || "").toLowerCase() === "auto");
+          const hasNeon = availForCurrent.some((m) => String(m?.id || "").toLowerCase() === "neon");
+          const isOpenThread = Boolean(stNow.cid && !stNow.isTemporary);
           const rawUpstreamActive = String(res?.activeModel || "").trim().toLowerCase();
-          const upstreamActive = coerceModelForTier(rawUpstreamActive, accountTier);
+          const upstreamActive = coerceModelForTier(rawUpstreamActive, effectiveTier);
           const upstreamValid =
+            !isOpenThread &&
             upstreamActive &&
-            (!fetchedModels.length || fetchedModels.some((m) => String(m?.id || "").toLowerCase() === upstreamActive));
+            availForCurrent.some((m) => String(m?.id || "").toLowerCase() === upstreamActive);
           if (stNow.mode === "task") {
             const taskValid =
               currentModel &&
               currentModel.toLowerCase() !== "auto" &&
-              currentInFetched;
+              currentInAvail;
             if (!taskValid) {
-              const coerced = coerceTaskModel(currentModel || upstreamActive || "auto", accountTier);
+              const coerced = coerceTaskModel(
+                currentModel || (isOpenThread ? "" : upstreamActive) || "auto",
+                effectiveTier,
+              );
               if (coerced) {
                 appStore.setModel(coerced);
               }
             }
-          } else if (!currentModel || !currentInFetched) {
+          } else if (!currentModel || !currentInAvail) {
             appStore.setModel(
               upstreamValid
                 ? upstreamActive
@@ -4875,7 +4967,7 @@ function createAppController() {
                   ? "auto"
                   : hasNeon
                     ? "neon"
-                    : fetchedModels[0]?.id || "neon",
+                    : availForCurrent[0]?.id || "neon",
             );
           }
         }),

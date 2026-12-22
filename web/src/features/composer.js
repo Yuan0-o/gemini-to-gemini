@@ -14,6 +14,7 @@ import {
   SUPPORTED_TOOLS,
   THINKING_LEVELS,
   appStore,
+  effectiveTierFromState,
   normalizeThinkingLevel,
 } from "../core/app-store.js";
 import { draftStore, isTemporaryChatId } from "../core/draft-store.js";
@@ -31,6 +32,7 @@ import { resolveRecognitionLanguage } from "../core/speech.js";
 import {
   allowedModelIdsForTier,
   coerceModelForTier,
+  coerceTaskModel,
   normalizeAccountTier,
   normalizeModelId,
 } from "../core/model-tier.js";
@@ -136,12 +138,15 @@ export const DEFAULT_COMPOSER_MODELS = Object.freeze([
 ]);
 
 export function tierFromComposerState(state) {
-  return normalizeAccountTier(
-    state?.slotStatus?.accountTier ||
-      state?.slotStatus?.googleTier ||
-      state?.slotStatus?.health?.accountTier ||
-      state?.slotStatus?.health?.googleTier ||
-      "",
+  return (
+    effectiveTierFromState(state) ||
+    normalizeAccountTier(
+      state?.slotStatus?.accountTier ||
+        state?.slotStatus?.googleTier ||
+        state?.slotStatus?.health?.accountTier ||
+        state?.slotStatus?.health?.googleTier ||
+        "",
+    )
   );
 }
 
@@ -1804,7 +1809,13 @@ export function createComposer(options = {}) {
   function setModel(modelId) {
     const rawId = String(modelId ?? "").trim();
     if (!rawId) return;
-    const cleanId = coerceModelForTier(rawId, tierFromComposerState(store.getState()));
+    const st = store.getState();
+    const tier = tierFromComposerState(st);
+    const cleanId =
+      st.mode === "task"
+        ? coerceTaskModel(rawId, tier) || coerceModelForTier(rawId, tier)
+        : coerceModelForTier(rawId, tier);
+    if (!cleanId) return;
     store.setModel(cleanId);
     closeModelMenu();
     render();
@@ -2612,7 +2623,7 @@ export function createComposer(options = {}) {
     } else {
       modelBtn.classList.add("is-static");
       modelBtn.setAttribute("aria-disabled", "true");
-      modelBtn.removeAttribute("aria-expanded");
+      modelBtn.removeAttribute?.("aria-expanded");
     }
     modelBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
@@ -2898,38 +2909,37 @@ export function createComposer(options = {}) {
       return;
     }
 
-    const modeOnlyChanged =
-      (nextState.mode !== prevState.mode || nextState.model !== prevState.model) &&
-      nextState.models === prevState.models &&
-      nextState.thinkingLevel === prevState.thinkingLevel &&
-      nextState.tools === prevState.tools &&
-      nextState.activeStream === prevState.activeStream &&
-      nextState.queueState === prevState.queueState &&
-      nextState.role === prevState.role;
+    const menuAffectingChanged =
+      nextState.mode !== prevState.mode ||
+      nextState.models !== prevState.models ||
+      tierFromComposerState(nextState) !== tierFromComposerState(prevState) ||
+      nextState.thinkingLevel !== prevState.thinkingLevel;
 
     const relevantChanged =
-      nextState.mode !== prevState.mode ||
+      menuAffectingChanged ||
       nextState.model !== prevState.model ||
-      nextState.models !== prevState.models ||
-      nextState.thinkingLevel !== prevState.thinkingLevel ||
       nextState.tools !== prevState.tools ||
       nextState.activeStream !== prevState.activeStream ||
       nextState.queueState !== prevState.queueState ||
       nextState.role !== prevState.role ||
       nextState.slotStatus?.taskModePolicy !== prevState.slotStatus?.taskModePolicy ||
-      taskModeAvailableFromState(nextState) !== taskModeAvailableFromState(prevState) ||
-      tierFromComposerState(nextState) !== tierFromComposerState(prevState);
-
-    if (modeOnlyChanged) {
-      syncAmbientGlow();
-      render();
-      notifyStateChange();
-      return;
-    }
+      taskModeAvailableFromState(nextState) !== taskModeAvailableFromState(prevState);
 
     if (relevantChanged) {
+      const openMenuToRefresh =
+        menuAffectingChanged && (openMenu === "model" || openMenu === "plus")
+          ? openMenu
+          : null;
+      if (openMenuToRefresh) {
+        closeAllMenus({ unregisterOverlays: true });
+      }
       syncAmbientGlow();
       render();
+      if (openMenuToRefresh === "model") {
+        openModelMenu();
+      } else if (openMenuToRefresh === "plus") {
+        openPlusMenu();
+      }
       notifyStateChange();
     }
   });

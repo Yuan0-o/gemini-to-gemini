@@ -2,6 +2,7 @@ import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./r
 import { isConversationTombstoned } from "./db.mjs";
 import { dropSynthesizedCodeFiles, healGeneratedFileMetadata, stripFileExecutionSource } from "./document-files.mjs";
 import { assetStreamUrl, getUserAssetStore } from "./user-asset-store.mjs";
+import { hasTaskTurnSignals } from "./task-policy.mjs";
 
 /**
  * Local Text-Only Conversation Cache & Sync Store (Ubuntu LAN Engine).
@@ -810,32 +811,56 @@ export class LocalTextCacheStore {
       const tombstoned = this._getTombstonedSet(sid);
       const safeItems = (Array.isArray(items) ? items : []).filter(
         (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
-      ).slice(0, 200).map((it, idx) => ({
-        cid: normalizeCid(it?.cid || it?.id),
-        id: normalizeCid(it?.cid || it?.id),
-        title: resolveItemTitle(it),
-        upstreamRank: idx,
-        pinned: Boolean(it?.pinned),
-        isGenerating: false,
-        hasTask: Boolean(it?.hasTask),
-        updatedAt: it?.updatedAt ?? null,
-        url: String(it?.url || ""),
-        isTemp: false,
-      })).filter((it) => it.cid);
+      ).slice(0, 200).map((it, idx) => {
+        const isTaskItem =
+          String(it?.mode || "").trim().toLowerCase() === "task" ||
+          Boolean(it?.hasTask) ||
+          /\/agent\//i.test(String(it?.url || ""));
+        const itemMode = isTaskItem
+          ? "task"
+          : String(it?.mode || "").trim().toLowerCase() === "chat"
+            ? "chat"
+            : "";
+        return {
+          cid: normalizeCid(it?.cid || it?.id),
+          id: normalizeCid(it?.cid || it?.id),
+          title: resolveItemTitle(it),
+          upstreamRank: idx,
+          pinned: Boolean(it?.pinned),
+          isGenerating: false,
+          hasTask: isTaskItem,
+          ...(itemMode ? { mode: itemMode } : {}),
+          updatedAt: it?.updatedAt ?? null,
+          url: String(it?.url || ""),
+          isTemp: false,
+        };
+      }).filter((it) => it.cid);
       const safePinned = (Array.isArray(pinnedItems) ? pinnedItems : []).filter(
         (it) => !tombstoned.has(normalizeCid(it?.cid || it?.id))
-      ).slice(0, 100).map((it, idx) => ({
-        cid: normalizeCid(it?.cid || it?.id),
-        id: normalizeCid(it?.cid || it?.id),
-        title: resolveItemTitle(it),
-        upstreamRank: idx,
-        pinned: true,
-        isGenerating: false,
-        hasTask: Boolean(it?.hasTask),
-        updatedAt: it?.updatedAt ?? null,
-        url: String(it?.url || ""),
-        isTemp: false,
-      })).filter((it) => it.cid);
+      ).slice(0, 100).map((it, idx) => {
+        const isTaskItem =
+          String(it?.mode || "").trim().toLowerCase() === "task" ||
+          Boolean(it?.hasTask) ||
+          /\/agent\//i.test(String(it?.url || ""));
+        const itemMode = isTaskItem
+          ? "task"
+          : String(it?.mode || "").trim().toLowerCase() === "chat"
+            ? "chat"
+            : "";
+        return {
+          cid: normalizeCid(it?.cid || it?.id),
+          id: normalizeCid(it?.cid || it?.id),
+          title: resolveItemTitle(it),
+          upstreamRank: idx,
+          pinned: true,
+          isGenerating: false,
+          hasTask: isTaskItem,
+          ...(itemMode ? { mode: itemMode } : {}),
+          updatedAt: it?.updatedAt ?? null,
+          url: String(it?.url || ""),
+          isTemp: false,
+        };
+      }).filter((it) => it.cid);
 
       this.db
         .prepare(
@@ -870,6 +895,15 @@ export class LocalTextCacheStore {
       const list = this.getConversationList(sid) || { items: [], pinnedItems: [] };
       const existingPinned = list.pinnedItems.find((i) => normalizeCid(i?.cid) === normCid);
       const existingItem = list.items.find((i) => normalizeCid(i?.cid) === normCid);
+      const existingListIsTask = Boolean(
+        existingPinned?.mode === "task" ||
+          existingPinned?.hasTask ||
+          /\/agent\//i.test(String(existingPinned?.url || "")) ||
+          existingItem?.mode === "task" ||
+          existingItem?.hasTask ||
+          /\/agent\//i.test(String(existingItem?.url || ""))
+      );
+      const effectivePendingMode = normMode === "task" || existingListIsTask ? "task" : normMode;
       const bestTitle =
         !isGenericConversationTitle(existingPinned?.title)
           ? existingPinned.title
@@ -884,8 +918,13 @@ export class LocalTextCacheStore {
           id: normCid,
           title: bestTitle,
           pinned: false,
+          mode: effectivePendingMode,
+          hasTask: effectivePendingMode === "task",
           updatedAt: now,
-          url: `https://gemini.google.com/app/${normCid}`,
+          url:
+            effectivePendingMode === "task"
+              ? `https://gemini.google.com/agent/${normCid}`
+              : `https://gemini.google.com/app/${normCid}`,
           isTemp: false,
         });
         this.saveConversationList(sid, { items: rest, pinnedItems: list.pinnedItems });
@@ -1025,12 +1064,34 @@ export class LocalTextCacheStore {
       if (Buffer.byteLength(turnsJson, "utf8") > MAX_CACHED_TEXT_BYTES) {
         return false;
       }
-      const hasComputerUse = Boolean(taskMeta?.hasComputerUse);
-      const resolvedModel = normalizeModelId(model || taskMeta?.model || existingRec?.taskMeta?.model || "");
-      const resolvedMode = normalizeModeId(mode || taskMeta?.mode || existingRec?.taskMeta?.mode || "", hasComputerUse);
+      const hasComputerUse = Boolean(taskMeta?.hasComputerUse || existingRec?.taskMeta?.hasComputerUse);
+      const inferredTask =
+        hasComputerUse ||
+        normalizeModeId(mode) === "task" ||
+        normalizeModeId(taskMeta?.mode) === "task" ||
+        normalizeModeId(existingRec?.taskMeta?.mode) === "task" ||
+        hasTaskTurnSignals(safeTurns, taskMeta);
+      const resolvedMode = inferredTask
+        ? "task"
+        : normalizeModeId(mode || taskMeta?.mode || existingRec?.taskMeta?.mode || "", false);
+      let resolvedModel = normalizeModelId(model || taskMeta?.model || existingRec?.taskMeta?.model || "");
+      if (resolvedMode === "task" && resolvedModel === "auto") {
+        const prevModel = normalizeModelId(existingRec?.taskMeta?.model || "");
+        resolvedModel = prevModel && prevModel !== "auto" ? prevModel : "";
+      }
+      const turnGoalLabel =
+        [...safeTurns]
+          .reverse()
+          .find((t) => t?.role === "model" && t?.goalStatus?.label)?.goalStatus?.label || "";
+      const prevPlanStatus = String(existingRec?.taskMeta?.planStatusText || "").trim();
+      const incomingPlanStatus = String(taskMeta?.planStatusText || "").trim();
+      const resolvedPlanStatus =
+        incomingPlanStatus ||
+        String(turnGoalLabel || "").trim() ||
+        (/complete|done|已完成|完成/i.test(prevPlanStatus) ? prevPlanStatus : "");
       const taskMetaObj = {
         hasComputerUse,
-        planStatusText: String(taskMeta?.planStatusText || ""),
+        planStatusText: resolvedPlanStatus,
         pendingConfirmation: Boolean(taskMeta?.pendingConfirmation),
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(resolvedMode ? { mode: resolvedMode } : {}),
@@ -1197,10 +1258,15 @@ export class LocalTextCacheStore {
           resolvedHasComputerUse ||
           existing?.taskMeta?.mode === "task" ||
           hasTaskSteps ||
-          hasPendingCard
+          hasPendingCard ||
+          hasTaskTurnSignals(merged, existing?.taskMeta)
       );
-      const resolvedModel = normalizeModelId(model || existing?.taskMeta?.model || "");
-      const resolvedMode = normalizeModeId(mode || existing?.taskMeta?.mode || "", isTask) || "chat";
+      const resolvedMode = isTask ? "task" : (normalizeModeId(mode || existing?.taskMeta?.mode || "", false) || "chat");
+      let resolvedModel = normalizeModelId(model || existing?.taskMeta?.model || "");
+      if (resolvedMode === "task" && resolvedModel === "auto") {
+        const prevModel = normalizeModelId(existing?.taskMeta?.model || "");
+        resolvedModel = prevModel && prevModel !== "auto" ? prevModel : "";
+      }
       const nextPlanLabel = stopped
         ? ""
         : hasPendingCard
@@ -1242,22 +1308,50 @@ export class LocalTextCacheStore {
         if (inPinnedIdx >= 0) {
           const prevPinned = list.pinnedItems[inPinnedIdx];
           const nextPinnedTitle = !isGenericConversationTitle(prevPinned?.title) ? prevPinned.title : resolvedTitle;
+          const pinnedIsTask =
+            resolvedMode === "task" ||
+            prevPinned?.mode === "task" ||
+            Boolean(prevPinned?.hasTask) ||
+            /\/agent\//i.test(String(prevPinned?.url || ""));
+          const nextPinnedMode = pinnedIsTask ? "task" : resolvedMode;
           const nextPinned = list.pinnedItems.map((it, idx) =>
-            idx === inPinnedIdx ? { ...it, title: nextPinnedTitle, isGenerating: false, updatedAt: this.nowFn() } : it
+            idx === inPinnedIdx
+              ? {
+                  ...it,
+                  title: nextPinnedTitle,
+                  mode: nextPinnedMode,
+                  hasTask: pinnedIsTask,
+                  url: pinnedIsTask
+                    ? `https://gemini.google.com/agent/${normCid}`
+                    : String(it?.url || `https://gemini.google.com/app/${normCid}`),
+                  isGenerating: false,
+                  updatedAt: this.nowFn(),
+                }
+              : it
           );
           this.saveConversationList(sid, { items: list.items, pinnedItems: nextPinned });
         } else {
           const existingListItem = list.items.find((i) => normalizeCid(i?.cid) === normCid);
           const listTitle = !isGenericConversationTitle(existingListItem?.title) ? existingListItem.title : resolvedTitle;
+          const itemIsTask =
+            resolvedMode === "task" ||
+            existingListItem?.mode === "task" ||
+            Boolean(existingListItem?.hasTask) ||
+            /\/agent\//i.test(String(existingListItem?.url || ""));
+          const nextItemMode = itemIsTask ? "task" : resolvedMode;
           const rest = list.items.filter((i) => normalizeCid(i?.cid) !== normCid);
           rest.unshift({
             cid: normCid,
             id: normCid,
             title: listTitle,
             pinned: false,
+            mode: nextItemMode,
+            hasTask: itemIsTask,
             isGenerating: false,
             updatedAt: this.nowFn(),
-            url: `https://gemini.google.com/app/${normCid}`,
+            url: itemIsTask
+              ? `https://gemini.google.com/agent/${normCid}`
+              : `https://gemini.google.com/app/${normCid}`,
             isTemp: false,
           });
           this.saveConversationList(sid, { items: rest, pinnedItems: list.pinnedItems });
@@ -1328,8 +1422,14 @@ export class LocalTextCacheStore {
         ? rec.title
         : listTitle || rec.title || "Gemini";
 
-    const cachedModel = normalizeModelId(rec.taskMeta?.model || "");
-    const cachedMode = normalizeModeId(rec.taskMeta?.mode || "", Boolean(rec.taskMeta?.hasComputerUse));
+    const isTask =
+      normalizeModeId(rec.taskMeta?.mode || "", Boolean(rec.taskMeta?.hasComputerUse)) === "task" ||
+      hasTaskTurnSignals(turns, rec.taskMeta);
+    const cachedMode = isTask ? "task" : normalizeModeId(rec.taskMeta?.mode || "", false);
+    let cachedModel = normalizeModelId(rec.taskMeta?.model || "");
+    if (cachedMode === "task" && cachedModel === "auto") {
+      cachedModel = "";
+    }
     return {
       cid: rec.cid,
       slotId: rec.slotId,

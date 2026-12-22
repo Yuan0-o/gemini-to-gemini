@@ -5285,6 +5285,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           await navigatePageIfNeeded(page, runtime, {
             cid: initialCid,
             gemId: cleanGemId,
+            mode,
             temporary: isTemporary && !initialCid,
             forceNewChat: !initialCid && !cleanGemId,
             waitSelector: initialCid
@@ -5339,7 +5340,12 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               const curUrl = typeof page.url === "function" ? String(page.url() || "") : "";
               if (/^https?:\/\//i.test(curUrl)) {
                 const origin = resolveAppOrigin(page, activeRt);
-                const healUrl = initialCid ? `${origin}/app/${encodeURIComponent(initialCid)}` : `${origin}/app`;
+                const preferAgent = Boolean(
+                  initialCid && (mode === "task" || activeRt?.isKnownTaskCid?.(initialCid))
+                );
+                const healUrl = initialCid
+                  ? `${origin}/${preferAgent ? "agent" : "app"}/${encodeURIComponent(initialCid)}`
+                  : `${origin}/app`;
                 await awaitWithAbort(
                   page.goto(healUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }),
                   controller.signal

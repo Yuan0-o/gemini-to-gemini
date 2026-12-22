@@ -94,6 +94,8 @@ import { coerceModelForTier, normalizeAccountTier } from "./model-tier.mjs";
 import { getGeneratedFileCache } from "./generated-file-cache.mjs";
 import {
   coerceTaskModel,
+  hasTaskTurnSignals,
+  parseExplicitChatMode,
   policyAllowsUser,
   normalizeChatMode,
   normalizeTaskPolicy,
@@ -1871,9 +1873,9 @@ export function createWorkspaceRouter({
       try {
         const row = dbHandle
           .prepare(
-            "SELECT mode FROM user_conversations WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL LIMIT 1"
+            "SELECT mode FROM user_conversations WHERE ((slot_id = ? AND cid IN (?, ?)) OR (local_conv_id <> '' AND local_conv_id IN (?, ?))) AND deleted_at IS NULL LIMIT 1"
           )
-          .get(String(ctx?.slotId || ""), cleanCid, `c_${cleanCid}`);
+          .get(String(ctx?.slotId || ""), cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`);
         if (String(row?.mode || "").trim().toLowerCase() === "task") return true;
       } catch {}
     }
@@ -1890,6 +1892,17 @@ export function createWorkspaceRouter({
       }
     }
     try {
+      const rawRec = slotPool?.localTextCache?.enabled
+        ? slotPool.localTextCache.getRawConversationRecord?.(ctx.slotId, cleanCid || cid)
+        : null;
+      if (
+        rawRec &&
+        (normalizeChatMode(rawRec.mode || rawRec.taskMeta?.mode) === "task" ||
+          rawRec.taskMeta?.hasComputerUse ||
+          hasTaskTurnSignals(rawRec.turns, rawRec.taskMeta))
+      ) {
+        return true;
+      }
       const cached = slotPool?.localTextCache?.enabled
         ? slotPool.localTextCache.getConversationForUser(ctx.slotId, cid, {
             userId: ctx.effectiveOwnerUserId || ctx.userId,
@@ -1897,7 +1910,10 @@ export function createWorkspaceRouter({
           })
         : null;
       return Boolean(
-        cached && (normalizeChatMode(cached.mode || cached.taskMeta?.mode) === "task" || cached.taskMeta?.hasComputerUse),
+        cached &&
+          (normalizeChatMode(cached.mode || cached.taskMeta?.mode) === "task" ||
+            cached.taskMeta?.hasComputerUse ||
+            hasTaskTurnSignals(cached.turns, cached.taskMeta)),
       );
     } catch {
       return false;
@@ -2127,6 +2143,12 @@ export function createWorkspaceRouter({
     if (media.length) extra.media = media;
     if (generatedFiles.length) extra.generatedFiles = generatedFiles;
     if (canvases.length) extra.canvases = canvases;
+    if (turn.goalStatus && typeof turn.goalStatus === "object" && (turn.goalStatus.label || turn.goalStatus.status)) {
+      extra.goalStatus = {
+        status: String(turn.goalStatus.status || ""),
+        label: String(turn.goalStatus.label || ""),
+      };
+    }
     return extra;
   };
 
@@ -4062,6 +4084,32 @@ export function createWorkspaceRouter({
         allowInternalSharedRead: true,
       });
       const { userId, slotId, cid, runtime, isSharedRead, sharedOwnerUserId, logicalConv } = ctx;
+      const upstreamCid = logicalConv?.upstreamConvId || cid;
+      const effectiveSlotTier = normalizeAccountTier(
+        slotPool.getSlotTier?.(slotId) || runtime?.getAccountTier?.() || ""
+      );
+      const resolveConversationPayloadModeAndModel = ({
+        rawMode = "",
+        taskMeta = null,
+        turns = [],
+        rawModel = "",
+        job = null,
+      } = {}) => {
+        const isTask =
+          parseExplicitChatMode(rawMode) === "task" ||
+          parseExplicitChatMode(job?.mode) === "task" ||
+          isKnownTaskConversation(ctx, upstreamCid) ||
+          hasTaskTurnSignals(turns, taskMeta);
+        const mode = isTask ? "task" : "chat";
+        const candidateModel = job?.model || rawModel || taskMeta?.model || logicalConv?.model || "";
+        const model = isTask
+          ? coerceTaskModel(candidateModel, effectiveSlotTier) ||
+            (candidateModel && String(candidateModel).trim().toLowerCase() !== "auto"
+              ? sanitizeRequestedModel(candidateModel, effectiveSlotTier)
+              : "")
+          : sanitizeRequestedModel(candidateModel, effectiveSlotTier);
+        return { mode, model, isTask };
+      };
       const pendingLazyMigration = Boolean(
         logicalConv && logicalConv.activeSlotId && logicalConv.activeSlotId !== slotId
       );
@@ -4082,14 +4130,33 @@ export function createWorkspaceRouter({
                 (normalizeCid(j.cid) === cid ||
                   normalizeCid(j.cid) === normalizeCid(logicalConv.upstreamConvId))
             ) || null;
+          const { mode: resolvedMode, model: resolvedModel } = resolveConversationPayloadModeAndModel({
+            rawMode: logicalConv.mode,
+            turns: cleanTurns,
+            rawModel: logicalConv.model,
+            job: activeMigJob,
+          });
+          const lastGoalLabel =
+            [...cleanTurns]
+              .reverse()
+              .find((t) => t?.role === "model" && t?.goalStatus?.label)?.goalStatus?.label || "";
           res.json({
             ok: true,
             cid: logicalConv.localConvId,
             id: logicalConv.localConvId,
             title: logicalConv.title || "New chat",
             pinned: Boolean(logicalConv.pinned),
-            mode: normalizeChatMode(logicalConv.mode),
-            model: sanitizeRequestedModel(logicalConv.model),
+            mode: resolvedMode,
+            model: resolvedModel,
+            taskMeta: {
+              hasComputerUse: false,
+              planStatusText: String(lastGoalLabel || ""),
+              pendingConfirmation: false,
+              mode: resolvedMode,
+              ...(resolvedModel ? { model: resolvedModel } : {}),
+            },
+            accountTier: effectiveSlotTier,
+            ...(!isSharedRead ? { originSlotId: slotId } : {}),
             turns: ensurePendingUserTurn(isSharedRead ? withShareTokenAssetUrls(cleanTurns, ctx.shareToken) : cleanTurns, activeMigJob),
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
@@ -4100,7 +4167,6 @@ export function createWorkspaceRouter({
         }
       }
 
-      const upstreamCid = logicalConv?.upstreamConvId || cid;
       const cacheOwnerUserId = ctx.effectiveOwnerUserId || userId;
       const force = req.query?.force === "1" || req.query?.force === "true";
       const localCache = slotPool?.localTextCache?.enabled ? slotPool.localTextCache : null;
@@ -4218,6 +4284,21 @@ export function createWorkspaceRouter({
                   bgConvRefreshBySlot.delete(slotId);
                 });
             }
+            const { mode: cachedResolvedMode, model: cachedResolvedModel, isTask: cachedResolvedIsTask } =
+              resolveConversationPayloadModeAndModel({
+                rawMode: cachedConv.mode || cachedConv.taskMeta?.mode,
+                taskMeta: cachedConv.taskMeta,
+                turns: cachedConv.turns,
+                rawModel: cachedConv.model,
+                job: activeJob,
+              });
+            if (cachedResolvedIsTask) {
+              runtime?.rememberTaskCid?.(upstreamCid);
+              slotPool.updateConversationMeta?.(slotId, upstreamCid, {
+                preserveOrder: true,
+                mode: "task",
+              });
+            }
             if (!isSharedRead && !ctx.isAdminRead && migrationManager && !logicalConv && Array.isArray(cachedConv.turns) && cachedConv.turns.length > 0) {
               try {
                 migrationManager.ensureLogicalConversation({
@@ -4226,8 +4307,8 @@ export function createWorkspaceRouter({
                   title: cachedConv.title || "New chat",
                   activeSlotId: slotId,
                   upstreamConvId: upstreamCid,
-                  mode: normalizeChatMode(cachedConv.mode || cachedConv.taskMeta?.mode),
-                  model: sanitizeRequestedModel(cachedConv.model),
+                  mode: cachedResolvedMode,
+                  model: cachedResolvedModel,
                 });
                 if (migrationManager.getCleanTimeline(cid).length === 0) {
                   for (const t of cachedConv.turns) {
@@ -4265,16 +4346,21 @@ export function createWorkspaceRouter({
                   : healedCachedTurns,
                 activeJob
               ),
-              mode: normalizeChatMode(cachedConv.mode || cachedConv.taskMeta?.mode),
-              model: sanitizeRequestedModel(cachedConv.model),
+              mode: cachedResolvedMode,
+              model: cachedResolvedModel,
+              taskMeta: {
+                ...(cachedConv.taskMeta && typeof cachedConv.taskMeta === "object" ? cachedConv.taskMeta : {}),
+                mode: cachedResolvedMode,
+                ...(cachedResolvedModel ? { model: cachedResolvedModel } : {}),
+              },
+              accountTier: effectiveSlotTier,
+              ...(!isSharedRead ? { originSlotId: slotId } : {}),
               cid,
               ...(isSharedRead ? { readOnlyShared: true } : {}),
               ...(activeJob
                 ? {
                     isUpstreamGenerating: true,
                     activeRequestId: activeJob.requestId,
-                    ...(activeJob.model ? { model: activeJob.model } : {}),
-                    ...(activeJob.mode ? { mode: activeJob.mode } : {}),
                   }
                 : {}),
             });
@@ -4307,19 +4393,6 @@ export function createWorkspaceRouter({
         throw createSlotError(404, "NOT_FOUND", "This chat has been deleted");
       }
       if (result && Array.isArray(result.turns)) {
-        for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
-        const detectedConvMode = normalizeChatMode(result.mode || result.taskMeta?.mode);
-        if (detectedConvMode === "task") {
-          runtime?.rememberTaskCid?.(upstreamCid);
-        }
-        // Reading a chat must not bump it to #1 in Recent.
-        slotPool.updateConversationMeta?.(slotId, upstreamCid, {
-          title: result.title || null,
-          preserveOrder: true,
-          ...(detectedConvMode === "task" ? { mode: "task" } : {}),
-        });
-      }
-      if (result && Array.isArray(result.turns)) {
         result.turns = ensurePendingUserTurn(
           mergeAttachmentsMetaIntoTurns(cid, result.turns, {
             upstreamCid,
@@ -4329,6 +4402,31 @@ export function createWorkspaceRouter({
           activeJob
         );
       }
+      const { mode: liveResolvedMode, model: liveResolvedModel, isTask: liveResolvedIsTask } =
+        resolveConversationPayloadModeAndModel({
+          rawMode: result?.mode || result?.taskMeta?.mode,
+          taskMeta: result?.taskMeta,
+          turns: result?.turns,
+          rawModel: result?.model,
+          job: activeJob,
+        });
+      if (result && Array.isArray(result.turns)) {
+        for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
+        if (liveResolvedIsTask) {
+          runtime?.rememberTaskCid?.(upstreamCid);
+        }
+        // Reading a chat must not bump it to #1 in Recent.
+        slotPool.updateConversationMeta?.(slotId, upstreamCid, {
+          title: result.title || null,
+          preserveOrder: true,
+          ...(liveResolvedIsTask ? { mode: "task" } : {}),
+        });
+      }
+      const liveResolvedTaskMeta = {
+        ...(result?.taskMeta && typeof result.taskMeta === "object" ? result.taskMeta : {}),
+        mode: liveResolvedMode,
+        ...(liveResolvedModel ? { model: liveResolvedModel } : {}),
+      };
       const lastResTurn =
         Array.isArray(result?.turns) && result.turns.length > 0
           ? result.turns[result.turns.length - 1]
@@ -4358,9 +4456,9 @@ export function createWorkspaceRouter({
           userId: cacheOwnerUserId,
           title: result.title || "",
           turns: result.turns,
-          taskMeta: result.taskMeta || null,
-          model: result.model || "",
-          mode: result.mode || "",
+          taskMeta: liveResolvedTaskMeta,
+          model: liveResolvedModel,
+          mode: liveResolvedMode,
           mediaUrlMap: mediaUrls,
         });
       }
@@ -4372,8 +4470,8 @@ export function createWorkspaceRouter({
             title: result.title || "New chat",
             activeSlotId: slotId,
             upstreamConvId: upstreamCid,
-            mode: normalizeChatMode(result.mode || result.taskMeta?.mode),
-            model: sanitizeRequestedModel(result.model),
+            mode: liveResolvedMode,
+            model: liveResolvedModel,
           });
           if (migrationManager.getCleanTimeline(cid).length === 0) {
             for (const t of result.turns) {
@@ -4399,10 +4497,10 @@ export function createWorkspaceRouter({
         if (surface?.activitySig) {
           const watchReqId = startResumedWatchJob(
             { userId, slotId, cid: upstreamCid, runtime },
-            { initialSurface: surface }
+            { initialSurface: surface, mode: liveResolvedMode }
           );
           if (watchReqId) {
-            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: normalizeChatMode(result.mode || result.taskMeta?.mode), model: sanitizeRequestedModel(result.model) };
+            effectiveActiveJob = streamJobs.get(watchReqId) || { requestId: watchReqId, mode: liveResolvedMode, model: liveResolvedModel };
           }
         }
       }
@@ -4413,19 +4511,31 @@ export function createWorkspaceRouter({
       if (isSharedRead && Array.isArray(result?.turns)) {
         result = { ...result, turns: withShareTokenAssetUrls(result.turns, ctx.shareToken) };
       }
+      const finalLiveResolved = resolveConversationPayloadModeAndModel({
+        rawMode: liveResolvedMode,
+        taskMeta: liveResolvedTaskMeta,
+        turns: result?.turns,
+        rawModel: liveResolvedModel,
+        job: effectiveActiveJob,
+      });
       res.json({
         ok: true,
         ...result,
-        mode: normalizeChatMode(result?.mode || result?.taskMeta?.mode),
-        model: sanitizeRequestedModel(result?.model),
+        mode: finalLiveResolved.mode,
+        model: finalLiveResolved.model,
+        taskMeta: {
+          ...liveResolvedTaskMeta,
+          mode: finalLiveResolved.mode,
+          ...(finalLiveResolved.model ? { model: finalLiveResolved.model } : {}),
+        },
+        accountTier: effectiveSlotTier,
+        ...(!isSharedRead ? { originSlotId: slotId } : {}),
         cid,
         ...(isSharedRead ? { readOnlyShared: true } : {}),
         ...(effectiveActiveJob
           ? {
               isUpstreamGenerating: true,
               activeRequestId: effectiveActiveJob.requestId,
-              ...(effectiveActiveJob.model ? { model: effectiveActiveJob.model } : {}),
-              ...(effectiveActiveJob.mode ? { mode: effectiveActiveJob.mode } : {}),
             }
           : {}),
       });
@@ -4771,12 +4881,16 @@ export function createWorkspaceRouter({
       sendWorkspaceError(req, res, err);
       return;
     }
+    const continuingKnownTask = Boolean(
+      !body.temporary && effectiveBodyCid && isKnownTaskConversation(ctx, resolveUpstreamCid(ctx) || ctx.cid)
+    );
+    const effectiveMode = continuingKnownTask ? "task" : requestedMode;
     requestedModel = sanitizeRequestedModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
 
     // Task mode gate: real upstream capability + slot policy + task-allowed
     // model, all checked before any job/SSE state exists. Never degrade a
     // task send to chat/Auto.
-    if (requestedMode === "task") {
+    if (effectiveMode === "task") {
       if (body.temporary) {
         sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Task mode is not available in temporary chats."));
         return;
@@ -4787,7 +4901,7 @@ export function createWorkspaceRouter({
       // render on a conversation page, so capability can read false).
       const taskGateOk =
         access.policyAllowed &&
-        (access.capability || (ctx.cid && isKnownTaskConversation(ctx, resolveUpstreamCid(ctx) || ctx.cid)));
+        (access.capability || continuingKnownTask || (ctx.cid && isKnownTaskConversation(ctx, resolveUpstreamCid(ctx) || ctx.cid)));
       if (!taskGateOk) {
         sendWorkspaceError(
           req, res,
@@ -4812,11 +4926,11 @@ export function createWorkspaceRouter({
     // before any job/SSE state exists and before consuming anything: one
     // expired attachment reports per-item and leaves the rest resendable.
     const routeTools = normalizeRouteTools(body.tools);
-    if (requestedMode === "task" && routeTools.some((t) => ["image_gen", "video_gen", "music_gen"].includes(t))) {
+    if (effectiveMode === "task" && routeTools.some((t) => ["image_gen", "video_gen", "music_gen"].includes(t))) {
       sendWorkspaceError(req, res, createSlotError(400, "FORBIDDEN", "Image, video, and music tools are not available in Task mode. Switch to Chat to use them."));
       return;
     }
-    const chatTimeoutMs = requestedMode === "task"
+    const chatTimeoutMs = effectiveMode === "task"
       ? Math.max(resolveChatTimeoutMs(routeTools), 600_000)
       : resolveChatTimeoutMs(routeTools);
     const uploadPlan = planStagedAttachments(ctx.userId, body.uploads);
@@ -4829,7 +4943,7 @@ export function createWorkspaceRouter({
     if (
       uploadPlan.canPeek &&
       uploadPlan.willUseRpc &&
-      (routeTools.length > 0 || Boolean(body.temporary) || hasNonDefaultThinking || requestedMode === "task")
+      (routeTools.length > 0 || Boolean(body.temporary) || hasNonDefaultThinking || effectiveMode === "task")
     ) {
       // Not all attachments are staged (e.g. >50MiB direct upload), so this
       // would fall to the Google-wire RPC path, which cannot carry tools,
@@ -4839,7 +4953,7 @@ export function createWorkspaceRouter({
         ...(routeTools.length > 0 ? [`tools (${routeTools.join(", ")})`] : []),
         ...(body.temporary ? ["temporary chat"] : []),
         ...(hasNonDefaultThinking ? [`thinking level "${thinkingKey}"`] : []),
-        ...(requestedMode === "task" ? ["Task mode"] : []),
+        ...(effectiveMode === "task" ? ["Task mode"] : []),
       ];
       sendWorkspaceError(
         req,
@@ -4922,7 +5036,7 @@ export function createWorkspaceRouter({
       prompt: String(body.prompt || "").trim(),
       attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, [], assetOwnerId),
       provisionalTitle,
-      mode: requestedMode,
+      mode: effectiveMode,
       model: String(requestedModel || ""),
       isTemporary,
       startedAt: Date.now(),
@@ -4945,7 +5059,7 @@ export function createWorkspaceRouter({
         slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, job.cid, {
           userId: ctx.userId,
           prompt: body.prompt,
-          mode: requestedMode,
+          mode: effectiveMode,
           model: requestedModel || "",
           userAttachments: job.attachmentsMeta,
         });
@@ -4991,10 +5105,10 @@ export function createWorkspaceRouter({
               userId: ctx.effectiveOwnerUserId || ctx.userId,
               isTemp: isTemporary,
               lastMessageAt: isTemporary ? 0 : (job.startedAt || Date.now()),
-              mode: requestedMode,
+              mode: effectiveMode,
             });
           }
-          if (requestedMode === "task") {
+          if (effectiveMode === "task") {
             ctx.runtime?.rememberTaskCid?.(nextCid);
           }
           if (!isTemporary) {
@@ -5003,7 +5117,7 @@ export function createWorkspaceRouter({
               slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
                 userId: assetOwnerId,
                 prompt: body.prompt,
-                mode: requestedMode,
+                mode: effectiveMode,
                 model: requestedModel || "",
                 userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId),
               });
@@ -5189,7 +5303,7 @@ export function createWorkspaceRouter({
                 cid: sendUpstreamCid,
                 requestId,
                 prompt: sendPrompt,
-                mode: requestedMode,
+                mode: effectiveMode,
                 model: requestedModel,
                 thinkingLevel: body.thinkingLevel,
                 tools: body.tools,
@@ -5232,7 +5346,7 @@ export function createWorkspaceRouter({
               cid: sendUpstreamCid,
               requestId,
               prompt: body.prompt,
-              mode: requestedMode,
+              mode: effectiveMode,
               model: requestedModel,
               thinkingLevel: body.thinkingLevel,
               tools: body.tools,
@@ -5268,7 +5382,7 @@ export function createWorkspaceRouter({
                 title: provisionalTitle || "New chat",
                 activeSlotId: ctx.slotId,
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
-                mode: requestedMode,
+                mode: effectiveMode,
                 model: requestedModel || "",
                 touch: true,
               });
@@ -5329,9 +5443,9 @@ export function createWorkspaceRouter({
           userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: isTemporary,
           lastMessageAt: isTemporary ? 0 : doneTs,
-          mode: requestedMode,
+          mode: effectiveMode,
         });
-        if (requestedMode === "task") {
+        if (effectiveMode === "task") {
           activeRuntimeAfterSend?.rememberTaskCid?.(ownerRegisterCid);
         }
       }
@@ -5375,7 +5489,7 @@ export function createWorkspaceRouter({
           title: ctx.cid ? null : provisionalTitle || null,
           lastMessageAt: Date.now(),
           snippet: String(result.turn.markdown || "").slice(0, 200) || null,
-          mode: requestedMode,
+          mode: effectiveMode,
         });
       }
       invalidateSlotListSwr(activeSlotIdAfterSend);
@@ -5395,7 +5509,7 @@ export function createWorkspaceRouter({
             prompt: body.prompt,
             modelTurn: result.turn,
             model: requestedModel || "",
-            mode: requestedMode,
+            mode: effectiveMode,
             hasComputerUse: Boolean(result?.hasComputer),
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
@@ -5704,9 +5818,13 @@ export function createWorkspaceRouter({
           });
         } catch {}
       }
+      const editConvMode = isKnownTaskConversation(ctx, upstreamCid)
+        ? "task"
+        : normalizeChatMode(ctx.logicalConv?.mode);
       slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
         lastMessageAt: Date.now(),
         snippet: String(editRes?.turn?.markdown || "").slice(0, 200) || null,
+        mode: editConvMode,
       });
       if (migrationManager && ctx.cid) {
         try {
@@ -5715,6 +5833,7 @@ export function createWorkspaceRouter({
             ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
             activeSlotId: ctx.slotId,
             upstreamConvId: upstreamCid,
+            mode: editConvMode,
             touch: true,
           });
         } catch {}
@@ -5799,9 +5918,13 @@ export function createWorkspaceRouter({
           });
         } catch {}
       }
+      const regenConvMode = isKnownTaskConversation(ctx, upstreamCid)
+        ? "task"
+        : normalizeChatMode(ctx.logicalConv?.mode);
       slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
         lastMessageAt: Date.now(),
         snippet: String(regenRes?.turn?.markdown || "").slice(0, 200) || null,
+        mode: regenConvMode,
       });
       if (migrationManager && ctx.cid) {
         try {
@@ -5810,6 +5933,7 @@ export function createWorkspaceRouter({
             ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
             activeSlotId: ctx.slotId,
             upstreamConvId: upstreamCid,
+            mode: regenConvMode,
             touch: true,
           });
         } catch {}
@@ -5922,9 +6046,13 @@ export function createWorkspaceRouter({
           });
         } catch {}
       }
+      const modConvMode = isKnownTaskConversation(ctx, upstreamCid)
+        ? "task"
+        : normalizeChatMode(ctx.logicalConv?.mode);
       slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
         lastMessageAt: Date.now(),
         snippet: String(modRes?.turn?.markdown || "").slice(0, 200) || null,
+        mode: modConvMode,
       });
       if (migrationManager && ctx.cid) {
         try {
@@ -5933,6 +6061,7 @@ export function createWorkspaceRouter({
             ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
             activeSlotId: ctx.slotId,
             upstreamConvId: upstreamCid,
+            mode: modConvMode,
             touch: true,
           });
         } catch {}
@@ -7897,7 +8026,8 @@ export function createWorkspaceRouter({
         if (!job.deleted && lastSnap && Array.isArray(lastSnap.turns) && lastSnap.turns.length > 0 && !isDeletedOnSlot(ctx.slotId, cleanCid)) {
           const resolvedWatchMode =
             normalizeChatMode(lastSnap.mode || lastSnap.taskMeta?.mode || watchMode) === "task" ||
-            Boolean(lastSnap.taskMeta?.hasComputerUse)
+            Boolean(lastSnap.taskMeta?.hasComputerUse) ||
+            hasTaskTurnSignals(lastSnap.turns, lastSnap.taskMeta)
               ? "task"
               : "chat";
           if (resolvedWatchMode === "task") {

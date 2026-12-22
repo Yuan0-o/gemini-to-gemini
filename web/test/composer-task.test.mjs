@@ -198,6 +198,10 @@ class FakeElement {
     return this.attributes.has(key) ? this.attributes.get(key) : null;
   }
 
+  removeAttribute(name) {
+    this.attributes.delete(String(name));
+  }
+
   addEventListener(type, fn) {
     const key = String(type);
     if (!this.listeners.has(key)) this.listeners.set(key, []);
@@ -1838,6 +1842,285 @@ test("Issue 5: composer enforces max 9 attachments per message without dropping 
     drafts.saveDraft("conv-cap-9", { text: "Draft text", attachments: oversizedDraftAtts });
     const loadedDraft = drafts.loadDraft("conv-cap-9");
     assert.equal(loadedDraft.attachments.length, 9, "draft-store sanitizeAttachmentsList must cap at 9");
+  } finally {
+    composer.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
+});
+
+// ============================================================================
+// Task history continuation model picker, tier scoping, sibling transitions & open popover refresh
+// ============================================================================
+test("15. Task history continuation model picker: Pro/Ultra/Plus tiers, Thinking hidden, + menu chat-only tools hidden", async () => {
+  const { doc, win } = createFakeDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const storage = createMemoryStorage();
+  const drafts = createDraftStore({ storage });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const submitted = [];
+
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: storage,
+    initialState: {
+      user: { id: "u_zzy", username: "ZZY", role: "user" },
+      cid: "task_hist_1",
+      mode: "chat",
+      model: "auto",
+      slotStatus: { slotId: "slot-1", accountTier: "pro", taskModeAvailable: true },
+      models: [
+        { id: "auto", triggerLabel: "Auto" },
+        { id: "helium", triggerLabel: "Helium" },
+        { id: "neon", triggerLabel: "Neon" },
+      ],
+    },
+  });
+
+  const composer = createComposer({
+    container,
+    store,
+    drafts,
+    overlays,
+    api: { uploadFileStream: async () => ({}), cancelUpload: async () => ({}), stopGeneration: async () => ({}) },
+    doc,
+    win,
+    draftDebounceMs: 0,
+    onSubmit: async (payload) => submitted.push(payload),
+  });
+
+  try {
+    composer.setHasMessages(true);
+
+    // 1) Pro Task history continuation: coerces "auto" -> "neon", hides Thinking level & mode seg, placeholder = addTaskInstructions
+    store.applyConversationContext({
+      cid: "task_hist_1",
+      mode: "task",
+      model: "auto",
+      accountTier: "pro",
+      originSlotId: "slot-1",
+    });
+    assert.equal(store.getState().mode, "task");
+    assert.equal(store.getState().model, "neon");
+    const triggerBtn = container.querySelector('[data-composer-action="open-model"]');
+    assert.ok(triggerBtn, "model trigger button exists");
+    assert.equal(triggerBtn.querySelector(".gem-model-name")?.textContent, "Neon");
+    assert.equal(triggerBtn.querySelector(".gem-model-tier"), null, "Thinking level badge must NOT render in Task mode");
+    assert.equal(container.querySelector(".gem-mode-seg"), null, "Zero-state Chat|Task seg hidden when hasMessages=true");
+    assert.equal(container.querySelector("textarea")?.placeholder, UI_COPY.composer.addTaskInstructions);
+
+    composer.openModelMenu();
+    const proPopover = doc.body.querySelector(".gem-model-popover-official");
+    assert.ok(proPopover, "Pro Task model menu opens");
+    const proModelIds = proPopover.querySelectorAll("[data-model-id]").map((b) => b.getAttribute("data-model-id"));
+    assert.deepEqual(proModelIds, ["helium", "neon"], "Pro Task shows only helium & neon (no auto, no carbon)");
+    assert.equal(proPopover.querySelector('[data-thinking-toggle="true"]'), null, "Thinking level submenu hidden in Task");
+    composer.closeModelMenu();
+
+    // + menu in Task continuation hides Chat-only media tools, keeps upload actions & More tools
+    composer.openPlusMenu();
+    const plusPop = doc.body.querySelector(".gem-plus-popover");
+    assert.ok(plusPop);
+    assert.equal(plusPop.querySelector('[data-tool-id="image_gen"]'), null);
+    assert.equal(plusPop.querySelector('[data-tool-id="video_gen"]'), null);
+    assert.equal(plusPop.querySelector('[data-tool-id="music_gen"]'), null);
+    assert.ok(plusPop.querySelector('[data-upload-action="upload_file"]'));
+    assert.ok(plusPop.querySelector('[data-upload-action="upload_image"]'));
+    assert.ok(plusPop.querySelector(".gem-popover-more-trigger"));
+    composer.closePlusMenu();
+
+    // 2) Ultra Task history continuation: shows helium/neon/carbon, selects carbon, no auto/thinking
+    store.setActiveConversation("task_ultra_1");
+    store.applyConversationContext({
+      cid: "task_ultra_1",
+      mode: "task",
+      model: "carbon",
+      accountTier: "ultra",
+      originSlotId: "slot-2",
+    });
+    assert.equal(store.getState().model, "carbon");
+    composer.openModelMenu();
+    const ultraPopover = doc.body.querySelector(".gem-model-popover-official");
+    const ultraModelIds = ultraPopover.querySelectorAll("[data-model-id]").map((b) => b.getAttribute("data-model-id"));
+    assert.deepEqual(ultraModelIds, ["helium", "neon", "carbon"]);
+    assert.equal(
+      ultraPopover.querySelector('[data-model-id="carbon"]')?.getAttribute("aria-checked"),
+      "true",
+    );
+    assert.equal(ultraPopover.querySelector('[data-thinking-toggle="true"]'), null);
+    composer.closeModelMenu();
+
+    // 3) Plus Task history continuation: static Helium label (no caret, menu does not open)
+    store.setActiveConversation("task_plus_1");
+    store.applyConversationContext({
+      cid: "task_plus_1",
+      mode: "task",
+      model: "neon",
+      accountTier: "plus",
+      originSlotId: "slot-3",
+    });
+    assert.equal(store.getState().model, "helium");
+    assert.equal(composer.getState().modelCount, 1);
+    const plusTrigger = container.querySelector('[data-composer-action="open-model"]');
+    assert.ok(plusTrigger.classList.contains("is-static"), "Plus Task single-model trigger is static");
+    assert.equal(plusTrigger.querySelector(".gem-model-name")?.textContent, "Helium");
+    composer.openModelMenu();
+    assert.equal(doc.body.querySelector(".gem-model-popover-official"), null, "Static Plus Task trigger does not open 1-item menu");
+  } finally {
+    composer.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
+});
+
+test("16. Sibling transitions (Chat -> Task -> Chat -> New Chat -> Temp Chat), cross-slot boot race, and live popover refresh", async () => {
+  const { doc, win } = createFakeDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const storage = createMemoryStorage();
+  const drafts = createDraftStore({ storage });
+  const overlays = createOverlayManager({ doc, win, autoAttach: false });
+  const submitted = [];
+
+  const store = createAppStore({
+    doc,
+    win,
+    themeStorage: storage,
+    initialState: {
+      user: { id: "u_zzy", username: "ZZY", role: "user" },
+      mode: "chat",
+      model: "auto",
+      slotStatus: { slotId: "slot-1", accountTier: "pro", taskModeAvailable: true },
+      allowedSlots: [
+        { target: "local:slot-1", tier: "pro" },
+        { target: "local:slot-2", tier: "ultra" },
+      ],
+      models: [
+        { id: "auto", triggerLabel: "Auto" },
+        { id: "helium", triggerLabel: "Helium" },
+        { id: "neon", triggerLabel: "Neon" },
+      ],
+    },
+  });
+
+  const composer = createComposer({
+    container,
+    store,
+    drafts,
+    overlays,
+    api: { uploadFileStream: async () => ({}), cancelUpload: async () => ({}), stopGeneration: async () => ({}) },
+    doc,
+    win,
+    draftDebounceMs: 0,
+    onSubmit: async (payload) => submitted.push(payload),
+  });
+
+  try {
+    // 1) Zero-state starts in Chat (Auto), and opening Task history must NOT pollute global prefs.mode
+    assert.equal(store.getState().mode, "chat");
+    assert.equal(store.getState().model, "auto");
+    composer.setHasMessages(true);
+    store.setActiveConversation("t1");
+    store.applyConversationContext({ cid: "t1", mode: "task", model: "neon", accountTier: "pro", originSlotId: "slot-1" });
+    assert.equal(store.getState().mode, "task");
+    assert.equal(store.getState().model, "neon");
+    assert.deepEqual(store.getConversationPrefs("t1"), { mode: "task", model: "neon" });
+
+    // Switch to Chat history c1 -> Chat picker with Auto + Thinking level
+    store.setActiveConversation("c1");
+    store.applyConversationContext({ cid: "c1", mode: "chat", model: "auto", accountTier: "pro", originSlotId: "slot-1" });
+    assert.equal(store.getState().mode, "chat");
+    assert.equal(store.getState().model, "auto");
+    composer.openModelMenu();
+    const chatPop = doc.body.querySelector(".gem-model-popover-official");
+    assert.deepEqual(
+      chatPop.querySelectorAll("[data-model-id]").map((b) => b.getAttribute("data-model-id")),
+      ["auto", "helium", "neon"],
+    );
+    assert.ok(chatPop.querySelector('[data-thinking-toggle="true"]'), "Chat menu shows Thinking level");
+
+    // 2) Live open-popover refresh: while Chat menu is open, applying Task context immediately rebuilds popover without Auto or Thinking level
+    store.applyConversationContext({ cid: "c1", mode: "task", model: "auto", accountTier: "pro", originSlotId: "slot-1" });
+    const refreshedPop = doc.body.querySelector(".gem-model-popover-official");
+    assert.ok(refreshedPop, "Popover reopens cleanly with Task options");
+    assert.deepEqual(
+      refreshedPop.querySelectorAll("[data-model-id]").map((b) => b.getAttribute("data-model-id")),
+      ["helium", "neon"],
+    );
+    assert.equal(refreshedPop.querySelector('[data-thinking-toggle="true"]'), null, "Stale Thinking level removed from open popover");
+    composer.closeModelMenu();
+
+    // Submit from Task continuation emits mode: "task", model: "neon"
+    composer.setText("Continue task");
+    const subRes = await composer.submit();
+    assert.equal(subRes.submitted, true);
+    assert.equal(submitted[0].cid, "c1");
+    assert.equal(submitted[0].mode, "task");
+    assert.equal(submitted[0].model, "neon");
+
+    // 3) New chat restores unpolluted zero-state Chat (Auto) and clears activeConvSlotTier
+    store.startNewConversation({ temporary: false });
+    composer.setHasMessages(false);
+    assert.equal(store.getState().mode, "chat");
+    assert.equal(store.getState().model, "auto");
+    assert.equal(store.getState().activeConvSlotTier, "");
+    assert.ok(container.querySelector(".gem-mode-seg"), "Zero-state Chat|Task seg remains intact for new Task");
+
+    // 4) Explicit zero-state Task toggle persists across viewing Chat history and returning to New chat
+    composer.setMode("task");
+    assert.equal(store.getState().mode, "task");
+    store.setActiveConversation("c_plain");
+    store.applyConversationContext({ cid: "c_plain", mode: "chat", model: "auto", accountTier: "pro" });
+    assert.equal(store.getState().mode, "chat");
+    store.startNewConversation({ temporary: false });
+    assert.equal(store.getState().mode, "task", "Explicit zero-state Task preference survives viewing Chat history");
+
+    // 5) Temporary chat forces Chat + chatModel with zero writes to byCid / draftStore
+    store.startNewConversation({ temporary: true, tempId: "temp_check_1" });
+    assert.equal(store.getState().mode, "chat");
+    assert.equal(store.getState().model, "auto");
+    assert.equal(store.getConversationPrefs("temp_check_1"), null);
+
+    // 6) Cross-slot continuation tier & late-arriving active-slot getModels/getGeminiStatus boot race
+    store.setActiveConversation("t_ultra");
+    store.applyConversationContext({
+      cid: "t_ultra",
+      mode: "task",
+      model: "carbon",
+      accountTier: "ultra",
+      originSlotId: "slot-2",
+    });
+    assert.equal(store.getState().model, "carbon");
+    assert.deepEqual(
+      resolveAvailableModels(store.getState().models, "task", store.getState().activeConvSlotTier).map((m) => m.id),
+      ["helium", "neon", "carbon"],
+    );
+    // Active slot (slot-1, pro) finishes getModels + setSlotStatus AFTER deep-link openConversation
+    store.setModels(
+      [
+        { id: "auto", triggerLabel: "Auto" },
+        { id: "helium", triggerLabel: "Helium" },
+        { id: "neon", triggerLabel: "Neon" },
+      ],
+      "pro",
+    );
+    store.setSlotStatus({ slotId: "slot-1", accountTier: "pro", taskModeAvailable: true });
+    assert.equal(store.getState().model, "carbon", "Late active-slot Pro status must NOT downgrade Ultra Task carbon");
+    composer.openModelMenu();
+    const crossSlotPop = doc.body.querySelector(".gem-model-popover-official");
+    assert.deepEqual(
+      crossSlotPop.querySelectorAll("[data-model-id]").map((b) => b.getAttribute("data-model-id")),
+      ["helium", "neon", "carbon"],
+      "Cross-slot Ultra Task picker preserves Carbon even while active slot is Pro",
+    );
+    composer.closeModelMenu();
+
+    // Starting a new conversation immediately reverts to active slot's Pro tier (no Carbon)
+    store.startNewConversation({ temporary: false });
+    assert.equal(store.getState().activeConvSlotTier, "");
+    assert.notEqual(store.getState().model, "carbon");
   } finally {
     composer.destroy();
     overlays.destroy();

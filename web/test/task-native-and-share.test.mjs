@@ -433,3 +433,15 @@ test("tier + Task metadata merge across partial same-slot updates + separate cha
   await api.getSlotQuotas();
   assert.match(calls[0], /\/api\/auth\/slots\/quota/);
 });
+
+test("main.js openConversation & boot wiring: authoritative Task reconciliation, originSlotId/accountTier, share reset, mobile static caret", () => {
+  const src = fs.readFileSync(MAIN_JS_PATH, "utf8");
+  assert.match(src, /onSelectConversation:[\s\S]{0,220}openConversation\(targetCid,\s*\{\s*sidebarItem:\s*item,\s*shareToken:\s*""\s*\}\)/);
+  assert.match(src, /function resetToNewChat[\s\S]{0,120}activeShareToken\s*=\s*""/);
+  assert.match(src, /const isAuthoritativeTask\s*=\s*Boolean\(/);
+  assert.match(src, /appStore\.applyConversationContext\?\.\(\{[\s\S]{0,260}accountTier:\s*data\?\.accountTier/);
+  assert.match(src, /persistCidPrefs:\s*!data\?\.readOnlyShared/);
+  assert.match(src, /detectedMode\s*!==\s*"task"\s*&&\s*hasGeneratedImages/);
+  assert.match(src, /mobileModelCaretSpan\.hidden\s*=\s*!modelMenuUseful/);
+  assert.match(src, /const effectiveTier\s*=\s*tierFromComposerState\(stNow\)\s*\|\|\s*accountTier/);
+});

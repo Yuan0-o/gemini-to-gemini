@@ -88,6 +88,49 @@ export function normalizeChatMode(raw) {
   return "chat";
 }
 
+export function parseExplicitChatMode(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "task" || s === "agent" || s === "computer") return "task";
+  if (s === "chat") return "chat";
+  return "";
+}
+
+/**
+ * Returns true when turns or taskMeta carry strictly Task/Remy-exclusive
+ * signals. Plain Chat `<model-thoughts>` (`thinking.text` with empty `steps`),
+ * `<deep-research-plan>` (`deepResearchPlan.steps`), and ordinary generated
+ * files (`source !== "artifact"`) are deliberately excluded.
+ */
+export function hasTaskTurnSignals(turns = [], taskMeta = null) {
+  if (taskMeta && typeof taskMeta === "object") {
+    if (parseExplicitChatMode(taskMeta.mode) === "task") return true;
+    if (Boolean(taskMeta.hasComputerUse)) return true;
+    if (Boolean(String(taskMeta.planStatusText || "").trim())) return true;
+    if (Boolean(taskMeta.pendingConfirmation)) return true;
+  }
+  if (!Array.isArray(turns) || turns.length === 0) return false;
+  for (const t of turns) {
+    if (!t || typeof t !== "object") continue;
+    if (Array.isArray(t?.thinking?.steps) && t.thinking.steps.length > 0) return true;
+    if (t?.goalStatus && (t.goalStatus.label || t.goalStatus.status)) return true;
+    if (t?.actionConfirmation) return true;
+    if (Boolean(t?.waitingForUser?.active)) return true;
+    if (
+      Array.isArray(t?.interactiveCards) &&
+      t.interactiveCards.some((c) => /^remy-/i.test(String(c?.sourceTag || c?.kind || "")))
+    ) {
+      return true;
+    }
+    if (
+      Array.isArray(t?.generatedFiles) &&
+      t.generatedFiles.some((f) => String(f?.source || "").toLowerCase() === "artifact")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Task mode cannot run on Auto (taskAllowed:false). Coerce to the highest
  * task-allowed model the slot tier may use (Carbon > Neon > Helium), keeping

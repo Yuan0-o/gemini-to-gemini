@@ -470,21 +470,133 @@ export function ensureIsolationSchema(targetDb) {
       last_message_at=CASE WHEN last_message_at=0 THEN updated_at ELSE last_message_at END
       WHERE title='' OR (last_message_at=0 AND updated_at>0);`); } catch {}
     try { targetDb.exec(`UPDATE user_conversations SET last_message_at=updated_at WHERE last_message_at=0 AND updated_at>0;`); } catch {}
-    // Backfill mode='task' from logical_conversations and cached_conversation_texts.
+    // Backfill & heal mode='task' across cached_conversation_lists, user_conversations,
+    // logical_conversations, and cached_conversation_texts (including pre-6f9aa08 rows
+    // with mode='' or poisoned mode='chat' after follow-ups from the Chat picker).
+    const taskCacheWhere = `(
+      c.task_meta_json LIKE '%"mode":"task"%'
+      OR c.task_meta_json LIKE '%"hasComputerUse":true%'
+      OR (c.task_meta_json LIKE '%"planStatusText":"%' AND c.task_meta_json NOT LIKE '%"planStatusText":""%')
+      OR c.task_meta_json LIKE '%"pendingConfirmation":true%'
+      OR c.turns_json LIKE '%"goalStatus":{%"%'
+      OR (c.turns_json LIKE '%"steps":[{%' AND json_valid(c.turns_json) AND EXISTS (
+        SELECT 1 FROM json_each(c.turns_json) jt
+         WHERE json_array_length(json_extract(jt.value, '$.thinking.steps')) > 0
+      ))
+      OR c.turns_json LIKE '%"actionConfirmation":{%"%'
+      OR c.turns_json LIKE '%"waitingForUser":{"active":true%'
+      OR c.turns_json LIKE '%"source":"artifact"%'
+      OR c.turns_json LIKE '%"remy-%'
+    )`;
+    const taskTurnWhere = `(
+      ct.thinking_json LIKE '%"steps":[{%'
+      OR ct.extra_json LIKE '%"goalStatus":{%"%'
+      OR ct.extra_json LIKE '%"source":"artifact"%'
+    )`;
+    // 1. Heal user_conversations.mode='task' from cached_conversation_lists before rank backfill.
+    try {
+      const listsForTask = targetDb.prepare(
+        "SELECT slot_id, items_json, pinned_json FROM cached_conversation_lists"
+      ).all();
+      const markTaskFromList = targetDb.prepare(
+        `UPDATE user_conversations SET mode = 'task', upstream_rank = NULL, upstream_rank_synced_at = 0
+          WHERE slot_id = ? AND cid IN (?, ?) AND mode <> 'task'`
+      );
+      for (const row of listsForTask) {
+        for (const key of ["pinned_json", "items_json"]) {
+          let arr = [];
+          try { arr = JSON.parse(row[key] || "[]"); } catch {}
+          for (const it of (Array.isArray(arr) ? arr : [])) {
+            const isTask =
+              String(it?.mode || "").toLowerCase() === "task" ||
+              it?.hasTask === true ||
+              (typeof it?.url === "string" && /\/agent\//i.test(it.url));
+            if (!isTask) continue;
+            const cid = normTombstoneCid(it?.cid || it?.id);
+            if (cid) markTaskFromList.run(row.slot_id, cid, `c_${cid}`);
+          }
+        }
+      }
+    } catch {}
+    // 2. Heal user_conversations.mode='task' from logical_conversations, conversation_turns, cached_conversation_texts.
     try { targetDb.exec(`UPDATE user_conversations SET mode='task'
-      WHERE mode='' AND EXISTS (
+      WHERE mode <> 'task' AND EXISTS (
         SELECT 1 FROM logical_conversations l
-         WHERE ((user_conversations.local_conv_id <> '' AND l.local_conv_id = user_conversations.local_conv_id)
-                OR (l.active_slot_id = user_conversations.slot_id AND l.upstream_conv_id = user_conversations.cid))
+         WHERE ((user_conversations.local_conv_id <> '' AND ${sqlNormCid("l.local_conv_id")} = ${sqlNormCid("user_conversations.local_conv_id")})
+                OR (l.active_slot_id = user_conversations.slot_id AND ${sqlNormCid("l.upstream_conv_id")} = ${sqlNormCid("user_conversations.cid")}))
            AND l.mode = 'task'
       );`); } catch {}
     try { targetDb.exec(`UPDATE user_conversations SET mode='task'
-      WHERE mode='' AND EXISTS (
-        SELECT 1 FROM cached_conversation_texts c
-         WHERE c.slot_id = user_conversations.slot_id AND c.cid = user_conversations.cid
-           AND (c.task_meta_json LIKE '%"mode":"task"%' OR c.task_meta_json LIKE '%"hasComputerUse":true%')
+      WHERE mode <> 'task' AND EXISTS (
+        SELECT 1 FROM conversation_turns ct
+         WHERE ((user_conversations.local_conv_id <> '' AND ${sqlNormCid("ct.local_conv_id")} = ${sqlNormCid("user_conversations.local_conv_id")})
+                OR ${sqlNormCid("ct.local_conv_id")} = ${sqlNormCid("user_conversations.cid")})
+           AND ${taskTurnWhere}
       );`); } catch {}
-    // Heal existing Task rows that were previously stamped into unranked Chat group 2.
+    try { targetDb.exec(`UPDATE user_conversations SET mode='task'
+      WHERE mode <> 'task' AND EXISTS (
+        SELECT 1 FROM cached_conversation_texts c
+         WHERE c.slot_id = user_conversations.slot_id
+           AND ${sqlNormCid("c.cid")} = ${sqlNormCid("user_conversations.cid")}
+           AND ${taskCacheWhere}
+      );`); } catch {}
+    // 3. Heal logical_conversations.mode='task' (and clear poisoned model='auto' on Task rows).
+    try { targetDb.exec(`UPDATE logical_conversations SET mode='task'
+      WHERE mode <> 'task' AND EXISTS (
+        SELECT 1 FROM user_conversations uc
+         WHERE uc.mode = 'task' AND (
+           (uc.local_conv_id <> '' AND ${sqlNormCid("uc.local_conv_id")} = ${sqlNormCid("logical_conversations.local_conv_id")})
+           OR (uc.slot_id = logical_conversations.active_slot_id AND ${sqlNormCid("uc.cid")} = ${sqlNormCid("logical_conversations.upstream_conv_id")})
+           OR (uc.slot_id = logical_conversations.active_slot_id AND ${sqlNormCid("uc.cid")} = ${sqlNormCid("logical_conversations.local_conv_id")})
+         )
+      );`); } catch {}
+    try { targetDb.exec(`UPDATE logical_conversations SET mode='task'
+      WHERE mode <> 'task' AND EXISTS (
+        SELECT 1 FROM conversation_turns ct
+         WHERE ${sqlNormCid("ct.local_conv_id")} = ${sqlNormCid("logical_conversations.local_conv_id")}
+           AND ${taskTurnWhere}
+      );`); } catch {}
+    try { targetDb.exec(`UPDATE logical_conversations SET mode='task'
+      WHERE mode <> 'task' AND EXISTS (
+        SELECT 1 FROM cached_conversation_texts c
+         WHERE c.slot_id = logical_conversations.active_slot_id
+           AND (${sqlNormCid("c.cid")} = ${sqlNormCid("logical_conversations.upstream_conv_id")}
+                OR ${sqlNormCid("c.cid")} = ${sqlNormCid("logical_conversations.local_conv_id")})
+           AND ${taskCacheWhere}
+      );`); } catch {}
+    try { targetDb.exec(`UPDATE logical_conversations SET model = '' WHERE mode = 'task' AND lower(model) = 'auto';`); } catch {}
+    // 4. Heal cached_conversation_texts.task_meta_json for Task rows (without touching updated_at).
+    try {
+      const taskCacheRows = targetDb.prepare(
+        `SELECT c.slot_id, c.cid, c.task_meta_json
+           FROM cached_conversation_texts c
+          WHERE (c.task_meta_json NOT LIKE '%"mode":"task"%' OR lower(c.task_meta_json) LIKE '%"model":"auto"%')
+            AND (
+              EXISTS (
+                SELECT 1 FROM user_conversations uc
+                 WHERE uc.slot_id = c.slot_id
+                   AND ${sqlNormCid("uc.cid")} = ${sqlNormCid("c.cid")}
+                   AND uc.mode = 'task'
+              )
+              OR ${taskCacheWhere}
+            )
+          LIMIT 2000`
+      ).all();
+      const updCacheMeta = targetDb.prepare(
+        "UPDATE cached_conversation_texts SET task_meta_json = ? WHERE slot_id = ? AND cid = ?"
+      );
+      for (const r of taskCacheRows) {
+        let meta = {};
+        try { meta = JSON.parse(r.task_meta_json || "{}"); } catch {}
+        if (!meta || typeof meta !== "object") meta = {};
+        meta.mode = "task";
+        if (String(meta.model || "").trim().toLowerCase() === "auto") {
+          delete meta.model;
+        }
+        updCacheMeta.run(JSON.stringify(meta), r.slot_id, r.cid);
+      }
+    } catch {}
+    // 5. Clear upstream_rank on all Task rows AFTER all backfills so they interleave chronologically.
     try { targetDb.exec(`UPDATE user_conversations SET upstream_rank = NULL, upstream_rank_synced_at = 0 WHERE mode = 'task';`); } catch {}
     // Startup rank backfill: cached sidebar lists are in true upstream
     // newest-first order, so their array index heals pre-rank rows whose
