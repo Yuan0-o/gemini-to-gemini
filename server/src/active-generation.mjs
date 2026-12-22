@@ -35,7 +35,7 @@ export async function inspectActiveGenerationOnPage(page) {
         return Boolean(r && r.width >= minW && r.height >= minH);
       };
 
-      const pathMatch = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const pathMatch = String(location.pathname || "").match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
       const pageCid = pathMatch ? pathMatch[1] : "";
       const userCount = document.querySelectorAll('user-query, user-query-content, [data-role="user"]').length;
       const modelEls = document.querySelectorAll('model-response, [data-role="model"]');

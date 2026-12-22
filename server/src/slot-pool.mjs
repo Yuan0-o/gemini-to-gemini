@@ -1195,7 +1195,7 @@ export class GeminiSlotRuntime {
     if (mapped && !this._isSpecificPageClosed(mapped)) {
       try {
         const u = typeof mapped.url === "function" ? String(mapped.url() || "") : "";
-        if (!u || u.includes(`/app/${normCid}`)) return mapped;
+        if (!u || u.includes(`/app/${normCid}`) || u.includes(`/agent/${normCid}`)) return mapped;
       } catch {}
     }
     if (this.context && typeof this.context.pages === "function") {
@@ -1203,7 +1203,7 @@ export class GeminiSlotRuntime {
         for (const p of this.context.pages()) {
           if (!p || this._isSpecificPageClosed(p)) continue;
           const u = typeof p.url === "function" ? String(p.url() || "") : "";
-          if (u && u.includes(`/app/${normCid}`)) {
+          if (u && (u.includes(`/app/${normCid}`) || u.includes(`/agent/${normCid}`))) {
             return p;
           }
         }
@@ -1316,16 +1316,11 @@ export class GeminiSlotRuntime {
     });
   }
 
-  _releasePooledPage(page, { recycle = true } = {}) {
+  _finishReleasePooledPage(page, { recycle = true } = {}) {
     if (!page) return;
-    if (this._taskBrowserPinnedPages?.has(page)) return; // pinned task tab: controller owns it
     this._checkedOutPages.delete(page);
-    try { page._lastOwnerUserId = page._ownerUserId || page._lastOwnerUserId || ""; page._ownerUserId = ""; page._activeCid = ""; } catch {}
     if (page === this.page) {
       this._primaryPageInUse = false;
-    }
-    for (const [k, v] of Array.from(this._cidPageMap.entries())) {
-      if (v === page) this._cidPageMap.delete(k);
     }
 
     const pageUsable = !this.disposed && !this.isLoginLocked() && !this._isSpecificPageClosed(page);
@@ -1370,6 +1365,92 @@ export class GeminiSlotRuntime {
         } catch {}
       }
     }
+  }
+
+  async _healPrimaryPage(page) {
+    let targetPage = page;
+    try {
+      let responsive = false;
+      if (typeof page.evaluate === "function") {
+        let timer = null;
+        try {
+          responsive = await Promise.race([
+            page.evaluate(() => true).then((v) => v === true).catch(() => false),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(false), 2500);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        responsive = true;
+      }
+
+      if (responsive && !this.disposed && !this.isLoginLocked() && !this._isSpecificPageClosed(page)) {
+        if (typeof page.goto === "function") {
+          let healUrl = GEMINI_APP_URL;
+          try {
+            const curUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+            if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(curUrl)) {
+              healUrl = `${new URL(curUrl).origin}/app`;
+            }
+          } catch {}
+          try {
+            await page.goto(healUrl, { waitUntil: "domcontentloaded", timeout: 15_000 });
+            page._gemDirty = false;
+          } catch {
+            responsive = false;
+          }
+        } else {
+          page._gemDirty = false;
+        }
+      }
+
+      if (!responsive && !this.disposed && !this.isLoginLocked() && this.context && typeof this.context.newPage === "function") {
+        try {
+          const fresh = await this.context.newPage();
+          if (typeof fresh.setDefaultTimeout === "function") {
+            fresh.setDefaultTimeout(30_000);
+          }
+          fresh._gemDirty = false;
+          if (this.page === page) {
+            this.page = fresh;
+          }
+          try {
+            void page.close?.().catch?.(() => {});
+          } catch {}
+          targetPage = fresh;
+        } catch {}
+      }
+    } catch {} finally {
+      if (targetPage !== page) {
+        this._checkedOutPages.delete(page);
+      }
+      this._finishReleasePooledPage(targetPage, { recycle: true });
+    }
+  }
+
+  _releasePooledPage(page, { recycle = true } = {}) {
+    if (!page) return;
+    if (this._taskBrowserPinnedPages?.has(page)) return; // pinned task tab: controller owns it
+    try { page._lastOwnerUserId = page._ownerUserId || page._lastOwnerUserId || ""; page._ownerUserId = ""; page._activeCid = ""; } catch {}
+    for (const [k, v] of Array.from(this._cidPageMap.entries())) {
+      if (v === page) this._cidPageMap.delete(k);
+    }
+
+    const pageUsable = !this.disposed && !this.isLoginLocked() && !this._isSpecificPageClosed(page);
+    if (page === this.page && (!recycle || page._gemDirty) && pageUsable) {
+      // Hold primary page while probing/navigating (or replacing if wedged) so
+      // queued waiters never race with the self-healing navigation.
+      this._primaryPageInUse = true;
+      this._checkedOutPages.add(page);
+      void this._healPrimaryPage(page);
+      return;
+    }
+
+    this._finishReleasePooledPage(page, { recycle });
   }
 
   async runConcurrentPageTask(taskFn, opts = {}) {

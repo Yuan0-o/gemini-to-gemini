@@ -16,7 +16,12 @@ import {
   readModelTurnSnapshotFromPage,
   resolveChatToolTiming,
 } from "../src/slot-chat-actions.mjs";
-import { x11EnsureChatModeOnPage, x11SubmitPromptOnPage } from "../src/x11-native-input.mjs";
+import {
+  x11EnsureChatModeOnPage,
+  x11SelectModelOnPage,
+  x11SubmitPromptOnPage,
+} from "../src/x11-native-input.mjs";
+import { ensureGeminiRemoteBrowserOpen } from "../src/slot-task-browser.mjs";
 import { detectTaskToggleInPage, inspectComposerModeInPage, normalizeToggleLabel } from "../src/task-policy.mjs";
 import { inspectActiveGenerationOnPage } from "../src/active-generation.mjs";
 import { createWorkspaceRouter } from "../src/workspace-routes.mjs";
@@ -948,5 +953,362 @@ test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable,
     await pool.shutdownAll();
     db.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// BUG 2 REGRESSION SUITE: Native Task Detection, 4-Stage Waterfall, Plan Pills, Chinese Browser
+// ============================================================================
+
+test("Bug 2 Task detector: M3 check/work ligatures, shadow-DOM md-outlined-segmented-button, top-of-bard-sidenav /agent link (ignoring history 'Task'), and '+' Task mode menu", async () => {
+  assert.equal(normalizeToggleLabel("check Chat"), "chat");
+  assert.equal(normalizeToggleLabel("done Chat"), "chat");
+  assert.equal(normalizeToggleLabel("work Task"), "task");
+  assert.equal(normalizeToggleLabel("terminalTask"), "task");
+
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // (a) M3 segmented buttons with check & work ligatures inside .mdc-segmented-button__graphic & .material-symbols-sharp
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <div class="mdc-segmented-button">
+            <button id="m3-chat" class="mdc-segmented-button__segment mdc-segmented-button__segment--selected" aria-pressed="true">
+              <span class="mdc-segmented-button__graphic">check</span>
+              <span>Chat</span>
+            </button>
+            <button id="m3-task" class="mdc-segmented-button__segment" aria-pressed="false">
+              <span class="material-symbols-sharp">work</span>
+              <span>Task</span>
+            </button>
+          </div>
+        </input-area-v2>
+      </main>
+    </body></html>`);
+    const detM3 = await page.evaluate(inspectComposerModeInPage, { targetMode: "task", wantPoint: true });
+    assert.equal(detM3.hasChat, true, "must strip check graphic and match Chat");
+    assert.equal(detM3.hasTask, true, "must strip work material-symbols-sharp icon and match Task");
+    assert.equal(detM3.found, true);
+    assert.ok(detM3.point, "must return clickable coordinates for Task");
+
+    // (b) Shadow-DOM custom element <md-outlined-segmented-button> with "Task" inside shadowRoot
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <md-outlined-segmented-button id="md-chat" selected></md-outlined-segmented-button>
+          <md-outlined-segmented-button id="md-task"></md-outlined-segmented-button>
+        </input-area-v2>
+      </main>
+      <script>
+        const sChat = document.getElementById("md-chat").attachShadow({ mode: "open" });
+        sChat.innerHTML = '<button aria-pressed="true"><span class="label">Chat</span></button>';
+        const sTask = document.getElementById("md-task").attachShadow({ mode: "open" });
+        sTask.innerHTML = '<button aria-pressed="false"><span class="label">Task</span></button>';
+        sTask.querySelector("button").addEventListener("click", () => {
+          document.getElementById("md-chat").removeAttribute("selected");
+          sChat.querySelector("button").setAttribute("aria-pressed", "false");
+          document.getElementById("md-task").setAttribute("selected", "");
+          sTask.querySelector("button").setAttribute("aria-pressed", "true");
+        });
+      </script>
+    </body></html>`);
+    const detShadow = await page.evaluate(inspectComposerModeInPage, { targetMode: "task", click: true });
+    assert.equal(detShadow.hasChat, true, "shadow-piercing cleanText must read Chat inside shadowRoot");
+    assert.equal(detShadow.hasTask, true, "shadow-piercing cleanText must read Task inside shadowRoot");
+    assert.equal(detShadow.found, true);
+    assert.equal(detShadow.clicked, true);
+    const detShadowAfter = await page.evaluate(inspectComposerModeInPage, { targetMode: "task" });
+    assert.equal(detShadowAfter.active, true);
+
+    // (c) Top-of-<bard-sidenav> <a href="/agent">Agent</a> detected while history items titled "Task" are ignored
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <bard-sidenav>
+        <nav class="top-nav">
+          <a id="agent-link" href="/agent">Agent</a>
+        </nav>
+        <conversations-list>
+          <a href="/app/hist1">Task</a>
+          <button>Task</button>
+        </conversations-list>
+        <div class="conversations-container">
+          <a href="/app/hist2">Agent</a>
+        </div>
+      </bard-sidenav>
+      <main><input-area-v2><rich-textarea><div contenteditable="true"></div></rich-textarea></input-area-v2></main>
+    </body></html>`);
+    const detNav = await page.evaluate(inspectComposerModeInPage, { targetMode: "task", wantPoint: true });
+    assert.equal(detNav.hasTask, true, "top-of-sidenav <a href='/agent'>Agent</a> must be found");
+    assert.equal(detNav.found, true);
+    assert.ok(detNav.point);
+
+    // Without top /agent link, history items titled "Task" MUST still be ignored!
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <bard-sidenav>
+        <a href="/app/hist_direct">Task</a>
+        <conversations-list>
+          <button>Task</button>
+        </conversations-list>
+      </bard-sidenav>
+      <main><input-area-v2><rich-textarea><div contenteditable="true"></div></rich-textarea></input-area-v2></main>
+    </body></html>`);
+    const detHistOnly = await page.evaluate(inspectComposerModeInPage, { targetMode: "task" });
+    assert.equal(detHistOnly.hasTask, false, "conversation history items titled 'Task' must never false-match");
+    assert.equal(detHistOnly.found, false);
+
+    // (d) Stage 3 '+' tools menu 'Task mode' item activates Task and verifies companion chip (ignores 'Scheduled tasks')
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <div id="chips"></div>
+          <button id="plus" aria-label="Upload & tools">+</button>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" style="width:200px;height:40px;"></div></rich-textarea>
+          <button data-test-id="bard-mode-menu-button">Neon</button>
+        </input-area-v2>
+      </main>
+      <div class="cdk-overlay-container" id="ov"></div>
+      <script>
+        document.getElementById("plus").addEventListener("click", () => {
+          document.getElementById("ov").innerHTML =
+            '<div class="cdk-overlay-pane"><div role="menu">' +
+            '<button role="menuitem" id="sched">Scheduled tasks</button>' +
+            '<button role="menuitem" id="tm">Task mode</button>' +
+            '</div></div>';
+          document.getElementById("tm").addEventListener("click", () => {
+            document.getElementById("ov").innerHTML = "";
+            document.getElementById("chips").innerHTML =
+              '<input-companion-chip><span>Task mode</span><button aria-label="Deselect Task">x</button></input-companion-chip>';
+          });
+        });
+      </script>
+    </body></html>`);
+    let lastPt = { x: 0, y: 0 };
+    const simXdo = async (_disp, args) => {
+      if (args[0] === "mousemove") {
+        lastPt = { x: Number(args[2]), y: Number(args[3]) };
+      } else if (args[0] === "click") {
+        await page.evaluate(({ x, y }) => {
+          const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+          const el = document.elementFromPoint(x - (window.screenX || 0), y - (window.screenY || 0) - chromeTop);
+          if (el) el.click();
+        }, lastPt);
+      } else if (args[0] === "key" && args.includes("Escape")) {
+        await page.evaluate(() => { document.getElementById("ov").innerHTML = ""; });
+      }
+    };
+    const stage3Res = await x11EnsureChatModeOnPage(page, {
+      display: ":99",
+      mode: "task",
+      waitMs: 100,
+      _xdo: simXdo,
+    });
+    assert.equal(stage3Res.ok, true);
+    assert.equal(stage3Res.active, true);
+    assert.equal(stage3Res.activationKind, "tool_chip");
+  } finally {
+    await context.close();
+  }
+});
+
+test("Bug 2 Stage 4: Unified Settings -> Task settings read-only verification (ON passes without clicking switch; OFF rejects task_settings_off before paste)", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  const makeSimXdo = () => {
+    let lastPt = { x: 0, y: 0 };
+    return async (_disp, args) => {
+      if (args[0] === "mousemove") {
+        lastPt = { x: Number(args[2]), y: Number(args[3]) };
+      } else if (args[0] === "click") {
+        await page.evaluate(({ x, y }) => {
+          const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+          const el = document.elementFromPoint(x - (window.screenX || 0), y - (window.screenY || 0) - chromeTop);
+          if (el) el.click();
+        }, lastPt);
+      } else if (args[0] === "key" && args.includes("Escape")) {
+        await page.evaluate(() => {
+          const ov = document.getElementById("ov");
+          if (ov) ov.innerHTML = "";
+        });
+      }
+    };
+  };
+
+  const renderUnifiedSettingsPage = async (checked) => {
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <main>
+        <input-area-v2>
+          <rich-textarea><div class="ql-editor" contenteditable="true" role="textbox" id="ed" style="width:200px;height:40px;"></div></rich-textarea>
+          <button data-test-id="bard-mode-menu-button">Neon</button>
+        </input-area-v2>
+        <button data-test-id="settings-and-help-button" aria-label="Settings & help">Settings</button>
+      </main>
+      <div class="cdk-overlay-container" id="ov"></div>
+      <script>
+        window.__switchClicks = 0;
+        document.querySelector('[data-test-id="settings-and-help-button"]').addEventListener("click", () => {
+          document.getElementById("ov").innerHTML =
+            '<div class="cdk-overlay-pane"><div role="menu">' +
+            '<button role="menuitem" id="ts-item">Task settings</button>' +
+            '</div></div>';
+          document.getElementById("ts-item").addEventListener("click", () => {
+            document.getElementById("ov").innerHTML =
+              '<div class="cdk-overlay-pane"><div role="dialog">' +
+              '<h2>Task settings</h2>' +
+              '<div class="setting-row"><span>Use task mode to hand off work</span>' +
+              '<button id="task-sw" role="switch" aria-checked="${checked ? "true" : "false"}">Toggle</button></div>' +
+              '</div></div>';
+            document.getElementById("task-sw").addEventListener("click", () => {
+              window.__switchClicks += 1;
+            });
+          });
+        });
+      </script>
+    </body></html>`);
+  };
+
+  try {
+    // 1) Switch is ON -> passes with activationKind: "unified_verified", caches profile, NEVER clicks switch!
+    await renderUnifiedSettingsPage(true);
+    const rtOn = { cachedGoogleProfile: {} };
+    const evidence = [];
+    const resOn = await x11EnsureChatModeOnPage(page, {
+      display: ":99",
+      mode: "task",
+      waitMs: 100,
+      runtime: rtOn,
+      onTaskEvidence: (ev) => evidence.push(ev),
+      _xdo: makeSimXdo(),
+    });
+    assert.equal(resOn.ok, true);
+    assert.equal(resOn.active, true);
+    assert.equal(resOn.activationKind, "unified_verified");
+    assert.equal(rtOn.cachedGoogleProfile.unifiedTaskMode?.verified, true);
+    assert.equal(rtOn.cachedGoogleProfile.unifiedTaskMode?.enabled, true);
+    assert.deepEqual(evidence, [{ available: true }]);
+    assert.equal(await page.evaluate(() => window.__switchClicks), 0, "strict no auto-consent: switch must NEVER be clicked");
+
+    // 2) Switch is OFF -> x11SubmitPromptOnPage rejects with TASK_TOGGLE_UNVERIFIED (reason: "task_settings_off", showRetry: false) BEFORE paste!
+    await renderUnifiedSettingsPage(false);
+    const rtOff = { cachedGoogleProfile: {} };
+    const pasted = [];
+    await assert.rejects(
+      () =>
+        x11SubmitPromptOnPage(page, {
+          display: ":99",
+          promptText: "NEVER PASTE WHEN TASK SETTINGS OFF",
+          mode: "task",
+          model: "neon",
+          runtime: rtOff,
+          expectTaskToggle: true,
+          _xdo: makeSimXdo(),
+          _selectModel: async (_p, opts) => ({ ok: true, changed: false, cursor: opts.cursor }),
+          _writeClipboard: async (_d, txt) => pasted.push(txt),
+        }),
+      (err) =>
+        err.code === "TASK_TOGGLE_UNVERIFIED" &&
+        err.reason === "task_settings_off" &&
+        err.showRetry === false &&
+        /turned off.*Task settings/i.test(err.message)
+    );
+    assert.equal(pasted.length, 0, "must NEVER paste prompt when Task settings switch is OFF");
+    assert.equal(await page.evaluate(() => window.__switchClicks), 0, "strict no auto-consent: OFF switch must NEVER be toggled");
+  } finally {
+    await context.close();
+  }
+});
+
+test("Bug 2 model switch + plan pill + Chinese remote browser: x11SelectModelOnPage escapes Auto, Thinking/思考中/Waiting pills stay generating, Chinese remote browser opens", async () => {
+  const context = await sharedBrowser.newContext();
+  const page = await context.newPage();
+  try {
+    // 1. x11SelectModelOnPage matches opaque data-mode-id and escapes Auto via DOM fallback if X11 click misses
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <button data-test-id="bard-mode-menu-button" id="mbtn">Auto</button>
+      <div data-test-id="gem-mode-menu" id="mmenu" style="display:none">
+        <gem-menu-item data-mode-id="797f3d0293f288ad" role="menuitem" id="m-neon">Pro Experimental</gem-menu-item>
+      </div>
+      <script>
+        document.getElementById("mbtn").addEventListener("click", () => {
+          document.getElementById("mmenu").style.display = "block";
+        });
+        document.getElementById("m-neon").addEventListener("click", () => {
+          document.getElementById("mbtn").textContent = "Neon";
+          document.getElementById("mmenu").style.display = "none";
+        });
+      </script>
+    </body></html>`);
+    const selRes = await x11SelectModelOnPage(page, {
+      display: ":99",
+      model: "neon",
+      modelMeta: { id: "neon", modeId: "797f3d0293f288ad", title: "Pro Experimental" },
+      // Simulate missed X11 click so DOM fallback verifies non-Auto recovery
+      _xdo: async () => {},
+    });
+    assert.equal(selRes.ok, true);
+    assert.equal(await page.evaluate(() => document.getElementById("mbtn").textContent), "Neon");
+
+    // 2. <remy-plan-pill> showing "Thinking" / "思考中" / "Waiting" keeps isGenerating === true across intermediate <message-actions>
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <header><remy-plan-pill><button id="pill">Thinking</button></remy-plan-pill></header>
+      <main>
+        <model-response>
+          <div class="markdown"><p>Intermediate task note</p></div>
+          <message-actions><button aria-label="Copy">Copy</button></message-actions>
+        </model-response>
+      </main>
+    </body></html>`);
+    for (const label of ["Thinking", "思考中", "Waiting", "Browsing"]) {
+      await page.evaluate((t) => { document.getElementById("pill").textContent = t; }, label);
+      const snap = await readModelTurnSnapshotFromPage(page, {
+        targetMode: "latest",
+        beforeModelCount: 0,
+        isTaskMode: true,
+        elapsedMs: 30_000,
+      });
+      assert.equal(snap.taskProgressBadge, label);
+      assert.equal(snap.isGenerating, true, `<remy-plan-pill> "${label}" must keep isGenerating === true`);
+    }
+    for (const doneLabel of ["Complete", "已完成"]) {
+      await page.evaluate((t) => { document.getElementById("pill").textContent = t; }, doneLabel);
+      const snapDone = await readModelTurnSnapshotFromPage(page, {
+        targetMode: "latest",
+        beforeModelCount: 0,
+        isTaskMode: true,
+        elapsedMs: 35_000,
+      });
+      assert.equal(snapDone.taskProgressBadge, doneLabel);
+      assert.equal(snapDone.isGenerating, false, `<remy-plan-pill> "${doneLabel}" must allow settlement`);
+    }
+
+    // 3. ensureGeminiRemoteBrowserOpen opens "查看远程浏览器" on Chinese-locale DOM
+    await page.setContent(`<!DOCTYPE html><html><body>
+      <header>
+        <computer-use-action-menu>
+          <button id="cu-btn" aria-label="远程电脑" style="width:90px;height:32px;">电脑</button>
+        </computer-use-action-menu>
+      </header>
+      <div class="cdk-overlay-container" id="ov"></div>
+      <div id="panel-slot"></div>
+      <script>
+        document.getElementById("cu-btn").addEventListener("click", () => {
+          document.getElementById("ov").innerHTML =
+            '<div class="remy-computer-use-menu" role="menu">' +
+            '<button role="menuitem" id="code-item">查看代码</button>' +
+            '<button role="menuitem" id="rb-item">查看远程浏览器</button>' +
+            '</div>';
+          document.getElementById("rb-item").addEventListener("click", () => {
+            document.getElementById("ov").innerHTML = "";
+            document.getElementById("panel-slot").innerHTML =
+              '<computer-use-panel><vnc-viewer><canvas width="400" height="300" style="width:400px;height:300px;display:block;"></canvas></vnc-viewer></computer-use-panel>';
+          });
+        });
+      </script>
+    </body></html>`);
+    const surf = await ensureGeminiRemoteBrowserOpen(page);
+    assert.ok(surf.rect, "ensureGeminiRemoteBrowserOpen must open 查看远程浏览器 and return visible canvas rect");
+    assert.equal(surf.rect.width, 400);
+    assert.equal(surf.rect.height, 300);
+  } finally {
+    await context.close();
   }
 });

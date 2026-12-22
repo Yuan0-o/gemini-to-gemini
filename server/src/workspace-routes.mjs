@@ -4497,6 +4497,7 @@ export function createWorkspaceRouter({
     // Seed the pending user turn into cache immediately for existing
     // conversations too (previously only when a new cid arrived), so a
     // mid-generation leave/return restores the user's message.
+    let seededPendingTurn = false;
     if (!isTemporary && job.cid && slotPool?.localTextCache?.enabled) {
       try {
         slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, job.cid, {
@@ -4506,6 +4507,7 @@ export function createWorkspaceRouter({
           model: requestedModel || "",
           userAttachments: job.attachmentsMeta,
         });
+        seededPendingTurn = true;
       } catch {}
     }
     ctx.runtime?.registerAbort?.(requestId, jobController);
@@ -4942,7 +4944,17 @@ export function createWorkspaceRouter({
         });
       }
       if (!isTemporary && job.cid && slotPool?.localTextCache?.enabled) {
-        slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
+        const isPreSubmitError = Boolean(
+          err?.code === "TASK_TOGGLE_UNVERIFIED" ||
+            err?.code === "TOOL_ACTIVATION_FAILED" ||
+            err?.code === "PROMPT_NOT_IN_COMPOSER" ||
+            /not sent/i.test(String(err?.message || ""))
+        );
+        if (seededPendingTurn && isPreSubmitError) {
+          slotPool.localTextCache.invalidateConversationText?.(ctx.slotId, job.cid);
+        } else {
+          slotPool.localTextCache.markConversationStopped?.(ctx.slotId, job.cid);
+        }
       }
       invalidateSlotListSwr(ctx.slotId);
       if (!job.terminalEmitted) {
@@ -4964,6 +4976,8 @@ export function createWorkspaceRouter({
             status: mapped.status,
             message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
             error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+            ...(err?.reason ? { reason: String(err.reason) } : {}),
+            ...(typeof err?.showRetry === "boolean" ? { showRetry: err.showRetry } : {}),
           });
         }
       }
@@ -5963,6 +5977,7 @@ export function createWorkspaceRouter({
           requestId,
           turnIndex,
           decision,
+          mode: jobMode,
           isSharedSlot: isSharedSlotFor(ctx.slotId),
           userRole: req.user?.role || "",
           signal: jobController.signal,

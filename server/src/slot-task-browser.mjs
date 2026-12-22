@@ -244,9 +244,13 @@ export async function inspectRemoteBrowserSurface(page) {
         firstVisible(document, 'button[data-test-id="remy-combined-metadata-button"]', 16, 16) ||
           firstVisible(document, 'button[data-test-id="remy-computer-use-button"]', 16, 16) ||
           firstVisible(document, 'button[aria-label*="remote browser" i]', 16, 16) ||
+          firstVisible(document, 'button[aria-label*="远程浏览器"]', 16, 16) ||
+          firstVisible(document, 'button[aria-label*="遠端瀏覽器"]', 16, 16) ||
+          firstVisible(document, 'button[aria-label*="远程电脑"]', 16, 16) ||
+          firstVisible(document, 'button[aria-label*="远程计算机"]', 16, 16) ||
           firstVisible(document, "computer-use-action-menu button", 16, 16),
       );
-      const pathMatch = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const pathMatch = String(location.pathname || "").match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
       const planEl = document.querySelector("remy-plan-pill button, .remy-plan-pill");
       const stopBtn = Array.from(
         document.querySelectorAll(
@@ -293,6 +297,10 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
         document.querySelector('button[data-test-id="remy-combined-metadata-button"]') ||
         document.querySelector('button[data-test-id="remy-computer-use-button"]') ||
         document.querySelector('button[aria-label*="remote browser" i]') ||
+        document.querySelector('button[aria-label*="远程浏览器"]') ||
+        document.querySelector('button[aria-label*="遠端瀏覽器"]') ||
+        document.querySelector('button[aria-label*="远程电脑"]') ||
+        document.querySelector('button[aria-label*="远程计算机"]') ||
         document.querySelector("computer-use-action-menu button");
       if (!btn) return false;
       btn.click();
@@ -309,9 +317,15 @@ export async function ensureGeminiRemoteBrowserOpen(page) {
         ),
       );
       if (!items.length) return { hasMenu: false, clicked: false };
-      const target = items.find((el) =>
-        /view remote browser|remote browser/i.test(String(el.innerText || el.textContent || "")),
-      );
+      const target =
+        items.find((el) =>
+          /view remote browser|remote browser|远程浏览器|查看远程浏览器|查看浏览器|遠端瀏覽器|查看遠端瀏覽器/i.test(
+            String(el.innerText || el.textContent || ""),
+          ),
+        ) ||
+        Array.from(document.querySelectorAll('.remy-computer-use-menu button[role="menuitem"]')).find(
+          (el) => !/executed code|view code|代码|程式碼/i.test(String(el.innerText || el.textContent || "")),
+        );
       if (!target) return { hasMenu: true, clicked: false };
       target.click();
       return { hasMenu: true, clicked: true };

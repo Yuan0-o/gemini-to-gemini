@@ -32,7 +32,20 @@ import {
   normalizeRpcTools,
   normalizeThinkingLevel,
 } from "./stream-rpc-parser.mjs";
-import { x11SubmitPromptOnPage, x11AttachFilesOnPage, x11ClickElementOnPage } from "./x11-native-input.mjs";
+import {
+  x11SubmitPromptOnPage,
+  x11AttachFilesOnPage,
+  x11ClickElementOnPage,
+  x11DismissModalsAndDialogs,
+  clearStaleComposerAttachmentsAndText,
+  X11_PLUS_BUTTON_SELECTOR,
+  INSPECT_TASK_COMPANION_CHIP_FN,
+  FIND_OVERLAY_TASK_ITEM_FN,
+  FIND_SETTINGS_TASK_ITEM_FN,
+  INSPECT_TASK_SETTINGS_PANEL_FN,
+  READ_MODEL_MENU_TEXT_FN,
+} from "./x11-native-input.mjs";
+export { clearStaleComposerAttachmentsAndText };
 import { isGoogleAuthUrl } from "./gemini-auth-state.mjs";
 import { coerceModelForTier, normalizeModelId } from "./model-tier.mjs";
 import { startAttachProgress } from "./attach-progress.mjs";
@@ -1025,8 +1038,49 @@ function resolveAppOrigin(page, runtime) {
 }
 
 function extractCidFromUrl(rawUrl) {
-  const m = String(rawUrl || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+  const m = String(rawUrl || "").match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
   return m ? normalizeCid(m[1]) : "";
+}
+
+export async function healPoisonedPageAndX11(page, activeRt, { cid = "", forceReload = false, signal = null } = {}) {
+  const display = String(activeRt?.nativeX11Display || "").trim();
+  if (display) {
+    const lockFn =
+      typeof activeRt?.withX11InputLock === "function"
+        ? (fn, opts) => activeRt.withX11InputLock(fn, opts)
+        : null;
+    await x11DismissModalsAndDialogs(display, { withLock: lockFn, signal: null }).catch(() => {});
+  }
+  const cleanRes = await clearStaleComposerAttachmentsAndText(page, { forceReload }).catch(() => ({
+    cleaned: false,
+    state: null,
+  }));
+  if (forceReload || !cleanRes?.cleaned) {
+    try {
+      if (page) page._gemDirty = true;
+    } catch {}
+  }
+  if (
+    forceReload &&
+    signal !== false &&
+    page &&
+    !isPageClosed(page) &&
+    typeof page.goto === "function"
+  ) {
+    const curUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+    if (/^https?:\/\//i.test(curUrl)) {
+      const origin = resolveAppOrigin(page, activeRt);
+      const reloadUrl = cid ? `${origin}/app/${encodeURIComponent(cid)}` : `${origin}/app`;
+      try {
+        await awaitWithAbort(
+          page.goto(reloadUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }),
+          signal || null
+        );
+        page._gemDirty = false;
+      } catch {}
+    }
+  }
+  return cleanRes;
 }
 
 async function navigatePageIfNeeded(
@@ -1091,24 +1145,68 @@ async function navigatePageIfNeeded(
 
   let needsGoto = false;
   if (cid) {
-    needsGoto = !currentUrl.includes(`/app/${cid}`) && !currentUrl.includes(`/app/${encodeURIComponent(cid)}`);
+    const encodedCid = encodeURIComponent(cid);
+    const onTargetCid =
+      currentUrl.includes(`/app/${cid}`) ||
+      currentUrl.includes(`/app/${encodedCid}`) ||
+      currentUrl.includes(`/agent/${cid}`) ||
+      currentUrl.includes(`/agent/${encodedCid}`);
+    needsGoto = Boolean(page._gemDirty) || !onTargetCid;
   } else if (gemId) {
-    needsGoto = !currentUrl.includes(`/gem/${gemId}`) && !currentUrl.includes(`/gem/${encodeURIComponent(gemId)}`);
+    needsGoto =
+      Boolean(page._gemDirty) ||
+      (!currentUrl.includes(`/gem/${gemId}`) && !currentUrl.includes(`/gem/${encodeURIComponent(gemId)}`));
   } else if (forceNewChat) {
     const ownerSwitched = Boolean(page._lastOwnerUserId && page._ownerUserId && page._lastOwnerUserId !== page._ownerUserId);
     const onTempUrl = /temporary-chat=true/i.test(currentUrl);
     needsGoto =
+      Boolean(page._gemDirty) ||
       ownerSwitched ||
       !currentUrl.startsWith(`${origin}/app`) ||
-      /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl) ||
+      /\/(?:app|agent)\/[a-zA-Z0-9_-]+/.test(currentUrl) ||
       (temporary && !onTempUrl) ||
       (!temporary && onTempUrl);
     if (!needsGoto && typeof page.evaluate === "function") {
-      // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns or a Stop button on screen.
+      // Even when URL is still /app, an interrupted or unfinished previous chat leaves active turns,
+      // a Stop button, leftover attachment chips/.upload-error, unsent editor text, or open overlays on screen.
       const hasStaleChatDom = await awaitWithAbort(
         page
           .evaluate(() => {
             if (document.querySelector("user-query, model-response, response-container")) return true;
+            const isVis = (el) => {
+              if (!el) return false;
+              const st = window.getComputedStyle(el);
+              if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+              const r = el.getBoundingClientRect();
+              return Boolean(r && r.width > 0 && r.height > 0);
+            };
+            const area = document.querySelector("input-area-v2, .input-area-container") || document;
+            if (
+              area.querySelector(
+                'uploader-file-preview, .new-file-preview-file, [data-test-id="uploaded-file"], xap-deferred-image-loader, .file-preview, .upload-error, [data-test-id*="upload-error"]'
+              )
+            ) {
+              return true;
+            }
+            const ed = area.querySelector(
+              'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea'
+            );
+            if (ed) {
+              const edTxt = String(ed.value !== undefined ? ed.value : ed.innerText || ed.textContent || "").trim();
+              if (edTxt.length > 0) return true;
+            }
+            if (
+              document.querySelector(
+                '.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="dialog"], mat-dialog-container, [role="dialog"]'
+              )
+            ) {
+              const ov = Array.from(
+                document.querySelectorAll(
+                  '.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="dialog"], mat-dialog-container, [role="dialog"]'
+                )
+              );
+              if (ov.some(isVis)) return true;
+            }
             return Array.from(
               document.querySelectorAll(
                 'button[data-test-id="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"], button.stop-button'
@@ -1137,13 +1235,14 @@ async function navigatePageIfNeeded(
       }
     }
   } else {
-    needsGoto = !currentUrl.startsWith(origin);
+    needsGoto = Boolean(page._gemDirty) || !currentUrl.startsWith(origin);
   }
 
   if (needsGoto && typeof page.goto === "function") {
-    // Fast SPA navigation when already on gemini.google.com (disabled in native X11 Chrome to avoid synthetic DOM clicks)
+    // Fast SPA navigation when already on gemini.google.com (disabled in native X11 Chrome or when page is dirty)
     let spaNavigated = false;
     const isAlreadyOnGemini =
+      !page._gemDirty &&
       !(page._lastOwnerUserId && page._ownerUserId && page._lastOwnerUserId !== page._ownerUserId) &&
       !runtime?.nativeX11Display &&
       /^https:\/\/gemini\.google\.com\//i.test(currentUrl) &&
@@ -1254,6 +1353,9 @@ async function navigatePageIfNeeded(
 
     if (!spaNavigated) {
       await awaitWithAbort(page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: timeoutMs }), signal);
+      try {
+        page._gemDirty = false;
+      } catch {}
       if (signal?.aborted) {
         throw createAbortError(signal.reason || "USER_STOP");
       }
@@ -2924,12 +3026,16 @@ export async function readModelTurnSnapshotFromPage(
             ).some(isVis)
         );
 
-      const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const m = String(location.pathname || "").match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
 
       // Fast, exact Task top-bar status extraction (check Google's exact remy-plan-pill & computer-use elements first!)
       const cleanTopLabel = (el) => {
         const clone = el.cloneNode(true);
-        clone.querySelectorAll("mat-icon, gem-icon, .material-symbols-outlined, .google-symbols, svg").forEach((n) => n.remove());
+        clone
+          .querySelectorAll(
+            "mat-icon, gem-icon, google-symbol, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .google-symbols, .google-material-icons, svg"
+          )
+          .forEach((n) => n.remove());
         return String(clone.textContent || el.textContent || "").trim().replace(/\s+/g, " ");
       };
       let taskProgressBadge = "";
@@ -2943,8 +3049,7 @@ export async function readModelTurnSnapshotFromPage(
       const exactPlanPill = document.querySelector("remy-plan-pill button, remy-plan-pill, .remy-plan-pill");
       if (exactPlanPill && isVis(exactPlanPill)) {
         const pt = cleanTopLabel(exactPlanPill);
-        const bm = pt.match(PLAN_BADGE_RE);
-        if (bm) taskProgressBadge = bm[1];
+        if (pt && pt.length <= 48) taskProgressBadge = pt;
       }
       if (!taskProgressBadge || !hasComputer) {
         const headerBtns = Array.from(
@@ -2966,13 +3071,19 @@ export async function readModelTurnSnapshotFromPage(
         }
       }
       const remoteBrowserOpen = Boolean(
-        document.querySelector(
-          'computer-use-panel, remy-computer-use-panel, [data-test-id*="remote-browser"], [aria-label*="Remote browser" i]'
-        ) ||
+        Array.from(
+          document.querySelectorAll(
+            'computer-use-panel, remy-computer-use-panel, vnc-viewer, [data-test-id*="remote-browser"], [aria-label*="Remote browser" i], [aria-label*="远程浏览器"], [aria-label*="遠端瀏覽器"]'
+          )
+        ).some(isVis) ||
           Array.from(document.querySelectorAll("aside, section")).find((el) => {
             if (!isVis(el) || el.getBoundingClientRect().width <= 240) return false;
             const t = String(el.textContent || "").trim().slice(0, 120);
-            return t.startsWith("Remote browser") || t.includes("Preparing your computer");
+            return (
+              t.startsWith("Remote browser") ||
+              t.includes("Preparing your computer") ||
+              /远程浏览器|遠端瀏覽器|正在准备.*(?:计算机|电脑)/.test(t)
+            );
           })
       );
 
@@ -3093,6 +3204,7 @@ export async function configurePageComposer(
     // X11 click + pre-Enter gate in x11SubmitPromptOnPage is the hard
     // check, so a missed DOM search must not kill the send first.
     deferTaskToggleToX11 = false,
+    runtime = null,
     signal = null,
     onTaskEvidence = null,
     taskToggleWaitMs = 8000,
@@ -3271,7 +3383,256 @@ export async function configurePageComposer(
         } catch {}
       }
       const chatOnly = Boolean(state?.chatFound && !state?.found) || Boolean(state?.upgradeFound && !state?.found);
-      const zeroStateUnavailable = Boolean(state?.isHydratedZeroState) && !state?.found && !state?.disabled && !chatOnly;
+
+      // Stages 2-4 authentic Task activation waterfall for non-X11 DOM slots
+      // (skipped immediately if an affirmative Chat-only or disabled pill was seen).
+      const sidenavControls = [];
+      let plusMenuItems = [];
+      let settingsMenuItems = [];
+      let taskSettingsOff = false;
+
+      if (!state?.found && !state?.disabled && !chatOnly) {
+        // Stage 2: Collapsed sidenav drawer top Agent/Task entry
+        try {
+          const openedNav = await page
+            .evaluate(() => {
+              const nav = document.querySelector("bard-sidenav, side-navigation-v2, mat-sidenav");
+              const collapsed =
+                !nav ||
+                (() => {
+                  const st = window.getComputedStyle(nav);
+                  const r = nav.getBoundingClientRect();
+                  return st.display === "none" || st.visibility === "hidden" || r.width < 120 || r.height < 40;
+                })();
+              if (!collapsed) return false;
+              const btn = document.querySelector(
+                '[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], button[aria-label*="主菜单"]'
+              );
+              if (!btn) return false;
+              btn.click();
+              return true;
+            })
+            .catch(() => false);
+          if (openedNav) {
+            await page.waitForTimeout?.(350).catch(() => {});
+            const s2 = await readAndClick(true);
+            if (Array.isArray(s2?.composerControls)) sidenavControls.push(...s2.composerControls.slice(0, 15));
+            if (s2?.active) {
+              reportEvidence({ available: true });
+              return { ...s2, activationKind: s2.isAgentPath ? "agent_route" : "toggle" };
+            }
+            if (s2?.clicked) {
+              for (let i = 0; i < 12; i += 1) {
+                await page.waitForTimeout?.(150).catch(() => {});
+                const s2After = await readAndClick(false);
+                if (s2After?.active) {
+                  reportEvidence({ available: true });
+                  return { ...s2After, activationKind: s2After.isAgentPath ? "agent_route" : "toggle" };
+                }
+              }
+            }
+            await page.keyboard?.press?.("Escape").catch(() => {});
+            await page.waitForTimeout?.(150).catch(() => {});
+          }
+        } catch {}
+
+        // Stage 3: '+' ("Upload & tools") menu Task/Agent item
+        try {
+          const clickedPlus = await page
+            .evaluate((sel) => {
+              const isVis = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return Boolean(r && r.width >= 2 && r.height >= 2);
+              };
+              const btn = Array.from(document.querySelectorAll(sel)).find(isVis);
+              if (!btn) return false;
+              btn.click();
+              return true;
+            }, X11_PLUS_BUTTON_SELECTOR)
+            .catch(() => false);
+          if (clickedPlus) {
+            await page.waitForTimeout?.(400).catch(() => {});
+            const scan = await page.evaluate(FIND_OVERLAY_TASK_ITEM_FN, { click: true }).catch(() => ({
+              found: false,
+              clicked: false,
+              items: [],
+            }));
+            if (Array.isArray(scan?.items)) plusMenuItems = scan.items;
+            if (scan?.clicked) {
+              await page.keyboard?.press?.("Escape").catch(() => {});
+              for (let i = 0; i < 9; i += 1) {
+                await page.waitForTimeout?.(200).catch(() => {});
+                const chipSt = await page.evaluate(INSPECT_TASK_COMPANION_CHIP_FN).catch(() => ({
+                  hasChip: false,
+                  hasTaskPlaceholder: false,
+                }));
+                const togAfter = await readAndClick(false);
+                if (togAfter?.active || chipSt.hasChip || chipSt.hasTaskPlaceholder) {
+                  reportEvidence({ available: true });
+                  return {
+                    ...togAfter,
+                    found: true,
+                    active: true,
+                    activationKind: togAfter?.active ? (togAfter.isAgentPath ? "agent_route" : "toggle") : "tool_chip",
+                  };
+                }
+              }
+            } else {
+              await page.keyboard?.press?.("Escape").catch(() => {});
+              await page.waitForTimeout?.(150).catch(() => {});
+            }
+          }
+
+          // Stage 3b: check `gem-mode-menu` for a Task/Agent item if `+` menu had none
+          const clickedModeBtn = await page
+            .evaluate(() => {
+              const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+              if (!btn) return false;
+              const st = window.getComputedStyle(btn);
+              const r = btn.getBoundingClientRect();
+              if (st.display === "none" || st.visibility === "hidden" || r.width < 2 || r.height < 2) return false;
+              btn.click();
+              return true;
+            })
+            .catch(() => false);
+          if (clickedModeBtn) {
+            await page.waitForTimeout?.(350).catch(() => {});
+            const modeScan = await page
+              .evaluate(FIND_OVERLAY_TASK_ITEM_FN, {
+                click: true,
+                selector:
+                  '[data-test-id="gem-mode-menu"] [role="menuitem"], [data-test-id="gem-mode-menu"] [role="menuitemradio"], [data-test-id="gem-mode-menu"] gem-menu-item, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container gem-menu-item',
+              })
+              .catch(() => ({ found: false, clicked: false, items: [] }));
+            if (modeScan?.clicked) {
+              await page.keyboard?.press?.("Escape").catch(() => {});
+              for (let i = 0; i < 9; i += 1) {
+                await page.waitForTimeout?.(200).catch(() => {});
+                const chipSt = await page.evaluate(INSPECT_TASK_COMPANION_CHIP_FN).catch(() => ({
+                  hasChip: false,
+                  hasTaskPlaceholder: false,
+                }));
+                const togAfter = await readAndClick(false);
+                if (togAfter?.active || chipSt.hasChip || chipSt.hasTaskPlaceholder) {
+                  reportEvidence({ available: true });
+                  return {
+                    ...togAfter,
+                    found: true,
+                    active: true,
+                    activationKind: togAfter?.active ? (togAfter.isAgentPath ? "agent_route" : "toggle") : "tool_chip",
+                  };
+                }
+              }
+            } else {
+              await page.keyboard?.press?.("Escape").catch(() => {});
+              await page.waitForTimeout?.(150).catch(() => {});
+            }
+          }
+        } catch {}
+
+        // Stage 4: Read-only Settings -> Task settings verification for unified Chat+Task cohort
+        try {
+          const modelTxt = await page.evaluate(READ_MODEL_MENU_TEXT_FN).catch(() => state?.currentModelText || "");
+          const modelStillAuto = /(?:^|\b)auto(?:\b|$)|自动|自動/i.test(String(modelTxt || "").trim());
+          if (!modelStillAuto) {
+            const cached = runtime?.cachedGoogleProfile?.unifiedTaskMode;
+            const now = Date.now();
+            if (cached && cached.verified === true && now - (Number(cached.checkedAt) || 0) < 4 * 60 * 60 * 1000) {
+              if (cached.enabled === true) {
+                reportEvidence({ available: true });
+                return { ...state, found: true, active: true, activationKind: "unified_verified" };
+              }
+              taskSettingsOff = true;
+            } else {
+              const clickedSettings = await page
+                .evaluate(() => {
+                  const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                    const r = el.getBoundingClientRect();
+                    return Boolean(r && r.width >= 2 && r.height >= 2);
+                  };
+                  const btn = Array.from(
+                    document.querySelectorAll(
+                      '[data-test-id="settings-and-help-button"], button[aria-label*="Settings" i], button[aria-label*="设置"], button[aria-label*="設定"]'
+                    )
+                  ).find(isVis);
+                  if (!btn) return false;
+                  btn.click();
+                  return true;
+                })
+                .catch(() => false);
+              if (clickedSettings) {
+                await page.waitForTimeout?.(400).catch(() => {});
+                const settingsScan = await page.evaluate(FIND_SETTINGS_TASK_ITEM_FN, { click: true }).catch(() => ({
+                  found: false,
+                  clicked: false,
+                  items: [],
+                }));
+                if (Array.isArray(settingsScan?.items)) settingsMenuItems = settingsScan.items;
+                if (settingsScan?.clicked) {
+                  await page.waitForTimeout?.(450).catch(() => {});
+                  const panelRes = await page.evaluate(INSPECT_TASK_SETTINGS_PANEL_FN).catch(() => ({
+                    found: false,
+                    enabled: null,
+                  }));
+                  await page.keyboard?.press?.("Escape").catch(() => {});
+                  await page.waitForTimeout?.(120).catch(() => {});
+                  if (panelRes?.found && panelRes.enabled === true) {
+                    if (runtime && typeof runtime === "object") {
+                      if (!runtime.cachedGoogleProfile || typeof runtime.cachedGoogleProfile !== "object") {
+                        runtime.cachedGoogleProfile = {};
+                      }
+                      runtime.cachedGoogleProfile.unifiedTaskMode = {
+                        verified: true,
+                        enabled: true,
+                        checkedAt: Date.now(),
+                      };
+                    }
+                    reportEvidence({ available: true });
+                    return { ...state, found: true, active: true, activationKind: "unified_verified" };
+                  }
+                  if (panelRes?.found && panelRes.enabled === false) {
+                    if (runtime && typeof runtime === "object") {
+                      if (!runtime.cachedGoogleProfile || typeof runtime.cachedGoogleProfile !== "object") {
+                        runtime.cachedGoogleProfile = {};
+                      }
+                      runtime.cachedGoogleProfile.unifiedTaskMode = {
+                        verified: true,
+                        enabled: false,
+                        checkedAt: Date.now(),
+                      };
+                    }
+                    taskSettingsOff = true;
+                  }
+                } else {
+                  await page.keyboard?.press?.("Escape").catch(() => {});
+                  await page.waitForTimeout?.(120).catch(() => {});
+                }
+              }
+            }
+          }
+        } catch {}
+      }
+
+      if (!taskSettingsOff && runtime && typeof runtime === "object") {
+        runtime.lastTaskToggleDiag = {
+          url: String(page.url?.() || ""),
+          currentModelText: String(state?.currentModelText || ""),
+          composerControls: Array.isArray(state?.composerControls) ? state.composerControls : [],
+          sidenavControls,
+          plusMenuItems,
+          settingsMenuItems,
+          at: Date.now(),
+        };
+      }
+
+      const zeroStateUnavailable =
+        !taskSettingsOff && Boolean(state?.isHydratedZeroState) && !state?.found && !state?.disabled && !chatOnly;
       if (chatOnly) {
         reportEvidence({
           available: false,
@@ -3285,24 +3646,28 @@ export async function configurePageComposer(
           });
         } catch {}
       }
-      const reason = state?.disabled
-        ? "task_toggle_disabled"
-        : chatOnly
-          ? "task_toggle_chat_only"
-          : zeroStateUnavailable
-            ? "zero_state_no_mode_toggle"
-            : state?.clicked
-              ? "task_toggle_clicked_not_active"
-              : "task_toggle_missing";
-      const message = state?.disabled
-        ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
-        : chatOnly
-          ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
-          : zeroStateUnavailable
-            ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
-            : state?.clicked
-              ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
-              : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
+      const reason = taskSettingsOff
+        ? "task_settings_off"
+        : state?.disabled
+          ? "task_toggle_disabled"
+          : chatOnly
+            ? "task_toggle_chat_only"
+            : zeroStateUnavailable
+              ? "zero_state_no_mode_toggle"
+              : state?.clicked
+                ? "task_toggle_clicked_not_active"
+                : "task_toggle_missing";
+      const message = taskSettingsOff
+        ? "Task mode is turned off in this Google account's Gemini Task settings upstream, so nothing was sent."
+        : state?.disabled
+          ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
+          : chatOnly
+            ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
+            : zeroStateUnavailable
+              ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
+              : state?.clicked
+                ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
+                : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
       try {
         console.info("[task] toggle_unverified", {
           reason,
@@ -3318,7 +3683,7 @@ export async function configurePageComposer(
       err.code = "TASK_TOGGLE_UNVERIFIED";
       err.status = 502;
       err.reason = reason;
-      err.showRetry = !(state?.disabled || chatOnly);
+      err.showRetry = !(taskSettingsOff || state?.disabled || chatOnly);
       err.taskToggle = state;
       throw err;
     }
@@ -4401,10 +4766,34 @@ export async function attachFilesOnPage(page, stagedFiles = [], signal = null, {
 
   // 2. Fallback: attach directly to hidden/mounted <input type="file"> if present
   if (!attached && typeof page.locator === "function") {
-    const inputLoc = page.locator('input[type="file"]').first();
-    if ((await inputLoc.count().catch(() => 0)) > 0) {
-      await inputLoc.setInputFiles(filePayloads);
+    const multiLoc = page.locator('input[type="file"][multiple]').first();
+    if ((await multiLoc.count().catch(() => 0)) > 0) {
+      await multiLoc.setInputFiles(filePayloads);
       attached = true;
+    } else {
+      const inputLoc = page.locator('input[type="file"]').first();
+      if ((await inputLoc.count().catch(() => 0)) > 0) {
+        if (filePayloads.length > 1) {
+          const enabledMulti = await inputLoc
+            .evaluate((el) => {
+              try {
+                el.multiple = true;
+              } catch {}
+              return Boolean(el.multiple);
+            })
+            .catch(() => false);
+          if (enabledMulti) {
+            await inputLoc.setInputFiles(filePayloads);
+          } else {
+            for (const f of filePayloads) {
+              await inputLoc.setInputFiles([f]);
+            }
+          }
+        } else {
+          await inputLoc.setInputFiles(filePayloads);
+        }
+        attached = true;
+      }
     }
   }
 
@@ -4866,6 +5255,51 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             await page.waitForTimeout(1200).catch(() => {});
           }
 
+          // Pre-turn self-healing: if the page is flagged dirty OR still holds
+          // leftover attachment chips / upload errors from an earlier failed
+          // turn, sanitize in-page and force a clean reload if anything remains.
+          const preAttachState =
+            typeof page.evaluate === "function"
+              ? await page.evaluate(READ_ATTACHMENT_STATE_FN, []).catch(() => null)
+              : null;
+          if (
+            Boolean(page._gemDirty) ||
+            Boolean(preAttachState && (preAttachState.chipCount > 0 || preAttachState.errorChips > 0))
+          ) {
+            const cleaned = await clearStaleComposerAttachmentsAndText(page).catch(() => ({
+              cleaned: false,
+              state: null,
+            }));
+            const stillDirty =
+              Boolean(page._gemDirty) ||
+              !cleaned?.cleaned ||
+              Boolean(cleaned?.state && (cleaned.state.chipCount > 0 || cleaned.state.errorChips > 0));
+            if (stillDirty && typeof page.goto === "function") {
+              const curUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+              if (/^https?:\/\//i.test(curUrl)) {
+                const origin = resolveAppOrigin(page, activeRt);
+                const healUrl = initialCid ? `${origin}/app/${encodeURIComponent(initialCid)}` : `${origin}/app`;
+                await awaitWithAbort(
+                  page.goto(healUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }),
+                  controller.signal
+                );
+                try {
+                  page._gemDirty = false;
+                } catch {}
+              }
+            } else {
+              try {
+                page._gemDirty = false;
+              } catch {}
+            }
+          }
+
+          // Mark dirty right before touching composer/attachments; cleared only
+          // when the turn completes cleanly after the streaming loop.
+          try {
+            page._gemDirty = true;
+          } catch {}
+
           const hasImageGenTool = normalizedTools.includes("image_gen");
           // Thinking level must be applied in X11 too, including resetting
           // back to balanced (previously balanced was skipped, so a prior
@@ -4897,6 +5331,7 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               // instead of untrusted DOM .click() calls.
               skipModelSwitch: Boolean(nativeX11Display),
               deferTaskToggleToX11: Boolean(nativeX11Display),
+              runtime: activeRt,
               signal: controller.signal,
               onTaskEvidence: (ev) => activeRt._applyTaskEvidence?.(ev),
             });
@@ -5111,12 +5546,34 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             let x11Submitted = null;
             let x11PromptStillInComposer = false;
             if (nativeX11Display) {
+              const KNOWN_X11_MODE_IDS = {
+                auto: "1d44b34bcaa1c04d",
+                neon: "797f3d0293f288ad",
+              };
+              const normEffectiveKey = normalizeModelId(effectivePageModel);
+              const matchedMetaEntry = Array.isArray(activeRt.lastModels?.models)
+                ? activeRt.lastModels.models.find(
+                    (m) =>
+                      String(m?.id || "").toLowerCase() === normEffectiveKey ||
+                      String(m?.triggerLabel || "").toLowerCase() === normEffectiveKey
+                  )
+                : null;
+              const modelMeta = normEffectiveKey
+                ? {
+                    id: normEffectiveKey,
+                    modeId: String(matchedMetaEntry?.modeId || KNOWN_X11_MODE_IDS[normEffectiveKey] || "").trim(),
+                    title: String(matchedMetaEntry?.title || matchedMetaEntry?.label || "").trim(),
+                    subtitle: String(matchedMetaEntry?.subtitle || matchedMetaEntry?.description || "").trim(),
+                  }
+                : null;
               const x11SubmitArgs = {
                 display: nativeX11Display,
                 promptText,
                 mode,
                 model: effectivePageModel,
-              accountTier,
+                modelMeta,
+                runtime: activeRt,
+                accountTier,
                 tools: normalizedTools,
                 imageAspectRatio: hasImageGenTool ? imageAspectRatio : "",
                 imageFormat: hasImageGenTool ? imageFormat : "",
@@ -5291,6 +5748,11 @@ export async function streamChatMessage(runtime, params = {}, emit) {
             },
           });
 
+          // Clean post-loop completion: page is no longer dirty from unsubmitted state.
+          try {
+            page._gemDirty = false;
+          } catch {}
+
           return {
             ok: true,
             cid: resolvedCid,
@@ -5307,6 +5769,33 @@ export async function streamChatMessage(runtime, params = {}, emit) {
               hasMutationBridge: Boolean(observerHandle?.hasRealBridge),
             },
           };
+        } catch (pageErr) {
+          // Mandatory self-healing on any attach / Task toggle / tool / submit failure:
+          // dismiss stray X11 dialogs/overlays, clear stale composer chips/text, and
+          // keep page._gemDirty = true so the next request reloads cleanly.
+          try {
+            const errDisplay =
+              activeRt._forceX11DismissForTest || /gemini\.google\.com/i.test(String(page.url?.() || ""))
+                ? String(activeRt.nativeX11Display || "").trim()
+                : "";
+            if (errDisplay) {
+              const dismissFn =
+                typeof activeRt._x11DismissModals === "function"
+                  ? activeRt._x11DismissModals
+                  : x11DismissModalsAndDialogs;
+              await dismissFn(errDisplay, {
+                withLock:
+                  typeof activeRt.withX11InputLock === "function"
+                    ? (fn, opts) => activeRt.withX11InputLock(fn, opts)
+                    : null,
+              });
+            }
+            await clearStaleComposerAttachmentsAndText(page, { forceReload: true });
+          } catch {}
+          try {
+            page._gemDirty = true;
+          } catch {}
+          throw pageErr;
         } finally {
           activeRecord.startedOnPage = false;
         }
@@ -8927,6 +9416,7 @@ export async function confirmTurnAction(
     cid = "",
     turnIndex: rawTurnIndex = -1,
     decision = "",
+    mode = "",
     requestId: rawRequestId = "",
     signal = null,
     timeoutMs = DEFAULT_TASK_TIMEOUT_MS,
@@ -9164,9 +9654,17 @@ export async function confirmTurnAction(
           const baseTurnIndex = Number(clickRes.turnIndex) || 0;
           activeRecord.turnIndex = baseTurnIndex;
           const previousFingerprint = fingerprintRawTurn(clickRes.beforeRawTurn);
-          const isTaskPage = await page
-            .evaluate(() => Boolean(document.querySelector("computer-use-action-menu, remy-plan-pill, .remy-plan-pill")))
-            .catch(() => false);
+          const isTaskPage =
+            normalizeChatMode(mode) === "task" ||
+            (await page
+              .evaluate(() =>
+                Boolean(
+                  document.querySelector(
+                    "computer-use-action-menu, computer-use-panel, vnc-viewer, remy-plan-pill, .remy-plan-pill, remy-goal-status-footer, agentic-plan-card"
+                  )
+                )
+              )
+              .catch(() => false));
           const isTaskConfirm = Boolean(isTaskPage && validDecision === "allow");
           const effectiveConfirmTimeoutMs = isTaskConfirm ? Math.max(timeoutMs, DEFAULT_TASK_TIMEOUT_MS) : timeoutMs;
           const loopStartMs = Date.now();

@@ -40,23 +40,53 @@ export const READ_ATTACHMENT_STATE_FN = (expectedNames) => {
     const r = el.getBoundingClientRect();
     return st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
   };
-  const chipSel =
-    'uploader-file-preview, .file-preview, .file-preview-container, [data-test-id*="file-preview"], xap-deferred-image-loader';
-  const allChips = Array.from(area.querySelectorAll(chipSel)).filter(isVis);
-  // De-duplicate nested matches (container + inner preview = one file).
-  const chips = allChips.filter(
-    (el) => !allChips.some((other) => other !== el && other.contains(el))
+  const CONTAINER_ONLY_SEL =
+    ".file-preview-container, .new-file-preview-container, .file-previews, [data-test-id='file-preview-container'], [data-test-id='file-previews']";
+  const ITEM_CHIP_SEL =
+    "uploader-file-preview, .new-file-preview-file, [data-test-id='uploaded-file'], user-query-file-preview, file-preview-chip, xap-deferred-image-loader, .file-preview:not(.file-preview-container):not(.new-file-preview-container), [data-test-id*='file-preview']:not([data-test-id*='container'])";
+  const rawItems = Array.from(area.querySelectorAll(ITEM_CHIP_SEL)).filter(
+    (el) => isVis(el) && !el.matches(CONTAINER_ONLY_SEL)
+  );
+  // Keep leaf-most per-file chip hosts: drop any element A that contains >=2
+  // disjoint matched descendants (multi-item wrapper), then drop nested inner
+  // elements inside a single-item chip host (e.g. uploader-file-preview >
+  // xap-deferred-image-loader = 1 chip).
+  const withoutMultiWrappers = rawItems.filter((el) => {
+    const desc = rawItems.filter((other) => other !== el && el.contains(other));
+    if (desc.length <= 1) return true;
+    return !desc.some((d1) => desc.some((d2) => d1 !== d2 && !d1.contains(d2) && !d2.contains(d1)));
+  });
+  const chips = withoutMultiWrappers.filter(
+    (el) => !withoutMultiWrappers.some((other) => other !== el && other.contains(el))
   );
   const removeButtons = Array.from(
     area.querySelectorAll(
-      'button[aria-label*="Remove file" i], button[aria-label*="Remove image" i], [data-test-id*="remove-file"], button[aria-label*="移除"]'
+      'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Cancel" i], [data-test-id*="remove-file"], [data-test-id*="cancel"], button[aria-label*="移除"], button[aria-label*="删除"], button[aria-label*="取消"]'
     )
-  ).filter(isVis);
-  const previewImgs = Array.from(
-    area.querySelectorAll(
-      'uploader-file-preview img, .file-preview img, .file-preview-container img, [data-test-id*="file-preview"] img'
+  ).filter((btn) => {
+    if (btn.closest("input-companion-chip, .input-companion-chip, .send-button-container")) return false;
+    if (btn.matches(".stop-task-button, .stop-button, [data-test-id='stop-button']")) return false;
+    const aria = String(btn.getAttribute("aria-label") || "");
+    if (/cancel\s+task|取消任务|deselect|取消选择/i.test(aria)) return false;
+    if (chips.some((c) => c.contains(btn))) return true;
+    return isVis(btn);
+  });
+  const previewImgSet = new Set(
+    Array.from(
+      area.querySelectorAll(
+        'uploader-file-preview img, xap-deferred-image-loader img, .new-file-preview-file img, [data-test-id="uploaded-file"] img, .file-preview img, .file-preview-container img, .new-file-preview-container img, [data-test-id*="file-preview"] img, input-area-v2 img[src^="blob:"], input-area-v2 img[src^="data:"]'
+      )
     )
-  ).filter(isVis);
+  );
+  if (area !== document && area.matches?.("input-area-v2, .input-area-container")) {
+    for (const im of area.querySelectorAll('img[src^="blob:"], img[src^="data:"]')) {
+      previewImgSet.add(im);
+    }
+  }
+  const previewImgs = Array.from(previewImgSet).filter(isVis);
+  const hasOverlayOrDialog = Boolean(
+    document.querySelector(".cdk-overlay-pane [role='menu'], .cdk-overlay-pane [role='dialog'], mat-dialog-container")
+  );
   const readyImgs = previewImgs.filter((im) => im.complete && (im.naturalWidth || 0) > 0).length;
   // Genuine upload progress only: progress elements INSIDE an attachment
   // chip, or a determinate progressbar below 100% in the composer.
@@ -111,6 +141,7 @@ export const READ_ATTACHMENT_STATE_FN = (expectedNames) => {
     errorChips,
     sendEnabled,
     nameMatches,
+    hasOverlayOrDialog,
   };
 };
 

@@ -267,7 +267,8 @@ export function translateError(error, { role = "user", context = "" } = {}) {
           code === "TASK_TOGGLE_UNVERIFIED" &&
           (error?.showRetry === false ||
             reason === "task_toggle_chat_only" ||
-            reason === "task_toggle_disabled");
+            reason === "task_toggle_disabled" ||
+            reason === "task_settings_off");
         showRetry = code !== "QUOTA_EXHAUSTED" && !nonRetriableTask;
         break;
       }

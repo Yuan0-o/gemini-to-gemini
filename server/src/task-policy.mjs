@@ -218,6 +218,17 @@ const TOGGLE_NOISE_TOKENS = new Set([
   "預覽",
   "抢先体验",
   "搶先體驗",
+  "check",
+  "done",
+  "work",
+  "terminal",
+  "splitscreen",
+  "spark",
+  "chat_spark",
+  "laptop_chromebook",
+  "devices",
+  "explore",
+  "assistant",
   "forum",
   "checklist",
   "assignment",
@@ -240,7 +251,7 @@ const TOGGLE_NOISE_TOKENS = new Set([
   "desktop_windows",
 ]);
 const TOGGLE_LIGATURE_PREFIX_RE =
-  /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|(?:forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
+  /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|chat_spark|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows|laptop_chromebook)\s*|(?:check|done|work|terminal|splitscreen|spark|devices|explore|assistant|forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
 
 /** Strip icon-ligature tokens (task_alt, robot_2, chat_bubble, forum, auto_awesome…)
  * and New/Beta/localized badges Google renders inside the pill buttons. */
@@ -394,6 +405,17 @@ export function inspectComposerModeInPage(opts) {
     "預覽",
     "抢先体验",
     "搶先體驗",
+    "check",
+    "done",
+    "work",
+    "terminal",
+    "splitscreen",
+    "spark",
+    "chat_spark",
+    "laptop_chromebook",
+    "devices",
+    "explore",
+    "assistant",
     "forum",
     "checklist",
     "assignment",
@@ -416,7 +438,7 @@ export function inspectComposerModeInPage(opts) {
     "desktop_windows",
   ]);
   const LIGATURE_PREFIX_RE =
-    /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows)\s*|(?:forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
+    /^(?:(?:task_alt|robot_2|chat_bubble_outline|chat_bubble|chat_spark|auto_awesome|smart_toy|rocket_launch|wand_stars|fact_check|pending_actions|desktop_windows|laptop_chromebook)\s*|(?:check|done|work|terminal|splitscreen|spark|devices|explore|assistant|forum|checklist|assignment|bolt|sparkles|computer|web|schedule|smart|psychology|labs)(?=[A-Z\u4e00-\u9fff])|chat(?=[A-Z\u4e00-\u9fff]|\s+(?:chat|对话|對話|聊天)(?:\b|$))|[a-z][a-z0-9]*_[a-z0-9_]+(?=[A-Z\u4e00-\u9fff]|\s|$)\s*)/;
 
   const norm = (raw) => {
     let s = String(raw || "").trim();
@@ -449,31 +471,51 @@ export function inspectComposerModeInPage(opts) {
   };
 
   const LEAF_ICON_SEL =
-    "mat-icon, gem-icon, google-symbol, svg, i.material-icons, .material-icons, .google-symbols, .google-material-symbols, .material-symbols-outlined, .material-symbols-rounded, [data-mat-icon-type], [aria-hidden='true'].icon";
+    "mat-icon, gem-icon, google-symbol, svg, i.material-icons, .material-icons, .google-symbols, .google-material-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .google-material-icons, md-icon, g-icon, .mat-pseudo-checkbox, .mdc-segmented-button__graphic, .mat-button-toggle-checkbox-wrapper, [data-mat-icon-type], [aria-hidden='true'].icon";
   const cleanText = (el) => {
     try {
-      const clone = el.cloneNode(true);
-      clone.querySelectorAll?.(LEAF_ICON_SEL).forEach((n) => {
-        try {
-          n.replaceWith(" ");
-        } catch {
-          n.remove();
-        }
-      });
       const parts = [];
-      const stack = [clone];
-      while (stack.length > 0) {
-        const cur = stack.pop();
-        if (!cur) continue;
-        if (cur.nodeType === 3) {
-          const v = String(cur.nodeValue || "").trim();
+      const walkText = (node, depth) => {
+        if (!node || depth > 12) return;
+        if (node.nodeType === 3) {
+          const v = String(node.nodeValue || "").trim();
           if (v) parts.push(v);
-        } else if (cur.childNodes && cur.childNodes.length) {
-          for (let i = cur.childNodes.length - 1; i >= 0; i -= 1) {
-            stack.push(cur.childNodes[i]);
+          return;
+        }
+        if (node.nodeType === 1) {
+          if (node !== el) {
+            try {
+              if (node.matches && node.matches(LEAF_ICON_SEL)) return;
+            } catch {}
+            try {
+              if (node.getAttribute && node.getAttribute("aria-hidden") === "true") {
+                const hiddenTxt = String(node.textContent || "").trim();
+                if (!hiddenTxt || /^[a-z0-9_]{1,28}$/.test(hiddenTxt)) return;
+              }
+            } catch {}
+          }
+          const tag = String(node.tagName || "").toLowerCase();
+          if (tag === "script" || tag === "style" || tag === "noscript") return;
+          if (tag === "slot" && typeof node.assignedNodes === "function" && node.assignedNodes().length > 0) {
+            return;
+          }
+          if (node.shadowRoot) {
+            const sKids = node.shadowRoot.childNodes;
+            if (sKids && sKids.length) {
+              for (let i = 0; i < sKids.length; i += 1) {
+                walkText(sKids[i], depth + 1);
+              }
+            }
           }
         }
-      }
+        const kids = node.childNodes;
+        if (kids && kids.length) {
+          for (let i = 0; i < kids.length; i += 1) {
+            walkText(kids[i], depth + 1);
+          }
+        }
+      };
+      walkText(el, 0);
       return parts.join(" ");
     } catch {
       return el.textContent || "";
@@ -481,16 +523,12 @@ export function inspectComposerModeInPage(opts) {
   };
 
   const SKIP_CLOSEST_SEL =
-    "bard-sidenav, side-navigation-v2, conversations-list, mat-sidenav, mat-nav-list, model-response, user-query, [role='menu']";
+    "conversations-list, .conversations-container, .conversation-items-container, [data-test-id='conversation'], [data-test-id*='conversation-item' i], .recent-conversations, model-response, user-query, [role='menu']";
   const shouldSkipNode = (el) => {
     if (!el || el.nodeType !== 1) return false;
     const tag = String(el.tagName || "").toLowerCase();
     if (
-      tag === "bard-sidenav" ||
-      tag === "side-navigation-v2" ||
       tag === "conversations-list" ||
-      tag === "mat-sidenav" ||
-      tag === "mat-nav-list" ||
       tag === "model-response" ||
       tag === "user-query" ||
       tag === "script" ||
@@ -501,12 +539,20 @@ export function inspectComposerModeInPage(opts) {
     }
     try {
       if (el.getAttribute("role") === "menu") return true;
+      if (
+        el.matches &&
+        el.matches(
+          ".conversations-container, .conversation-items-container, [data-test-id='conversation'], [data-test-id*='conversation-item' i], .recent-conversations"
+        )
+      ) {
+        return true;
+      }
     } catch {}
     return false;
   };
 
   const MATCH_SEL =
-    'button[data-mode], [data-mode], [role="tab"], [role="radio"], [role="option"], [role="switch"], mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, button, [role="button"], label, [data-test-id*="mode" i], [data-test-id*="task" i], [data-test-id*="agent" i], [data-test-id*="remy" i]';
+    'button[data-mode], [data-mode], [role="tab"], [role="radio"], [role="option"], [role="switch"], mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, md-segmented-button, md-outlined-segmented-button, md-chip-option, a[href], [mat-tab-link], [jsaction*="click"], [mattooltip], [data-tooltip], button, [role="button"], label, [data-test-id*="mode" i], [data-test-id*="task" i], [data-test-id*="agent" i], [data-test-id*="remy" i]';
   const visitedSubtrees = new Set();
   const seenCandidates = new Set();
   const candidates = [];
@@ -629,10 +675,13 @@ export function inspectComposerModeInPage(opts) {
       (tag === "mat-button-toggle" ||
         tag === "mat-chip-option" ||
         tag === "mdc-segmented-button" ||
+        tag === "md-segmented-button" ||
+        tag === "md-outlined-segmented-button" ||
+        tag === "md-chip-option" ||
         toks.includes("mdc-segmented-button") ||
         toks.includes("mdc-evolution-chip"))
     ) {
-      const inner = el.querySelector?.("button");
+      const inner = el.querySelector?.("button") || el.shadowRoot?.querySelector?.("button");
       if (inner && isVis(inner)) return inner;
     }
     return el;
@@ -652,10 +701,13 @@ export function inspectComposerModeInPage(opts) {
   const isNodeActive = (node) => {
     if (!node) return false;
     if (
+      node.selected === true ||
+      node.hasAttribute?.("selected") ||
       node.getAttribute("aria-selected") === "true" ||
       node.getAttribute("aria-checked") === "true" ||
       node.getAttribute("aria-pressed") === "true" ||
       node.getAttribute("aria-current") === "true" ||
+      node.getAttribute("aria-current") === "page" ||
       node.getAttribute("data-active") === "true" ||
       node.getAttribute("data-state") === "active"
     ) {
@@ -669,23 +721,51 @@ export function inspectComposerModeInPage(opts) {
     const radio = radioForLabel(el);
     if (radio && radio.checked === true) return true;
     const parent = el.closest?.(
-      "mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, [role='tab'], [role='radio'], [role='option'], [role='switch']"
+      "mat-button-toggle, mat-chip-option, .mdc-evolution-chip, mdc-segmented-button, .mdc-segmented-button__segment, md-segmented-button, md-outlined-segmented-button, md-chip-option, [role='tab'], [role='radio'], [role='option'], [role='switch']"
     );
     if (parent && parent !== el && isNodeActive(parent)) return true;
-    const child = el.querySelector?.(
-      "button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [aria-current='true'], [data-state='active'], [data-active='true'], .mdc-segmented-button__segment--selected, .mat-button-toggle-checked, .mdc-evolution-chip--selected, .mat-mdc-chip-selected, input[type='radio']:checked, input[type='checkbox']:checked"
-    );
+    const activeChildSel =
+      "button[aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [aria-current='true'], [aria-current='page'], [data-state='active'], [data-active='true'], .mdc-segmented-button__segment--selected, .mat-button-toggle-checked, .mdc-evolution-chip--selected, .mat-mdc-chip-selected, input[type='radio']:checked, input[type='checkbox']:checked";
+    const child = el.querySelector?.(activeChildSel) || el.shadowRoot?.querySelector?.(activeChildSel);
     return Boolean(child);
+  };
+
+  const describedByText = (el) => {
+    const ids = String(el.getAttribute?.("aria-describedby") || "").trim().split(/\s+/).filter(Boolean);
+    if (!ids.length) return "";
+    const root = el.getRootNode?.() || document;
+    const chunks = [];
+    for (const id of ids) {
+      const tip = root.getElementById?.(id) || document.getElementById?.(id);
+      if (tip) {
+        const t = String(tip.textContent || "").trim();
+        if (t) chunks.push(t);
+      }
+    }
+    return chunks.join(" ");
   };
 
   const classifyEl = (el) => {
     const dm = String(el.getAttribute("data-mode") || "").trim().toLowerCase();
     if (dm === "task" || dm === "tasks" || dm === "agent") return "task";
     if (dm === "chat") return "chat";
+    const hrefRaw = String(el.getAttribute("href") || "").trim();
+    if (hrefRaw) {
+      if (/^(?:https:\/\/gemini\.google\.com)?\/(?:u\/\d+\/)?agent(?:\/|\?|$)/i.test(hrefRaw)) {
+        return "task";
+      }
+      // Never misclassify conversation/gem deep links (e.g. a history item titled "Task").
+      if (/^(?:https:\/\/gemini\.google\.com)?\/(?:u\/\d+\/)?(?:app|gem)\/[^/?#]+/i.test(hrefRaw)) {
+        return "";
+      }
+    }
     const fields = [
       { raw: cleanText(el), descriptive: false },
       { raw: el.getAttribute("aria-label"), descriptive: true },
       { raw: el.getAttribute("title"), descriptive: true },
+      { raw: el.getAttribute("mattooltip"), descriptive: true },
+      { raw: el.getAttribute("data-tooltip"), descriptive: true },
+      { raw: describedByText(el), descriptive: true },
     ];
     for (const { raw, descriptive } of fields) {
       const label = norm(raw);
@@ -738,7 +818,11 @@ export function inspectComposerModeInPage(opts) {
   }
 
   const pathname = String(window.location?.pathname || "");
+  const isAgentPath = /^(?:\/u\/\d+)?\/agent(?:\/|$)/i.test(pathname);
   const isAppZeroPath = /^\/(?:u\/\d+\/)?app\/?$/i.test(pathname);
+  if (isAgentPath) {
+    hasTask = true;
+  }
   const hasConversationTurns = Boolean(
     document.querySelector("user-query, model-response, [data-role='user'], [data-role='model']")
   );
@@ -796,24 +880,30 @@ export function inspectComposerModeInPage(opts) {
   let point = null;
 
   if (targetMode) {
-    const enabledTab = targetMatches.find((el) => !isDisabledEl(el)) || null;
-    disabled = !enabledTab && targetMatches.length > 0;
-    if (enabledTab) {
+    if (targetMode === "task" && isAgentPath) {
       found = true;
-      const clickTarget = unwrapTarget(enabledTab);
-      active = isActiveEl(clickTarget) || isActiveEl(enabledTab);
-      if (doClick && !active) {
-        clickTarget.click();
-        clicked = true;
-      }
-      if (wantPoint) {
-        const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
-        const r = clickTarget.getBoundingClientRect();
-        if (r && r.width >= 2 && r.height >= 2) {
-          point = {
-            x: Math.round((window.screenX || 0) + r.left + r.width / 2),
-            y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
-          };
+      active = true;
+      disabled = false;
+    } else {
+      const enabledTab = targetMatches.find((el) => !isDisabledEl(el)) || null;
+      disabled = !enabledTab && targetMatches.length > 0;
+      if (enabledTab) {
+        found = true;
+        const clickTarget = unwrapTarget(enabledTab);
+        active = isActiveEl(clickTarget) || isActiveEl(enabledTab);
+        if (doClick && !active) {
+          clickTarget.click();
+          clicked = true;
+        }
+        if (wantPoint) {
+          const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+          const r = clickTarget.getBoundingClientRect();
+          if (r && r.width >= 2 && r.height >= 2) {
+            point = {
+              x: Math.round((window.screenX || 0) + r.left + r.width / 2),
+              y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+            };
+          }
         }
       }
     }
@@ -825,6 +915,7 @@ export function inspectComposerModeInPage(opts) {
     hasChat,
     hasTask,
     hasDisabledTask,
+    isAgentPath,
     isHydratedZeroState,
     reason,
     currentModelText,

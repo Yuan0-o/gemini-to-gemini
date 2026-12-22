@@ -1,8 +1,5 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   READ_ATTACHMENT_STATE_FN,
   evaluateAttachmentSettle,
@@ -151,56 +148,241 @@ async function smoothMouseMove(display, x1, y1, x2, y2, { steps = 6, stepDelayMs
   }
 }
 
-function resolveClipTmpDir() {
-  try {
-    if (fs.existsSync("/dev/shm") && fs.statSync("/dev/shm").isDirectory()) {
-      return "/dev/shm";
+export async function spawnXclipFromBuffer(display, buf, mimeType = "", { timeout = 6000, spawnFn = spawn } = {}) {
+  const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ""), "utf8");
+  const safeMime = mimeType
+    ? /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i.test(String(mimeType || "").trim())
+      ? String(mimeType).trim().toLowerCase()
+      : "image/png"
+    : "";
+  const args = safeMime
+    ? ["-selection", "clipboard", "-t", safeMime, "-i"]
+    : ["-selection", "clipboard", "-i"];
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    let child = null;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child?.kill?.("SIGKILL");
+      } catch {}
+      finish(new Error(`xclip timed out after ${timeout}ms`));
+    }, Math.max(500, Number(timeout) || 6000));
+    timer.unref?.();
+    try {
+      child = spawnFn("xclip", args, {
+        env: { ...process.env, DISPLAY: display },
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+    } catch (err) {
+      finish(err);
+      return;
     }
-  } catch {}
-  return os.tmpdir();
+    child.on("error", (err) => finish(err));
+    child.on("close", (code, sig) => {
+      if (code === 0) finish(null);
+      else finish(new Error(`xclip exited with code=${code} signal=${sig || ""}`));
+    });
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      try {
+        child.stdin.end(payload);
+      } catch (err) {
+        finish(err);
+      }
+    } else {
+      finish(new Error("xclip stdin pipe unavailable"));
+    }
+  });
 }
 
 async function writeX11Clipboard(display, text) {
-  const tmpFile = path.join(resolveClipTmpDir(), `gem-x11-clip-${crypto.randomBytes(6).toString("hex")}.txt`);
-  fs.writeFileSync(tmpFile, String(text ?? ""), "utf8");
-  try {
-    // Redirect stdout/stderr to /dev/null via sh so xclip's background selection daemon never holds pipes open
-    await runExecFile(
-      "sh",
-      ["-c", 'DISPLAY="$1" xclip -selection clipboard -i "$2" >/dev/null 2>&1', "--", display, tmpFile],
-      { timeout: 4000 }
-    );
-  } finally {
-    try {
-      fs.unlinkSync(tmpFile);
-    } catch {}
-  }
+  await spawnXclipFromBuffer(display, Buffer.from(String(text ?? ""), "utf8"), "", { timeout: 6000 });
 }
 
 async function writeX11ClipboardBinary(display, buffer, mimeType = "image/png") {
-  const safeMime = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/i.test(String(mimeType || "").trim())
-    ? String(mimeType).trim().toLowerCase()
-    : "image/png";
-  const ext = safeMime.includes("jpeg") || safeMime.includes("jpg")
-    ? "jpg"
-    : safeMime.includes("webp")
-      ? "webp"
-      : safeMime.includes("gif")
-        ? "gif"
-        : "png";
-  const tmpFile = path.join(resolveClipTmpDir(), `gem-x11-bin-${crypto.randomBytes(6).toString("hex")}.${ext}`);
-  fs.writeFileSync(tmpFile, buffer);
+  await spawnXclipFromBuffer(display, buffer, mimeType || "image/png", { timeout: 6000 });
+}
+
+/**
+ * Synchronously pre-arms CDP `Page.setInterceptFileChooserDialog({ enabled: true })`
+ * before executing an external X11 click trigger, preventing native OS GTK file
+ * dialogs (`GtkFileChooserDialog`) from popping up and bricking Xvfb.
+ */
+export async function withArmedFileChooser(
+  page,
+  triggerFn,
+  { timeout = 6000, display = "", signal = null, xdoFn = xdo } = {}
+) {
+  let cdp = null;
+  let chooser = null;
   try {
-    await runExecFile(
-      "sh",
-      ["-c", 'DISPLAY="$1" xclip -selection clipboard -t "$2" -i "$3" >/dev/null 2>&1', "--", display, safeMime, tmpFile],
-      { timeout: 6000 }
-    );
+    const ctx = typeof page?.context === "function" ? page.context() : null;
+    if (ctx && typeof ctx.newCDPSession === "function") {
+      try {
+        cdp = await ctx.newCDPSession(page);
+        await cdp.send("Page.setInterceptFileChooserDialog", { enabled: true });
+      } catch {
+        if (cdp) {
+          try {
+            await cdp.detach();
+          } catch {}
+          cdp = null;
+        }
+      }
+    }
+    const chooserPromise = page.waitForEvent("filechooser", { timeout });
+    chooserPromise.catch(() => {});
+    await sleep(60, signal);
+    await triggerFn();
+    chooser = await chooserPromise;
+    return chooser;
   } finally {
+    if (cdp) {
+      try {
+        await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false });
+      } catch {}
+      try {
+        await cdp.detach();
+      } catch {}
+    }
+    if (!chooser && display) {
+      try {
+        await xdoFn(display, ["key", "Escape"], null);
+        await sleep(120, null);
+        await xdoFn(display, ["key", "Escape"], null);
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Best-effort dismissal of stray OS file chooser dialogs (GtkFileChooserDialog)
+ * and modal overlays on the Xvfb display.
+ */
+export async function x11DismissModalsAndDialogs(display, { withLock = null, signal = null, xdoFn = xdo } = {}) {
+  if (!display) return;
+  const run = async () => {
     try {
-      fs.unlinkSync(tmpFile);
+      await xdoFn(
+        display,
+        ["search", "--name", "Open Files|打开文件|Choose File|Select File", "windowclose"],
+        signal
+      );
+    } catch {}
+    try {
+      await xdoFn(display, ["key", "--clearmodifiers", "Escape"], signal);
+    } catch {}
+    await sleep(100, null).catch(() => {});
+    try {
+      await xdoFn(display, ["key", "--clearmodifiers", "Escape"], signal);
+    } catch {}
+  };
+  try {
+    if (typeof withLock === "function") {
+      await withLock(run, { signal: null });
+    } else {
+      await run();
+    }
+  } catch {}
+}
+
+/**
+ * In-page composer sanitizer: dismisses open image-preview lightboxes / CDK
+ * dialogs, removes stale attachment chips inside the composer, clears unsent
+ * text, and marks `page._gemDirty = true` if anything remains stuck.
+ */
+export async function clearStaleComposerAttachmentsAndText(page, { forceReload = false } = {}) {
+  if (!page || typeof page.evaluate !== "function") {
+    if (page && forceReload) {
+      try {
+        page._gemDirty = true;
+      } catch {}
+    }
+    return { cleaned: !forceReload, state: null };
+  }
+  const clickCloseAndRemove = async () =>
+    page
+      .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return Boolean(r && r.width > 0 && r.height > 0);
+        };
+        if (
+          document.querySelector(
+            ".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane [role='menu'], .cdk-overlay-pane [role='dialog'], mat-dialog-container"
+          )
+        ) {
+          try {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          } catch {}
+          const closeBtns = Array.from(
+            document.querySelectorAll(
+              ".cdk-overlay-pane [role='dialog'] button[aria-label*='Close' i], mat-dialog-container button[aria-label*='Close' i], .cdk-overlay-pane button[aria-label*='关闭']"
+            )
+          ).filter(isVis);
+          for (const b of closeBtns) {
+            try {
+              b.click();
+            } catch {}
+          }
+        }
+        const rich = document.querySelector("rich-textarea");
+        const area =
+          document.querySelector("input-area-v2") ||
+          document.querySelector(".input-area-container") ||
+          rich?.closest("div.input-area, div[class*='input'], form") ||
+          document;
+        const removeBtns = Array.from(
+          area.querySelectorAll(
+            'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Cancel" i], [data-test-id*="remove-file"], [data-test-id*="cancel"], button[aria-label*="移除"], button[aria-label*="删除"], button[aria-label*="取消"]'
+          )
+        ).filter((btn) => {
+          if (btn.closest("input-companion-chip, .input-companion-chip, .send-button-container")) return false;
+          if (btn.matches(".stop-task-button, .stop-button, [data-test-id='stop-button']")) return false;
+          const aria = String(btn.getAttribute("aria-label") || "");
+          if (/cancel\s+task|取消任务|deselect|取消选择/i.test(aria)) return false;
+          return true;
+        });
+        let clicked = 0;
+        for (const btn of removeBtns) {
+          try {
+            btn.click();
+            clicked += 1;
+          } catch {}
+        }
+        return clicked;
+      })
+      .catch(() => 0);
+
+  await clickCloseAndRemove();
+  await page.evaluate(CLEAR_COMPOSER_TEXT_FN, COMPOSER_EDITOR_SELECTOR).catch(() => false);
+
+  const deadline = Date.now() + 800;
+  let state = await page.evaluate(READ_ATTACHMENT_STATE_FN, []).catch(() => null);
+  while (state && (state.chipCount > 0 || state.errorChips > 0) && Date.now() < deadline) {
+    await sleep(100, null).catch(() => {});
+    await clickCloseAndRemove();
+    state = await page.evaluate(READ_ATTACHMENT_STATE_FN, []).catch(() => null);
+  }
+  const dirtyRemaining = Boolean(
+    forceReload || (state && (state.chipCount > 0 || state.errorChips > 0 || state.hasOverlayOrDialog))
+  );
+  if (dirtyRemaining) {
+    try {
+      page._gemDirty = true;
     } catch {}
   }
+  return { cleaned: !dirtyRemaining, state };
 }
 
 const PASTEABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
@@ -352,7 +534,13 @@ export async function x11ReadActiveToolsOnPage(page) {
 export async function x11AttachFilesOnPage(
   page,
   stagedFiles = [],
-  { display = ":77", withLock = null, signal = null } = {}
+  {
+    display = ":77",
+    withLock = null,
+    signal = null,
+    _xdo = xdo,
+    _writeClipboardBinary = writeX11ClipboardBinary,
+  } = {}
 ) {
   if (!page || !display || !Array.isArray(stagedFiles) || stagedFiles.length === 0) {
     return { ok: true, count: 0 };
@@ -373,7 +561,7 @@ export async function x11AttachFilesOnPage(
   const readUploadState = (names = []) =>
     page.evaluate(READ_ATTACHMENT_STATE_FN, names).catch(() => ({
       chipCount: 0, previewImgCount: 0, readyImgs: 0, progressCount: 0,
-      errorChips: 0, sendEnabled: false, nameMatches: 0,
+      errorChips: 0, sendEnabled: false, nameMatches: 0, hasOverlayOrDialog: false,
     }));
 
   // Upstream-confirmed readiness (multi-signal, see attachment-settle):
@@ -423,103 +611,183 @@ export async function x11AttachFilesOnPage(
 
   const imageFiles = filePayloads.filter((f) => PASTEABLE_IMAGE_MIMES.has(f.mimeType));
   const otherFiles = filePayloads.filter((f) => !PASTEABLE_IMAGE_MIMES.has(f.mimeType));
+  const batchFiles = [];
 
   const runLocked = (fn) => (typeof withLock === "function" ? withLock(fn, { signal }) : fn());
 
-  // 1. Attach images via 100% genuine OS X11 clipboard Ctrl+V (release global X11 lock BEFORE network settle wait!)
-  for (const img of imageFiles) {
+  // 1. Single image only: fast OS X11 clipboard Ctrl+V paste (safe hit-target focus check).
+  //    Multi-image (imageFiles.length > 1) or mixed batches route together through Step 2
+  //    (withArmedFileChooser + '+' -> 'Upload files') to preserve filenames and avoid
+  //    multi-image X11 INCR clipboard races.
+  if (imageFiles.length === 1 && otherFiles.length === 0) {
+    const img = imageFiles[0];
     const before = await readUploadState();
+    let pastedViaClip = false;
     await runLocked(async () => {
       if (typeof page.bringToFront === "function") {
         await page.bringToFront().catch(() => {});
         await sleep(220, signal);
       }
-      await dismissOverlayIfOpen(page, display, signal);
+      await dismissOverlayIfOpen(page, display, signal, _xdo);
       const editorSel =
         'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
-      const edPt = await queryScreenPoint(page, editorSel);
-      if (!edPt) {
-        throw new Error("Could not find the Gemini text input area to paste the image");
+      await page.evaluate(FOCUS_COMPOSER_END_FN, editorSel).catch(() => false);
+      const edPt = await queryScreenPoint(page, editorSel, {
+        scrollIntoView: true,
+        checkHitTarget: true,
+        preferCenter: true,
+      });
+      if (!edPt || !edPt.inViewport || !edPt.hitMatches) {
+        return;
       }
-      await smoothMouseMove(display, 240, 260, edPt.x, edPt.y, { steps: 5, signal });
+      await smoothMouseMove(display, 240, 260, edPt.x, edPt.y, { steps: 5, signal, xdoFn: _xdo });
       await sleep(100, signal);
-      await xdo(display, ["click", "1"], signal);
+      await _xdo(display, ["click", "1"], signal);
       await sleep(140, signal);
 
       const clipMime = img.mimeType === "image/jpg" ? "image/jpeg" : img.mimeType;
-      await writeX11ClipboardBinary(display, img.buffer, clipMime);
-      await sleep(120, signal);
-      await xdo(display, ["key", "--clearmodifiers", "ctrl+v"], signal);
-      await sleep(150, signal);
+      try {
+        await _writeClipboardBinary(display, img.buffer, clipMime);
+        await sleep(120, signal);
+        await _xdo(display, ["key", "--clearmodifiers", "ctrl+v"], signal);
+        await sleep(150, signal);
+        pastedViaClip = true;
+      } catch (clipErr) {
+        logAttach("clipboard_image_write_failed", { message: String(clipErr?.message || clipErr) });
+      }
     });
 
-    const settle = await waitForAttachmentSettle(before, { files: 1, images: 1 }, img.buffer.length, [img.name]);
-    if (!settle.settled) {
-      if (settle.seenPreview) {
-        throw new Error(
-          "The pasted image attachment did not finish uploading upstream; the message was not sent without it. Please retry."
-        );
+    if (pastedViaClip) {
+      const settle = await waitForAttachmentSettle(before, { files: 1, images: 1 }, img.buffer.length, [img.name]);
+      if (!settle.settled) {
+        if (settle.seenPreview) {
+          throw new Error(
+            "The pasted image attachment did not finish uploading upstream; the message was not sent without it. Please retry."
+          );
+        }
+        batchFiles.push(img);
       }
-      otherFiles.push(img);
+    } else {
+      batchFiles.push(img);
     }
+  } else {
+    batchFiles.push(...imageFiles, ...otherFiles);
   }
 
-  // 2. Attach non-image files (or fallback images) via genuine OS X11 '+' -> 'Upload files' click + filechooser
-  if (otherFiles.length > 0) {
+  // 2. Attach batch (multi-image, non-image, or fallback single image) via
+  //    synchronized CDP filechooser pre-arm + genuine OS X11 '+' -> 'Upload files'
+  if (batchFiles.length > 0) {
     const before = await readUploadState();
+    const openUploadMenuAndClick = async (cursorRef) => {
+      const plusPt = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
+      if (!plusPt || typeof page.waitForEvent !== "function") return null;
+      await smoothMouseMove(display, cursorRef.x, cursorRef.y, plusPt.x, plusPt.y, {
+        steps: 5,
+        signal,
+        xdoFn: _xdo,
+      });
+      cursorRef.x = plusPt.x;
+      cursorRef.y = plusPt.y;
+      await sleep(100, signal);
+      await _xdo(display, ["click", "1"], signal);
+      await sleep(450, signal);
+
+      const overlaySel =
+        '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container button';
+      let uploadPt = null;
+      for (let i = 0; i < 6; i += 1) {
+        uploadPt = await queryScreenPointByRegex(
+          page,
+          overlaySel,
+          "(?:upload\\s+files?|upload\\s+image|from\\s+device|上传文件|上传图片)"
+        );
+        if (uploadPt) break;
+        await sleep(120, signal);
+      }
+      if (!uploadPt) return null;
+      await smoothMouseMove(display, cursorRef.x, cursorRef.y, uploadPt.x, uploadPt.y, {
+        steps: 5,
+        signal,
+        xdoFn: _xdo,
+      });
+      cursorRef.x = uploadPt.x;
+      cursorRef.y = uploadPt.y;
+      await sleep(90, signal);
+      return await withArmedFileChooser(
+        page,
+        () => _xdo(display, ["click", "1"], signal),
+        { timeout: 6000, display, signal, xdoFn: _xdo }
+      );
+    };
+
     await runLocked(async () => {
       if (typeof page.bringToFront === "function") {
         await page.bringToFront().catch(() => {});
         await sleep(220, signal);
       }
-      await dismissOverlayIfOpen(page, display, signal);
+      await dismissOverlayIfOpen(page, display, signal, _xdo);
 
-      let cursor = { x: 240, y: 260 };
+      const cursor = { x: 240, y: 260 };
       let attachedOther = false;
-      const plusPt = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
-      if (plusPt && typeof page.waitForEvent === "function") {
-        await smoothMouseMove(display, cursor.x, cursor.y, plusPt.x, plusPt.y, { steps: 5, signal });
-        cursor = { x: plusPt.x, y: plusPt.y };
-        await sleep(100, signal);
-        await xdo(display, ["click", "1"], signal);
-        await sleep(450, signal);
-
-        const overlaySel =
-          '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container button';
-        let uploadPt = null;
-        for (let i = 0; i < 6; i += 1) {
-          uploadPt = await queryScreenPointByRegex(
-            page,
-            overlaySel,
-            "(?:upload\\s+files?|upload\\s+image|from\\s+device|上传文件|上传图片)"
-          );
-          if (uploadPt) break;
-          await sleep(120, signal);
-        }
-
-        if (uploadPt) {
-          await smoothMouseMove(display, cursor.x, cursor.y, uploadPt.x, uploadPt.y, { steps: 5, signal });
-          cursor = { x: uploadPt.x, y: uploadPt.y };
-          await sleep(90, signal);
-          try {
-            const chooserPromise = page.waitForEvent("filechooser", { timeout: 6000 });
-            await xdo(display, ["click", "1"], signal);
-            const chooser = await chooserPromise;
-            await chooser.setFiles(otherFiles);
+      try {
+        const chooser = await openUploadMenuAndClick(cursor);
+        if (chooser) {
+          const canMultiple =
+            batchFiles.length <= 1 || (typeof chooser.isMultiple === "function" ? chooser.isMultiple() : true);
+          if (canMultiple) {
+            await chooser.setFiles(batchFiles);
             attachedOther = true;
-          } catch {}
+          } else {
+            await chooser.setFiles([batchFiles[0]]);
+            let allAttached = true;
+            for (let i = 1; i < batchFiles.length; i += 1) {
+              await sleep(200, signal);
+              await dismissOverlayIfOpen(page, display, signal, _xdo);
+              const nextChooser = await openUploadMenuAndClick(cursor);
+              if (!nextChooser) {
+                allAttached = false;
+                break;
+              }
+              await nextChooser.setFiles([batchFiles[i]]);
+            }
+            attachedOther = allAttached;
+          }
         }
-      }
+      } catch {}
 
       if (!attachedOther && typeof page.locator === "function") {
-        const inputLoc = page.locator('input[type="file"]').first();
-        if ((await inputLoc.count().catch(() => 0)) > 0) {
-          await inputLoc.setInputFiles(otherFiles);
+        const multiLoc = page.locator('input[type="file"][multiple]').first();
+        if ((await multiLoc.count().catch(() => 0)) > 0) {
+          await multiLoc.setInputFiles(batchFiles);
           attachedOther = true;
+        } else {
+          const inputLoc = page.locator('input[type="file"]').first();
+          if ((await inputLoc.count().catch(() => 0)) > 0) {
+            if (batchFiles.length > 1) {
+              const enabledMulti = await inputLoc
+                .evaluate((el) => {
+                  try {
+                    el.multiple = true;
+                  } catch {}
+                  return Boolean(el.multiple);
+                })
+                .catch(() => false);
+              if (enabledMulti) {
+                await inputLoc.setInputFiles(batchFiles);
+              } else {
+                for (const f of batchFiles) {
+                  await inputLoc.setInputFiles([f]);
+                }
+              }
+            } else {
+              await inputLoc.setInputFiles(batchFiles);
+            }
+            attachedOther = true;
+          }
         }
       }
 
-      await dismissOverlayIfOpen(page, display, signal);
+      await dismissOverlayIfOpen(page, display, signal, _xdo);
 
       if (!attachedOther) {
         throw new Error("Could not trigger the upstream file upload picker via native X11");
@@ -528,9 +796,9 @@ export async function x11AttachFilesOnPage(
 
     const settle = await waitForAttachmentSettle(
       before,
-      { files: otherFiles.length, images: otherFiles.filter((f) => /^image\//i.test(f.mimeType)).length },
-      otherFiles.reduce((n, f) => n + f.buffer.length, 0),
-      otherFiles.map((f) => f.name)
+      { files: batchFiles.length, images: batchFiles.filter((f) => /^image\//i.test(f.mimeType)).length },
+      batchFiles.reduce((n, f) => n + f.buffer.length, 0),
+      batchFiles.map((f) => f.name)
     );
     if (!settle.settled) {
       throw new Error(
@@ -567,10 +835,14 @@ async function queryScreenPoint(
         let el = null;
         if (tf) {
           const low = tf.toLowerCase();
+          const aliases = low === "helium" ? ["helium", "hydrogen"] : [low];
           el =
-            nodes.find((n) => String(n.getAttribute("data-mode-id") || "").toLowerCase() === low) ||
-            nodes.find((n) => String(n.innerText || n.textContent || "").trim().toLowerCase() === low) ||
-            nodes.find((n) => String(n.textContent || "").toLowerCase().includes(low)) ||
+            nodes.find((n) => aliases.includes(String(n.getAttribute("data-mode-id") || "").toLowerCase())) ||
+            nodes.find((n) => aliases.includes(String(n.innerText || n.textContent || "").trim().toLowerCase())) ||
+            nodes.find((n) => {
+              const txt = String(n.textContent || "").toLowerCase();
+              return aliases.some((a) => txt.includes(a));
+            }) ||
             null;
         } else {
           el = nodes[idx] || nodes[0] || null;
@@ -654,12 +926,18 @@ async function queryScreenPointByRegex(page, selector, regexSource, { excludeReg
     .catch(() => null);
 }
 
-async function dismissOverlayIfOpen(page, display, signal = null) {
-  const hasBackdrop = await page
-    .evaluate(() => Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")))
+async function dismissOverlayIfOpen(page, display, signal = null, xdoFn = xdo) {
+  const hasOverlay = await page
+    .evaluate(() =>
+      Boolean(
+        document.querySelector(
+          '.cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane [role="menu"], .cdk-overlay-pane [role="dialog"], mat-dialog-container'
+        )
+      )
+    )
     .catch(() => false);
-  if (hasBackdrop) {
-    await xdo(display, ["key", "Escape"], signal);
+  if (hasOverlay) {
+    await xdoFn(display, ["key", "Escape"], signal);
     await sleep(120, signal);
   }
 }
@@ -881,62 +1159,473 @@ export async function x11SelectImageOptionOnPage(
     : { ok: false, changed: false, cursor, reason: "option_item_not_found" };
 }
 
+const UNIFIED_TASK_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+
+export const INSPECT_TASK_COMPANION_CHIP_FN = () => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return Boolean(r && r.width >= 2 && r.height >= 2);
+  };
+  const root =
+    document.querySelector("input-area-v2, .input-area-container, form") ||
+    document.querySelector("rich-textarea")?.closest("div.input-area, div[class*='input']") ||
+    document.body;
+  const chips = Array.from(root.querySelectorAll("input-companion-chip, .input-companion-chip")).filter(isVis);
+  const hasChip = chips.some((c) => {
+    const txt = String(c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+    return /^(?:task|tasks|task\s+mode|agent|agent\s+mode|任务|任务模式|任務|任務模式|智能体|智能体模式)(?:\s|$)/i.test(
+      txt
+    );
+  });
+  const hasDeselect = Array.from(root.querySelectorAll("button")).filter(isVis).some((b) => {
+    const aria = String(b.getAttribute("aria-label") || "").toLowerCase();
+    return /(deselect|remove|取消选择|移除)/.test(aria) && /(task|agent|任务|任務|智能体)/.test(aria);
+  });
+  const ed = root.querySelector(
+    'rich-textarea .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], rich-textarea, textarea'
+  );
+  const ph = String(
+    ed?.getAttribute?.("data-placeholder") ||
+      ed?.getAttribute?.("placeholder") ||
+      ed?.getAttribute?.("aria-label") ||
+      ""
+  );
+  const hasTaskPlaceholder = /\b(?:task|agent|hand off)\b|任务|任務|交接/i.test(ph);
+  return {
+    hasChip: Boolean(hasChip || hasDeselect),
+    hasTaskPlaceholder,
+  };
+};
+
+export const FIND_OVERLAY_TASK_ITEM_FN = (opts) => {
+  const doClick = Boolean(opts && opts.click);
+  const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return Boolean(r && r.width >= 2 && r.height >= 2);
+  };
+  const cleanLabel = (el) => {
+    const clone = el.cloneNode(true);
+    clone
+      .querySelectorAll?.(
+        "mat-icon, gem-icon, google-symbol, svg, i.material-icons, .material-icons, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, md-icon, g-icon, .mat-pseudo-checkbox"
+      )
+      .forEach((n) => n.remove());
+    return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+  };
+  const sel =
+    opts && opts.selector
+      ? String(opts.selector)
+      : '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container gem-menu-item, .cdk-overlay-container button';
+  const nodes = Array.from(document.querySelectorAll(sel)).filter(isVis);
+  const INCLUDE_RE =
+    /^(?:task|tasks|task\s+mode|agent|agent\s+mode|任务|任务模式|任務|任務模式|智能体|智能体模式)(?:\s*(?:new|beta|preview|labs|新|测试版|实验))?$/i;
+  const EXCLUDE_RE = /scheduled|定时|排程/i;
+  const items = [];
+  let hit = null;
+  for (const n of nodes) {
+    const txt = cleanLabel(n);
+    const aria = String(n.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    const label = txt || aria;
+    if (label && items.length < 30) items.push(label.slice(0, 60));
+    if (hit) continue;
+    const combined = `${txt} ${aria}`.trim();
+    if (EXCLUDE_RE.test(combined)) continue;
+    if ((txt && INCLUDE_RE.test(txt)) || (aria && INCLUDE_RE.test(aria))) {
+      hit = n;
+    }
+  }
+  if (!hit) return { found: false, clicked: false, point: null, items };
+  if (doClick) {
+    hit.click();
+    return { found: true, clicked: true, point: null, text: cleanLabel(hit), items };
+  }
+  const r = hit.getBoundingClientRect();
+  return {
+    found: true,
+    clicked: false,
+    text: cleanLabel(hit),
+    point: {
+      x: Math.round((window.screenX || 0) + r.left + Math.min(r.width / 2, 80)),
+      y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+    },
+    items,
+  };
+};
+
+export const FIND_SETTINGS_TASK_ITEM_FN = (opts) => {
+  const doClick = Boolean(opts && opts.click);
+  const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return Boolean(r && r.width >= 2 && r.height >= 2);
+  };
+  const cleanLabel = (el) => {
+    const clone = el.cloneNode(true);
+    clone
+      .querySelectorAll?.(
+        "mat-icon, gem-icon, google-symbol, svg, i.material-icons, .material-icons, .google-symbols, .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, md-icon, g-icon"
+      )
+      .forEach((n) => n.remove());
+    return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+  };
+  const sel =
+    '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container button, .cdk-overlay-container a, .cdk-overlay-container gem-menu-item, [role="menu"] [role="menuitem"], [role="menu"] button, [role="menu"] a';
+  const nodes = Array.from(document.querySelectorAll(sel)).filter(isVis);
+  const SETTINGS_RE = /^(?:task\s+settings|tasks|agent\s+settings|任务设置|任务|任務設定|智能体设置)$/i;
+  const EXCLUDE_RE = /scheduled|定时|排程/i;
+  const items = [];
+  let hit = null;
+  for (const n of nodes) {
+    const txt = cleanLabel(n);
+    const aria = String(n.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    const label = txt || aria;
+    if (label && items.length < 30) items.push(label.slice(0, 60));
+    if (hit) continue;
+    const combined = `${txt} ${aria}`.trim();
+    if (EXCLUDE_RE.test(combined)) continue;
+    if ((txt && SETTINGS_RE.test(txt)) || (aria && SETTINGS_RE.test(aria))) {
+      hit = n;
+    }
+  }
+  if (!hit) return { found: false, clicked: false, point: null, items };
+  if (doClick) {
+    hit.click();
+    return { found: true, clicked: true, point: null, text: cleanLabel(hit), items };
+  }
+  const r = hit.getBoundingClientRect();
+  return {
+    found: true,
+    clicked: false,
+    text: cleanLabel(hit),
+    point: {
+      x: Math.round((window.screenX || 0) + r.left + Math.min(r.width / 2, 80)),
+      y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+    },
+    items,
+  };
+};
+
+/**
+ * Strictly read-only inspection of Gemini's `Settings -> Task settings` panel.
+ * NEVER clicks or toggles any switch or checkbox (strict no auto-consent).
+ */
+export const INSPECT_TASK_SETTINGS_PANEL_FN = () => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return Boolean(r && r.width >= 2 && r.height >= 2);
+  };
+  const SWITCH_RE = /use\s+task\s+mode|hand\s+off\s+work|task\s+mode|使用任务模式|任务模式|交接工作/i;
+  const PANEL_RE = /task\s+settings|agent\s+settings|任务设置|任務設定|use\s+task\s+mode|hand\s+off\s+work/i;
+
+  const dialogRoots = Array.from(
+    document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')
+  ).filter(isVis);
+  const root = dialogRoots[dialogRoots.length - 1] || document.querySelector("main") || document.body;
+  if (!root) return { found: false, enabled: null, matchedSwitch: false };
+
+  const readChecked = (sw) => {
+    if (!sw) return null;
+    const aria = sw.getAttribute?.("aria-checked");
+    if (aria === "true") return true;
+    if (aria === "false") return false;
+    const tag = String(sw.tagName || "").toLowerCase();
+    if (tag === "input" && typeof sw.checked === "boolean") return sw.checked;
+    const cls = String(sw.className || "").toLowerCase();
+    if (/\b(?:mdc-switch--selected|mat-mdc-slide-toggle-checked|mat-checked)\b/.test(cls)) return true;
+    if (/\b(?:mdc-switch--unselected)\b/.test(cls)) return false;
+    const inner = sw.querySelector?.('[role="switch"], input[type="checkbox"], button[aria-checked]');
+    if (inner && inner !== sw) return readChecked(inner);
+    return null;
+  };
+
+  const contextTextFor = (sw) => {
+    const pieces = [];
+    const aria = String(sw.getAttribute?.("aria-label") || "").trim();
+    if (aria) pieces.push(aria);
+    const labelledBy = String(sw.getAttribute?.("aria-labelledby") || "").trim().split(/\s+/).filter(Boolean);
+    for (const id of labelledBy) {
+      const ref = document.getElementById(id);
+      if (ref) pieces.push(String(ref.textContent || "").trim());
+    }
+    const own = String(sw.textContent || "").replace(/\s+/g, " ").trim();
+    if (own) pieces.push(own);
+    let cur = sw.parentElement;
+    for (let depth = 0; depth < 4 && cur && cur !== document.body; depth += 1) {
+      const t = String(cur.textContent || "").replace(/\s+/g, " ").trim();
+      if (t.length <= 420) pieces.push(t);
+      cur = cur.parentElement;
+    }
+    return pieces.join(" ");
+  };
+
+  const switches = Array.from(
+    root.querySelectorAll('[role="switch"], mat-slide-toggle, input[type="checkbox"]')
+  ).filter((el) => {
+    // Skip nested <input> inside <mat-slide-toggle> so each toggle is evaluated once via its host/switch.
+    const parentToggle = el.parentElement?.closest?.("mat-slide-toggle, [role='switch']");
+    return !parentToggle || parentToggle === el;
+  });
+
+  for (const sw of switches) {
+    const ctx = contextTextFor(sw);
+    if (!SWITCH_RE.test(ctx)) continue;
+    const state = readChecked(sw);
+    if (typeof state === "boolean") {
+      return { found: true, enabled: state, matchedSwitch: true };
+    }
+  }
+
+  const rootText = String(root.textContent || "").replace(/\s+/g, " ").trim();
+  if (PANEL_RE.test(rootText)) {
+    const states = switches.map(readChecked).filter((v) => typeof v === "boolean");
+    if (states.includes(false)) {
+      return { found: true, enabled: false, matchedSwitch: true };
+    }
+    return { found: true, enabled: true, matchedSwitch: states.length > 0 };
+  }
+
+  return { found: false, enabled: null, matchedSwitch: false };
+};
+
+export const READ_MODEL_MENU_TEXT_FN = () => {
+  const btn = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+  return String(btn?.innerText || btn?.textContent || "").replace(/\s+/g, " ").trim();
+};
+
 /**
  * Selects Gemini model (Auto / Helium / Neon / Carbon) via genuine OS X11 pointer clicks.
  * Caller must already hold the X11 focus lock and have called page.bringToFront().
  */
-export async function x11SelectModelOnPage(page, { display, model = "", cursor = { x: 240, y: 260 }, signal = null } = {}) {
+export async function x11SelectModelOnPage(
+  page,
+  { display, model = "", modelMeta = null, cursor = { x: 240, y: 260 }, signal = null, _xdo = xdo } = {}
+) {
   const cleanModel = String(model || "").trim();
   if (!display || !cleanModel) return { ok: true, changed: false, cursor };
 
-  const menuPt = await queryScreenPoint(page, '[data-test-id="bard-mode-menu-button"]');
+  const lowWanted = cleanModel.toLowerCase();
+  const wantedModeId = String(modelMeta?.modeId || "").trim().toLowerCase();
+  const wantedTitle = String(modelMeta?.title || "").trim().toLowerCase();
+  const wantedSubtitle = String(modelMeta?.subtitle || "").trim().toLowerCase();
+  const isAutoText = (txt) => /(?:^|\b)auto(?:\b|$)|自动|自動/i.test(String(txt || "").trim());
+  const matchesWantedText = (txt) => {
+    const t = String(txt || "").trim().toLowerCase();
+    if (!t) return false;
+    if (lowWanted === "auto") return isAutoText(t);
+    if (t.includes(lowWanted)) return true;
+    if (lowWanted === "helium" && t.includes("hydrogen")) return true;
+    if (wantedTitle && t.includes(wantedTitle)) return true;
+    return false;
+  };
+
+  let menuPt = await queryScreenPoint(page, '[data-test-id="bard-mode-menu-button"]', {
+    checkHitTarget: true,
+    preferCenter: true,
+  });
+  if (menuPt && !menuPt.hitMatches) {
+    await dismissOverlayIfOpen(page, display, signal, _xdo);
+    menuPt =
+      (await queryScreenPoint(page, '[data-test-id="bard-mode-menu-button"]', {
+        checkHitTarget: true,
+        preferCenter: true,
+      })) || menuPt;
+  }
   if (!menuPt) return { ok: false, changed: false, cursor, reason: "model_menu_not_found" };
 
-  const lowWanted = cleanModel.toLowerCase();
-  const triggerLow = String(menuPt.text || "").toLowerCase();
-  if (triggerLow.includes(lowWanted) || (lowWanted === "helium" && triggerLow.includes("hydrogen"))) {
-    return { ok: true, changed: false, cursor };
+  if (matchesWantedText(menuPt.text) && (lowWanted === "auto" || !isAutoText(menuPt.text))) {
+    return { ok: true, changed: false, cursor, currentModelText: menuPt.text };
   }
 
-  await smoothMouseMove(display, cursor.x, cursor.y, menuPt.x, menuPt.y, { steps: 6, signal });
+  const isMenuOpen = () =>
+    page
+      .evaluate(() => {
+        const isVis = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+          const r = el.getBoundingClientRect();
+          return Boolean(r && r.width >= 2 && r.height >= 2);
+        };
+        return Array.from(
+          document.querySelectorAll('[data-test-id="gem-mode-menu"], .cdk-overlay-pane [role="menu"]')
+        ).some(isVis);
+      })
+      .catch(() => false);
+
+  await smoothMouseMove(display, cursor.x, cursor.y, menuPt.x, menuPt.y, { steps: 6, signal, xdoFn: _xdo });
   cursor = { x: menuPt.x, y: menuPt.y };
   await sleep(110, signal);
-  await xdo(display, ["click", "1"], signal);
-  await sleep(550, signal);
+  await _xdo(display, ["click", "1"], signal);
+
+  let menuOpened = false;
+  for (let w = 0; w < 5; w += 1) {
+    await sleep(90, signal);
+    if (await isMenuOpen()) {
+      menuOpened = true;
+      break;
+    }
+  }
+  if (!menuOpened) {
+    // First click on bare Xvfb can be consumed by window focus: retry once.
+    await _xdo(display, ["click", "1"], signal);
+    for (let w = 0; w < 5; w += 1) {
+      await sleep(90, signal);
+      if (await isMenuOpen()) {
+        menuOpened = true;
+        break;
+      }
+    }
+  }
+
+  const findModelItemPoint = () =>
+    page
+      .evaluate(
+        ({ wanted, modeId, title, subtitle }) => {
+          const chromeTop = Math.max(0, (window.outerHeight || 800) - (window.innerHeight || 713));
+          const isVis = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+            const r = el.getBoundingClientRect();
+            return Boolean(r && r.width >= 2 && r.height >= 2);
+          };
+          const nodes = Array.from(
+            document.querySelectorAll(
+              'gem-menu-item[data-mode-id], [role="menuitem"], [role="menuitemradio"], button.bard-mode-list-button'
+            )
+          ).filter(isVis);
+          const aliases = wanted === "helium" ? ["helium", "hydrogen"] : [wanted];
+          const hit =
+            (modeId &&
+              nodes.find((n) => String(n.getAttribute("data-mode-id") || "").trim().toLowerCase() === modeId)) ||
+            nodes.find((n) => aliases.includes(String(n.getAttribute("data-mode-id") || "").trim().toLowerCase())) ||
+            nodes.find((n) => aliases.includes(String(n.innerText || n.textContent || "").trim().toLowerCase())) ||
+            nodes.find((n) => {
+              const t = String(n.innerText || n.textContent || "").toLowerCase();
+              return aliases.some((a) => t.includes(a));
+            }) ||
+            (title &&
+              nodes.find((n) => String(n.innerText || n.textContent || "").toLowerCase().includes(title))) ||
+            (subtitle &&
+              nodes.find((n) => String(n.innerText || n.textContent || "").toLowerCase().includes(subtitle))) ||
+            null;
+          if (!hit) return null;
+          const r = hit.getBoundingClientRect();
+          return {
+            x: Math.round((window.screenX || 0) + r.left + Math.min(r.width / 2, 80)),
+            y: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2),
+            text: String(hit.innerText || hit.textContent || "").trim(),
+          };
+        },
+        { wanted: lowWanted, modeId: wantedModeId, title: wantedTitle, subtitle: wantedSubtitle }
+      )
+      .catch(() => null);
 
   let itemPt = null;
   for (let i = 0; i < 6; i += 1) {
-    itemPt = await queryScreenPoint(
-      page,
-      'gem-menu-item[data-mode-id], [role="menuitem"], [role="menuitemradio"], button.bard-mode-list-button',
-      { textFilter: cleanModel }
-    );
+    itemPt = await findModelItemPoint();
     if (itemPt) break;
     await sleep(120, signal);
   }
 
   let changed = false;
   if (itemPt) {
-    await smoothMouseMove(display, cursor.x, cursor.y, itemPt.x, itemPt.y, { steps: 5, signal });
+    await smoothMouseMove(display, cursor.x, cursor.y, itemPt.x, itemPt.y, { steps: 5, signal, xdoFn: _xdo });
     cursor = { x: itemPt.x, y: itemPt.y };
     await sleep(110, signal);
-    await xdo(display, ["click", "1"], signal);
+    await _xdo(display, ["click", "1"], signal);
     changed = true;
     await sleep(600, signal);
   }
 
-  // Ensure any lingering CDK overlay backdrop is closed via real X11 Escape
-  const hasBackdrop = await page
-    .evaluate(() => Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")))
-    .catch(() => false);
-  if (hasBackdrop) {
-    await xdo(display, ["key", "Escape"], signal);
-    await sleep(120, signal);
+  // Close any lingering CDK overlay menu or backdrop via real X11 Escape
+  await dismissOverlayIfOpen(page, display, signal, _xdo);
+
+  let afterText = await page.evaluate(READ_MODEL_MENU_TEXT_FN).catch(() => "");
+  const needsDomFallback =
+    lowWanted !== "auto" && (isAutoText(afterText) || (!itemPt && !matchesWantedText(afterText)));
+
+  if (needsDomFallback) {
+    const domRes = await page
+      .evaluate(
+        async ({ wanted, modeId, title, subtitle }) => {
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const aliases = wanted === "helium" ? ["helium", "hydrogen"] : [wanted];
+          const findItem = () => {
+            const nodes = Array.from(
+              document.querySelectorAll(
+                'gem-menu-item[data-mode-id], [role="menuitem"], [role="menuitemradio"], button.bard-mode-list-button'
+              )
+            );
+            return (
+              (modeId &&
+                nodes.find((n) => String(n.getAttribute("data-mode-id") || "").trim().toLowerCase() === modeId)) ||
+              nodes.find((n) => aliases.includes(String(n.getAttribute("data-mode-id") || "").trim().toLowerCase())) ||
+              nodes.find((n) => {
+                const t = String(n.innerText || n.textContent || "").toLowerCase();
+                return aliases.some((a) => t.includes(a));
+              }) ||
+              (title &&
+                nodes.find((n) => String(n.innerText || n.textContent || "").toLowerCase().includes(title))) ||
+              (subtitle &&
+                nodes.find((n) => String(n.innerText || n.textContent || "").toLowerCase().includes(subtitle))) ||
+              null
+            );
+          };
+          let hit = findItem();
+          if (!hit) {
+            const trigger = document.querySelector('[data-test-id="bard-mode-menu-button"]');
+            if (trigger) {
+              trigger.click();
+              for (let k = 0; k < 10 && !hit; k += 1) {
+                await wait(50);
+                hit = findItem();
+              }
+            }
+          }
+          if (!hit) return false;
+          hit.click();
+          await wait(120);
+          return true;
+        },
+        { wanted: lowWanted, modeId: wantedModeId, title: wantedTitle, subtitle: wantedSubtitle }
+      )
+      .catch(() => false);
+    if (domRes) {
+      changed = true;
+      await sleep(500, signal);
+    }
+    await dismissOverlayIfOpen(page, display, signal, _xdo);
+    afterText = await page.evaluate(READ_MODEL_MENU_TEXT_FN).catch(() => "");
   }
 
-  return itemPt
-    ? { ok: true, changed, cursor }
-    : { ok: false, changed: false, cursor, reason: "model_item_not_found" };
+  const switchedOk =
+    lowWanted === "auto"
+      ? Boolean(itemPt || changed || isAutoText(afterText))
+      : !isAutoText(afterText) && (Boolean(itemPt || changed) || matchesWantedText(afterText));
+
+  return switchedOk
+    ? { ok: true, changed, cursor, currentModelText: afterText }
+    : {
+        ok: false,
+        changed: false,
+        cursor,
+        currentModelText: afterText,
+        reason: isAutoText(afterText) ? "model_stuck_on_auto" : "model_item_not_found",
+      };
 }
 
 /**
@@ -1107,16 +1796,27 @@ export async function x11ClickElementOnPage(
 }
 
 /**
- * Queries the Chat | Task segmented toggle on `/app` via the unified
- * `inspectComposerModeInPage` helper (piercing shadow roots, unwrapping
- * `<mat-button-toggle>` / MDC segmented hosts to their clickable inner
- * `<button>`, and inspecting broadened active attributes) and activates the
- * requested mode with a genuine X11 pointer click (`isTrusted === true`) under
- * the caller's X11 lock.
+ * 4-stage authentic Task activation waterfall on `/app` via genuine OS X11
+ * pointer clicks (`isTrusted === true`) under the caller's X11 lock:
+ *   Stage 1 — Inline composer / zero-state / visible sidenav top entry
+ *   Stage 2 — Collapsed sidenav drawer top Agent/Task entry
+ *   Stage 3 — `+` ("Upload & tools") menu / `gem-mode-menu` Task/Agent item
+ *   Stage 4 — Read-only `Settings -> Task settings` verification for Google's
+ *             unified Chat+Task cohort (strict no auto-consent; never clicks
+ *             switches; zero fake Task).
  */
 export async function x11EnsureChatModeOnPage(
   page,
-  { display, mode = "task", cursor = { x: 240, y: 260 }, signal = null, waitMs = 2500 } = {}
+  {
+    display,
+    mode = "task",
+    cursor = { x: 240, y: 260 },
+    signal = null,
+    waitMs = 5000,
+    runtime = null,
+    onTaskEvidence = null,
+    _xdo = xdo,
+  } = {}
 ) {
   const target = String(mode || "").trim().toLowerCase() === "task" ? "task" : "chat";
   let cur = { x: Number(cursor?.x) || 240, y: Number(cursor?.y) || 260 };
@@ -1131,41 +1831,391 @@ export async function x11EnsureChatModeOnPage(
         point: null,
         chatFound: false,
         upgradeFound: false,
+        isAgentPath: false,
         isHydratedZeroState: false,
         currentModelText: "",
         composerControls: [],
       }));
 
+  // Stage 1: Inline Composer / Zero-State / Visible Sidenav Top Entry
   let state = await inspectToggle();
-  if (!state.found && !state.disabled && waitMs > 0) {
+  if (!state.found && !state.disabled && !state.chatFound && !state.upgradeFound && waitMs > 0) {
     const deadline = Date.now() + waitMs;
-    while (!state.found && !state.disabled && Date.now() < deadline) {
+    while (!state.found && !state.disabled && !state.chatFound && !state.upgradeFound && Date.now() < deadline) {
       await sleep(200, signal);
       state = await inspectToggle();
     }
   }
-  if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
-  if (!state.found || state.disabled || !state.point || !display) {
+  if (state.active) {
+    return {
+      ok: true,
+      found: true,
+      active: true,
+      activationKind: state.isAgentPath ? "agent_route" : "toggle",
+      cursor: cur,
+      state,
+    };
+  }
+  const chatOnly = Boolean(state.chatFound && !state.found) || Boolean(state.upgradeFound && !state.found);
+  if (state.disabled || chatOnly) {
+    // Affirmative Chat-only or disabled Task pill: fail fast, never run fallback stages.
     return { ok: false, found: Boolean(state.found), active: false, cursor: cur, state };
   }
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (attempt > 0) {
-      state = await inspectToggle();
-      if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
-      if (!state.point || state.disabled) break;
+  if (state.found && !state.disabled && state.point && display) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) {
+        state = await inspectToggle();
+        if (state.active) {
+          return {
+            ok: true,
+            found: true,
+            active: true,
+            activationKind: state.isAgentPath ? "agent_route" : "toggle",
+            cursor: cur,
+            state,
+          };
+        }
+        if (!state.point || state.disabled) break;
+      }
+      await smoothMouseMove(display, cur.x, cur.y, state.point.x, state.point.y, { steps: 6, signal, xdoFn: _xdo });
+      cur = { x: state.point.x, y: state.point.y };
+      await sleep(90, signal);
+      await _xdo(display, ["click", "1"], signal);
+      for (let i = 0; i < 12; i += 1) {
+        await sleep(150, signal);
+        state = await inspectToggle();
+        if (state.active) {
+          return {
+            ok: true,
+            found: true,
+            active: true,
+            activationKind: state.isAgentPath ? "agent_route" : "toggle",
+            cursor: cur,
+            state,
+          };
+        }
+      }
     }
-    await smoothMouseMove(display, cur.x, cur.y, state.point.x, state.point.y, { steps: 6, signal });
-    cur = { x: state.point.x, y: state.point.y };
-    await sleep(90, signal);
-    await xdo(display, ["click", "1"], signal);
-    for (let i = 0; i < 12; i += 1) {
-      await sleep(150, signal);
-      state = await inspectToggle();
-      if (state.active) return { ok: true, found: true, active: true, cursor: cur, state };
-    }
+    return { ok: false, found: Boolean(state.found), active: Boolean(state.active), cursor: cur, state };
   }
-  return { ok: false, found: Boolean(state.found), active: Boolean(state.active), cursor: cur, state };
+
+  // Non-task mode or missing display cannot run X11 fallback stages.
+  if (target !== "task" || !display) {
+    return { ok: false, found: Boolean(state.found), active: false, cursor: cur, state };
+  }
+
+  const sidenavControls = [];
+  let plusMenuItems = [];
+  let settingsMenuItems = [];
+
+  // Stage 2: Collapsed Sidenav Drawer Top Agent / Task Entry
+  try {
+    const sidenavCollapsed = await page
+      .evaluate(() => {
+        const nav = document.querySelector("bard-sidenav, side-navigation-v2, mat-sidenav");
+        if (!nav) return true;
+        const st = window.getComputedStyle(nav);
+        const r = nav.getBoundingClientRect();
+        return st.display === "none" || st.visibility === "hidden" || r.width < 120 || r.height < 40;
+      })
+      .catch(() => false);
+
+    if (sidenavCollapsed) {
+      const menuBtnPt = await queryScreenPoint(
+        page,
+        '[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], button[aria-label*="主菜单"]'
+      );
+      if (menuBtnPt) {
+        await smoothMouseMove(display, cur.x, cur.y, menuBtnPt.x, menuBtnPt.y, { steps: 5, signal, xdoFn: _xdo });
+        cur = { x: menuBtnPt.x, y: menuBtnPt.y };
+        await sleep(90, signal);
+        await _xdo(display, ["click", "1"], signal);
+        await sleep(350, signal);
+
+        const s2 = await inspectToggle();
+        if (Array.isArray(s2?.composerControls)) {
+          sidenavControls.push(...s2.composerControls.slice(0, 15));
+        }
+        if (s2.active) {
+          return {
+            ok: true,
+            found: true,
+            active: true,
+            activationKind: s2.isAgentPath ? "agent_route" : "toggle",
+            cursor: cur,
+            state: s2,
+          };
+        }
+        if (s2.found && !s2.disabled && s2.point) {
+          await smoothMouseMove(display, cur.x, cur.y, s2.point.x, s2.point.y, { steps: 5, signal, xdoFn: _xdo });
+          cur = { x: s2.point.x, y: s2.point.y };
+          await sleep(90, signal);
+          await _xdo(display, ["click", "1"], signal);
+          for (let i = 0; i < 12; i += 1) {
+            await sleep(150, signal);
+            const s2After = await inspectToggle();
+            if (s2After.active) {
+              return {
+                ok: true,
+                found: true,
+                active: true,
+                activationKind: s2After.isAgentPath ? "agent_route" : "toggle",
+                cursor: cur,
+                state: s2After,
+              };
+            }
+          }
+        }
+        // Close drawer if Agent/Task entry wasn't found or didn't activate
+        await _xdo(display, ["key", "Escape"], signal).catch(() => {});
+        await sleep(150, signal);
+      }
+    }
+  } catch {}
+
+  // Stage 3: `+` ("Upload & tools") Menu / `gem-mode-menu` Task/Agent Tool Item
+  try {
+    const plusPt = await queryScreenPoint(page, X11_PLUS_BUTTON_SELECTOR);
+    if (plusPt) {
+      await smoothMouseMove(display, cur.x, cur.y, plusPt.x, plusPt.y, { steps: 5, signal, xdoFn: _xdo });
+      cur = { x: plusPt.x, y: plusPt.y };
+      await sleep(90, signal);
+      await _xdo(display, ["click", "1"], signal);
+      await sleep(400, signal);
+
+      const scan = await page.evaluate(FIND_OVERLAY_TASK_ITEM_FN, { click: false }).catch(() => ({
+        found: false,
+        point: null,
+        items: [],
+      }));
+      if (Array.isArray(scan?.items)) plusMenuItems = scan.items;
+
+      if (scan?.found && scan.point) {
+        await smoothMouseMove(display, cur.x, cur.y, scan.point.x, scan.point.y, { steps: 5, signal, xdoFn: _xdo });
+        cur = { x: scan.point.x, y: scan.point.y };
+        await sleep(90, signal);
+        await _xdo(display, ["click", "1"], signal);
+        await sleep(200, signal);
+        await dismissOverlayIfOpen(page, display, signal, _xdo);
+
+        for (let i = 0; i < 9; i += 1) {
+          await sleep(200, signal);
+          const chipState = await page.evaluate(INSPECT_TASK_COMPANION_CHIP_FN).catch(() => ({
+            hasChip: false,
+            hasTaskPlaceholder: false,
+          }));
+          const togAfter = await inspectToggle();
+          if (togAfter.active || chipState.hasChip || chipState.hasTaskPlaceholder) {
+            return {
+              ok: true,
+              found: true,
+              active: true,
+              activationKind: togAfter.active ? (togAfter.isAgentPath ? "agent_route" : "toggle") : "tool_chip",
+              cursor: cur,
+              state: togAfter,
+            };
+          }
+        }
+      } else {
+        await _xdo(display, ["key", "Escape"], signal).catch(() => {});
+        await sleep(150, signal);
+      }
+    }
+
+    // Stage 3b: check `gem-mode-menu` (model menu) for a Task/Agent entry if `+` menu had none
+    const modeMenuPt = await queryScreenPoint(page, '[data-test-id="bard-mode-menu-button"]');
+    if (modeMenuPt) {
+      await smoothMouseMove(display, cur.x, cur.y, modeMenuPt.x, modeMenuPt.y, { steps: 5, signal, xdoFn: _xdo });
+      cur = { x: modeMenuPt.x, y: modeMenuPt.y };
+      await sleep(90, signal);
+      await _xdo(display, ["click", "1"], signal);
+      await sleep(350, signal);
+
+      const modeScan = await page
+        .evaluate(FIND_OVERLAY_TASK_ITEM_FN, {
+          click: false,
+          selector:
+            '[data-test-id="gem-mode-menu"] [role="menuitem"], [data-test-id="gem-mode-menu"] [role="menuitemradio"], [data-test-id="gem-mode-menu"] gem-menu-item, .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container gem-menu-item',
+        })
+        .catch(() => ({ found: false, point: null, items: [] }));
+      if (modeScan?.found && modeScan.point) {
+        await smoothMouseMove(display, cur.x, cur.y, modeScan.point.x, modeScan.point.y, {
+          steps: 5,
+          signal,
+          xdoFn: _xdo,
+        });
+        cur = { x: modeScan.point.x, y: modeScan.point.y };
+        await sleep(90, signal);
+        await _xdo(display, ["click", "1"], signal);
+        await sleep(200, signal);
+        await dismissOverlayIfOpen(page, display, signal, _xdo);
+
+        for (let i = 0; i < 9; i += 1) {
+          await sleep(200, signal);
+          const chipState = await page.evaluate(INSPECT_TASK_COMPANION_CHIP_FN).catch(() => ({
+            hasChip: false,
+            hasTaskPlaceholder: false,
+          }));
+          const togAfter = await inspectToggle();
+          if (togAfter.active || chipState.hasChip || chipState.hasTaskPlaceholder) {
+            return {
+              ok: true,
+              found: true,
+              active: true,
+              activationKind: togAfter.active ? (togAfter.isAgentPath ? "agent_route" : "toggle") : "tool_chip",
+              cursor: cur,
+              state: togAfter,
+            };
+          }
+        }
+      } else {
+        await _xdo(display, ["key", "Escape"], signal).catch(() => {});
+        await sleep(150, signal);
+        await dismissOverlayIfOpen(page, display, signal, _xdo);
+      }
+    }
+  } catch {}
+
+  // Stage 4: Read-Only `Settings -> Task settings` Verification for Google's Unified Chat+Task Cohort
+  try {
+    const modelText = await page.evaluate(READ_MODEL_MENU_TEXT_FN).catch(() => state.currentModelText || "");
+    const modelStillAuto = /(?:^|\b)auto(?:\b|$)|自动|自動/i.test(String(modelText || "").trim());
+    if (!modelStillAuto) {
+      const cached = runtime?.cachedGoogleProfile?.unifiedTaskMode;
+      const now = Date.now();
+      if (
+        cached &&
+        cached.verified === true &&
+        now - (Number(cached.checkedAt) || 0) < UNIFIED_TASK_CACHE_TTL_MS
+      ) {
+        if (cached.enabled === true) {
+          try {
+            onTaskEvidence?.({ available: true });
+          } catch {}
+          return {
+            ok: true,
+            found: true,
+            active: true,
+            activationKind: "unified_verified",
+            cursor: cur,
+            state,
+          };
+        }
+        return {
+          ok: false,
+          found: false,
+          active: false,
+          reason: "task_settings_off",
+          showRetry: false,
+          cursor: cur,
+          state,
+        };
+      }
+
+      const settingsPt = await queryScreenPoint(
+        page,
+        '[data-test-id="settings-and-help-button"], button[aria-label*="Settings" i], button[aria-label*="设置"], button[aria-label*="設定"]'
+      );
+      if (settingsPt) {
+        await smoothMouseMove(display, cur.x, cur.y, settingsPt.x, settingsPt.y, { steps: 5, signal, xdoFn: _xdo });
+        cur = { x: settingsPt.x, y: settingsPt.y };
+        await sleep(90, signal);
+        await _xdo(display, ["click", "1"], signal);
+        await sleep(400, signal);
+
+        const settingsScan = await page.evaluate(FIND_SETTINGS_TASK_ITEM_FN, { click: false }).catch(() => ({
+          found: false,
+          point: null,
+          items: [],
+        }));
+        if (Array.isArray(settingsScan?.items)) settingsMenuItems = settingsScan.items;
+
+        if (settingsScan?.found && settingsScan.point) {
+          await smoothMouseMove(display, cur.x, cur.y, settingsScan.point.x, settingsScan.point.y, {
+            steps: 5,
+            signal,
+            xdoFn: _xdo,
+          });
+          cur = { x: settingsScan.point.x, y: settingsScan.point.y };
+          await sleep(90, signal);
+          await _xdo(display, ["click", "1"], signal);
+          await sleep(450, signal);
+
+          // Strictly read-only inspection (NEVER click/toggle any switch).
+          const panelRes = await page.evaluate(INSPECT_TASK_SETTINGS_PANEL_FN).catch(() => ({
+            found: false,
+            enabled: null,
+          }));
+          await _xdo(display, ["key", "Escape"], signal).catch(() => {});
+          await sleep(120, signal);
+          await dismissOverlayIfOpen(page, display, signal, _xdo);
+
+          if (panelRes?.found && panelRes.enabled === true) {
+            if (runtime && typeof runtime === "object") {
+              if (!runtime.cachedGoogleProfile || typeof runtime.cachedGoogleProfile !== "object") {
+                runtime.cachedGoogleProfile = {};
+              }
+              runtime.cachedGoogleProfile.unifiedTaskMode = {
+                verified: true,
+                enabled: true,
+                checkedAt: Date.now(),
+              };
+            }
+            try {
+              onTaskEvidence?.({ available: true });
+            } catch {}
+            return {
+              ok: true,
+              found: true,
+              active: true,
+              activationKind: "unified_verified",
+              cursor: cur,
+              state,
+            };
+          }
+          if (panelRes?.found && panelRes.enabled === false) {
+            if (runtime && typeof runtime === "object") {
+              if (!runtime.cachedGoogleProfile || typeof runtime.cachedGoogleProfile !== "object") {
+                runtime.cachedGoogleProfile = {};
+              }
+              runtime.cachedGoogleProfile.unifiedTaskMode = {
+                verified: true,
+                enabled: false,
+                checkedAt: Date.now(),
+              };
+            }
+            return {
+              ok: false,
+              found: false,
+              active: false,
+              reason: "task_settings_off",
+              showRetry: false,
+              cursor: cur,
+              state,
+            };
+          }
+        } else {
+          await _xdo(display, ["key", "Escape"], signal).catch(() => {});
+          await sleep(120, signal);
+          await dismissOverlayIfOpen(page, display, signal, _xdo);
+        }
+      }
+    }
+  } catch {}
+
+  if (runtime && typeof runtime === "object") {
+    runtime.lastTaskToggleDiag = {
+      url: String(page.url?.() || ""),
+      currentModelText: String(state?.currentModelText || ""),
+      composerControls: Array.isArray(state?.composerControls) ? state.composerControls : [],
+      sidenavControls,
+      plusMenuItems,
+      settingsMenuItems,
+      at: Date.now(),
+    };
+  }
+  return { ok: false, found: Boolean(state.found), active: false, cursor: cur, state };
 }
 
 /**
@@ -1187,6 +2237,8 @@ export async function x11SubmitPromptOnPage(
     promptText = "",
     mode = "chat",
     model = "",
+    modelMeta = null,
+    runtime = null,
     enableImageTool = false,
     tools = undefined,
     imageAspectRatio = "",
@@ -1217,17 +2269,18 @@ export async function x11SubmitPromptOnPage(
     await sleep(120, signal);
 
     // Dismiss any stray CDK overlay before interacting
-    await dismissOverlayIfOpen(page, display, signal);
+    await dismissOverlayIfOpen(page, display, signal, _xdo);
 
     const warnings = [];
     const cleanModel = String(model || "").trim();
+    let taskActivationKind = "";
 
     // 0. In Task mode on a new conversation:
     //    First ensure clean zero-state /app (at most one quick navigation if
     //    not), then switch away from Auto to effectivePageModel via genuine
-    //    X11 click BEFORE touching Task, then click and verify Task toggle via
-    //    genuine X11 click. Fail fast BEFORE pasting any prompt text if Task
-    //    cannot be verified.
+    //    X11 click BEFORE touching Task, then run the 4-stage authentic Task
+    //    activation waterfall. Fail fast BEFORE pasting any prompt text if
+    //    Task cannot be verified.
     if (mode === "task" && expectTaskToggle) {
       const pageInfo = await page
         .evaluate(() => ({
@@ -1238,18 +2291,26 @@ export async function x11SubmitPromptOnPage(
           ),
         }))
         .catch(() => ({ pathname: "", href: "", hasTurns: false }));
-      const onCleanApp = /^\/(?:u\/\d+\/)?app\/?$/i.test(pageInfo.pathname) && !pageInfo.hasTurns;
+      const onCleanApp =
+        /^\/(?:u\/\d+\/)?(?:app|agent)\/?$/i.test(pageInfo.pathname) && !pageInfo.hasTurns;
       if (!onCleanApp && typeof page.goto === "function" && /gemini\.google\.com/i.test(pageInfo.href)) {
         try {
           const origin = new URL(pageInfo.href).origin;
           await page.goto(`${origin}/app`, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
           await sleep(600, signal);
-          await dismissOverlayIfOpen(page, display, signal);
+          await dismissOverlayIfOpen(page, display, signal, _xdo);
         } catch {}
       }
 
       if (cleanModel) {
-        const selRes = await _selectModel(page, { display, model: cleanModel, cursor, signal });
+        const selRes = await _selectModel(page, {
+          display,
+          model: cleanModel,
+          modelMeta,
+          cursor,
+          signal,
+          _xdo,
+        });
         if (selRes?.cursor) cursor = selRes.cursor;
         if (!selRes?.ok) {
           warnings.push(`task_model_select_failed:${selRes?.reason || "unknown"}`);
@@ -1260,15 +2321,26 @@ export async function x11SubmitPromptOnPage(
         }
       }
 
-      const modeRes = await _ensureMode(page, { display, mode: "task", cursor, signal, waitMs: 2500 });
+      const modeRes = await _ensureMode(page, {
+        display,
+        mode: "task",
+        cursor,
+        signal,
+        waitMs: 5000,
+        runtime,
+        onTaskEvidence,
+        _xdo,
+      });
       if (modeRes?.cursor) cursor = modeRes.cursor;
       if (modeRes?.active) {
+        taskActivationKind = String(modeRes.activationKind || "toggle");
         try { onTaskEvidence?.({ available: true }); } catch {}
       } else {
         const st = modeRes?.state || {};
+        const taskSettingsOff = modeRes?.reason === "task_settings_off";
         const chatOnly = Boolean(st.chatFound && !st.found) || Boolean(st.upgradeFound && !st.found);
         const zeroStateUnavailable =
-          Boolean(st.isHydratedZeroState) && !st.found && !st.disabled && !chatOnly;
+          !taskSettingsOff && Boolean(st.isHydratedZeroState) && !st.found && !st.disabled && !chatOnly;
         if (chatOnly) {
           try {
             onTaskEvidence?.({
@@ -1284,24 +2356,28 @@ export async function x11SubmitPromptOnPage(
             });
           } catch {}
         }
-        const reason = st.disabled
-          ? "task_toggle_disabled"
-          : chatOnly
-            ? "task_toggle_chat_only"
-            : zeroStateUnavailable
-              ? "zero_state_no_mode_toggle"
-              : st.found
-                ? "task_toggle_clicked_not_active"
-                : "task_toggle_missing";
-        const message = st.disabled
-          ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
-          : chatOnly
-            ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
-            : zeroStateUnavailable
-              ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
-              : st.found
-                ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
-                : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
+        const reason = taskSettingsOff
+          ? "task_settings_off"
+          : st.disabled
+            ? "task_toggle_disabled"
+            : chatOnly
+              ? "task_toggle_chat_only"
+              : zeroStateUnavailable
+                ? "zero_state_no_mode_toggle"
+                : st.found
+                  ? "task_toggle_clicked_not_active"
+                  : "task_toggle_missing";
+        const message = taskSettingsOff
+          ? "Task mode is turned off in this Google account's Gemini Task settings upstream, so nothing was sent."
+          : st.disabled
+            ? "Task is greyed out upstream for this model or account, so the message was not sent. Please switch to Chat or try another model."
+            : chatOnly
+              ? "Task mode is not available on this account upstream, so the message was not sent as a chat. Please switch to Chat."
+              : zeroStateUnavailable
+                ? "Couldn't find Gemini's Chat/Task switch on the page yet, so nothing was sent. Please retry."
+                : st.found
+                  ? "Gemini's Task switch was clicked but did not stay active, so the message was not sent. Please retry."
+                  : "Couldn't switch Gemini to Task, so nothing was sent. Please retry.";
         try {
           console.info("[task] x11_toggle_unverified_before_paste", {
             reason,
@@ -1318,7 +2394,7 @@ export async function x11SubmitPromptOnPage(
         err.status = 502;
         err.toolId = "task";
         err.reason = reason;
-        err.showRetry = !(st.disabled || chatOnly);
+        err.showRetry = !(taskSettingsOff || st.disabled || chatOnly);
         err.taskToggle = st;
         throw err;
       }
@@ -1330,7 +2406,14 @@ export async function x11SubmitPromptOnPage(
     // In Task mode, model selection already ran in step 0 BEFORE Task toggle;
     // never open the model menu AFTER Task is toggled (it flips back to Chat).
     if (mode !== "task" && cleanModel) {
-      const selRes = await _selectModel(page, { display, model: cleanModel, cursor, signal });
+      const selRes = await _selectModel(page, {
+        display,
+        model: cleanModel,
+        modelMeta,
+        cursor,
+        signal,
+        _xdo,
+      });
       if (selRes?.cursor) cursor = selRes.cursor;
       if (!selRes?.ok) {
         warnings.push(`model_select_failed:${selRes?.reason || "unknown"}`);
@@ -1446,10 +2529,17 @@ export async function x11SubmitPromptOnPage(
         await page.evaluate(FOCUS_COMPOSER_END_FN, editorSel).catch(() => false);
         await sleep(60, signal);
         if (attempt < 3) {
-          await _writeClipboard(display, textStr);
-          await sleep(110, signal);
-          await _xdo(display, ["key", "ctrl+v"], signal);
-          await sleep(280, signal);
+          try {
+            await _writeClipboard(display, textStr);
+            await sleep(110, signal);
+            await _xdo(display, ["key", "ctrl+v"], signal);
+            await sleep(280, signal);
+          } catch (clipErr) {
+            logAttach("clipboard_write_failed", {
+              attempt,
+              message: String(clipErr?.message || clipErr),
+            });
+          }
         } else {
           // Last resort: in-page insertText (preserves chips/Quill state).
           await page
@@ -1487,28 +2577,51 @@ export async function x11SubmitPromptOnPage(
       });
     }
 
-    // Final Task gate: on a new conversation the upstream Task toggle
-    // must still be active immediately before Enter. If anything flipped
-    // it back to Chat (attach/overlay/hydration), re-activate via genuine
-    // X11 click under lock and verify; abort if still not active instead
-    // of silently sending a normal chat.
+    // Final Task gate: on a new conversation the upstream Task activation
+    // must still be active immediately before Enter. Accept verified unified
+    // Task mode (model still non-Auto), active Task/Agent companion chip,
+    // `/agent` pathname, or active Chat|Task toggle; abort if lost instead of
+    // silently sending a normal chat.
     if (mode === "task" && expectTaskToggle) {
-      const preEnterMode = await _ensureMode(page, {
-        display,
-        mode: "task",
-        cursor,
-        signal,
-        waitMs: 1200,
-      });
-      if (preEnterMode?.cursor) cursor = preEnterMode.cursor;
-      if (!preEnterMode?.active) {
+      let preEnterOk = false;
+      if (taskActivationKind === "unified_verified") {
+        const curModelTxt = await page.evaluate(READ_MODEL_MENU_TEXT_FN).catch(() => "");
+        preEnterOk = !/(?:^|\b)auto(?:\b|$)|自动|自動/i.test(String(curModelTxt || "").trim());
+      } else if (taskActivationKind === "tool_chip") {
+        const chipSt = await page.evaluate(INSPECT_TASK_COMPANION_CHIP_FN).catch(() => ({
+          hasChip: false,
+          hasTaskPlaceholder: false,
+        }));
+        preEnterOk = Boolean(chipSt.hasChip || chipSt.hasTaskPlaceholder);
+      }
+      if (!preEnterOk) {
+        const curPath = await page.evaluate(() => String(window.location?.pathname || "")).catch(() => "");
+        if (/^(?:\/u\/\d+)?\/agent(?:\/|$)/i.test(curPath)) {
+          preEnterOk = true;
+        }
+      }
+      if (!preEnterOk) {
+        const preEnterMode = await _ensureMode(page, {
+          display,
+          mode: "task",
+          cursor,
+          signal,
+          waitMs: 1200,
+          runtime,
+          onTaskEvidence,
+          _xdo,
+        });
+        if (preEnterMode?.cursor) cursor = preEnterMode.cursor;
+        preEnterOk = Boolean(preEnterMode?.active);
+      }
+      if (!preEnterOk) {
         const err = new Error("Task mode was not active upstream before sending, so the message was not sent as a chat. Please retry.");
         err.code = "TASK_TOGGLE_UNVERIFIED";
         err.toolId = "task";
         err.reason = "task_toggle_not_active_before_enter";
         throw err;
       }
-      try { console.info("[task] toggle_verified_before_enter", {}); } catch {}
+      try { console.info("[task] toggle_verified_before_enter", { activationKind: taskActivationKind || "toggle" }); } catch {}
     }
 
     if (typeof onBeforePressEnter === "function") {
