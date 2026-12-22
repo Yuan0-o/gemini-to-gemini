@@ -58,11 +58,48 @@ function normalizeModeId(raw, hasComputerUse = false) {
 }
 
 
+const GENERIC_ATTACHMENT_NAME_RE =
+  /^(?:uploaded[-_ ]?image(?:\.[a-z0-9]+)?|attachment(?:\.[a-z0-9]+)?|asset(?:\.[a-z0-9]+)?|image(?:\.[a-z0-9]+)?|file(?:\.[a-z0-9]+)?)$/i;
+
+function isGenericAttachmentName(name = "") {
+  const clean = String(name ?? "").trim();
+  if (!clean) return true;
+  return GENERIC_ATTACHMENT_NAME_RE.test(clean);
+}
+
+function inferAttachmentKind(att = {}) {
+  const k = String(att?.kind || "").trim().toLowerCase();
+  if (k === "image" || k === "video" || k === "audio" || k === "file") return k;
+  const mime = String(att?.mimeType || "").trim().toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+function annotateKindOrdinals(list = []) {
+  const counts = new Map();
+  return list.map((item, idx) => {
+    const kind = inferAttachmentKind(item);
+    const seqOrd = counts.get(kind) || 0;
+    counts.set(kind, seqOrd + 1);
+    const explicitOrd = Number(item?.kindOrdinal);
+    const kindOrdinal =
+      Number.isInteger(explicitOrd) && explicitOrd >= 0 ? explicitOrd : seqOrd;
+    const explicitIdx = Number(item?.itemIndex);
+    const itemIndex =
+      Number.isInteger(explicitIdx) && explicitIdx >= 0 ? explicitIdx : idx;
+    return { item, kind, kindOrdinal, itemIndex, idx };
+  });
+}
+
 /**
- * Attachment persistence guard: an incoming turn snapshot whose user turn
- * lost its attachments (upstream DOM extraction missed the chips, or a
- * locally-built turn never carried them) must not erase attachments that a
- * previous snapshot already recorded. Match by user-turn ordinal + prompt.
+ * Attachment persistence guard: an incoming turn snapshot from upstream DOM
+ * or periodic sync must NEVER erase durable attachments, `assetId`, original
+ * filenames, or missing non-image file chips that a previous snapshot already
+ * recorded. Matches by assetId/mediaId, non-generic (name, kind),
+ * (kind, kindOrdinal), or itemIndex, preserves fresh `_upstreamUrl`, and
+ * unions any missing durable items in their original `itemIndex` order.
  */
 export function mergePreserveUserAttachments(incomingTurns = [], existingTurns = []) {
   if (!Array.isArray(incomingTurns) || !Array.isArray(existingTurns)) return incomingTurns;
@@ -72,8 +109,6 @@ export function mergePreserveUserAttachments(incomingTurns = [], existingTurns =
   return incomingTurns.map((t) => {
     if (t?.role !== "user") return t;
     userOrdinal += 1;
-    const hasAtts = Array.isArray(t.userAttachments) && t.userAttachments.length > 0;
-    if (hasAtts) return t;
     const byOrdinal = existingUserTurns[userOrdinal];
     const prompt = String(t.markdown || "").trim();
     const candidate =
@@ -85,7 +120,126 @@ export function mergePreserveUserAttachments(incomingTurns = [], existingTurns =
               prompt && String(e.markdown || "").trim() === prompt,
           );
     if (!candidate) return t;
-    return { ...t, userAttachments: candidate.userAttachments.map((a) => ({ ...a })) };
+
+    const incomingAtts = Array.isArray(t.userAttachments) ? t.userAttachments : [];
+    const existingAtts = candidate.userAttachments;
+    if (incomingAtts.length === 0) {
+      return { ...t, userAttachments: existingAtts.map((a) => ({ ...a })) };
+    }
+
+    const incEntries = annotateKindOrdinals(incomingAtts);
+    const exEntries = annotateKindOrdinals(existingAtts);
+    const usedEx = new Set();
+    const merged = [];
+
+    const findMatch = (incE) => {
+      const inc = incE.item || {};
+      const incAssetId = String(inc.assetId || "").trim();
+      const incMediaId = String(inc.mediaId || inc.id || "").trim();
+      const incName = String(inc.name || inc.filename || "").trim();
+      const incNameLower = incName.toLowerCase();
+
+      // 1. Exact assetId or mediaId
+      for (let j = 0; j < exEntries.length; j += 1) {
+        if (usedEx.has(j)) continue;
+        const ex = exEntries[j].item || {};
+        if (
+          (incAssetId && String(ex.assetId || "").trim() === incAssetId) ||
+          (incMediaId && String(ex.mediaId || ex.id || "").trim() === incMediaId)
+        ) {
+          return j;
+        }
+      }
+      // 2. Non-generic exact name + kind
+      if (!isGenericAttachmentName(incName)) {
+        for (let j = 0; j < exEntries.length; j += 1) {
+          if (usedEx.has(j)) continue;
+          const ex = exEntries[j].item || {};
+          const exName = String(ex.name || ex.filename || "").trim().toLowerCase();
+          if (exName && exName === incNameLower && exEntries[j].kind === incE.kind) {
+            return j;
+          }
+        }
+      }
+      // 3. Same (kind, kindOrdinal)
+      for (let j = 0; j < exEntries.length; j += 1) {
+        if (usedEx.has(j)) continue;
+        if (exEntries[j].kind === incE.kind && exEntries[j].kindOrdinal === incE.kindOrdinal) {
+          return j;
+        }
+      }
+      // 4. Same itemIndex when lengths match and kinds are compatible
+      if (incEntries.length === exEntries.length) {
+        const j = incE.idx;
+        if (!usedEx.has(j) && exEntries[j] && exEntries[j].kind === incE.kind) {
+          return j;
+        }
+      }
+      return -1;
+    };
+
+    for (const incE of incEntries) {
+      const inc = incE.item || {};
+      const matchIdx = findMatch(incE);
+      if (matchIdx < 0) {
+        merged.push({ ...inc, _orderKey: exEntries.length + incE.idx });
+        continue;
+      }
+      usedEx.add(matchIdx);
+      const exE = exEntries[matchIdx];
+      const ex = exE.item || {};
+      const resolvedAssetId = String(inc.assetId || ex.assetId || "").trim();
+      const incName = String(inc.name || inc.filename || "").trim();
+      const exName = String(ex.name || ex.filename || "").trim();
+      const resolvedName =
+        isGenericAttachmentName(incName) && !isGenericAttachmentName(exName)
+          ? exName
+          : incName || exName || "attachment";
+      const incMime = String(inc.mimeType || "").trim();
+      const exMime = String(ex.mimeType || "").trim();
+      const resolvedMime =
+        (!incMime || incMime === "application/octet-stream" || isGenericAttachmentName(incName)) && exMime
+          ? exMime
+          : incMime || exMime || "application/octet-stream";
+      const resolvedSize =
+        Number(inc.size) > 0 ? Number(inc.size) : (Number(ex.size) > 0 ? Number(ex.size) : null);
+      const resolvedUpstreamUrl = String(inc._upstreamUrl || ex._upstreamUrl || "").trim();
+      const resolvedMediaId = resolvedAssetId
+        ? String(ex.mediaId || inc.mediaId || "").trim()
+        : String(inc.mediaId || ex.mediaId || "").trim();
+
+      const combined = {
+        ...ex,
+        ...inc,
+        mediaId: resolvedMediaId,
+        ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+        kind: exE.kind || incE.kind,
+        kindOrdinal: exE.kindOrdinal,
+        itemIndex: exE.itemIndex,
+        name: resolvedName,
+        mimeType: resolvedMime,
+        size: resolvedSize,
+        ...(resolvedUpstreamUrl ? { _upstreamUrl: resolvedUpstreamUrl } : {}),
+        ...(resolvedAssetId ? { streamUrl: assetStreamUrl(resolvedAssetId) } : {}),
+        _orderKey: exE.itemIndex,
+      };
+      merged.push(combined);
+    }
+
+    // Union missing durable items (e.g. PDF/DOCX file chip omitted by upstream DOM in mixed turn)
+    for (let j = 0; j < exEntries.length; j += 1) {
+      if (usedEx.has(j)) continue;
+      merged.push({ ...exEntries[j].item, _orderKey: exEntries[j].itemIndex });
+    }
+
+    merged.sort((a, b) => (a._orderKey ?? 0) - (b._orderKey ?? 0));
+    return {
+      ...t,
+      userAttachments: merged.map(({ _orderKey, ...rest }, idx) => ({
+        ...rest,
+        itemIndex: Number.isInteger(rest.itemIndex) && rest.itemIndex >= 0 ? rest.itemIndex : idx,
+      })),
+    };
   });
 }
 
@@ -274,43 +428,99 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
   let missingMediaSign = false;
 
   const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
-  const stubResultFor = (publicItem, stub) => {
-    const isExpiredDocUpload =
-      String(stub?.source || "").toLowerCase() === "upload" &&
-      String(stub?.kind || "file").toLowerCase() === "file";
-    return {
+  const applyResolvedAssetMeta = (publicItem, meta, { isStub = false } = {}) => {
+    const healedName =
+      isGenericAttachmentName(publicItem?.name) && meta?.filename && !isGenericAttachmentName(meta.filename)
+        ? meta.filename
+        : publicItem?.name || meta?.filename || "attachment";
+    const healedMime =
+      (!publicItem?.mimeType ||
+        publicItem.mimeType === "application/octet-stream" ||
+        isGenericAttachmentName(publicItem?.name)) &&
+      meta?.mimeType
+        ? meta.mimeType
+        : publicItem?.mimeType || meta?.mimeType || "application/octet-stream";
+    const healedSize =
+      Number(publicItem?.size) > 0 ? Number(publicItem.size) : (Number(meta?.size) > 0 ? Number(meta.size) : null);
+    const base = {
       ...publicItem,
-      assetId: stub.assetId,
-      streamUrl: assetStreamUrl(stub.assetId),
-      ...(isExpiredDocUpload ? { assetExpired: true } : {}),
+      assetId: meta.assetId,
+      name: healedName,
+      mimeType: healedMime,
+      ...(healedSize !== null ? { size: healedSize } : {}),
+      streamUrl: assetStreamUrl(meta.assetId),
     };
+    if (isStub) {
+      const isExpiredDocUpload =
+        String(meta?.source || "").toLowerCase() === "upload" &&
+        String(meta?.kind || "file").toLowerCase() === "file";
+      return isExpiredDocUpload ? { ...base, assetExpired: true } : base;
+    }
+    return base;
   };
-  const signOne = (item) => {
+  const signOne = (item, { isUserAttachment = false, turnIndex = -1 } = {}) => {
     const upstream = String(item?._upstreamUrl || "").trim();
     const { _upstreamUrl, ...publicItem } = item || {};
     // Server-persisted bytes win over re-signing a possibly-expired
-    // upstream URL: assetId directly, or (cid, mediaId) lookup for media
-    // teed into the store after this turn was cached. Byte-less stubs
-    // (after 30d/LRU eviction) keep their asset URL so the asset route can
-    // transparently re-fetch on demand ("delete as never") or return a
-    // clean 410 ATTACHMENT_EXPIRED for non-refetchable uploaded docs.
+    // upstream URL: assetId directly, (cid, mediaId), or coordinate lookup
+    // for user attachments whose upstream mediaId rotated (`att_...` vs `upl_...`).
+    // Byte-less stubs (after 30d/LRU eviction) keep their asset URL so the
+    // asset route can transparently re-fetch on demand ("delete as never") or
+    // return a clean 410 ATTACHMENT_EXPIRED for non-refetchable uploaded docs.
     if (publicItem.assetId) {
-      if (!resolvedAssetStore || resolvedAssetStore.getMeta(publicItem.assetId)) {
+      if (!resolvedAssetStore) {
         return { ...publicItem, streamUrl: assetStreamUrl(publicItem.assetId) };
+      }
+      const liveById = resolvedAssetStore.getMeta(publicItem.assetId);
+      if (liveById) {
+        return applyResolvedAssetMeta(publicItem, liveById, { isStub: false });
       }
       try {
         const stub = resolvedAssetStore.getStubMeta?.(publicItem.assetId);
-        if (stub) return stubResultFor(publicItem, stub);
+        if (stub) return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
       } catch {}
     }
     if (resolvedAssetStore && cid && publicItem.mediaId) {
       try {
         const meta = resolvedAssetStore.findByMedia({ cid, mediaId: publicItem.mediaId });
         if (meta) {
-          return { ...publicItem, assetId: meta.assetId, streamUrl: assetStreamUrl(meta.assetId) };
+          return applyResolvedAssetMeta(publicItem, meta, { isStub: false });
         }
         const stub = resolvedAssetStore.findStubByMedia?.({ cid, mediaId: publicItem.mediaId });
-        if (stub) return stubResultFor(publicItem, stub);
+        if (stub) return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
+      } catch {}
+    }
+    if (
+      isUserAttachment &&
+      resolvedAssetStore &&
+      cid &&
+      typeof resolvedAssetStore.findUserAttachment === "function"
+    ) {
+      try {
+        const found = resolvedAssetStore.findUserAttachment({
+          cid,
+          slotId,
+          ownerUserId: ownerUserId || "",
+          turnIndex:
+            Number.isInteger(Number(publicItem.turnIndex)) && Number(publicItem.turnIndex) >= 0
+              ? Number(publicItem.turnIndex)
+              : turnIndex,
+          kind: inferAttachmentKind(publicItem),
+          kindOrdinal:
+            Number.isInteger(Number(publicItem.kindOrdinal)) && Number(publicItem.kindOrdinal) >= 0
+              ? Number(publicItem.kindOrdinal)
+              : -1,
+          itemIndex:
+            Number.isInteger(Number(publicItem.itemIndex)) && Number(publicItem.itemIndex) >= 0
+              ? Number(publicItem.itemIndex)
+              : -1,
+          filename: publicItem.name || publicItem.filename || "",
+          mediaId: publicItem.mediaId || "",
+          includeStubs: true,
+        });
+        if (found) {
+          return applyResolvedAssetMeta(publicItem, found, { isStub: found.hasBytes === false });
+        }
       } catch {}
     }
     if (!upstream || !isAllowedGoogleUrl(upstream)) {
@@ -366,11 +576,12 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
   };
 
   const turns = storedTurns.map((t, tIdx) => {
+    const resolvedTurnIndex = Number.isInteger(t?.turnIndex) ? t.turnIndex : tIdx;
     const healedFiles = Array.isArray(t?.generatedFiles)
       ? dropSynthesizedCodeFiles(t.generatedFiles).map((gf, gfIdx) =>
           healGeneratedFileMetadata(gf, {
             cid,
-            turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : tIdx,
+            turnIndex: resolvedTurnIndex,
             fileIndex: Number.isInteger(gf?.fileIndex) ? gf.fileIndex : gfIdx,
           })
         )
@@ -378,11 +589,13 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     return {
     ...t,
     markdown: stripFileExecutionSource(String(t?.markdown ?? ""), healedFiles),
-    media: Array.isArray(t?.media) ? t.media.map(signOne) : [],
+    media: Array.isArray(t?.media) ? t.media.map((m) => signOne(m)) : [],
     richCards: Array.isArray(t?.richCards) ? t.richCards.map(signRichCard) : [],
     userAttachments: Array.isArray(t?.userAttachments)
       ? t.userAttachments.map((a) => {
-          if (a?._upstreamUrl || a?.assetId || (cid && a?.mediaId)) return signOne(a);
+          if (a?._upstreamUrl || a?.assetId || (cid && (a?.mediaId || resolvedAssetStore))) {
+            return signOne(a, { isUserAttachment: true, turnIndex: resolvedTurnIndex });
+          }
           const { _upstreamUrl, ...rest } = a || {};
           if (rest.kind === "image" || String(rest.mimeType || "").startsWith("image/")) {
             missingMediaSign = true;

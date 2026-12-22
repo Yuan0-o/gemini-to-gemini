@@ -23,6 +23,7 @@ import {
 } from "./relay-provider.mjs";
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import { getUserAssetStore } from "./user-asset-store.mjs";
 import { slotPool } from "./slot-pool.mjs";
 import { assignSlotNicknames, slotNickname } from "./slot-nickname.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
@@ -689,6 +690,42 @@ export function createServerRuntime({
       if (!rNodeId || !rSlotId) {
         return next();
       }
+      // Account history on Master: if the requested asset or conversation
+      // belongs to an enabled local Master slot (even while a remote Slave
+      // slot is active), handle it locally instead of proxying to the Slave.
+      const reqPath = String(req.path || "");
+      const assetMatch = reqPath.match(/^\/assets\/(ast_[a-f0-9]{32})\b/);
+      if (assetMatch) {
+        try {
+          const assetStore = getUserAssetStore();
+          if (assetStore?.getMeta?.(assetMatch[1]) || assetStore?.getStubMeta?.(assetMatch[1])) {
+            return next();
+          }
+        } catch {}
+      }
+      const convMatch = reqPath.match(/^\/conversations\/([^/?#]+)/);
+      if (convMatch) {
+        const targetCid = decodeURIComponent(convMatch[1] || "").replace(/^c_/, "").trim();
+        if (targetCid) {
+          try {
+            const owner = slotPoolInstance.getConversationOwner?.(targetCid) || null;
+            const localSlotId = String(owner?.slotId || "").trim();
+            if (localSlotId) {
+              const slotRow = dbInstance
+                .prepare("SELECT enabled FROM gemini_slots WHERE id = ?")
+                .get(localSlotId);
+              const slotEnabled = !slotRow || Boolean(slotRow.enabled);
+              const userCanAccessLocal =
+                slotEnabled &&
+                (req.user?.role === "admin" ||
+                  (owner?.userId === req.user.id && isAllowed(dbInstance, req.user.id, localSlotId)));
+              if (userCanAccessLocal) {
+                return next();
+              }
+            }
+          } catch {}
+        }
+      }
       const node = clusterManager.getNodeById(rNodeId, { includeSecret: true });
       if (!node || !node.enabled) {
         return res.status(503).json({
@@ -713,6 +750,29 @@ export function createServerRuntime({
   const mediaStreamRelay = createMediaStreamRelay({
     getSlotContext: (sid) => slotPoolInstance.getSlotContext(sid),
     getDefaultProxyUrl: resolveDefaultProxy,
+    assetStore: getUserAssetStore(),
+    isSlotAllowedForUser: (uid, slotId) => {
+      try {
+        if (!isAllowed(dbInstance, uid, slotId)) return false;
+        const row = dbInstance.prepare("SELECT enabled FROM gemini_slots WHERE id = ?").get(slotId);
+        return !row || Boolean(row.enabled);
+      } catch {
+        return false;
+      }
+    },
+    isInternallyShared: (cid, slotId) => {
+      try {
+        const cleanCid = String(cid ?? "").trim().replace(/^c_/, "");
+        const row = dbInstance
+          .prepare(
+            "SELECT share_token, revoked_at FROM shared_internal_conversations WHERE slot_id = ? AND cid IN (?, ?) LIMIT 1"
+          )
+          .get(slotId, cleanCid, `c_${cleanCid}`);
+        return Boolean(row && row.share_token && !row.revoked_at);
+      } catch {
+        return false;
+      }
+    },
   });
 
   const uploadStreamRelay = createUploadStreamRelay({
@@ -783,6 +843,7 @@ export function createServerRuntime({
       (wantBr || wantGzip) &&
       (req.method === "GET" || req.method === "POST") &&
       !req.path.startsWith("/api/gemini/media/") &&
+      !req.path.startsWith("/api/gemini/assets/") &&
       !req.path.startsWith("/api/gemini/upload/") &&
       !req.path.startsWith("/api/cluster/v1/") &&
       !req.path.startsWith("/api/admin/cluster/nodes/") &&

@@ -418,7 +418,7 @@ export function ensureIsolationSchema(targetDb) {
       if(!have.size) return;
       for(const [n,d] of cols) if(!have.has(n)) targetDb.exec(`ALTER TABLE ${table} ADD COLUMN ${n} ${d};`);
     };
-    addCols("user_conversations",[["title","TEXT NOT NULL DEFAULT ''"],["is_pinned","INTEGER NOT NULL DEFAULT 0"],["pinned_at","INTEGER"],["last_message_at","INTEGER NOT NULL DEFAULT 0"],["snippet","TEXT NOT NULL DEFAULT ''"],["deleted_at","INTEGER"],["source","TEXT NOT NULL DEFAULT 'platform'"],["local_conv_id","TEXT NOT NULL DEFAULT ''"],["upstream_rank","INTEGER"],["upstream_rank_synced_at","INTEGER NOT NULL DEFAULT 0"]]);
+    addCols("user_conversations",[["title","TEXT NOT NULL DEFAULT ''"],["is_pinned","INTEGER NOT NULL DEFAULT 0"],["pinned_at","INTEGER"],["last_message_at","INTEGER NOT NULL DEFAULT 0"],["snippet","TEXT NOT NULL DEFAULT ''"],["deleted_at","INTEGER"],["source","TEXT NOT NULL DEFAULT 'platform'"],["local_conv_id","TEXT NOT NULL DEFAULT ''"],["upstream_rank","INTEGER"],["upstream_rank_synced_at","INTEGER NOT NULL DEFAULT 0"],["mode","TEXT NOT NULL DEFAULT ''"]]);
     addCols("shared_internal_conversations",[["share_token","TEXT NOT NULL DEFAULT ''"],["revoked_at","INTEGER"]]);
     targetDb.exec(`
       CREATE INDEX IF NOT EXISTS idx_user_conversations_user_list ON user_conversations(slot_id, user_id, deleted_at, is_pinned DESC, last_message_at DESC, updated_at DESC);
@@ -463,26 +463,47 @@ export function ensureIsolationSchema(targetDb) {
     } catch {}
     // Idempotent meta backfill where source tables already exist.
     try { targetDb.exec(`UPDATE user_conversations SET
+      updated_at=CASE WHEN updated_at=0 AND created_at>0 THEN created_at ELSE updated_at END
+      WHERE updated_at=0 AND created_at>0;`); } catch {}
+    try { targetDb.exec(`UPDATE user_conversations SET
       title=CASE WHEN title='' THEN COALESCE((SELECT title FROM cached_conversation_texts c WHERE c.slot_id=user_conversations.slot_id AND c.cid=user_conversations.cid),'') ELSE title END,
       last_message_at=CASE WHEN last_message_at=0 THEN updated_at ELSE last_message_at END
-      WHERE title='' OR last_message_at=0;`); } catch {}
+      WHERE title='' OR (last_message_at=0 AND updated_at>0);`); } catch {}
+    try { targetDb.exec(`UPDATE user_conversations SET last_message_at=updated_at WHERE last_message_at=0 AND updated_at>0;`); } catch {}
+    // Backfill mode='task' from logical_conversations and cached_conversation_texts.
+    try { targetDb.exec(`UPDATE user_conversations SET mode='task'
+      WHERE mode='' AND EXISTS (
+        SELECT 1 FROM logical_conversations l
+         WHERE ((user_conversations.local_conv_id <> '' AND l.local_conv_id = user_conversations.local_conv_id)
+                OR (l.active_slot_id = user_conversations.slot_id AND l.upstream_conv_id = user_conversations.cid))
+           AND l.mode = 'task'
+      );`); } catch {}
+    try { targetDb.exec(`UPDATE user_conversations SET mode='task'
+      WHERE mode='' AND EXISTS (
+        SELECT 1 FROM cached_conversation_texts c
+         WHERE c.slot_id = user_conversations.slot_id AND c.cid = user_conversations.cid
+           AND (c.task_meta_json LIKE '%"mode":"task"%' OR c.task_meta_json LIKE '%"hasComputerUse":true%')
+      );`); } catch {}
+    // Heal existing Task rows that were previously stamped into unranked Chat group 2.
+    try { targetDb.exec(`UPDATE user_conversations SET upstream_rank = NULL, upstream_rank_synced_at = 0 WHERE mode = 'task';`); } catch {}
     // Startup rank backfill: cached sidebar lists are in true upstream
     // newest-first order, so their array index heals pre-rank rows whose
     // last_message_at was poisoned by list-sync loop stamping. Only
     // rows older than the cached sync are stamped, so a local send made
-    // after that sync keeps sorting above the ranked list.
+    // after that sync keeps sorting above the ranked list. Task rows
+    // (/agent/) live in a separate namespace and are excluded.
     try {
       const lists = targetDb.prepare(
         "SELECT slot_id, items_json, pinned_json, synced_at FROM cached_conversation_lists"
       ).all();
       const updRank = targetDb.prepare(
         `UPDATE user_conversations SET upstream_rank = ?, upstream_rank_synced_at = ?
-          WHERE slot_id = ? AND cid IN (?, ?)
+          WHERE slot_id = ? AND cid IN (?, ?) AND mode <> 'task'
             AND (upstream_rank IS NULL OR upstream_rank_synced_at < ?)`
       );
       const stampUnlisted = targetDb.prepare(
         `UPDATE user_conversations SET upstream_rank_synced_at = ?
-          WHERE slot_id = ? AND upstream_rank_synced_at < ?
+          WHERE slot_id = ? AND mode <> 'task' AND upstream_rank_synced_at < ?
             AND COALESCE(NULLIF(last_message_at, 0), updated_at) <= ?`
       );
       for (const row of lists) {
@@ -491,10 +512,13 @@ export function ensureIsolationSchema(targetDb) {
         for (const key of ["pinned_json", "items_json"]) {
           let arr = [];
           try { arr = JSON.parse(row[key] || "[]"); } catch {}
-          (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+          let chatRank = 0;
+          for (const it of (Array.isArray(arr) ? arr : [])) {
+            const isTask = String(it?.mode || "").toLowerCase() === "task" || it?.hasTask === true || (typeof it?.url === "string" && /\/agent\//i.test(it.url));
+            if (isTask) continue;
             const cid = normTombstoneCid(it?.cid || it?.id);
-            if (cid) updRank.run(idx, syncedAt, row.slot_id, cid, `c_${cid}`, syncedAt);
-          });
+            if (cid) updRank.run(chatRank++, syncedAt, row.slot_id, cid, `c_${cid}`, syncedAt);
+          }
         }
         stampUnlisted.run(syncedAt, row.slot_id, syncedAt, syncedAt);
       }

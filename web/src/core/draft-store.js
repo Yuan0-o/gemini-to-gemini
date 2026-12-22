@@ -77,12 +77,21 @@ function sanitizeAttachment(raw) {
   return clean;
 }
 
+const MAX_DRAFT_ATTACHMENTS = 9;
+const VALID_UPLOAD_BATCH_ID_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+
+function sanitizeUploadBatchId(raw) {
+  const s = String(raw ?? "").trim();
+  return VALID_UPLOAD_BATCH_ID_RE.test(s) ? s : "";
+}
+
 function sanitizeAttachmentsList(list) {
   if (!Array.isArray(list)) return [];
   const out = [];
   for (const item of list) {
     const clean = sanitizeAttachment(item);
     if (clean) out.push(clean);
+    if (out.length >= MAX_DRAFT_ATTACHMENTS) break;
   }
   return out;
 }
@@ -329,6 +338,7 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
         text: typeof parsed.text === "string" ? parsed.text : "",
         attachments: sanitizeAttachmentsList(parsed.attachments),
         canvasEdits: sanitizeCanvasEditsMap(parsed.canvasEdits),
+        uploadBatchId: sanitizeUploadBatchId(parsed.uploadBatchId),
         updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0,
       };
     } catch {
@@ -365,6 +375,10 @@ export function createDraftStore({ storage = null, keyPrefix = DRAFT_STORAGE_PRE
         safePatch.canvasEdits !== undefined
           ? sanitizeCanvasEditsMap(safePatch.canvasEdits)
           : current.canvasEdits,
+      uploadBatchId:
+        safePatch.uploadBatchId !== undefined
+          ? sanitizeUploadBatchId(safePatch.uploadBatchId)
+          : sanitizeUploadBatchId(current.uploadBatchId),
       updatedAt: Date.now(),
     };
 

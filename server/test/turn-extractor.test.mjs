@@ -1239,10 +1239,15 @@ EOF</code></pre>
     assert.ok(artCard, "<remy-output-artifact-card> must be extracted as richCard");
     assert.equal(artCard.title, "调研报告文档");
 
-    // 6. <generated-file-senna-preview> inline CSV previewTable
-    assert.equal(modelTurn.generatedFiles.length, 1);
-    assert.equal(modelTurn.generatedFiles[0].filename, "weather.csv");
-    assert.deepEqual(modelTurn.generatedFiles[0].previewTable, {
+    // 6. <remy-output-artifact-card> (Google Docs -> docx export) & <generated-file-senna-preview> (weather.csv)
+    assert.equal(modelTurn.generatedFiles.length, 2);
+    const docArtifact = modelTurn.generatedFiles.find((f) => f.filename === "调研报告文档.docx");
+    assert.ok(docArtifact, "Google Docs <remy-output-artifact-card> must extract as downloadable .docx artifact");
+    assert.equal(docArtifact.source, "artifact");
+    assert.ok(docArtifact.streamUrl.startsWith("/api/gemini/media/"), "Google Docs artifact must sign normalized export URL");
+    const weatherCsv = modelTurn.generatedFiles.find((f) => f.filename === "weather.csv");
+    assert.ok(weatherCsv, "weather.csv <generated-file-senna-preview> must be extracted");
+    assert.deepEqual(weatherCsv.previewTable, {
       headers: ["城市", "平均气温(°C)"],
       rows: [["北京", "3.2"], ["上海", "11.8"]],
     });

@@ -12,6 +12,7 @@ import {
 import {
   BROWSER_TURN_EXTRACTOR_SCRIPT,
   GENERATED_FILE_CHIP_SELECTOR,
+  captureUnresolvedBlobMediaFromPage,
   createStableId,
   hydrateMultiStepElicitationCard,
   normalizeConversationTurns,
@@ -179,7 +180,7 @@ export function classifyPageCidMismatch({
   const landed = normalizeCid(landedCid);
   if (landed && cleanCid && landed === cleanCid) return "ok";
   if (landed && landed !== cleanCid) return "busy";
-  const bareApp = /^https:\/\/gemini\.google\.com\/app\/?([?#]|$)/i.test(String(href || ""));
+  const bareApp = /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?(?:app|agent)\/?([?#]|$)/i.test(String(href || ""));
   if (!bareApp) return "busy";
   if (Number(rawTurnCount || 0) > 0) return "busy";
   if (sidebarHasCid) return "busy";
@@ -1107,18 +1108,19 @@ async function executeBatchRpc(
 
 async function scrapeSidebarDomSnapshot(page) {
   if (!page || (typeof page.isClosed === "function" && page.isClosed())) {
-    return { items: [], pinnedItems: [], canScrollMore: false };
+    return { items: [], pinnedItems: [], taskItems: [], canScrollMore: false };
   }
   try {
     return await page.evaluate(() => {
       const root = document.querySelector("bard-sidenav, [data-test-id='sidenav'], nav") || document;
       const nodes = root.querySelectorAll(
-        'gem-nav-list-item[data-conversation-id], gem-nav-list-item[data-test-id="conversation"], [data-test-id="conversation-item"], a.gem-nav-list-item[href*="/app/"], [aria-label="Recent chats"] a[href*="/app/"], [aria-label*="Pinned" i] a[href*="/app/"], [aria-label*="已置顶"] a[href*="/app/"]'
+        'gem-nav-list-item[data-conversation-id], gem-nav-list-item[data-test-id="conversation"], [data-test-id="conversation-item"], a.gem-nav-list-item[href*="/app/"], a.gem-nav-list-item[href*="/agent/"], [aria-label="Recent chats"] a[href*="/app/"], [aria-label*="Pinned" i] a[href*="/app/"], [aria-label*="Pinned" i] a[href*="/agent/"], [aria-label*="已置顶"] a[href*="/app/"], [aria-label*="已置顶"] a[href*="/agent/"], a[href*="/agent/"]'
       );
 
       const seen = new Set();
       const items = [];
       const pinnedItems = [];
+      const taskItems = [];
 
       const isElementPinned = (el) => {
         if (
@@ -1145,6 +1147,7 @@ async function scrapeSidebarDomSnapshot(page) {
 
       for (const el of nodes) {
         let cid = "";
+        let isAgentRoute = false;
         const attrId =
           el.getAttribute("data-conversation-id") ||
           el.closest("[data-conversation-id]")?.getAttribute("data-conversation-id") ||
@@ -1152,8 +1155,8 @@ async function scrapeSidebarDomSnapshot(page) {
         if (attrId) {
           cid = attrId.replace(/^c_/, "").trim();
         }
-        const anchor = el.tagName.toLowerCase() === "a" ? el : el.querySelector('a[href*="/app/"]');
-        if (!cid && anchor) {
+        const anchor = el.tagName.toLowerCase() === "a" ? el : el.querySelector('a[href*="/app/"], a[href*="/agent/"]');
+        if (anchor) {
           const href = String(anchor.getAttribute("href") || "");
           const isAuthHref = (() => {
             try {
@@ -1173,8 +1176,11 @@ async function scrapeSidebarDomSnapshot(page) {
             }
           })();
           if (isAuthHref) continue;
-          const m = href.match(/\/app\/([a-zA-Z0-9_-]+)/);
-          if (m) cid = m[1];
+          const m = href.match(/\/(app|agent)\/([a-zA-Z0-9_-]+)/);
+          if (m) {
+            if (m[1] === "agent") isAgentRoute = true;
+            if (!cid) cid = m[2];
+          }
         }
         if (!cid || cid.length < 3 || seen.has(cid)) continue;
         seen.add(cid);
@@ -1213,10 +1219,14 @@ async function scrapeSidebarDomSnapshot(page) {
           isGenerating,
           pendingConfirmation,
           updatedAt: null,
-          url: `https://gemini.google.com/app/${cid}`,
+          ...(isAgentRoute ? { mode: "task", hasTask: true } : {}),
+          url: isAgentRoute
+            ? `https://gemini.google.com/agent/${cid}`
+            : `https://gemini.google.com/app/${cid}`,
         };
 
         if (pinned) pinnedItems.push(entry);
+        else if (isAgentRoute) taskItems.push(entry);
         else items.push(entry);
       }
 
@@ -1227,10 +1237,10 @@ async function scrapeSidebarDomSnapshot(page) {
         scroller && scroller.scrollHeight > scroller.clientHeight + scroller.scrollTop + 20
       );
 
-      return { items, pinnedItems, canScrollMore };
+      return { items, pinnedItems, taskItems, canScrollMore };
     });
   } catch {
-    return { items: [], pinnedItems: [], canScrollMore: false };
+    return { items: [], pinnedItems: [], taskItems: [], canScrollMore: false };
   }
 }
 
@@ -1304,6 +1314,11 @@ async function scrollSidebarDomForList(page, neededRegularCount) {
 function toConversationSummaryDTO(raw, state, forcePinned = null) {
   const cid = normalizeCid(raw?.cid ?? raw?.id);
   const pinned = forcePinned !== null ? Boolean(forcePinned) : Boolean(raw?.pinned);
+  const isTask = Boolean(
+    String(raw?.mode || "").trim().toLowerCase() === "task" ||
+      raw?.hasTask === true ||
+      (typeof raw?.url === "string" && /\/agent\//i.test(raw.url))
+  );
   let title = sanitizeConversationTitle(raw?.title, "Untitled Chat");
   if (title === "Untitled Chat" && state.knownTitles.has(cid)) {
     title = state.knownTitles.get(cid);
@@ -1318,7 +1333,8 @@ function toConversationSummaryDTO(raw, state, forcePinned = null) {
     isGenerating: Boolean(raw?.isGenerating),
     pendingConfirmation: Boolean(raw?.pendingConfirmation || state.pendingConfirmationCids.has(cid)),
     updatedAt: raw?.updatedAt ?? null,
-    url: `${GEMINI_APP_URL}/${cid}`,
+    ...(isTask ? { mode: "task", hasTask: true } : {}),
+    url: isTask ? `https://gemini.google.com/agent/${cid}` : `${GEMINI_APP_URL}/${cid}`,
     isTemp: false,
   };
 }
@@ -1370,6 +1386,12 @@ export async function listConversations(
 
         // Non-destructive sidebar DOM snapshot for pinned partition & recent head synergy
         const domPreScan = await scrapeSidebarDomSnapshot(page);
+        const domTaskByCid = new Map();
+        for (const tItem of domPreScan.taskItems || []) {
+          if (!isTempCid(runtime, state, tItem.cid) && !isDeletedCid(runtime, state, tItem.cid)) {
+            domTaskByCid.set(tItem.cid, toConversationSummaryDTO({ ...tItem, mode: "task", hasTask: true }, state, false));
+          }
+        }
         const domPinnedByCid = new Map();
         for (const pItem of domPreScan.pinnedItems) {
           if (
@@ -1577,6 +1599,11 @@ export async function listConversations(
             pinnedByCid.set(pItem.cid, toConversationSummaryDTO(pItem, state, true));
           }
 
+          for (const tItem of domSnap.taskItems || []) {
+            if (isTempCid(runtime, state, tItem.cid) || isDeletedCid(runtime, state, tItem.cid)) continue;
+            domTaskByCid.set(tItem.cid, toConversationSummaryDTO({ ...tItem, mode: "task", hasTask: true }, state, false));
+          }
+
           const domRegular = [];
           const seenDom = new Set();
           for (const rItem of domSnap.items) {
@@ -1632,10 +1659,18 @@ export async function listConversations(
             !isTempCid(runtime, state, item.cid) &&
             !isDeletedCid(runtime, state, item.cid)
         );
+        const finalTaskItems = Array.from(domTaskByCid.values()).filter(
+          (item) =>
+            !pinnedIdSet.has(item.cid) &&
+            !isTempCid(runtime, state, item.cid) &&
+            !isDeletedCid(runtime, state, item.cid) &&
+            matchesSearchKeyword(item, needle)
+        );
 
         return {
           items: finalItems,
           pinnedItems: filteredPinned,
+          ...(finalTaskItems.length > 0 ? { taskItems: finalTaskItems } : {}),
           nextCursor: hasMore ? nextCursor : null,
           hasMore: Boolean(hasMore && nextCursor),
         };
@@ -1785,7 +1820,7 @@ function normalizeAndRegisterTurns(runtime, state, { userId, cid, isTemp, rawTur
 async function extractRawConversationFromUpstream(
   runtime,
   state,
-  { cid, isTemp, reloadIfSameUrl = false, signal = null }
+  { cid, isTemp, reloadIfSameUrl = false, signal = null, userId = "" }
 ) {
   return await runInSlotQueue(
     runtime,
@@ -1802,10 +1837,21 @@ async function extractRawConversationFromUpstream(
 
       inspectPageUrlForErrors(page.url?.());
 
+      const knownTaskCid = Boolean(rt?.isKnownTaskCid?.(cid));
+      const encodedCid = encodeURIComponent(cid);
+      const agentUrl = `https://gemini.google.com/agent/${encodedCid}`;
+      const appUrl = `${GEMINI_APP_URL}/${encodedCid}`;
+      let triedAgentRoute = knownTaskCid;
+      let triedAppRoute = !knownTaskCid;
+
       if (!isTemp) {
         const currentUrl = String(page.url?.() || "");
-        const targetUrl = `${GEMINI_APP_URL}/${cid}`;
-        const alreadyOnTarget = currentUrl.includes(`/app/${cid}`);
+        const targetUrl = knownTaskCid ? agentUrl : appUrl;
+        const alreadyOnTarget =
+          currentUrl.includes(`/app/${cid}`) ||
+          currentUrl.includes(`/app/${encodedCid}`) ||
+          currentUrl.includes(`/agent/${cid}`) ||
+          currentUrl.includes(`/agent/${encodedCid}`);
         if (!alreadyOnTarget || reloadIfSameUrl) {
           let spaOpened = false;
           // Disable SPA sidebar click in Native X11 mode (avoids colliding with foreground X11 window)
@@ -1821,9 +1867,12 @@ async function extractRawConversationFromUpstream(
               page
                 .evaluate(async (targetCid) => {
                   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-                  const link = Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]')).find((el) =>
-                    String(el.getAttribute("href") || "").includes(`/app/${targetCid}`)
-                  );
+                  const link = Array.from(
+                    document.querySelectorAll('a[href*="/app/"], a[href*="/agent/"], [data-test-id="conversation"]')
+                  ).find((el) => {
+                    const href = String(el.getAttribute("href") || "");
+                    return href.includes(`/app/${targetCid}`) || href.includes(`/agent/${targetCid}`);
+                  });
                   if (!link) return false;
                   const prevNodes = new Set(Array.from(document.querySelectorAll("model-response, user-query")));
                   const prevFirstText = (document.querySelector("user-query, model-response")?.textContent || "").trim().slice(0, 120);
@@ -1834,7 +1883,8 @@ async function extractRawConversationFromUpstream(
                   link.click();
                   const deadline = Date.now() + 2200;
                   while (Date.now() < deadline) {
-                    if (String(location.pathname || "").includes(`/app/${targetCid}`)) {
+                    const p = String(location.pathname || "");
+                    if (p.includes(`/app/${targetCid}`) || p.includes(`/agent/${targetCid}`)) {
                       const curNodes = Array.from(document.querySelectorAll("model-response, user-query"));
                       if (curNodes.length > 0) {
                         const hasNewNode = prevNodes.size === 0 || curNodes.some((n) => !prevNodes.has(n));
@@ -1913,7 +1963,7 @@ async function extractRawConversationFromUpstream(
                 }
                 if (
                   lastMr.querySelector(
-                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, action-card, generated-image, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], immersive-entry-chip, inline-preview"
+                    "remy-confirmation-card-v2, remy-confirmation-card, remy-scheduled-task-chip, remy-output-artifact-card, remy-artifact-card, action-card, generated-image, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], immersive-entry-chip, inline-preview"
                   )
                 ) {
                   return true;
@@ -1957,7 +2007,7 @@ async function extractRawConversationFromUpstream(
             im.setAttribute("loading", "eager");
           });
           const targets = document.querySelectorAll(
-            ".svg-preview, genui-sandbox, generated-image, single-image, generated-video, generated-audio, music-card, model-response video, model-response audio, immersive-entry-chip, inline-preview, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
+            ".svg-preview, genui-sandbox, generated-image, single-image, generated-video, generated-audio, music-card, model-response video, model-response audio, immersive-entry-chip, inline-preview, generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, remy-output-artifact-card, remy-artifact-card, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file']"
           );
           for (const el of targets) {
             try {
@@ -2135,9 +2185,11 @@ async function extractRawConversationFromUpstream(
               .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
               .replace(/\s*[-–—]\s*Gemini$/i, "")
               .trim();
-            const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+            const pathname = String(location.pathname || "");
+            const m = pathname.match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
             return {
               pageCid: m ? m[1] : "",
+              isAgentRoute: /^\/(?:u\/\d+\/)?agent\//i.test(pathname),
               title: rawTitle || "Gemini",
               isUpstreamGenerating: stopVisible,
               hasComputerUse: Boolean(compVisible),
@@ -2149,39 +2201,20 @@ async function extractRawConversationFromUpstream(
           signal
         );
 
-        // Hard anti-cross-contamination check: verify the browser tab ACTUALLY landed on `/app/${cid}`
+        // Hard anti-cross-contamination check: verify the browser tab ACTUALLY landed on `/app/${cid}` or `/agent/${cid}`
         // before trusting or caching any extracted turns!
         const checkPageCidMismatch = (ex) => {
           if (isTemp) return false;
           const landedCid = normalizeCid(ex?.pageCid || "");
           if (landedCid && landedCid !== cid) return true;
           const curHref = String(page.url?.() || "");
-          if (!landedCid && /^https:\/\/gemini\.google\.com\/app\/?([?#]|$)/i.test(curHref)) {
+          if (!landedCid && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?(?:app|agent)\/?([?#]|$)/i.test(curHref)) {
             return true;
           }
           return false;
         };
-        let cidMismatch = checkPageCidMismatch(extracted);
-        if (cidMismatch && typeof page.goto === "function") {
-          await raceWithSignal(
-            page.goto(`${GEMINI_APP_URL}/${cid}`, { waitUntil: "domcontentloaded", timeout: 28_000 }),
-            signal
-          );
-          inspectPageUrlForErrors(page.url?.());
-          if (typeof page.waitForSelector === "function") {
-            await raceWithSignal(
-              page
-                .waitForSelector(
-                  "model-response, user-query, .conversation-turn, [data-role='model'], [data-role='user']",
-                  { timeout: 14_000 }
-                )
-                .catch(() => {}),
-              signal
-            );
-          }
-          throwIfAborted(signal);
-          await raceWithSignal(hydrateMultiStepElicitationCard(page).catch(() => false), signal);
-          extracted = await raceWithSignal(
+        const runReExtract = async () =>
+          raceWithSignal(
             page.evaluate((extractorScript) => {
               const extractor = new Function(`return (${extractorScript});`)();
               const rawTurns = extractor.extractConversationDocument(document);
@@ -2220,16 +2253,18 @@ async function extractRawConversationFromUpstream(
                 : "";
               let activeModel = "";
               if (/\bcarbon\b/i.test(rawModelText)) activeModel = "carbon";
-            else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
+              else if (/\bneon\b/i.test(rawModelText)) activeModel = "neon";
               else if (/\b(helium|hydrogen)\b/i.test(rawModelText)) activeModel = "helium";
               else if (/\bauto\b/i.test(rawModelText)) activeModel = "auto";
               const rawTitle = String(document.title || "")
                 .replace(/\s*[-–—]\s*Google Gemini.*$/i, "")
                 .replace(/\s*[-–—]\s*Gemini$/i, "")
                 .trim();
-              const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+              const pathname = String(location.pathname || "");
+              const m = pathname.match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
               return {
                 pageCid: m ? m[1] : "",
+                isAgentRoute: /^\/(?:u\/\d+\/)?agent\//i.test(pathname),
                 title: rawTitle || "Gemini",
                 isUpstreamGenerating: stopVisible,
                 hasComputerUse: Boolean(compVisible),
@@ -2240,22 +2275,54 @@ async function extractRawConversationFromUpstream(
             }, BROWSER_TURN_EXTRACTOR_SCRIPT),
             signal
           );
-          cidMismatch = checkPageCidMismatch(extracted);
+        const gotoAndReExtract = async (urlToTry) => {
+          await raceWithSignal(
+            page.goto(urlToTry, { waitUntil: "domcontentloaded", timeout: 28_000 }),
+            signal
+          );
+          inspectPageUrlForErrors(page.url?.());
+          if (typeof page.waitForSelector === "function") {
+            await raceWithSignal(
+              page
+                .waitForSelector(
+                  "model-response, user-query, .conversation-turn, [data-role='model'], [data-role='user']",
+                  { timeout: 14_000 }
+                )
+                .catch(() => {}),
+              signal
+            );
+          }
+          throwIfAborted(signal);
+          await raceWithSignal(hydrateMultiStepElicitationCard(page).catch(() => false), signal);
+          extracted = await runReExtract();
+          return checkPageCidMismatch(extracted);
+        };
+        let cidMismatch = checkPageCidMismatch(extracted);
+        if (cidMismatch && typeof page.goto === "function") {
+          const altUrl = !triedAgentRoute ? agentUrl : (!triedAppRoute ? appUrl : (knownTaskCid ? agentUrl : appUrl));
+          if (altUrl === agentUrl) triedAgentRoute = true;
+          if (altUrl === appUrl) triedAppRoute = true;
+          cidMismatch = await gotoAndReExtract(altUrl);
+          if (cidMismatch && (!triedAgentRoute || !triedAppRoute)) {
+            const secondAlt = !triedAgentRoute ? agentUrl : appUrl;
+            triedAgentRoute = true;
+            triedAppRoute = true;
+            cidMismatch = await gotoAndReExtract(secondAlt);
+          }
         }
         if (cidMismatch) {
-          // Distinguish a confirmed-missing chat (Gemini redirects deleted
-          // /app/<cid> to bare /app) from a transient wrong-tab/busy state.
-          // Only the former may 404 (and trigger ghost self-heal upstream).
           let evidence = { sidebarHasCid: false, sidebarLinkCount: 0, notFoundText: false };
           try {
             evidence = await raceWithSignal(
               page.evaluate((targetCid) => {
-                const links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+                const links = Array.from(document.querySelectorAll('a[href*="/app/"], a[href*="/agent/"]'));
                 const hrefs = links.map((a) => String(a.getAttribute("href") || ""));
                 const bodyText = String(document.body?.innerText || "").slice(0, 4000);
                 return {
-                  sidebarHasCid: hrefs.some((h) => h.includes(`/app/${targetCid}`)),
-                  sidebarLinkCount: hrefs.filter((h) => /\/app\/[a-zA-Z0-9_-]+/.test(h)).length,
+                  sidebarHasCid: hrefs.some(
+                    (h) => h.includes(`/app/${targetCid}`) || h.includes(`/agent/${targetCid}`)
+                  ),
+                  sidebarLinkCount: hrefs.filter((h) => /\/(?:app|agent)\/[a-zA-Z0-9_-]+/.test(h)).length,
                   notFoundText: /not found|deleted|找不到|已删除|不存在/i.test(bodyText),
                 };
               }, cid),
@@ -2280,12 +2347,25 @@ async function extractRawConversationFromUpstream(
 
         const rawTurns = Array.isArray(extracted?.rawTurns) ? extracted.rawTurns : [];
 
-        // Resolve dynamically populated interactive GenUI / SVG iframes via M02
-        for (const rawTurn of rawTurns) {
+        for (let rIdx = 0; rIdx < rawTurns.length; rIdx += 1) {
+          const rawTurn = rawTurns[rIdx];
           throwIfAborted(signal);
           if (Array.isArray(rawTurn?.canvases) && rawTurn.canvases.length > 0) {
             rawTurn.canvases = await resolveInteractiveGenUiFrames(page, rawTurn.canvases, {
               timeoutMs: 2500,
+            });
+          }
+          if (
+            !isTemp &&
+            userId &&
+            rawTurn?.role === "model" &&
+            Number(rawTurn?.unresolvedBlobMedia?.total || 0) > 0
+          ) {
+            rawTurns[rIdx] = await captureUnresolvedBlobMediaFromPage(page, rawTurn, {
+              runtime: rt,
+              userId,
+              cid,
+              turnIndex: rIdx,
             });
           }
         }
@@ -2322,7 +2402,13 @@ async function extractRawConversationFromUpstream(
         }
         const realHasComputerUse = Boolean(extracted?.hasComputerUse);
         const activeModel = String(extracted?.activeModel || "").trim();
-        const detectedMode = "chat";
+        const detectedMode =
+          Boolean(extracted?.isAgentRoute) || realHasComputerUse || Boolean(planStatusStr)
+            ? "task"
+            : "chat";
+        if (detectedMode === "task") {
+          rt?.rememberTaskCid?.(cid);
+        }
         const taskMeta = {
           hasComputerUse: realHasComputerUse,
           planStatusText: planStatusStr,
@@ -2435,6 +2521,7 @@ export async function getConversation(
           isTemp: false,
           reloadIfSameUrl: shouldReload,
           signal: sharedController.signal,
+          userId: ownerUserId || normUserId,
         }).finally(() => {
           if (state.inFlightGetConv.get(normCid) === entry) {
             state.inFlightGetConv.delete(normCid);
@@ -2459,6 +2546,7 @@ export async function getConversation(
         isTemp,
         reloadIfSameUrl: shouldReload,
         signal,
+        userId: ownerUserId || normUserId,
       });
     }
   } catch (err) {
@@ -2537,7 +2625,7 @@ export async function getConversation(
 
 async function locateSidebarItemAndOpenMenu(page, cid) {
   await ensureSidebarExpanded(page);
-  const selector = `gem-nav-list-item[data-conversation-id="c_${cid}"], gem-nav-list-item[data-conversation-id="${cid}"], [data-conversation-id="c_${cid}"], [data-conversation-id="${cid}"], a[href*="/app/${cid}"]`;
+  const selector = `gem-nav-list-item[data-conversation-id="c_${cid}"], gem-nav-list-item[data-conversation-id="${cid}"], [data-conversation-id="c_${cid}"], [data-conversation-id="${cid}"], a[href*="/app/${cid}"], a[href*="/agent/${cid}"]`;
   const item = page.locator(selector).first();
 
   if ((await item.count()) === 0) {
@@ -3385,6 +3473,7 @@ export async function refreshMediaTokens(
       isTemp,
       reloadIfSameUrl: !isTemp,
       signal,
+      userId: ownerUserId || normUserId,
     });
   } catch (err) {
     throw normalizeError(err, "PROXY_10808_ERROR", "Failed to re-collect the upstream media URL");
@@ -3721,8 +3810,10 @@ export async function extractLiveConversationFromOpenPage(
   try {
     await hydrateMultiStepElicitationCard(page).catch(() => false);
     extracted = await page.evaluate((extractorScript) => {
-      const m = String(location.pathname || "").match(/\/app\/([a-zA-Z0-9_-]+)/);
+      const pathname = String(location.pathname || "");
+      const m = pathname.match(/\/(?:app|agent)\/([a-zA-Z0-9_-]+)/);
       const pageCid = m ? m[1] : "";
+      const isAgentRoute = /^\/(?:u\/\d+\/)?agent\//i.test(pathname);
       const extractor = new Function(`return (${extractorScript});`)();
       const rawTurns = extractor.extractConversationDocument(document);
       const isVisible = (el) => {
@@ -3767,6 +3858,7 @@ export async function extractLiveConversationFromOpenPage(
       return {
         __g2gLiveExtract: true,
         pageCid,
+        isAgentRoute,
         title: rawTitle || "Gemini",
         isUpstreamGenerating: stopVisible,
         hasComputerUse: Boolean(compVisible),
@@ -3808,7 +3900,13 @@ export async function extractLiveConversationFromOpenPage(
   const isUpstreamGenerating = Boolean(extracted.isUpstreamGenerating && !pendingConfirmation);
   const realHasComputerUse = Boolean(extracted.hasComputerUse);
   const activeModel = String(extracted.activeModel || "").trim();
-  const detectedMode = "chat";
+  const detectedMode =
+    Boolean(extracted.isAgentRoute) || realHasComputerUse || Boolean(planStatusStr)
+      ? "task"
+      : "chat";
+  if (detectedMode === "task") {
+    runtime?.rememberTaskCid?.(normCid);
+  }
   const taskMeta = {
     hasComputerUse: realHasComputerUse,
     planStatusText: planStatusStr,

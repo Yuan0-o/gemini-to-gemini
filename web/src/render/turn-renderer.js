@@ -39,6 +39,7 @@ import { Icons, geminiSparkleSvg } from "../icons.js";
 import { openAttachmentPreview, extensionFromFileTypeBadge } from "../features/attachment-preview.js";
 import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
 import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
+import { createImeEnterGuard } from "../core/input-env.js";
 import {
   RENDER_EXTENDED_COPY,
   isStartingCurrencyDollar,
@@ -1776,11 +1777,15 @@ export function createTurnRenderer(options = {}) {
       const textarea = doc.createElement("textarea");
       textarea.className = "gem-user-edit-textarea";
       textarea.value = editDraftValue;
+      textarea.enterKeyHint = "enter";
+      textarea.setAttribute("enterkeyhint", "enter");
       textarea.setAttribute("aria-label", UI_COPY.streaming.editPrompt);
+      const editImeGuard = createImeEnterGuard(textarea);
       textarea.addEventListener("input", () => {
         editDraftValue = String(textarea.value ?? "");
       });
       textarea.addEventListener("keydown", (ev) => {
+        if (editImeGuard.isComposingKeydown(ev)) return;
         if (ev.key === "Escape") {
           ev.preventDefault?.();
           ev.stopPropagation?.();
@@ -2423,6 +2428,7 @@ export function createTurnRenderer(options = {}) {
         cards: extraInteractiveCards,
         disabled: Boolean(activeTurnMutation),
         doc,
+        win,
         onTriggerAction: (actionPayload) => {
           triggerInteractiveAction(turnIdx, actionPayload);
         },

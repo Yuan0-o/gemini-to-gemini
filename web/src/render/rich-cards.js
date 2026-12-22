@@ -9,6 +9,11 @@
  */
 
 import { UI_COPY, formatCitationsCount, formatCopy } from "../core/ui-copy.js";
+import {
+  createImeEnterGuard,
+  isMobileTouchInputEnv,
+  shouldSubmitOnEnterKeydown,
+} from "../core/input-env.js";
 import { Icons } from "../icons.js";
 import { isSafeHref, RENDER_EXTENDED_COPY } from "./markdown-katex.js";
 
@@ -1368,12 +1373,22 @@ export function createInteractiveCardsStrip({
   cards = [],
   disabled = false,
   doc = globalThis.document ?? null,
+  win = doc?.defaultView ?? globalThis.window ?? null,
+  isMobile = undefined,
   onTriggerAction = null,
 } = {}) {
   let currentCards = normalizeInteractiveCardsList(cards);
   let isBusy = Boolean(disabled);
   let destroyed = false;
   const elicitStateByCardId = new Map();
+  const activeImeGuards = [];
+
+  function cleanupImeGuards() {
+    while (activeImeGuards.length > 0) {
+      const guard = activeImeGuards.pop();
+      guard?.destroy?.();
+    }
+  }
 
   const rootEl = doc && typeof doc.createElement === "function" ? doc.createElement("div") : null;
   if (rootEl) {
@@ -1664,14 +1679,19 @@ export function createInteractiveCardsStrip({
       setSvgIcon(editIcon, EDIT_PENCIL_SVG);
       inputWrap.appendChild(editIcon);
 
+      const mobileEnv = isMobileTouchInputEnv({ win, override: isMobile });
       const ta = doc.createElement("textarea");
       ta.className = "gem-elicit-input";
       ta.rows = 1;
       ta.placeholder = question.customInputPlaceholder || "Add something else";
       ta.value = stepAns.customText || "";
       ta.disabled = locked;
+      ta.enterKeyHint = mobileEnv ? "enter" : "send";
+      ta.setAttribute("enterkeyhint", mobileEnv ? "enter" : "send");
       ta.setAttribute("aria-label", ta.placeholder);
       ta.setAttribute("data-elicit-custom-input", "true");
+      const taImeGuard = createImeEnterGuard(ta);
+      activeImeGuards.push(taImeGuard);
 
       const updateSubmitVisual = () => {
         const curHas = stepAns.selectedIndices.size > 0 || String(stepAns.customText || "").trim().length > 0;
@@ -1702,15 +1722,15 @@ export function createInteractiveCardsStrip({
         updateSubmitVisual();
       });
       ta.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-          ev.preventDefault();
-          if (locked) return;
-          if (!isLastStep) {
-            state.activeStep = Math.min(totalSteps - 1, stepIdx + 1);
-            render();
-          } else if (String(ta.value || "").trim() || anyStepHasAnswer) {
-            submitElicitation();
-          }
+        const mobileNow = isMobileTouchInputEnv({ win, override: isMobile });
+        if (!shouldSubmitOnEnterKeydown(ev, { mobile: mobileNow, imeGuard: taImeGuard })) return;
+        ev.preventDefault?.();
+        if (locked) return;
+        if (!isLastStep) {
+          state.activeStep = Math.min(totalSteps - 1, stepIdx + 1);
+          render();
+        } else if (String(ta.value || "").trim() || anyStepHasAnswer) {
+          submitElicitation();
         }
       });
 
@@ -1851,6 +1871,7 @@ export function createInteractiveCardsStrip({
 
   function render() {
     if (!rootEl || destroyed) return;
+    cleanupImeGuards();
     clearChildren(rootEl);
     if (!currentCards.length) {
       rootEl.hidden = true;
@@ -2033,6 +2054,7 @@ export function createInteractiveCardsStrip({
 
   function destroy() {
     destroyed = true;
+    cleanupImeGuards();
     elicitStateByCardId.clear();
     clearChildren(rootEl);
   }

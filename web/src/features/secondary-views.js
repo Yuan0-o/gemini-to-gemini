@@ -34,6 +34,11 @@ import {
 } from "./media-gallery.js";
 import { resolveRecognitionLanguage } from "../core/speech.js";
 import { coerceModelForTier, modelsForTier, normalizeAccountTier } from "../core/model-tier.js";
+import {
+  createImeEnterGuard,
+  isMobileTouchInputEnv,
+  shouldSubmitOnEnterKeydown,
+} from "../core/input-env.js";
 
 function tierFromStore(store) {
   const st = store?.getState?.() || {};
@@ -368,6 +373,7 @@ export function createSecondaryViews(options = {}) {
   let unsubscribeStore = null;
   let lastConsumedRefSignature = "";
   let promptInputEl = null;
+  let promptImeGuard = null;
   let studioUploadInputEl = null;
   let activeStopMarker = null;
 
@@ -1905,12 +1911,17 @@ export function createSecondaryViews(options = {}) {
       }
     }
 
+    const mobileEnv = isMobileTouchInputEnv({ win });
     const promptArea = doc.createElement("textarea");
     promptArea.className = "gem-img-composer-ta";
     promptArea.value = studioState.prompt;
     promptArea.setAttribute("rows", "1");
     promptArea.setAttribute("placeholder", "Describe your image");
+    promptArea.enterKeyHint = mobileEnv ? "enter" : "send";
+    promptArea.setAttribute("enterkeyhint", mobileEnv ? "enter" : "send");
     promptArea.setAttribute("data-studio-prompt", "true");
+    promptImeGuard?.destroy?.();
+    promptImeGuard = createImeEnterGuard(promptArea);
     promptArea.addEventListener("input", (ev) => {
       studioState.prompt = ev?.target?.value ?? promptArea.value ?? "";
       syncStudioSubmitButtonUi();
@@ -1922,11 +1933,11 @@ export function createSecondaryViews(options = {}) {
       }
     });
     promptArea.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-        ev.preventDefault?.();
-        if (normalizeText(studioState.prompt) && !studioState.generating) {
-          void generateImage();
-        }
+      const mobileNow = isMobileTouchInputEnv({ win });
+      if (!shouldSubmitOnEnterKeydown(ev, { mobile: mobileNow, imeGuard: promptImeGuard })) return;
+      ev.preventDefault?.();
+      if (normalizeText(studioState.prompt) && !studioState.generating) {
+        void generateImage();
       }
     });
     promptInputEl = promptArea;
@@ -2656,6 +2667,8 @@ export function createSecondaryViews(options = {}) {
     studioState.activeCid = "";
     studioState.generating = false;
     activeStopMarker = null;
+    promptImeGuard?.destroy?.();
+    promptImeGuard = null;
     promptInputEl = null;
 
     for (const ref of studioState.references) {

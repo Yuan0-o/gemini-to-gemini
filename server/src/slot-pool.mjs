@@ -125,19 +125,153 @@ export const MAX_TEMP_SESSION_IDS = 256;
 export const MAX_OWNERSHIP_ENTRIES = 2000;
 export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
 
+function isTaskConversationItem(it) {
+  if (!it || typeof it !== "object") return false;
+  if (String(it.mode || "").trim().toLowerCase() === "task") return true;
+  if (it.hasTask === true) return true;
+  if (typeof it.url === "string" && /\/agent\//i.test(it.url)) return true;
+  return false;
+}
+
 /**
- * Sidebar chronological order. Gemini's sidebar DOM exposes order but
- * no timestamps, so upstream_rank (0 = newest) is the truth for synced
- * chats; a local send newer than the last rank sync sorts above the
- * ranked list; unranked/older rows fall back to updatedAt desc and
- * never sink a ranked chat. Unassigned upstream chats carry a rank
- * with updatedAt 0 and keep their true position.
+ * Compute cycle-free monotonic chronological sort keys (`_sortTs`, `_sortSubGroup`)
+ * across Chat threads (which carry per-slot `upstreamRank` from MaZiqc), Task threads
+ * (`/agent/<cid>`, never listed by MaZiqc), unassigned upstream chats (`updatedAt: 0`),
+ * and multi-slot account history.
+ *
+ * Within each slot:
+ * - Ranked non-Task chats keep their strict `upstreamRank` order even when legacy
+ *   timestamps are poisoned (clamped monotonically via suffixMax + running min),
+ *   and unassigned chats (`updatedAt: 0`) inherit the successor timestamp so they stay
+ *   at their true position without sinking.
+ * - Task threads and post-sync local sends use their true wall-clock `updatedAt`,
+ *   so Chat and Task interleave cleanly in one unified chronological list.
+ */
+export function prepareConversationsForChronologicalSort(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  const rankOf = (it) =>
+    it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
+      ? null
+      : Number.isFinite(Number(it.upstreamRank))
+        ? Number(it.upstreamRank)
+        : null;
+
+  const nonEmptySlots = new Set();
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const rawKey = String(it.originSlotId || it.slotId || "").trim();
+    if (rawKey) nonEmptySlots.add(rawKey);
+  }
+  const singleSlotFallback = nonEmptySlots.size === 1 ? Array.from(nonEmptySlots)[0] : "__default__";
+
+  const bySlot = new Map();
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const key = String(it.originSlotId || it.slotId || "").trim() || singleSlotFallback;
+    if (!bySlot.has(key)) bySlot.set(key, []);
+    bySlot.get(key).push(it);
+  }
+
+  for (const slotItems of bySlot.values()) {
+    const ranked = [];
+    const syncedOutUnranked = [];
+    const chronological = [];
+
+    for (const it of slotItems) {
+      const updatedAt = Number(it.updatedAt) || 0;
+      const syncedAt = Number(it.upstreamRankSyncedAt) || 0;
+      const isTask = isTaskConversationItem(it);
+      const rank = rankOf(it);
+      const isPostSyncSend = updatedAt > 0 && updatedAt > syncedAt;
+
+      if (isTask || isPostSyncSend) {
+        chronological.push({ it, updatedAt, isPostSyncSend, isTask });
+      } else if (rank !== null) {
+        ranked.push({ it, rank, updatedAt });
+      } else if (syncedAt > 0) {
+        syncedOutUnranked.push({ it, updatedAt });
+      } else {
+        chronological.push({ it, updatedAt, isPostSyncSend: false, isTask: false });
+      }
+    }
+
+    ranked.sort((a, b) => a.rank - b.rank);
+    const n = ranked.length;
+    const suffixMax = new Array(n).fill(0);
+    for (let k = n - 1; k >= 0; k -= 1) {
+      const raw = ranked[k].updatedAt;
+      suffixMax[k] = k === n - 1 ? raw : Math.max(raw, suffixMax[k + 1]);
+    }
+
+    let prevEff = null;
+    for (let k = 0; k < n; k += 1) {
+      const raw = ranked[k].updatedAt;
+      const cand = raw > 0 ? raw : suffixMax[k];
+      const eff = prevEff !== null ? Math.min(cand, prevEff) : cand;
+      prevEff = eff;
+      ranked[k].it._sortTs = eff;
+      ranked[k].it._sortSubGroup = 1;
+    }
+    const lastRankedEff = prevEff;
+
+    for (const entry of syncedOutUnranked) {
+      const raw = entry.updatedAt;
+      entry.it._sortTs = lastRankedEff !== null ? Math.min(raw, lastRankedEff) : raw;
+      entry.it._sortSubGroup = 2;
+    }
+
+    for (const entry of chronological) {
+      entry.it._sortTs = entry.updatedAt;
+      entry.it._sortSubGroup = entry.isTask ? 1 : (entry.isPostSyncSend ? 0 : 1);
+    }
+  }
+
+  return items;
+}
+
+/**
+ * Sidebar chronological order. When prepared via `prepareConversationsForChronologicalSort`,
+ * compares monotonic `_sortTs` first for cycle-free chronological interleaving across
+ * Chat, Task, and all slots. When called standalone (e.g. unit tests), falls back to the
+ * direct comparator with chronological Task/cross-slot interleaving.
  */
 export function compareConversationOrder(a, b) {
   const rankOf = (it) =>
     it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
       ? null
-      : Number.isFinite(Number(it.upstreamRank)) ? Number(it.upstreamRank) : null;
+      : Number.isFinite(Number(it.upstreamRank))
+        ? Number(it.upstreamRank)
+        : null;
+  const aUpdated = Number(a?.updatedAt) || 0;
+  const bUpdated = Number(b?.updatedAt) || 0;
+
+  if (Number.isFinite(a?._sortTs) && Number.isFinite(b?._sortTs)) {
+    if (a._sortTs !== b._sortTs && (a._sortTs > 0 || b._sortTs > 0)) {
+      return b._sortTs - a._sortTs;
+    }
+    const sa = Number.isFinite(a._sortSubGroup) ? a._sortSubGroup : 1;
+    const sb = Number.isFinite(b._sortSubGroup) ? b._sortSubGroup : 1;
+    if (sa !== sb) return sa - sb;
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    if (ra !== null && rb !== null && ra !== rb) return ra - rb;
+    if (ra !== null && rb === null) return -1;
+    if (ra === null && rb !== null) return 1;
+    if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+    return String(a?.cid || "").localeCompare(String(b?.cid || ""));
+  }
+
+  // Standalone comparator fallback
+  const aIsTask = isTaskConversationItem(a);
+  const bIsTask = isTaskConversationItem(b);
+  if ((aIsTask || bIsTask) && aUpdated > 0 && bUpdated > 0) {
+    if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+  }
+  const aOrigin = String(a?.originSlotId || a?.slotId || "");
+  const bOrigin = String(b?.originSlotId || b?.slotId || "");
+  if (aOrigin && bOrigin && aOrigin !== bOrigin && aUpdated && bUpdated) {
+    return bUpdated - aUpdated;
+  }
   const groupOf = (it) => {
     const updatedAt = Number(it?.updatedAt) || 0;
     const syncedAt = Number(it?.upstreamRankSyncedAt) || 0;
@@ -146,15 +280,6 @@ export function compareConversationOrder(a, b) {
   };
   const ga = groupOf(a);
   const gb = groupOf(b);
-  const aUpdated = Number(a?.updatedAt) || 0;
-  const bUpdated = Number(b?.updatedAt) || 0;
-  // Account history merges slots: upstream ranks are only comparable
-  // within one slot, so cross-slot rows order chronologically.
-  const aOrigin = String(a?.originSlotId || a?.slotId || "");
-  const bOrigin = String(b?.originSlotId || b?.slotId || "");
-  if (aOrigin && bOrigin && aOrigin !== bOrigin && aUpdated && bUpdated) {
-    return bUpdated - aUpdated;
-  }
   if (ga !== gb) return ga - gb;
   if (ga === 1) {
     const rankDiff = rankOf(a) - rankOf(b);
@@ -346,7 +471,7 @@ function resolveDefaultCacheBaseDir() {
       return "/dev/shm";
     }
   } catch {}
-  return os.tmpdir();
+  return process.env.DATA_DIR || path.resolve(__dirname, "../../data");
 }
 
 function resolveDefaultChromeExecutable() {
@@ -913,6 +1038,8 @@ export class GeminiSlotRuntime {
     // Bounded in-memory caches (ZERO business data on disk, ZERO image base64 buffers!)
     this.convCache = new Map();
     this._tempSessions = new Set();
+    this._knownTaskCids = new Set();
+    this._nativeDownloadDir = "";
 
     // 60-second in-memory Google cookie snapshot for lock-free concurrent M01 media/upload relays
     this._cookieSnapshot = {
@@ -1845,6 +1972,91 @@ export class GeminiSlotRuntime {
     return this._tempSessions.has(clean);
   }
 
+  rememberTaskCid(cid) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return false;
+    this._knownTaskCids.delete(normCid);
+    this._knownTaskCids.add(normCid);
+    while (this._knownTaskCids.size > 512) {
+      const oldest = this._knownTaskCids.values().next().value;
+      if (!oldest) break;
+      this._knownTaskCids.delete(oldest);
+    }
+    return true;
+  }
+
+  isKnownTaskCid(cid) {
+    const normCid = normalizeCid(cid);
+    if (!normCid) return false;
+    if (this._knownTaskCids.has(normCid)) return true;
+    try {
+      const db = this.pool?.db;
+      if (db && typeof db.prepare === "function") {
+        const ucRow = db
+          .prepare(
+            "SELECT mode FROM user_conversations WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL LIMIT 1"
+          )
+          .get(this.slotId, normCid, `c_${normCid}`);
+        if (String(ucRow?.mode || "").trim().toLowerCase() === "task") {
+          this.rememberTaskCid(normCid);
+          return true;
+        }
+        try {
+          const lcRow = db
+            .prepare(
+              "SELECT mode FROM logical_conversations WHERE (local_conv_id IN (?, ?) OR (active_slot_id = ? AND upstream_conv_id IN (?, ?))) LIMIT 1"
+            )
+            .get(normCid, `c_${normCid}`, this.slotId, normCid, `c_${normCid}`);
+          if (String(lcRow?.mode || "").trim().toLowerCase() === "task") {
+            this.rememberTaskCid(normCid);
+            return true;
+          }
+        } catch {}
+      }
+    } catch {}
+    try {
+      const rawRec = this.pool?.localTextCache?.getRawConversationRecord?.(this.slotId, normCid);
+      if (
+        rawRec &&
+        (String(rawRec.mode || "").trim().toLowerCase() === "task" ||
+          String(rawRec.taskMeta?.mode || "").trim().toLowerCase() === "task" ||
+          rawRec.taskMeta?.hasComputerUse === true)
+      ) {
+        this.rememberTaskCid(normCid);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  /**
+   * Read and immediately unlink a Chrome CDP `allowAndName` download file
+   * stored in `_nativeDownloadDir/<guid>`. Keeps all filesystem I/O inside
+   * `slot-pool.mjs` while letting `slot-chat-actions.mjs` capture real bytes
+   * on CDP connections without a second GET on one-time upstream URLs.
+   */
+  consumeNativeDownloadFile(guid) {
+    const dir = String(this._nativeDownloadDir || "").trim();
+    const safeGuid = String(guid || "").trim();
+    if (!dir || !safeGuid || safeGuid.includes("/") || safeGuid.includes("\\") || safeGuid.includes("..")) {
+      return null;
+    }
+    const resolvedDir = path.resolve(dir);
+    const fullPath = path.resolve(resolvedDir, safeGuid);
+    if (!fullPath.startsWith(`${resolvedDir}${path.sep}`)) return null;
+    try {
+      if (!fs.existsSync(fullPath)) return null;
+      const buf = fs.readFileSync(fullPath);
+      return buf.length > 0 ? buf : null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        fs.unlinkSync(fullPath);
+      } catch {}
+    }
+  }
+
   // ================= 60s LOCK-FREE MEMORY COOKIE SNAPSHOT =================
 
   updateCookieSnapshot(cookies) {
@@ -2517,7 +2729,11 @@ export class GeminiSlotRuntime {
           }
 
           launchedNativeBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${launchedNativePort}`);
-          const dlTmp = path.join(this.pool.cacheBaseDir || os.tmpdir(), "gemini-dl-tmp");
+          const dlTmp = path.join(
+            this.pool.cacheBaseDir || process.env.DATA_DIR || path.resolve(__dirname, "../../data"),
+            "gemini-dl-tmp"
+          );
+          this._nativeDownloadDir = dlTmp;
           try {
             fs.mkdirSync(dlTmp, { recursive: true });
             const cdpSession = await launchedNativeBrowser.newBrowserCDPSession();
@@ -4182,7 +4398,7 @@ export class SlotPoolManager extends EventEmitter {
     this._tempAliases.delete(`::${tid}`);
   }
 
-  registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false, title = "", isPinned = null, snippet = "", lastMessageAt = 0, localConvId = "", source = "" } = {}) {
+  registerConversationOwner(cid, { slotId = "", userId = "", isTemp = false, title = "", isPinned = null, snippet = "", lastMessageAt = 0, localConvId = "", source = "", mode = "" } = {}) {
     const normCid = normalizeCid(cid);
     const sid = String(slotId ?? "").trim();
     const uid = String(userId ?? "").trim();
@@ -4199,6 +4415,11 @@ export class SlotPoolManager extends EventEmitter {
     const now = this.nowFn();
     const resolvedUserId = uid || existing?.userId || "";
     const resolvedTemp = Boolean(isTemp || existing?.isTemp);
+    const cleanMode = String(mode || "").trim().toLowerCase() === "task"
+      ? "task"
+      : String(mode || "").trim().toLowerCase() === "chat"
+        ? "chat"
+        : "";
     const next = {
       slotId: sid,
       userId: resolvedUserId,
@@ -4213,15 +4434,15 @@ export class SlotPoolManager extends EventEmitter {
       try {
         const cleanTitle = String(title || "").trim().slice(0, 200);
         // Ownership registration is not a message: only an explicit
-        // lastMessageAt may advance ordering timestamps. A brand-new
-        // row still needs a creation timestamp (created_at/updated_at
-        // = now, last_message_at stays 0 until a real send/sync).
+        // lastMessageAt may advance ordering timestamps on an existing row.
+        // A brand-new row receives created_at = now and updated_at = ts
+        // (explicitTs || now) so running/paused Task rows never stick at 0.
         const explicitTs = Number(lastMessageAt) > 0 ? Number(lastMessageAt) : 0;
         const ts = explicitTs || now;
         this.db
           .prepare(
-            `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, title, is_pinned, pinned_at, last_message_at, snippet, local_conv_id, source)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, title, is_pinned, pinned_at, last_message_at, snippet, local_conv_id, source, mode)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(slot_id, cid) DO UPDATE SET
                updated_at = CASE WHEN ? > 0 THEN MAX(user_conversations.updated_at, excluded.updated_at) ELSE user_conversations.updated_at END,
                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE user_conversations.title END,
@@ -4229,12 +4450,15 @@ export class SlotPoolManager extends EventEmitter {
                pinned_at = CASE WHEN ? IS NULL THEN user_conversations.pinned_at ELSE excluded.pinned_at END,
                last_message_at = CASE WHEN ? > 0 THEN MAX(user_conversations.last_message_at, excluded.last_message_at) ELSE user_conversations.last_message_at END,
                snippet = CASE WHEN excluded.snippet <> '' THEN excluded.snippet ELSE user_conversations.snippet END,
-               local_conv_id = CASE WHEN excluded.local_conv_id <> '' THEN excluded.local_conv_id ELSE user_conversations.local_conv_id END
+               local_conv_id = CASE WHEN excluded.local_conv_id <> '' THEN excluded.local_conv_id ELSE user_conversations.local_conv_id END,
+               mode = CASE WHEN excluded.mode = 'task' THEN 'task' WHEN excluded.mode <> '' AND user_conversations.mode = '' THEN excluded.mode ELSE user_conversations.mode END,
+               upstream_rank = CASE WHEN excluded.mode = 'task' THEN NULL ELSE user_conversations.upstream_rank END,
+               upstream_rank_synced_at = CASE WHEN excluded.mode = 'task' THEN 0 ELSE user_conversations.upstream_rank_synced_at END
              WHERE user_conversations.user_id = excluded.user_id`
           )
-          .run(sid, normCid, resolvedUserId, now, explicitTs, cleanTitle, isPinned ? 1 : 0,
+          .run(sid, normCid, resolvedUserId, now, ts, cleanTitle, isPinned ? 1 : 0,
                isPinned ? ts : null, explicitTs, String(snippet || "").slice(0, 500),
-               String(localConvId || ""), String(source || "platform"),
+               String(localConvId || ""), String(source || "platform"), cleanMode,
                explicitTs,
                isPinned === null ? null : (isPinned ? 1 : 0),
                isPinned === null ? null : (isPinned ? 1 : 0),
@@ -4630,9 +4854,20 @@ export class SlotPoolManager extends EventEmitter {
       }
     }
     try {
+      let hasLogicalTable = false;
+      try {
+        hasLogicalTable = Boolean(
+          this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='logical_conversations'").get()
+        );
+      } catch {}
+      const modeExpr = hasLogicalTable
+        ? `COALESCE(NULLIF(uc.mode, ''), (SELECT l.mode FROM logical_conversations l WHERE (uc.local_conv_id <> '' AND l.local_conv_id = uc.local_conv_id) OR (l.active_slot_id = uc.slot_id AND l.upstream_conv_id = uc.cid) LIMIT 1), '')`
+        : `COALESCE(uc.mode, '')`;
+      const fetchLimit = Math.min(2000, Math.max(500, off + lim + 250));
       const rows = this.db.prepare(
         `SELECT uc.cid, uc.slot_id, uc.user_id, uc.title, uc.is_pinned, uc.last_message_at, uc.updated_at,
                 uc.snippet, uc.local_conv_id, uc.source, uc.upstream_rank, uc.upstream_rank_synced_at,
+                ${modeExpr} AS resolved_mode,
                 u.username AS owner_username
            FROM user_conversations uc LEFT JOIN users u ON u.id = uc.user_id
           WHERE ${where.join(" AND ")}
@@ -4640,32 +4875,48 @@ export class SlotPoolManager extends EventEmitter {
             CASE
               WHEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > COALESCE(uc.upstream_rank_synced_at, 0)
                 AND COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > 0 THEN 0
-              WHEN uc.upstream_rank IS NOT NULL THEN 1
+              WHEN uc.mode = 'task' OR uc.upstream_rank IS NOT NULL THEN 1
               ELSE 2
             END ASC,
-            CASE WHEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) > COALESCE(uc.upstream_rank_synced_at, 0)
-              THEN COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) ELSE 0 END DESC,
+            COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC,
             CASE WHEN uc.upstream_rank IS NULL THEN 1 ELSE 0 END ASC,
             uc.upstream_rank ASC,
-            COALESCE(NULLIF(uc.last_message_at, 0), uc.updated_at) DESC,
             uc.updated_at DESC
-          LIMIT ? OFFSET ?`
-      ).all(...params, lim + 1, off);
-      const hasMore = rows.length > lim;
-      const items = rows.slice(0, lim).map((r) => ({
-        cid: normalizeCid(r.cid), id: normalizeCid(r.cid),
-        title: String(r.title || "") || "New chat",
-        pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
-        updatedAt: Number(r.last_message_at) > 0 ? Number(r.last_message_at) : Number(r.updated_at) || 0,
-        upstreamRank: r.upstream_rank === null || r.upstream_rank === undefined ? null : Number(r.upstream_rank),
-        upstreamRankSyncedAt: Number(r.upstream_rank_synced_at) || 0,
-        snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
-        originSlotId: String(r.slot_id || sid),
-        ...(q ? { matchedQuery: true } : {}),
-        url: `https://gemini.google.com/app/${normalizeCid(r.cid)}`,
-        isTemp: false, isGenerating: false,
-        ...(isAdmin ? { ownerUserId: String(r.user_id || ""), ownerUsername: String(r.owner_username || "") } : {}),
-      }));
+          LIMIT ? OFFSET 0`
+      ).all(...params, fetchLimit);
+      const mapped = rows.map((r) => {
+        const cleanCid = normalizeCid(r.cid);
+        const isTask = String(r.resolved_mode || "").trim().toLowerCase() === "task";
+        return {
+          cid: cleanCid, id: cleanCid,
+          title: String(r.title || "") || "New chat",
+          pinned: Boolean(r.is_pinned), isPinned: Boolean(r.is_pinned),
+          updatedAt: Number(r.last_message_at) > 0 ? Number(r.last_message_at) : Number(r.updated_at) || 0,
+          upstreamRank: isTask || r.upstream_rank === null || r.upstream_rank === undefined ? null : Number(r.upstream_rank),
+          upstreamRankSyncedAt: isTask ? 0 : (Number(r.upstream_rank_synced_at) || 0),
+          mode: isTask ? "task" : "chat",
+          hasTask: isTask,
+          snippet: String(r.snippet || ""), localConvId: String(r.local_conv_id || ""),
+          originSlotId: String(r.slot_id || sid),
+          ...(q ? { matchedQuery: true } : {}),
+          url: isTask ? `https://gemini.google.com/agent/${cleanCid}` : `https://gemini.google.com/app/${cleanCid}`,
+          isTemp: false, isGenerating: false,
+          ...(isAdmin ? { ownerUserId: String(r.user_id || ""), ownerUsername: String(r.owner_username || "") } : {}),
+        };
+      });
+      const pinnedAll = mapped.filter((i) => i.pinned);
+      const recentAll = mapped.filter((i) => !i.pinned);
+      prepareConversationsForChronologicalSort(pinnedAll);
+      prepareConversationsForChronologicalSort(recentAll);
+      pinnedAll.sort(compareConversationOrder);
+      recentAll.sort(compareConversationOrder);
+      const sortedAll = [...pinnedAll, ...recentAll];
+      const hasMore = sortedAll.length > off + lim;
+      const items = sortedAll.slice(off, off + lim);
+      for (const it of sortedAll) {
+        delete it._sortTs;
+        delete it._sortSubGroup;
+      }
       return {
         items: items.filter((i) => !i.pinned),
         pinnedItems: items.filter((i) => i.pinned),
@@ -4674,12 +4925,13 @@ export class SlotPoolManager extends EventEmitter {
     } catch { return null; }
   }
 
-  updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0, preserveOrder = false } = {}) {
+  updateConversationMeta(slotId, cid, { title = null, isPinned = null, snippet = null, lastMessageAt = 0, preserveOrder = false, mode = null } = {}) {
     const sid = String(slotId || "").trim(), normCid = normalizeCid(cid);
     if (!sid || !normCid || !this.db?.prepare) return false;
     if (this.isConversationDeleted(sid, normCid) || this.isConversationDeleted("", normCid)) return false;
     try {
       const now = this.nowFn();
+      const cleanMode = mode === "task" || mode === "chat" ? mode : null;
       const info = this.db.prepare(
         `UPDATE user_conversations SET
            title = CASE WHEN ? IS NULL OR ? = '' THEN title ELSE ? END,
@@ -4687,13 +4939,18 @@ export class SlotPoolManager extends EventEmitter {
            pinned_at = CASE WHEN ? IS NULL THEN pinned_at WHEN ? = 1 THEN ? ELSE NULL END,
            snippet = CASE WHEN ? IS NULL OR ? = '' THEN snippet ELSE ? END,
            last_message_at = MAX(last_message_at, ?),
-           updated_at = CASE WHEN ? = 1 THEN updated_at ELSE ? END
+           updated_at = CASE WHEN ? = 1 THEN updated_at ELSE ? END,
+           mode = CASE WHEN ? = 'task' THEN 'task' WHEN ? = 'chat' AND mode = '' THEN 'chat' ELSE mode END,
+           upstream_rank = CASE WHEN ? = 'task' THEN NULL ELSE upstream_rank END,
+           upstream_rank_synced_at = CASE WHEN ? = 'task' THEN 0 ELSE upstream_rank_synced_at END
          WHERE slot_id = ? AND cid = ? AND deleted_at IS NULL`
       ).run(title, title, title ? String(title).slice(0, 200) : null,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0,
             isPinned === null ? null : (isPinned ? 1 : 0), isPinned ? 1 : 0, now,
             snippet, snippet, snippet ? String(snippet).slice(0, 500) : null,
-            Number(lastMessageAt) || 0, preserveOrder ? 1 : 0, now, sid, normCid);
+            Number(lastMessageAt) || 0, preserveOrder ? 1 : 0, now,
+            cleanMode, cleanMode, cleanMode, cleanMode,
+            sid, normCid);
       return Number(info?.changes || 0) > 0;
     } catch { return false; }
   }
@@ -4704,6 +4961,8 @@ export class SlotPoolManager extends EventEmitter {
    * the synced list get stamped too (unless they look like a very
    * recent local send upstream has not listed yet) so poisoned
    * timestamps cannot keep them above the ranked list.
+   * Task rows (`mode = 'task'`) are excluded: MaZiqc only lists /app/
+   * Chat threads and must never stamp Chat rank metadata onto Tasks.
    */
   syncUpstreamRanks(slotId, { items = [], pinnedItems = [] } = {}, { syncedAt = 0 } = {}) {
     const sid = String(slotId || "").trim();
@@ -4712,23 +4971,25 @@ export class SlotPoolManager extends EventEmitter {
     try {
       const upd = this.db.prepare(
         `UPDATE user_conversations SET upstream_rank = ?, upstream_rank_synced_at = ?
-          WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL`
+          WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL AND mode <> 'task'`
       );
       const listed = new Set();
       for (const arr of [pinnedItems, items]) {
-        (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+        let chatRank = 0;
+        for (const it of (Array.isArray(arr) ? arr : [])) {
+          if (isTaskConversationItem(it)) continue;
           const cid = normalizeCid(it?.cid || it?.id);
-          if (!cid || listed.has(cid)) return;
+          if (!cid || listed.has(cid)) continue;
           listed.add(cid);
-          upd.run(idx, stamp, sid, cid, `c_${cid}`);
-        });
+          upd.run(chatRank++, stamp, sid, cid, `c_${cid}`);
+        }
       }
-      // Stamp unlisted rows older than the sync (grace window keeps a
+      // Stamp unlisted Chat rows older than the sync (grace window keeps a
       // just-sent chat that upstream has not listed yet on top).
       const graceMs = 120_000;
       this.db.prepare(
         `UPDATE user_conversations SET upstream_rank_synced_at = ?
-          WHERE slot_id = ? AND deleted_at IS NULL AND upstream_rank_synced_at < ?
+          WHERE slot_id = ? AND deleted_at IS NULL AND mode <> 'task' AND upstream_rank_synced_at < ?
             AND COALESCE(NULLIF(last_message_at, 0), updated_at) <= ?`
       ).run(stamp, sid, stamp, stamp - graceMs);
       return true;

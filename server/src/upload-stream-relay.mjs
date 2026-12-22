@@ -7,6 +7,7 @@ import { normalizeProxyUrl, createProxyAgent } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
   GOOGLE_RESUMABLE_UPLOAD_URL,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   RELAY_ERROR_CODES,
   createRelayError,
   initGoogleResumableUpload,
@@ -14,6 +15,8 @@ import {
   sanitizeMediaFilename,
   sanitizeMimeType,
 } from "./relay-provider.mjs";
+
+export { MAX_ATTACHMENTS_PER_MESSAGE };
 
 /**
  * Unified zero-disk, zero-buffering streaming upload relay (M01):
@@ -28,7 +31,15 @@ export const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const MAX_UPLOAD_RESPONSE_BYTES = 64 * 1024; // 64 KiB cap for tiny Google uploadPath response
 export const MAX_STAGED_FILE_BYTES = 50 * 1024 * 1024; // 50 MiB per-file in-memory staging cap (zero disk writes)
 export const MAX_STAGED_TOTAL_BYTES = 160 * 1024 * 1024; // 160 MiB total in-memory staging cap across all users
+export const MAX_STAGED_FILES_PER_USER = MAX_ATTACHMENTS_PER_MESSAGE * 3; // 27 across distinct draft batches
 export const STAGED_FILE_TTL_MS = 20 * 60 * 1000; // 20 min ephemeral RAM TTL
+
+const VALID_UPLOAD_BATCH_RE = /^[a-zA-Z0-9._-]{1,80}$/;
+
+function normalizeUploadBatchId(raw) {
+  const s = String(raw ?? "").trim();
+  return VALID_UPLOAD_BATCH_RE.test(s) ? s : "__default__";
+}
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -579,12 +590,14 @@ export function createUploadStreamRelay({
     }
   }
 
-  function storeStagedFile({ uploadId, userId, name, mimeType, buffer, createdAt = null }) {
+  function storeStagedFile({ uploadId, userId, batchId = "__default__", name, mimeType, buffer, createdAt = null }) {
     if (!uploadId || !userId || !Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > MAX_STAGED_FILE_BYTES) {
       return false;
     }
     pruneStagedFiles();
-    const key = stagedKey(userId, uploadId);
+    const uid = String(userId);
+    const cleanBatch = normalizeUploadBatchId(batchId);
+    const key = stagedKey(uid, uploadId);
     if (stagedFiles.has(key)) {
       const prev = stagedFiles.get(key);
       stagedFiles.delete(key);
@@ -593,7 +606,8 @@ export function createUploadStreamRelay({
     const created = Number.isFinite(Number(createdAt)) && Number(createdAt) > 0 ? Number(createdAt) : Date.now();
     stagedFiles.set(key, {
       uploadId,
-      userId: String(userId),
+      userId: uid,
+      batchId: cleanBatch,
       name: String(name || "upload.bin"),
       mimeType: String(mimeType || "application/octet-stream"),
       size: buffer.length,
@@ -601,6 +615,23 @@ export function createUploadStreamRelay({
       createdAt: created,
     });
     stagedTotalBytes += buffer.length;
+    // Multi-batch RAM abuse guard: if a single user accumulates >27 staged files
+    // across distinct batches, evict oldest entries from OTHER batches only —
+    // never evict from the active batch.
+    let userCount = 0;
+    for (const item of stagedFiles.values()) {
+      if (item.userId === uid) userCount += 1;
+    }
+    if (userCount > MAX_STAGED_FILES_PER_USER) {
+      for (const [k, item] of stagedFiles.entries()) {
+        if (userCount <= MAX_STAGED_FILES_PER_USER) break;
+        if (item.userId === uid && item.batchId !== cleanBatch) {
+          stagedFiles.delete(k);
+          stagedTotalBytes = Math.max(0, stagedTotalBytes - (item.size || 0));
+          userCount -= 1;
+        }
+      }
+    }
     pruneStagedFiles();
     return stagedFiles.has(key);
   }
@@ -679,6 +710,7 @@ export function createUploadStreamRelay({
     return storeStagedFile({
       uploadId: id,
       userId,
+      batchId: staged.batchId || "__default__",
       name: staged.name,
       mimeType: staged.mimeType,
       buffer: staged.buffer,
@@ -697,6 +729,7 @@ export function createUploadStreamRelay({
     stagedTotalBytes = Math.max(0, stagedTotalBytes - item.size);
     return {
       uploadId: item.uploadId,
+      batchId: item.batchId || "__default__",
       name: item.name,
       mimeType: item.mimeType,
       size: item.size,
@@ -798,9 +831,34 @@ export function createUploadStreamRelay({
     }
 
     const { uploadId, filename, mimeType, size } = meta;
+    const batchId = normalizeUploadBatchId(readHeader(req, "x-upload-batch"));
 
     if (activeUploads.has(activeKey(userId, uploadId))) {
       sendJson(res, 409, { ok: false, code: "UPSTREAM_BUSY", error: "A task with the same upload identifier is already in progress" });
+      return;
+    }
+
+    // Per-batch attachment cap (9 per message): checked BEFORE inserting into
+    // activeUploads, calling initUpload, or mutating any existing staged files
+    // so the first 9 staged files remain 100% intact and resendable.
+    pruneStagedFiles();
+    let inBatchCount = 0;
+    for (const item of stagedFiles.values()) {
+      if (item.userId === userId && item.batchId === batchId && item.uploadId !== uploadId) {
+        inBatchCount += 1;
+      }
+    }
+    for (const active of activeUploads.values()) {
+      if (active.userId === userId && active.batchId === batchId && active.uploadId !== uploadId) {
+        inBatchCount += 1;
+      }
+    }
+    if (inBatchCount >= MAX_ATTACHMENTS_PER_MESSAGE) {
+      sendJson(res, 400, {
+        ok: false,
+        code: "UNSUPPORTED_FILE",
+        error: "You can attach up to 9 files per message.",
+      });
       return;
     }
 
@@ -816,6 +874,7 @@ export function createUploadStreamRelay({
     const entry = {
       uploadId,
       userId,
+      batchId,
       slotId,
       controller,
       startedAt: Date.now(),
@@ -931,6 +990,7 @@ export function createUploadStreamRelay({
         storeStagedFile({
           uploadId,
           userId,
+          batchId,
           name: filename,
           mimeType,
           buffer: finalBuf,
@@ -996,6 +1056,7 @@ export function createUploadStreamRelay({
         storeStagedFile({
           uploadId,
           userId,
+          batchId,
           name: filename,
           mimeType,
           buffer: Buffer.concat(stagedChunks, stagedBytes),

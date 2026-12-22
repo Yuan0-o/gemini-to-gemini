@@ -79,6 +79,26 @@ test("sidebar partition respects upstream rank, unassigned position, newer local
     { cid: "b", updatedAt: 300 },
   ].sort(compareConversationOrder);
   assert.deepEqual(plain.map((i) => i.cid), ["b", "a"]);
+
+  // Issue 2: Chat + Task chronological interleaving across slots after MaZiqc rank sync
+  const { recent: interleaved, pinned: interleavedPinned } = partitionConversations(
+    [
+      { cid: "pin-chat-s1", title: "Pin Chat", mode: "chat", originSlotId: "slot-1", updatedAt: 1500, upstreamRank: 0, upstreamRankSyncedAt: 10_000 },
+      { cid: "pin-task-s2", title: "Pin Task", mode: "task", hasTask: true, originSlotId: "slot-2", updatedAt: 2500, upstreamRank: null, upstreamRankSyncedAt: 0 },
+    ],
+    [
+      { cid: "chat-a", title: "Chat A", mode: "chat", originSlotId: "slot-1", updatedAt: 1000, upstreamRank: 1, upstreamRankSyncedAt: 10_000 },
+      { cid: "task-b", title: "Task B", mode: "task", hasTask: true, originSlotId: "slot-1", updatedAt: 2000, upstreamRank: null, upstreamRankSyncedAt: 0 },
+      { cid: "chat-c", title: "Chat C", mode: "chat", originSlotId: "slot-1", updatedAt: 3000, upstreamRank: 0, upstreamRankSyncedAt: 10_000 },
+      { cid: "task-d", title: "Task D", mode: "task", hasTask: true, originSlotId: "slot-2", updatedAt: 4000, upstreamRank: null, upstreamRankSyncedAt: 0 },
+      { cid: "chat-e-s2", title: "Chat E", mode: "chat", originSlotId: "slot-2", updatedAt: 2500, upstreamRank: 0, upstreamRankSyncedAt: 10_000 },
+    ]
+  );
+  assert.deepEqual(interleavedPinned.map((i) => i.cid), ["pin-task-s2", "pin-chat-s1"]);
+  assert.deepEqual(
+    interleaved.map((i) => i.cid),
+    ["task-d", "chat-c", "chat-e-s2", "task-b", "chat-a"]
+  );
 });
 
 test("no inline xlsx previewTable expansion; click preview only", async () => {

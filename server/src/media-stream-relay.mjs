@@ -284,7 +284,7 @@ export function createMediaStreamRelay({
           sharedReadAllowed = false;
         }
       }
-      if (!sharedReadAllowed) {
+      if (!sharedReadAllowed && !ownerHistoryAllowed) {
         sendJsonError(req, res, 403, "FORBIDDEN", "Cross-slot media access is not allowed");
         return;
       }
@@ -296,9 +296,26 @@ export function createMediaStreamRelay({
     // (or at upload time) survive upstream URL expiry, server restarts,
     // logout, and device switches. Authorization: asset owner, admin, or
     // an active shared-read token for the same conversation.
-    if (resolvedAssetStore && payload?.c && payload?.mid) {
+    if (resolvedAssetStore && payload?.c) {
       try {
-        const meta = resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid });
+        let meta = payload?.mid
+          ? resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid })
+          : null;
+        if (!meta && typeof resolvedAssetStore.findUserAttachment === "function") {
+          const fallbackOwner = String(payload?.ow || reqUserId || "").trim();
+          const candidateByCoord = resolvedAssetStore.findUserAttachment({
+            cid: payload.c,
+            slotId: payloadSlotId,
+            ownerUserId: fallbackOwner,
+            kind: String(payload?.k || "").trim(),
+            filename: String(payload?.fn || "").trim(),
+            mediaId: String(payload?.mid || "").trim(),
+            includeStubs: false,
+          });
+          if (candidateByCoord && candidateByCoord.hasBytes !== false) {
+            meta = candidateByCoord;
+          }
+        }
         if (meta) {
           const reqSlotId = String(req.user?.slotId ?? "").trim();
           const slotMatches = !meta.slotId || !reqSlotId || meta.slotId === reqSlotId;

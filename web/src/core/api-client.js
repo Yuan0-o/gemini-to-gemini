@@ -272,10 +272,22 @@ export function translateError(error, { role = "user", context = "" } = {}) {
         showRetry = code !== "QUOTA_EXHAUSTED" && !nonRetriableTask;
         break;
       }
-      case "UNSUPPORTED_FILE":
-        message = UI_COPY.feedback.unsupportedFile;
+      case "UNSUPPORTED_FILE": {
+        const clean = redactDiagnosticText(rawMessage);
+        if (
+          status === 400 &&
+          clean &&
+          clean.length <= 200 &&
+          !/\[REDACTED|stack|syntaxerror|typeerror|<[a-z!/]/i.test(clean) &&
+          /up to \d+ files|per message|empty file|direct-upload/i.test(clean)
+        ) {
+          message = clean;
+        } else {
+          message = UI_COPY.feedback.unsupportedFile;
+        }
         showRetry = false;
         break;
+      }
       case "FORBIDDEN":
         message = context === "media"
           ? UI_COPY.feedback.mediaLoadFailed
@@ -1309,6 +1321,7 @@ export function createApiClient({
     file,
     {
       uploadId = generateUploadId(),
+      batchId = "",
       filename = "",
       mimeType = "",
       size = undefined,
@@ -1353,9 +1366,13 @@ export function createApiClient({
       }
     };
 
+    const cleanBatchId = String(batchId ?? "").trim();
     const uploadHeaders = {
       "Content-Type": "application/octet-stream",
       "X-Upload-Id": resolvedUploadId,
+      ...(cleanBatchId && /^[a-zA-Z0-9._-]{1,80}$/.test(cleanBatchId)
+        ? { "X-Upload-Batch": cleanBatchId }
+        : {}),
       "X-File-Name": encodeURIComponent(resolvedFilename),
       "X-File-Mime": resolvedMimeType,
       "X-File-Size": Number.isSafeInteger(resolvedSize) && resolvedSize >= 0 ? String(resolvedSize) : "",

@@ -34,6 +34,13 @@ import {
   normalizeAccountTier,
   normalizeModelId,
 } from "../core/model-tier.js";
+import {
+  createImeEnterGuard,
+  isMobileTouchInputEnv,
+  shouldSubmitOnEnterKeydown,
+} from "../core/input-env.js";
+
+export { createImeEnterGuard, isMobileTouchInputEnv };
 
 export const COMPOSER_PLUS_OVERLAY_ID = "gem-composer-plus-popover";
 export const COMPOSER_MODEL_OVERLAY_ID = "gem-composer-model-popover";
@@ -191,7 +198,8 @@ export const DEFAULT_IGNORED_FOLDER_SEGMENTS = Object.freeze([
   "Thumbs.db",
 ]);
 
-export const DEFAULT_MAX_FOLDER_FILES = 100;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 9;
+export const DEFAULT_MAX_FOLDER_FILES = MAX_ATTACHMENTS_PER_MESSAGE;
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|ico)$/i;
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|avi|ogv)$/i;
@@ -630,6 +638,7 @@ export function createComposer(options = {}) {
   const onCancelQueue = typeof options.onCancelQueue === "function" ? options.onCancelQueue : null;
   const onModeChange = typeof options.onModeChange === "function" ? options.onModeChange : null;
   const onStateChange = typeof options.onStateChange === "function" ? options.onStateChange : null;
+  const isMobileOverride = options.isMobile;
 
   let containerEl = null;
   let ambientGlowEl = options.ambientGlowEl ?? null;
@@ -640,6 +649,13 @@ export function createComposer(options = {}) {
   let itemSeq = 0;
   let text = "";
   let attachments = [];
+  function generateUploadBatchId() {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      return `batch_${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    }
+    return `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  let uploadBatchId = generateUploadBatchId();
   let isDragOver = false;
   let openMenu = null; // null | "plus" | "model" | "aspect" | "format"
   let imageOptions = {
@@ -662,6 +678,7 @@ export function createComposer(options = {}) {
   let folderInputEl = null;
   let cameraInputEl = null;
   let textareaEl = null;
+  let textareaImeGuard = null;
   let actionBtnEl = null;
   let micBtnEl = null;
   let activeSpeechRec = null;
@@ -802,6 +819,7 @@ export function createComposer(options = {}) {
       {
         text,
         attachments: toPersistableAttachments(attachments),
+        uploadBatchId,
       },
       { isTemporary: false },
     );
@@ -832,7 +850,14 @@ export function createComposer(options = {}) {
       if (currentTempId) drafts.markTemporary(currentTempId);
       return;
     }
-    drafts.saveAttachments(currentCid, toPersistableAttachments(attachments), { isTemporary: false });
+    drafts.saveDraft(
+      currentCid,
+      {
+        attachments: toPersistableAttachments(attachments),
+        uploadBatchId,
+      },
+      { isTemporary: false },
+    );
   }
 
   function syncAmbientGlow() {
@@ -877,13 +902,16 @@ export function createComposer(options = {}) {
       if (currentCid) drafts.markTemporary(currentCid);
       text = "";
       attachments = [];
+      uploadBatchId = generateUploadBatchId();
       return;
     }
     const loaded = drafts.loadDraft(currentCid, { isTemporary: false });
     text = typeof loaded.text === "string" ? loaded.text : "";
+    uploadBatchId = loaded.uploadBatchId || generateUploadBatchId();
     attachments = Array.isArray(loaded.attachments)
       ? loaded.attachments
           .filter((meta) => meta && typeof meta === "object" && String(meta.uploadPath ?? "").trim().length > 0)
+          .slice(0, MAX_ATTACHMENTS_PER_MESSAGE)
           .map((meta) => ({
             itemId: nextItemId(),
             uploadId: String(meta.uploadId || generateUploadId()),
@@ -949,6 +977,7 @@ export function createComposer(options = {}) {
 
     const handle = api.uploadFileStream(item._fileRef, {
       uploadId: currentItemUploadId,
+      batchId: uploadBatchId,
       filename: item.name,
       mimeType: item.mimeType,
       size: item.size,
@@ -1052,15 +1081,20 @@ export function createComposer(options = {}) {
   }
 
   function enqueueNormalizedEntries(entries, { source = "picker", sequential = false } = {}) {
-    if (source !== "folder" && attachments.length + entries.length > 10) {
-      overlays.toast("Gemini accepts up to 10 files per message; extra files may be rejected upstream.", {
-        type: "info",
+    const validEntries = (Array.isArray(entries) ? entries : []).filter((e) => e && e.file);
+    const remaining = Math.max(0, MAX_ATTACHMENTS_PER_MESSAGE - attachments.length);
+    if (validEntries.length > remaining) {
+      overlays.toast(UI_COPY.composer.maxAttachmentsReached, {
+        type: "warning",
         durationMs: 3200,
       });
     }
+    const acceptedEntries = validEntries.slice(0, remaining);
+    if (acceptedEntries.length === 0) {
+      return Promise.resolve([]);
+    }
     const promises = [];
-    for (const entry of entries) {
-      if (!entry || !entry.file) continue;
+    for (const entry of acceptedEntries) {
       const file = entry.file;
       const displayName = String(entry.displayName || file.name || "Untitled file").trim() || "Untitled file";
       const relativePath = String(entry.relativePath || displayName);
@@ -1165,9 +1199,10 @@ export function createComposer(options = {}) {
       maxFiles: maxFolderFiles,
       ignoredSegments: DEFAULT_IGNORED_FOLDER_SEGMENTS,
     });
-    if (truncatedCount > 0) {
-      overlays.toast(`That folder has many files; imported the first ${files.length} source files in order`, {
-        type: "info",
+    const willOverflowInEnqueue = attachments.length + files.length > MAX_ATTACHMENTS_PER_MESSAGE;
+    if (truncatedCount > 0 && !willOverflowInEnqueue) {
+      overlays.toast(UI_COPY.composer.maxAttachmentsReached, {
+        type: "warning",
         durationMs: 3200,
       });
     }
@@ -1890,6 +1925,13 @@ export function createComposer(options = {}) {
           mimeType: a.mimeType,
           size: a.size,
         }));
+      if (uploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        overlays.toast(UI_COPY.composer.maxAttachmentsReached, {
+          type: "warning",
+          durationMs: 3200,
+        });
+        return { submitted: false, reason: "too_many_attachments" };
+      }
 
       const attachmentsPreview = attachments
         .filter((a) => a.status === ATTACHMENT_STATUS.UPLOADED && a.uploadPath)
@@ -1936,11 +1978,12 @@ export function createComposer(options = {}) {
       clearDraftTimer();
       text = "";
       attachments = [];
+      uploadBatchId = generateUploadBatchId();
       if (textareaEl) {
         textareaEl.value = "";
       }
       if (!isCurrentTemporary()) {
-        drafts.saveDraft(currentCid, { text: "", attachments: [] }, { isTemporary: false });
+        drafts.saveDraft(currentCid, { text: "", attachments: [], uploadBatchId: "" }, { isTemporary: false });
       }
       // One-shot tools: payload.tools was already snapshotted and handed to
       // onSubmit above, so clearing the composer selection here can never
@@ -2517,26 +2560,33 @@ export function createComposer(options = {}) {
       openPlusMenu(plusBtn);
     });
 
+    textareaImeGuard?.destroy?.();
+    textareaImeGuard = null;
+    const mobileInputEnv = isMobileTouchInputEnv({ win, override: isMobileOverride });
     const ta = doc.createElement("textarea");
     ta.className = `gem-composer-ta${snap.isImageMode ? " is-image-ta" : ""}`;
     ta.rows = 1;
     ta.value = text;
     ta.placeholder = computePlaceholder(snap);
+    ta.enterKeyHint = mobileInputEnv ? "enter" : "send";
+    ta.setAttribute("enterkeyhint", mobileInputEnv ? "enter" : "send");
     ta.setAttribute("aria-label", UI_COPY.composer.askGemini);
+    const imeGuard = createImeEnterGuard(ta);
+    textareaImeGuard = imeGuard;
     ta.addEventListener("input", () => {
       setText(ta.value, { syncDraft: true, immediateDraft: false });
     });
     ta.addEventListener("paste", (ev) => {
       handlePasteEvent(ev);
     });
-    // Enter-to-submit is bound locally to the input only; Escape is not intercepted and is handled by the global overlay-manager
+    // Enter-to-submit is bound locally to the input only; Escape is not intercepted and is handled by the global overlay-manager.
+    // On mobile/virtual-keyboard environments plain Enter inserts a newline natively; users submit via the Send button (or Ctrl/Cmd+Enter on hardware keyboards).
     ta.addEventListener("keydown", (ev) => {
-      if (!ev || ev.isComposing || ev.keyCode === 229) return;
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault?.();
-        if (canSubmit()) {
-          void submit();
-        }
+      const mobileNow = isMobileTouchInputEnv({ win, override: isMobileOverride });
+      if (!shouldSubmitOnEnterKeydown(ev, { mobile: mobileNow, imeGuard })) return;
+      ev.preventDefault?.();
+      if (canSubmit()) {
+        void submit();
       }
     });
     textareaEl = ta;
@@ -2912,6 +2962,8 @@ export function createComposer(options = {}) {
     }
     containerEl = null;
     rootEl = null;
+    textareaImeGuard?.destroy?.();
+    textareaImeGuard = null;
     textareaEl = null;
     actionBtnEl = null;
     micBtnEl = null;

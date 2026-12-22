@@ -3,6 +3,7 @@ import { pipeline } from "node:stream/promises";
 import { proxyStreamRequest } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   RELAY_ERROR_CODES,
   createRelayError,
   isAllowedGoogleHost,
@@ -18,6 +19,7 @@ import {
   CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR,
   MAX_CANVAS_CONTENT_BYTES,
   BROWSER_TURN_EXTRACTOR_SCRIPT,
+  captureUnresolvedBlobMediaFromPage,
   classifyCanvasArtifact,
   createStableId,
   hydrateMultiStepElicitationCard,
@@ -783,22 +785,30 @@ function safeInvalidateConvCache(runtime, cid, { isTemporary = false } = {}) {
 function normalizeUploadList(uploads) {
   if (!Array.isArray(uploads) || uploads.length === 0) return [];
   const normalized = [];
+  const seenKeys = new Set();
   for (const item of uploads) {
     if (!item || typeof item !== "object") continue;
     const uploadPath = String(item.uploadPath || item.remoteFileId || "").trim();
     if (!uploadPath) {
       throw createRelayError(400, "UNSUPPORTED_FILE", "The attachment is missing a valid streaming upload path. Please upload it again.");
     }
+    const uploadId = String(item.uploadId || "").trim();
+    const dedupeKey = uploadId || uploadPath;
+    if (dedupeKey && seenKeys.has(dedupeKey)) continue;
+    if (dedupeKey) seenKeys.add(dedupeKey);
     const name = sanitizeMediaFilename(item.name || item.filename || "attachment.bin", "attachment.bin");
     const mimeType = sanitizeMimeType(item.mimeType || item.type || "application/octet-stream");
     const size = Math.max(0, Number(item.size) || 0);
     normalized.push({
-      uploadId: String(item.uploadId || ""),
+      uploadId,
       uploadPath,
       name,
       mimeType,
       size,
     });
+  }
+  if (normalized.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.");
   }
   return normalized;
 }
@@ -1086,7 +1096,7 @@ export async function healPoisonedPageAndX11(page, activeRt, { cid = "", forceRe
 async function navigatePageIfNeeded(
   page,
   runtime,
-  { cid = "", gemId = "", forceNewChat = false, temporary = false, timeoutMs = 28_000, waitSelector = "", signal = null } = {}
+  { cid = "", gemId = "", mode = "", forceNewChat = false, temporary = false, timeoutMs = 28_000, waitSelector = "", signal = null } = {}
 ) {
   if (signal?.aborted) {
     throw createAbortError(signal.reason || "USER_STOP");
@@ -1133,9 +1143,14 @@ async function navigatePageIfNeeded(
   }
 
   const origin = resolveAppOrigin(page, runtime);
+  const preferAgentPath = Boolean(
+    cid && (String(mode || "").trim().toLowerCase() === "task" || runtime?.isKnownTaskCid?.(cid))
+  );
   let targetPath = "/app";
   if (cid) {
-    targetPath = `/app/${encodeURIComponent(cid)}`;
+    targetPath = preferAgentPath
+      ? `/agent/${encodeURIComponent(cid)}`
+      : `/app/${encodeURIComponent(cid)}`;
   } else if (gemId) {
     targetPath = `/gem/${encodeURIComponent(gemId)}`;
   } else if (temporary) {
@@ -1313,9 +1328,11 @@ async function navigatePageIfNeeded(
         page
           .evaluate(async (targetCid) => {
             const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-            const link = Array.from(document.querySelectorAll('a[href*="/app/"], [data-test-id="conversation"]')).find((el) => {
+            const link = Array.from(
+              document.querySelectorAll('a[href*="/app/"], a[href*="/agent/"], [data-test-id="conversation"]')
+            ).find((el) => {
               const href = String(el.getAttribute("href") || "");
-              return href.includes(`/app/${targetCid}`);
+              return href.includes(`/app/${targetCid}`) || href.includes(`/agent/${targetCid}`);
             });
             if (!link) return false;
             const prevFirstTurnSig = String(
@@ -1327,7 +1344,8 @@ async function navigatePageIfNeeded(
             const deadline = Date.now() + 2600;
             let pathMatchedAt = 0;
             while (Date.now() < deadline) {
-              const onTarget = String(location.pathname || "").includes(`/app/${targetCid}`);
+              const p = String(location.pathname || "");
+              const onTarget = p.includes(`/app/${targetCid}`) || p.includes(`/agent/${targetCid}`);
               if (onTarget) {
                 if (!pathMatchedAt) pathMatchedAt = Date.now();
                 const hasModel = Boolean(document.querySelector("model-response, [data-role='model']"));
@@ -1359,12 +1377,40 @@ async function navigatePageIfNeeded(
       if (signal?.aborted) {
         throw createAbortError(signal.reason || "USER_STOP");
       }
-      const landedUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+      let landedUrl = typeof page.url === "function" ? String(page.url() || "") : "";
       if (/\/sorry\//i.test(landedUrl)) {
         throw createRelayError(502, "PROXY_10808_ERROR", "The proxy exit triggered an upstream unusual-traffic check. Please check the proxy node.");
       }
       if (isGoogleAuthUrl(landedUrl)) {
         throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
+      }
+      // If navigating to /app/<cid> redirected to bare /app (or /agent/<cid>
+      // redirected to bare /app|/agent), probe the alternate /agent/ or /app/
+      // route once so Task threads living at /agent/<cid> always open cleanly.
+      if (cid) {
+        const encCid = encodeURIComponent(cid);
+        const landedOnCid =
+          landedUrl.includes(`/app/${cid}`) ||
+          landedUrl.includes(`/app/${encCid}`) ||
+          landedUrl.includes(`/agent/${cid}`) ||
+          landedUrl.includes(`/agent/${encCid}`);
+        if (!landedOnCid && /^https:\/\/[^/]+\/(?:u\/\d+\/)?(?:app|agent)\/?([?#]|$)/i.test(landedUrl)) {
+          const altPath = preferAgentPath ? `/app/${encCid}` : `/agent/${encCid}`;
+          await awaitWithAbort(
+            page.goto(`${origin}${altPath}`, { waitUntil: "domcontentloaded", timeout: timeoutMs }),
+            signal
+          );
+          landedUrl = typeof page.url === "function" ? String(page.url() || "") : "";
+          if (/\/sorry\//i.test(landedUrl)) {
+            throw createRelayError(502, "PROXY_10808_ERROR", "The proxy exit triggered an upstream unusual-traffic check. Please check the proxy node.");
+          }
+          if (isGoogleAuthUrl(landedUrl)) {
+            throw createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.");
+          }
+        }
+        if (landedUrl.includes(`/agent/${cid}`) || landedUrl.includes(`/agent/${encCid}`)) {
+          runtime?.rememberTaskCid?.(cid);
+        }
       }
       if (waitSelector && typeof page.waitForSelector === "function") {
         await awaitWithAbort(
@@ -1834,7 +1880,22 @@ export async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, c
       timeoutMs: 2500,
       maxContentBytes: MAX_CANVAS_CONTENT_BYTES,
     });
-    workingTurn = { ...rawTurn, canvases: resolvedCanvases };
+    workingTurn = { ...workingTurn, canvases: resolvedCanvases };
+  }
+  if (
+    resolveFrames &&
+    page &&
+    !isPageClosed(page) &&
+    userId &&
+    Number(workingTurn?.unresolvedBlobMedia?.total || 0) > 0 &&
+    !runtime?.isTempSession?.(cid)
+  ) {
+    workingTurn = await captureUnresolvedBlobMediaFromPage(page, workingTurn, {
+      runtime,
+      userId: String(userId || ""),
+      cid: String(cid || ""),
+      turnIndex,
+    });
   }
   // No prompt in scope (draft switch / canvas sync / stop / dismiss
   // re-normalization): recover the preceding user prompt from the DOM
@@ -12104,13 +12165,21 @@ export async function downloadGeneratedFile(
         if (controller.signal.aborted) throw createAbortError(controller.signal.reason);
         await activeRt.ensureReady?.();
 
-        // Fast Path 1: Check if an already-open page in this context is ALREADY parked on /app/<cleanCid>
+        // Fast Path 1: Check if an already-open page in this context is ALREADY parked on /app/<cleanCid> or /agent/<cleanCid>
         let page = activeRt.page;
         try {
           const allPages = typeof activeRt.context?.pages === "function" ? activeRt.context.pages() : [];
-          const warmMatch = allPages.find(
-            (p) => p && !isPageClosed(p) && String(p.url?.() || "").includes(`/app/${cleanCid}`)
-          );
+          const encCleanCid = encodeURIComponent(cleanCid);
+          const warmMatch = allPages.find((p) => {
+            if (!p || isPageClosed(p)) return false;
+            const u = String(p.url?.() || "");
+            return (
+              u.includes(`/app/${cleanCid}`) ||
+              u.includes(`/app/${encCleanCid}`) ||
+              u.includes(`/agent/${cleanCid}`) ||
+              u.includes(`/agent/${encCleanCid}`)
+            );
+          });
           if (warmMatch) {
             const hasChip = await warmMatch
               .evaluate(
@@ -12129,6 +12198,7 @@ export async function downloadGeneratedFile(
         }
         await navigatePageIfNeeded(page, activeRt, {
           cid: cleanCid,
+          mode: activeRt?.isKnownTaskCid?.(cleanCid) ? "task" : "",
           waitSelector: GENERATED_FILE_CHIP_SELECTOR,
           signal: controller.signal,
         });
@@ -12627,10 +12697,31 @@ export async function downloadGeneratedFile(
           }, tagId)
           .catch(() => false);
 
+        // Requested MIME family matching: allow image/video/audio/JS/CSS blobs & responses
+        // when they match the requested generated file format or filename extension.
+        const reqExtLower = normalizeFormat(reqFormat || extensionOf(reqName || located.fallbackName || ""));
+        const requestedMediaCodePrefixes = [];
+        if (["png", "jpg", "jpeg", "webp", "gif", "svg", "avif", "bmp", "ico"].includes(reqExtLower)) {
+          requestedMediaCodePrefixes.push("image/");
+        } else if (["mp4", "webm", "mov", "m4v", "avi", "mkv"].includes(reqExtLower)) {
+          requestedMediaCodePrefixes.push("video/");
+        } else if (["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(reqExtLower)) {
+          requestedMediaCodePrefixes.push("audio/");
+        } else if (["js", "mjs", "cjs", "jsx", "ts", "tsx"].includes(reqExtLower)) {
+          requestedMediaCodePrefixes.push("text/javascript", "application/javascript", "text/ecmascript", "application/x-javascript");
+        } else if (reqExtLower === "css") {
+          requestedMediaCodePrefixes.push("text/css");
+        }
+        const isRequestedMediaOrCodeType = (ct) => {
+          const clean = String(ct || "").split(";")[0].trim().toLowerCase();
+          if (!clean || requestedMediaCodePrefixes.length === 0) return false;
+          return requestedMediaCodePrefixes.some((p) => (p.endsWith("/") ? clean.startsWith(p) : clean === p));
+        };
+
         const readCapturedBlobFromPage = async (sinceTs, { includeUnclicked = false } = {}) => {
           if (!blobHookInstalled) return null;
           const res = await page
-            .evaluate(async ({ tag, minTs, allowUnclicked }) => {
+            .evaluate(async ({ tag, minTs, allowUnclicked, allowedPrefixes }) => {
               const state = window.__gemDlBlobHooks?.[tag];
               if (!state) return null;
               const toBase64 = async (blob) => {
@@ -12644,7 +12735,7 @@ export async function downloadGeneratedFile(
                 }
                 return btoa(binary);
               };
-              // Priority 1: <a download href="blob:..."> click
+              // Priority 1: <a download href="blob:..."> click (all MIME types allowed!)
               for (let i = state.clicks.length - 1; i >= 0; i -= 1) {
                 const c = state.clicks[i];
                 if (c.consumed || c.at < minTs) continue;
@@ -12669,11 +12760,16 @@ export async function downloadGeneratedFile(
               }
               // Priority 2: newly created file Blob (XHR/fetch -> URL.createObjectURL)
               if (allowUnclicked) {
+                const prefixes = Array.isArray(allowedPrefixes) ? allowedPrefixes : [];
                 for (let i = state.blobs.length - 1; i >= 0; i -= 1) {
                   const b = state.blobs[i];
                   if (b.consumed || b.at < minTs || !b.blob || b.size <= 0) continue;
                   const t = b.type.toLowerCase();
-                  if (/^(?:image|audio|video|font)\/|text\/(?:css|javascript)|application\/javascript/.test(t)) {
+                  const matchesRequested = prefixes.some((p) => (p.endsWith("/") ? t.startsWith(p) : t === p));
+                  if (
+                    !matchesRequested &&
+                    /^(?:image|audio|video|font)\/|text\/(?:css|javascript)|application\/javascript/.test(t)
+                  ) {
                     continue;
                   }
                   const b64 = await toBase64(b.blob);
@@ -12684,7 +12780,12 @@ export async function downloadGeneratedFile(
                 }
               }
               return null;
-            }, { tag: tagId, minTs: sinceTs, allowUnclicked: includeUnclicked })
+            }, {
+              tag: tagId,
+              minTs: sinceTs,
+              allowUnclicked: includeUnclicked,
+              allowedPrefixes: requestedMediaCodePrefixes,
+            })
             .catch(() => null);
           if (!res?.b64) return null;
           const buffer = Buffer.from(res.b64, "base64");
@@ -12698,6 +12799,35 @@ export async function downloadGeneratedFile(
             filename: res.filename || "",
             mimeType: res.mimeType || "",
           };
+        };
+
+        const readBlobOrDataUrlFromPage = async (rawUrl) => {
+          const u = String(rawUrl || "").trim();
+          if (!u.startsWith("blob:") && !u.startsWith("data:")) return null;
+          const res = await page
+            .evaluate(async (targetUrl) => {
+              try {
+                const r = await fetch(targetUrl);
+                if (!r.ok) return null;
+                const blob = await r.blob();
+                if (!blob || blob.size <= 0 || blob.size > 64 * 1024 * 1024) return null;
+                const ab = await blob.arrayBuffer();
+                const bytes = new Uint8Array(ab);
+                let binary = "";
+                const chunk = 0x8000;
+                for (let i = 0; i < bytes.length; i += chunk) {
+                  binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+                }
+                return { b64: btoa(binary), mimeType: String(blob.type || "") };
+              } catch {
+                return null;
+              }
+            }, u)
+            .catch(() => null);
+          if (!res?.b64) return null;
+          const buffer = Buffer.from(res.b64, "base64");
+          if (!buffer.length) return null;
+          return { buffer, mimeType: res.mimeType || "" };
         };
 
         let capturedResult = null;
@@ -12814,7 +12944,7 @@ export async function downloadGeneratedFile(
                 );
                 const containers = findDeepAll(
                   document,
-                  "[role='menu'], mat-menu, .cdk-overlay-container, mat-dialog-container, [role='dialog'], [role='alertdialog'], immersive-panel, file-preview-panel, generated-file-preview, mat-drawer, [data-test-id*='file-preview'], [data-test-id*='preview-panel'], [data-test-id*='export']"
+                  "[role='menu'], mat-menu, .cdk-overlay-container, mat-dialog-container, [role='dialog'], [role='alertdialog'], immersive-panel, code-immersive-panel, file-preview-panel, generated-file-preview, remy-artifact-panel, remy-artifact-viewer, remy-immersive-panel, artifact-panel, artifact-viewer, side-panel, mat-drawer, mat-sidenav, [class*='artifact-panel'], [class*='artifact-viewer'], [data-test-id*='file-preview'], [data-test-id*='preview-panel'], [data-test-id*='export']"
                 );
                 const chip = document.querySelector(`[data-gem-dl-chip="${tag}"]`);
                 const scored = [];
@@ -12878,8 +13008,89 @@ export async function downloadGeneratedFile(
         };
 
         let anyObservedExpiredStatus = 0;
+        let lastClickStartTs = Date.now();
+        // Scoped CDP Browser.downloadWillBegin / downloadProgress listener for
+        // Native X11 Chrome (`connectOverCDP`) where `download.createReadStream()`
+        // rejects and Chrome writes the real bytes into `_nativeDownloadDir/<guid>`.
+        let cdpDlSession = null;
+        const cdpDownloads = new Map();
+        const cdpOrderedGuids = [];
+        const cdpOnWillBegin = (ev) => {
+          const guid = String(ev?.guid || "").trim();
+          if (!guid) return;
+          let resolveDone = null;
+          const donePromise = new Promise((r) => { resolveDone = r; });
+          cdpDownloads.set(guid, {
+            guid,
+            url: String(ev?.url || ""),
+            suggestedFilename: String(ev?.suggestedFilename || ""),
+            state: "inProgress",
+            donePromise,
+            resolveDone,
+            at: Date.now(),
+          });
+          cdpOrderedGuids.push(guid);
+        };
+        const cdpOnProgress = (ev) => {
+          const guid = String(ev?.guid || "").trim();
+          const entry = cdpDownloads.get(guid);
+          if (!entry) return;
+          if (ev?.state === "completed" || ev?.state === "canceled") {
+            entry.state = ev.state;
+            entry.resolveDone?.(entry.state);
+          }
+        };
+        if (
+          activeRt?._usesNativeChromeX11 &&
+          activeRt?._nativeDownloadDir &&
+          typeof activeRt?._nativeCdpBrowser?.newBrowserCDPSession === "function"
+        ) {
+          try {
+            cdpDlSession = await activeRt._nativeCdpBrowser.newBrowserCDPSession();
+            cdpDlSession.on?.("Browser.downloadWillBegin", cdpOnWillBegin);
+            cdpDlSession.on?.("Browser.downloadProgress", cdpOnProgress);
+          } catch {
+            cdpDlSession = null;
+          }
+        }
+
+        const consumeCdpDownloadedBuffer = async (targetUrl = "") => {
+          if (!cdpOrderedGuids.length || typeof activeRt?.consumeNativeDownloadFile !== "function") {
+            return null;
+          }
+          // Prefer most recent matching URL, otherwise latest guid captured during this click
+          let chosen = null;
+          for (let i = cdpOrderedGuids.length - 1; i >= 0; i -= 1) {
+            const entry = cdpDownloads.get(cdpOrderedGuids[i]);
+            if (!entry || entry.consumed) continue;
+            if (targetUrl && entry.url === targetUrl) {
+              chosen = entry;
+              break;
+            }
+            if (!chosen) chosen = entry;
+          }
+          if (!chosen) return null;
+          if (chosen.state === "inProgress") {
+            let waitTimer = null;
+            await Promise.race([
+              chosen.donePromise,
+              new Promise((r) => {
+                waitTimer = setTimeout(r, 3000);
+                waitTimer.unref?.();
+              }),
+            ]);
+            if (waitTimer) clearTimeout(waitTimer);
+          }
+          if (chosen.state !== "completed") return null;
+          chosen.consumed = true;
+          const buf = activeRt.consumeNativeDownloadFile(chosen.guid);
+          if (!buf?.length) return null;
+          return { buffer: buf, filename: chosen.suggestedFilename || "" };
+        };
+
         const clickAndCapture = async (locator, dlTimeout) => {
           const clickStartTs = Date.now();
+          lastClickStartTs = clickStartTs;
           let settled = false;
           let resolveResponse = null;
           const responsePromise = new Promise((resolve) => { resolveResponse = resolve; });
@@ -12899,12 +13110,15 @@ export async function downloadGeneratedFile(
               const cd = String(headers["content-disposition"] || "").toLowerCase();
               const isAttach = cd.includes("attachment");
               const isFileMime = isGeneratedFileContentType(ct);
+              const isReqMediaCode = isRequestedMediaOrCodeType(ct);
               const isFileUrl =
                 isGeneratedFileDownloadUrl(url) &&
                 !ct.includes("text/html") &&
                 !/json-rpc|batchexecute/i.test(url) &&
-                !/^(?:image|font|audio|video)\/|text\/css|javascript/i.test(ct);
-              if (!isAttach && !isFileMime && !isFileUrl) return;
+                (isReqMediaCode || !/^(?:image|font|audio|video)\/|text\/css|javascript/i.test(ct));
+              if (!isAttach && !isFileMime && !isFileUrl && !(isReqMediaCode && isGeneratedFileDownloadUrl(url))) {
+                return;
+              }
               const body = await resp.body?.().catch(() => null);
               if (settled || !body?.length) return;
               const parsedName = parseContentDispositionFilename(headers["content-disposition"] || "");
@@ -12930,20 +13144,20 @@ export async function downloadGeneratedFile(
           );
 
           let stopPollers = false;
-          // In-page Blob hook poller: give native download/response a short
-          // 250ms head start, then check clicked <a download href="blob:...">
-          // and newly created file Blobs.
+          // In-page Blob hook poller: poll clicked <a download href="blob:...">
+          // quickly (40ms) so blob downloads win cleanly over CDP Download objects
+          // whose createReadStream() rejects over remote CDP connections.
           const blobPromise = (async () => {
             if (!blobHookInstalled) return null;
             const deadline = Date.now() + dlTimeout;
-            await delayMs(Math.min(250, dlTimeout));
+            await delayMs(Math.min(40, dlTimeout));
             while (!stopPollers && !settled && Date.now() < deadline) {
               const elapsed = Date.now() - clickStartTs;
               const captured = await readCapturedBlobFromPage(clickStartTs, {
-                includeUnclicked: elapsed >= 1200,
+                includeUnclicked: elapsed >= 900,
               });
               if (captured) return captured;
-              await delayMs(200);
+              await delayMs(120);
             }
             return null;
           })();
@@ -13139,10 +13353,170 @@ export async function downloadGeneratedFile(
             err.retryMode = "fetch";
             throw err;
           }
+
+          if (capturedResult?.__capturedBuffer && Buffer.isBuffer(capturedResult.buffer)) {
+            const bufName = sanitizeMediaFilename(
+              preserveRequestedFilename(
+                capturedResult.filename || "",
+                reqName,
+                located.fallbackName || "file.bin"
+              ),
+              "file.bin"
+            );
+            const rawCt = String(capturedResult.mimeType || "").split(";")[0].trim().toLowerCase();
+            const fallbackMime = inferMimeFromFilename(bufName, mimeForFormat(reqFormat));
+            const resolvedMime = sanitizeMimeType(
+              rawCt && rawCt !== "application/octet-stream" ? rawCt : fallbackMime,
+              fallbackMime
+            );
+            return {
+              mode: "buffer",
+              buffer: capturedResult.buffer,
+              filename: bufName,
+              mimeType: resolvedMime,
+            };
+          }
+
+          if (capturedResult?.__popupUrl && popupDownloadUrl && isAllowedGoogleUrl(popupDownloadUrl)) {
+            const popupName = sanitizeMediaFilename(
+              preserveRequestedFilename(popupSuggestedName, reqName, located.fallbackName || "file.bin"),
+              "file.bin"
+            );
+            return {
+              mode: "https",
+              upstreamDlUrl: popupDownloadUrl,
+              suggestedFilename: popupName,
+              mimeType: sanitizeMimeType(
+                inferMimeFromFilename(popupName, mimeForFormat(reqFormat)),
+                mimeForFormat(reqFormat)
+              ),
+              download: null,
+            };
+          }
+
+          const download = capturedResult;
+          const suggestedFilename = sanitizeMediaFilename(
+            preserveRequestedFilename(
+              download.suggestedFilename?.() || "",
+              reqName,
+              located.fallbackName || "file.bin"
+            ),
+            "file.bin"
+          );
+          const mimeType = sanitizeMimeType(
+            inferMimeFromFilename(suggestedFilename, mimeForFormat(reqFormat)),
+            mimeForFormat(reqFormat)
+          );
+          const upstreamDlUrl = String(download.url?.() || "").trim();
+
+          // Step 1: When Playwright's Download event won the race against a
+          // `blob:` click (common on connectOverCDP), read the captured Blob
+          // BEFORE hooks are torn down!
+          if (upstreamDlUrl.startsWith("blob:") || blobHookInstalled) {
+            const hookedBlob = await readCapturedBlobFromPage(lastClickStartTs, { includeUnclicked: true });
+            if (hookedBlob?.buffer?.length) {
+              await download.delete?.().catch(() => {});
+              const hookCt = String(hookedBlob.mimeType || "").split(";")[0].trim().toLowerCase();
+              const resolvedHookMime = sanitizeMimeType(
+                hookCt && hookCt !== "application/octet-stream" ? hookCt : mimeType,
+                mimeType
+              );
+              const resolvedHookName = sanitizeMediaFilename(
+                preserveRequestedFilename(hookedBlob.filename || suggestedFilename, reqName, located.fallbackName || "file.bin"),
+                suggestedFilename
+              );
+              return { mode: "buffer", buffer: hookedBlob.buffer, filename: resolvedHookName, mimeType: resolvedHookMime };
+            }
+          }
+
+          // Step 2: If download.url() is a blob: or data: URL, fetch its real
+          // bytes directly inside the live page while still in runInRuntimeQueue.
+          if (upstreamDlUrl.startsWith("blob:") || upstreamDlUrl.startsWith("data:")) {
+            const directBlob = await readBlobOrDataUrlFromPage(upstreamDlUrl);
+            if (
+              directBlob?.buffer?.length &&
+              isValidGeneratedFileBytes(directBlob.buffer, { filename: suggestedFilename, format: reqFormat })
+            ) {
+              await download.delete?.().catch(() => {});
+              const bCt = String(directBlob.mimeType || "").split(";")[0].trim().toLowerCase();
+              const resolvedBlobMime = sanitizeMimeType(
+                bCt && bCt !== "application/octet-stream" ? bCt : mimeType,
+                mimeType
+              );
+              return { mode: "buffer", buffer: directBlob.buffer, filename: suggestedFilename, mimeType: resolvedBlobMime };
+            }
+          }
+
+          // Step 3: Consume download.createReadStream() directly when available
+          // (works on local Playwright launch; rejects on remote connectOverCDP).
+          const readStream =
+            typeof download.createReadStream === "function"
+              ? await download.createReadStream().catch(() => null)
+              : null;
+          if (readStream) {
+            let buffer = Buffer.alloc(0);
+            try {
+              buffer = await readStreamToBuffer(readStream);
+            } finally {
+              await download.delete?.().catch(() => {});
+            }
+            if (buffer.length > 0) {
+              return { mode: "buffer", buffer, filename: suggestedFilename, mimeType };
+            }
+          }
+
+          // Step 4: Native X11 Chrome CDP download capture — read real bytes
+          // directly from `_nativeDownloadDir/<guid>` without burning one-time
+          // Remy/usercontent URLs on a second Node GET!
+          const cdpCaptured = await consumeCdpDownloadedBuffer(upstreamDlUrl);
+          if (
+            cdpCaptured?.buffer?.length &&
+            isValidGeneratedFileBytes(cdpCaptured.buffer, {
+              filename: cdpCaptured.filename || suggestedFilename,
+              format: reqFormat,
+            })
+          ) {
+            await download.delete?.().catch(() => {});
+            const cdpName = sanitizeMediaFilename(
+              preserveRequestedFilename(cdpCaptured.filename || suggestedFilename, reqName, located.fallbackName || "file.bin"),
+              suggestedFilename
+            );
+            return {
+              mode: "buffer",
+              buffer: cdpCaptured.buffer,
+              filename: cdpName,
+              mimeType: sanitizeMimeType(inferMimeFromFilename(cdpName, mimeType), mimeType),
+            };
+          }
+
+          // Step 5: Fall back to HTTPS relay only when URL is on trusted Google allowlist.
+          await download.delete?.().catch(() => {});
+          if (isAllowedGoogleUrl(upstreamDlUrl)) {
+            return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType, download: null };
+          }
+          const failure = await download.failure?.().catch(() => null);
+          const err = createRelayError(
+            502,
+            "UPSTREAM_BUSY",
+            failure || "Failed to initialize the upstream file download stream"
+          );
+          err.retryMode = "fetch";
+          throw err;
         } finally {
           try { browserContext?.off?.("page", onPopupPage); } catch {}
           for (const popup of popupPages.splice(0)) {
             await popup.close?.().catch(() => {});
+          }
+          if (cdpDlSession) {
+            try { cdpDlSession.off?.("Browser.downloadWillBegin", cdpOnWillBegin); } catch {}
+            try { cdpDlSession.off?.("Browser.downloadProgress", cdpOnProgress); } catch {}
+            await cdpDlSession.detach?.().catch(() => {});
+          }
+          // Clean up any unconsumed CDP download files immediately
+          for (const entry of cdpDownloads.values()) {
+            if (!entry.consumed && entry.state === "completed") {
+              try { activeRt?.consumeNativeDownloadFile?.(entry.guid); } catch {}
+            }
           }
           await page
             .evaluate((tag) => {
@@ -13165,93 +13539,6 @@ export async function downloadGeneratedFile(
             }, tagId)
             .catch(() => {});
         }
-
-        if (capturedResult?.__capturedBuffer && Buffer.isBuffer(capturedResult.buffer)) {
-          const bufName = sanitizeMediaFilename(
-            preserveRequestedFilename(
-              capturedResult.filename || "",
-              reqName,
-              located.fallbackName || "file.bin"
-            ),
-            "file.bin"
-          );
-          const rawCt = String(capturedResult.mimeType || "").split(";")[0].trim().toLowerCase();
-          const fallbackMime = inferMimeFromFilename(bufName, mimeForFormat(reqFormat));
-          const resolvedMime = sanitizeMimeType(
-            rawCt && rawCt !== "application/octet-stream" ? rawCt : fallbackMime,
-            fallbackMime
-          );
-          return {
-            mode: "buffer",
-            buffer: capturedResult.buffer,
-            filename: bufName,
-            mimeType: resolvedMime,
-          };
-        }
-
-        if (capturedResult?.__popupUrl && popupDownloadUrl && isAllowedGoogleUrl(popupDownloadUrl)) {
-          const popupName = sanitizeMediaFilename(
-            preserveRequestedFilename(popupSuggestedName, reqName, located.fallbackName || "file.bin"),
-            "file.bin"
-          );
-          return {
-            mode: "https",
-            upstreamDlUrl: popupDownloadUrl,
-            suggestedFilename: popupName,
-            mimeType: sanitizeMimeType(
-              inferMimeFromFilename(popupName, mimeForFormat(reqFormat)),
-              mimeForFormat(reqFormat)
-            ),
-            download: null,
-          };
-        }
-
-        const download = capturedResult;
-        const suggestedFilename = sanitizeMediaFilename(
-          preserveRequestedFilename(
-            download.suggestedFilename?.() || "",
-            reqName,
-            located.fallbackName || "file.bin"
-          ),
-          "file.bin"
-        );
-        const mimeType = sanitizeMimeType(
-          inferMimeFromFilename(suggestedFilename, mimeForFormat(reqFormat)),
-          mimeForFormat(reqFormat)
-        );
-
-        // Consume download.createReadStream() directly instead of issuing a
-        // second streamDirectHttpsUrl GET that burns one-time usercontent /
-        // rd-gg-dl tokens or hits HTML sign-in walls.
-        const readStream =
-          typeof download.createReadStream === "function"
-            ? await download.createReadStream().catch(() => null)
-            : null;
-        if (readStream) {
-          let buffer = Buffer.alloc(0);
-          try {
-            buffer = await readStreamToBuffer(readStream);
-          } finally {
-            await download.delete?.().catch(() => {});
-          }
-          if (buffer.length > 0) {
-            return { mode: "buffer", buffer, filename: suggestedFilename, mimeType };
-          }
-        }
-
-        const upstreamDlUrl = String(download.url?.() || "").trim();
-        await download.delete?.().catch(() => {});
-        if (isAllowedGoogleUrl(upstreamDlUrl)) {
-          return { mode: "https", upstreamDlUrl, suggestedFilename, mimeType, download: null };
-        }
-        const failure = await download.failure?.().catch(() => null);
-        const err = createRelayError(
-          502,
-          "UPSTREAM_BUSY",
-          failure || "Failed to initialize the upstream file download stream"
-        );
-        err.retryMode = "fetch";
-        throw err;
       },
       {
         signal: controller.signal,

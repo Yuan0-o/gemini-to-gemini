@@ -306,11 +306,12 @@ export function createConversationMigrationManager({
       const nextSlotId = existing.active_slot_id || String(activeSlotId || "");
       const nextSlotName = existing.active_slot_name || resolvedSlotName;
       const nextUpstream = existing.upstream_conv_id || cleanUpstream;
+      const cleanMode = String(mode || "").trim().toLowerCase();
       dbHandle
         .prepare(
           `UPDATE logical_conversations
            SET title = ?, active_slot_id = ?, active_slot_name = ?, upstream_conv_id = ?,
-               mode = CASE WHEN ? <> '' THEN ? ELSE mode END,
+               mode = CASE WHEN ? = 'task' THEN 'task' WHEN (mode = '' OR mode IS NULL) AND ? <> '' THEN ? ELSE mode END,
                model = CASE WHEN ? <> '' THEN ? ELSE model END,
                updated_at = CASE WHEN ? = 1 THEN ? ELSE updated_at END
            WHERE local_conv_id = ?`
@@ -320,8 +321,9 @@ export function createConversationMigrationManager({
           nextSlotId,
           nextSlotName,
           nextUpstream,
-          String(mode || ""),
-          String(mode || ""),
+          cleanMode,
+          cleanMode,
+          cleanMode,
           String(model || ""),
           String(model || ""),
           touch ? 1 : 0,
@@ -540,6 +542,7 @@ export function createConversationMigrationManager({
       sourceSlotId = "",
       sourceUpstreamCid = "",
       isMigrationInjection = false,
+      touchConversation = true,
     } = {}
   ) {
     // HARD RULE: Migration context injections MUST NEVER pollute the clean timeline!
@@ -583,9 +586,11 @@ export function createConversationMigrationManager({
         ts
       );
 
-    dbHandle
-      .prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?")
-      .run(ts, cleanLocal);
+    if (touchConversation !== false) {
+      dbHandle
+        .prepare("UPDATE logical_conversations SET updated_at = ? WHERE local_conv_id = ?")
+        .run(ts, cleanLocal);
+    }
 
     return { localConvId: cleanLocal, turnIndex: nextIdx, role: safeRole };
   }

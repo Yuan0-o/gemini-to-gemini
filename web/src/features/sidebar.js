@@ -126,18 +126,144 @@ export function getVisibleNavItems(userOrRole) {
   );
 }
 
+function isTaskConversationItem(it) {
+  if (!it || typeof it !== "object") return false;
+  if (String(it.mode || "").trim().toLowerCase() === "task") return true;
+  if (it.hasTask === true) return true;
+  if (typeof it.url === "string" && /\/agent\//i.test(it.url)) return true;
+  return false;
+}
+
 /**
- * Sidebar chronological order (mirrors the server comparator): a local
- * send newer than the last upstream rank sync first, then
- * upstreamRank asc (0 = newest in Gemini's sidebar; unassigned chats
- * with updatedAt 0 keep their true position), then unranked rows by
- * updatedAt desc.
+ * Compute cycle-free monotonic chronological sort keys (`_sortTs`, `_sortSubGroup`)
+ * across Chat threads (which carry per-slot `upstreamRank` from MaZiqc), Task threads
+ * (`/agent/<cid>`, never listed by MaZiqc), unassigned upstream chats (`updatedAt: 0`),
+ * and multi-slot account history. Mirrors server `prepareConversationsForChronologicalSort`.
+ */
+export function prepareConversationsForChronologicalSort(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  const rankOf = (it) =>
+    it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
+      ? null
+      : Number.isFinite(Number(it.upstreamRank))
+        ? Number(it.upstreamRank)
+        : null;
+
+  const nonEmptySlots = new Set();
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const rawKey = String(it.originSlotId || it.slotId || "").trim();
+    if (rawKey) nonEmptySlots.add(rawKey);
+  }
+  const singleSlotFallback = nonEmptySlots.size === 1 ? Array.from(nonEmptySlots)[0] : "__default__";
+
+  const bySlot = new Map();
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const key = String(it.originSlotId || it.slotId || "").trim() || singleSlotFallback;
+    if (!bySlot.has(key)) bySlot.set(key, []);
+    bySlot.get(key).push(it);
+  }
+
+  for (const slotItems of bySlot.values()) {
+    const ranked = [];
+    const syncedOutUnranked = [];
+    const chronological = [];
+
+    for (const it of slotItems) {
+      const updatedAt = Number(it.updatedAt) || 0;
+      const syncedAt = Number(it.upstreamRankSyncedAt) || 0;
+      const isTask = isTaskConversationItem(it);
+      const rank = rankOf(it);
+      const isPostSyncSend = updatedAt > 0 && updatedAt > syncedAt;
+
+      if (isTask || isPostSyncSend) {
+        chronological.push({ it, updatedAt, isPostSyncSend, isTask });
+      } else if (rank !== null) {
+        ranked.push({ it, rank, updatedAt });
+      } else if (syncedAt > 0) {
+        syncedOutUnranked.push({ it, updatedAt });
+      } else {
+        chronological.push({ it, updatedAt, isPostSyncSend: false, isTask: false });
+      }
+    }
+
+    ranked.sort((a, b) => a.rank - b.rank);
+    const n = ranked.length;
+    const suffixMax = new Array(n).fill(0);
+    for (let k = n - 1; k >= 0; k -= 1) {
+      const raw = ranked[k].updatedAt;
+      suffixMax[k] = k === n - 1 ? raw : Math.max(raw, suffixMax[k + 1]);
+    }
+
+    let prevEff = null;
+    for (let k = 0; k < n; k += 1) {
+      const raw = ranked[k].updatedAt;
+      const cand = raw > 0 ? raw : suffixMax[k];
+      const eff = prevEff !== null ? Math.min(cand, prevEff) : cand;
+      prevEff = eff;
+      ranked[k].it._sortTs = eff;
+      ranked[k].it._sortSubGroup = 1;
+    }
+    const lastRankedEff = prevEff;
+
+    for (const entry of syncedOutUnranked) {
+      const raw = entry.updatedAt;
+      entry.it._sortTs = lastRankedEff !== null ? Math.min(raw, lastRankedEff) : raw;
+      entry.it._sortSubGroup = 2;
+    }
+
+    for (const entry of chronological) {
+      entry.it._sortTs = entry.updatedAt;
+      entry.it._sortSubGroup = entry.isTask ? 1 : (entry.isPostSyncSend ? 0 : 1);
+    }
+  }
+
+  return items;
+}
+
+/**
+ * Sidebar chronological order (mirrors the server comparator): when prepared via
+ * `prepareConversationsForChronologicalSort`, compares monotonic `_sortTs` first
+ * for cycle-free interleaving across Chat, Task, and all slots. Standalone calls
+ * keep full compatibility with direct unit tests.
  */
 export function compareConversationOrder(a, b) {
   const rankOf = (it) =>
     it?.upstreamRank === null || it?.upstreamRank === undefined || it?.upstreamRank === ""
       ? null
-      : Number.isFinite(Number(it.upstreamRank)) ? Number(it.upstreamRank) : null;
+      : Number.isFinite(Number(it.upstreamRank))
+        ? Number(it.upstreamRank)
+        : null;
+  const aUpdated = Number(a?.updatedAt) || 0;
+  const bUpdated = Number(b?.updatedAt) || 0;
+
+  if (Number.isFinite(a?._sortTs) && Number.isFinite(b?._sortTs)) {
+    if (a._sortTs !== b._sortTs && (a._sortTs > 0 || b._sortTs > 0)) {
+      return b._sortTs - a._sortTs;
+    }
+    const sa = Number.isFinite(a._sortSubGroup) ? a._sortSubGroup : 1;
+    const sb = Number.isFinite(b._sortSubGroup) ? b._sortSubGroup : 1;
+    if (sa !== sb) return sa - sb;
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    if (ra !== null && rb !== null && ra !== rb) return ra - rb;
+    if (ra !== null && rb === null) return -1;
+    if (ra === null && rb !== null) return 1;
+    if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+    return String(a?.cid || "").localeCompare(String(b?.cid || ""));
+  }
+
+  const aIsTask = isTaskConversationItem(a);
+  const bIsTask = isTaskConversationItem(b);
+  if ((aIsTask || bIsTask) && aUpdated > 0 && bUpdated > 0) {
+    if (aUpdated !== bUpdated) return bUpdated - aUpdated;
+  }
+  const aOrigin = String(a?.originSlotId || a?.slotId || "");
+  const bOrigin = String(b?.originSlotId || b?.slotId || "");
+  if (aOrigin && bOrigin && aOrigin !== bOrigin && aUpdated && bUpdated) {
+    return bUpdated - aUpdated;
+  }
   const groupOf = (it) => {
     const updatedAt = Number(it?.updatedAt) || 0;
     const syncedAt = Number(it?.upstreamRankSyncedAt) || 0;
@@ -146,19 +272,12 @@ export function compareConversationOrder(a, b) {
   };
   const ga = groupOf(a);
   const gb = groupOf(b);
-  // Account history: ranks only comparable within one origin slot.
-  const aOrigin = String(a?.originSlotId || a?.slotId || "");
-  const bOrigin = String(b?.originSlotId || b?.slotId || "");
-  if (aOrigin && bOrigin && aOrigin !== bOrigin &&
-      Number(a?.updatedAt) && Number(b?.updatedAt)) {
-    return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
-  }
   if (ga !== gb) return ga - gb;
   if (ga === 1) {
     const rankDiff = rankOf(a) - rankOf(b);
     if (rankDiff !== 0) return rankDiff;
   }
-  return (Number(b?.updatedAt) || 0) - (Number(a?.updatedAt) || 0);
+  return bUpdated - aUpdated;
 }
 
 export function partitionConversations(pinnedItems = [], recentItems = [], { query = "" } = {}) {
@@ -193,8 +312,18 @@ export function partitionConversations(pinnedItems = [], recentItems = [], { que
     }
   }
 
+  prepareConversationsForChronologicalSort(pinned);
+  prepareConversationsForChronologicalSort(recent);
   pinned.sort(compareConversationOrder);
   recent.sort(compareConversationOrder);
+  for (const it of pinned) {
+    delete it._sortTs;
+    delete it._sortSubGroup;
+  }
+  for (const it of recent) {
+    delete it._sortTs;
+    delete it._sortSubGroup;
+  }
   return {
     pinned,
     recent,

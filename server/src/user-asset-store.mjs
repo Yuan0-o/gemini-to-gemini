@@ -77,6 +77,14 @@ export function assetStreamUrl(assetId, { download = false } = {}) {
 }
 
 const ASSET_ID_RE = /^ast_[a-f0-9]{32}$/;
+const GENERIC_ATTACHMENT_NAME_RE =
+  /^(?:uploaded[-_ ]?image(?:\.[a-z0-9]+)?|attachment(?:\.[a-z0-9]+)?|asset(?:\.[a-z0-9]+)?|image(?:\.[a-z0-9]+)?|file(?:\.[a-z0-9]+)?)$/i;
+
+export function isGenericAttachmentFilename(name = "") {
+  const clean = norm(name);
+  if (!clean) return true;
+  return GENERIC_ATTACHMENT_NAME_RE.test(clean);
+}
 
 export class UserAssetStore {
   constructor({
@@ -273,6 +281,159 @@ export class UserAssetStore {
       if (meta.hasBytes === false) out.push(meta);
     }
     return out;
+  }
+
+  /**
+   * List durable assets (live and optionally byte-less stubs) for a conversation
+   * and optional turnIndex/slotKind, sorted deterministically by (turnIndex, itemIndex, createdAt).
+   */
+  listForConversationTurn({
+    cid = "",
+    slotId = "",
+    ownerUserId = "",
+    slotKind = "userAttachment",
+    turnIndex = -1,
+    includeStubs = true,
+  } = {}) {
+    const cleanCid = normCid(cid);
+    const sid = norm(slotId);
+    const owner = norm(ownerUserId);
+    const sk = norm(slotKind);
+    const wantTurn = Number.isInteger(Number(turnIndex)) && Number(turnIndex) >= 0 ? Number(turnIndex) : -1;
+    if (!cleanCid) return [];
+    const out = [];
+    for (const meta of Array.from(this._ensureIndex().values())) {
+      if (normCid(meta.cid) !== cleanCid) continue;
+      if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (owner && norm(meta.ownerUserId) !== owner) continue;
+      if (sk && norm(meta.slotKind) !== sk) continue;
+      if (wantTurn >= 0 && Number(meta.turnIndex) !== wantTurn) continue;
+      if (meta.hasBytes !== false && this.isExpired(meta)) {
+        this.evictBytes(meta, "expired");
+      }
+      if (!includeStubs && meta.hasBytes === false) continue;
+      out.push(meta);
+    }
+    out.sort((a, b) => {
+      const ta = Number.isInteger(a.turnIndex) ? a.turnIndex : 999999;
+      const tb = Number.isInteger(b.turnIndex) ? b.turnIndex : 999999;
+      if (ta !== tb) return ta - tb;
+      const ia = Number.isInteger(a.itemIndex) ? a.itemIndex : 999999;
+      const ib = Number.isInteger(b.itemIndex) ? b.itemIndex : 999999;
+      if (ia !== ib) return ia - ib;
+      return (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0);
+    });
+    return out;
+  }
+
+  /**
+   * Coordinate-based lookup for user-uploaded attachments when upstream DOM
+   * rotated `mediaId` (`att_...` instead of `upl_...`) or replaced the original
+   * filename with generic `"uploaded-image.png"`.
+   *
+   * Priority:
+   * 1. Exact `assetId` or `(cid, mediaId)` (live or stub)
+   * 2. Exact `(cid, slotKind="userAttachment", turnIndex, filename)` (non-generic filename)
+   * 3. Exact `(cid, slotKind="userAttachment", turnIndex, kind, kindOrdinal)`
+   * 4. Exact `(cid, slotKind="userAttachment", turnIndex, itemIndex)`
+   */
+  findUserAttachment({
+    cid = "",
+    slotId = "",
+    ownerUserId = "",
+    turnIndex = -1,
+    kind = "",
+    kindOrdinal = -1,
+    itemIndex = -1,
+    filename = "",
+    mediaId = "",
+    assetId = "",
+    includeStubs = true,
+  } = {}) {
+    const cleanAssetId = norm(assetId);
+    if (cleanAssetId) {
+      const live = this.getMeta(cleanAssetId);
+      if (live) return live;
+      if (includeStubs) {
+        const stub = this.getStubMeta(cleanAssetId);
+        if (stub) return stub;
+      }
+    }
+
+    const cleanCid = normCid(cid);
+    const cleanMid = norm(mediaId);
+    if (!cleanCid) return null;
+
+    if (cleanMid) {
+      const live = this.findByMedia({ cid: cleanCid, mediaId: cleanMid, slotId });
+      if (live) return live;
+      if (includeStubs) {
+        const stub = this.findStubByMedia({ cid: cleanCid, mediaId: cleanMid, slotId });
+        if (stub) return stub;
+      }
+    }
+
+    const wantTurn = Number.isInteger(Number(turnIndex)) && Number(turnIndex) >= 0 ? Number(turnIndex) : -1;
+    let candidates = this.listForConversationTurn({
+      cid: cleanCid,
+      slotId,
+      ownerUserId,
+      slotKind: "userAttachment",
+      turnIndex: wantTurn,
+      includeStubs,
+    });
+    if (candidates.length === 0 && wantTurn >= 0) {
+      // Legacy records persisted before turnIndex tracking carry turnIndex === -1.
+      candidates = this.listForConversationTurn({
+        cid: cleanCid,
+        slotId,
+        ownerUserId,
+        slotKind: "userAttachment",
+        turnIndex: -1,
+        includeStubs,
+      }).filter((m) => Number(m.turnIndex) < 0);
+    }
+    if (candidates.length === 0) return null;
+
+    const cleanName = norm(filename);
+    const cleanNameLower = cleanName.toLowerCase();
+    const cleanKind = norm(kind).toLowerCase();
+    const wantKindOrd = Number.isInteger(Number(kindOrdinal)) && Number(kindOrdinal) >= 0 ? Number(kindOrdinal) : -1;
+    const wantItemIdx = Number.isInteger(Number(itemIndex)) && Number(itemIndex) >= 0 ? Number(itemIndex) : -1;
+
+    // 2. Non-generic exact filename
+    if (cleanName && !isGenericAttachmentFilename(cleanName)) {
+      const byName = candidates.find(
+        (m) =>
+          norm(m.filename).toLowerCase() === cleanNameLower &&
+          (!cleanKind || norm(m.kind).toLowerCase() === cleanKind)
+      );
+      if (byName) return byName;
+      const byNameAnyKind = candidates.find((m) => norm(m.filename).toLowerCase() === cleanNameLower);
+      if (byNameAnyKind) return byNameAnyKind;
+    }
+
+    // 3. Exact (kind, kindOrdinal)
+    if (cleanKind && wantKindOrd >= 0) {
+      const byKindOrd = candidates.find(
+        (m) => norm(m.kind).toLowerCase() === cleanKind && Number(m.kindOrdinal) === wantKindOrd
+      );
+      if (byKindOrd) return byKindOrd;
+    }
+
+    // 4. Exact itemIndex
+    if (wantItemIdx >= 0) {
+      const byItemIdx = candidates.find((m) => Number(m.itemIndex) === wantItemIdx);
+      if (byItemIdx) return byItemIdx;
+    }
+
+    // Safe single-item fallback when called without turnIndex/ordinal (e.g. media-stream-relay)
+    if (wantTurn < 0 && wantKindOrd < 0 && wantItemIdx < 0 && cleanKind) {
+      const sameKind = candidates.filter((m) => norm(m.kind).toLowerCase() === cleanKind);
+      if (sameKind.length === 1) return sameKind[0];
+    }
+
+    return null;
   }
 
   /** Read bytes for a meta previously returned by getMeta/findByMedia. */

@@ -35,11 +35,14 @@ import {
   extractDroppedFilesFromDataTransfer,
   flattenCodeFolderFiles,
   formatFileSize,
+  isMobileTouchInputEnv,
   resolveAvailableModels,
   taskModeAvailableFromState,
   thinkingVisibleFromState,
   toPersistableAttachments,
 } from "../src/features/composer.js";
+import { createInteractiveCardsStrip } from "../src/render/rich-cards.js";
+import { createSecondaryViews } from "../src/features/secondary-views.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -1370,6 +1373,472 @@ test("Empty Task composer locks identical height to Chat despite wrapped placeho
     assert.equal(trRetry.showRetry, true);
   } finally {
     globalThis.getComputedStyle = prevGetComputedStyle;
+    composer.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
+});
+
+// ============================================================================
+// Issue 1: Mobile Enter inserts newline, Desktop touchscreen laptop sends on Enter, Chinese IME safe
+// ============================================================================
+test("Issue 1: mobile Enter/newline does not submit, desktop touchscreen laptop submits, Chinese IME guarded", async () => {
+  // 1) Unit checks on isMobileTouchInputEnv across mobile, tablet, desktop touchscreen laptop
+  const mobileCases = [
+    {
+      name: "iPhone Safari UA",
+      win: {
+        navigator: {
+          userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+        },
+      },
+    },
+    {
+      name: "Android Chrome UA",
+      win: {
+        navigator: {
+          userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36",
+        },
+      },
+    },
+    {
+      name: "WeChat UA",
+      win: {
+        navigator: {
+          userAgent: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 MicroMessenger/8.0.50",
+        },
+      },
+    },
+    {
+      name: "Android WebView native bridge",
+      win: {
+        GeminiAndroidBridge: {},
+        navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+      },
+    },
+    {
+      name: "iPadOS desktop mode (MacIntel + maxTouchPoints=5)",
+      win: {
+        navigator: {
+          userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15",
+          platform: "MacIntel",
+          maxTouchPoints: 5,
+        },
+      },
+    },
+    {
+      name: "Coarse primary pointer & hover:none",
+      win: {
+        navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+        matchMedia: (q) => ({ matches: q.includes("hover: none") || q.includes("pointer: coarse") }),
+      },
+    },
+  ];
+
+  for (const c of mobileCases) {
+    assert.equal(isMobileTouchInputEnv({ win: c.win }), true, `${c.name} must detect as mobile`);
+  }
+
+  // Desktop touchscreen laptop MUST NOT be treated as mobile
+  const desktopTouchWin = {
+    ontouchstart: null,
+    navigator: {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/129.0.0.0 Safari/537.36",
+      userAgentData: { mobile: false },
+      maxTouchPoints: 10,
+    },
+    matchMedia: (q) => ({
+      matches: q.includes("pointer: fine") || q.includes("hover: hover") || q.includes("any-pointer: coarse"),
+    }),
+  };
+  assert.equal(
+    isMobileTouchInputEnv({ win: desktopTouchWin }),
+    false,
+    "Windows touchscreen laptop must remain desktop",
+  );
+
+  // 2) Composer behavior on mobile: enterkeyhint='enter', plain Enter does not preventDefault or submit; Send button submits multiline
+  for (const c of mobileCases) {
+    const { doc, win } = createFakeDom();
+    Object.assign(win, c.win);
+    const store = createAppStore({ doc, win, themeStorage: createMemoryStorage() });
+    const drafts = createDraftStore({ storage: createMemoryStorage() });
+    const overlays = createOverlayManager({ doc, win, autoAttach: true });
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const submitted = [];
+    const composer = createComposer({
+      container,
+      store,
+      drafts,
+      overlays,
+      api: {
+        uploadFileStream: () => ({ uploadId: "u", promise: Promise.resolve({}), cancel: async () => {} }),
+        cancelFileUpload: async () => ({ ok: true }),
+      },
+      doc,
+      win,
+      onSubmit: async (payload) => {
+        submitted.push(payload);
+      },
+    });
+    try {
+      const ta = container.querySelector(".gem-composer-ta");
+      assert.equal(ta.getAttribute("enterkeyhint"), "enter", `${c.name}: enterkeyhint should be enter`);
+      assert.equal(ta.enterKeyHint, "enter");
+
+      composer.setText("Line 1\nLine 2");
+      const enterEv = ta.dispatchEvent("keydown", {
+        key: "Enter",
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 13,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(enterEv.defaultPrevented, false, `${c.name}: Enter must not call preventDefault`);
+      assert.equal(submitted.length, 0, `${c.name}: Enter must not submit`);
+
+      // Clicking primary Send button submits multi-line prompt intact
+      const sendBtn = container.querySelector('[data-composer-action="primary-action"]');
+      sendBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(submitted.length, 1, `${c.name}: Send button must submit`);
+      assert.equal(submitted[0].prompt, "Line 1\nLine 2");
+    } finally {
+      composer.destroy();
+      overlays.destroy();
+      store.destroy();
+    }
+  }
+
+  // 3) Desktop touchscreen laptop + Chinese IME composition guards
+  {
+    const { doc, win } = createFakeDom();
+    Object.assign(win, desktopTouchWin);
+    const store = createAppStore({ doc, win, themeStorage: createMemoryStorage() });
+    const drafts = createDraftStore({ storage: createMemoryStorage() });
+    const overlays = createOverlayManager({ doc, win, autoAttach: true });
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const submitted = [];
+    const composer = createComposer({
+      container,
+      store,
+      drafts,
+      overlays,
+      api: {
+        uploadFileStream: () => ({ uploadId: "u", promise: Promise.resolve({}), cancel: async () => {} }),
+        cancelFileUpload: async () => ({ ok: true }),
+      },
+      doc,
+      win,
+      onSubmit: async (payload) => {
+        submitted.push(payload);
+      },
+    });
+    try {
+      const ta = container.querySelector(".gem-composer-ta");
+      assert.equal(ta.getAttribute("enterkeyhint"), "send");
+      assert.equal(ta.enterKeyHint, "send");
+
+      composer.setText("你好");
+
+      // Shift+Enter does NOT submit
+      const shiftEv = ta.dispatchEvent("keydown", {
+        key: "Enter",
+        shiftKey: true,
+        isComposing: false,
+        keyCode: 13,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(shiftEv.defaultPrevented, false);
+      assert.equal(submitted.length, 0);
+
+      // IME isComposing=true and keyCode=229 never submit
+      ta.dispatchEvent("keydown", { key: "Enter", shiftKey: false, isComposing: true, keyCode: 13 });
+      ta.dispatchEvent("keydown", { key: "Enter", shiftKey: false, isComposing: false, keyCode: 229 });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(submitted.length, 0);
+
+      // Safari/WebKit sequence: compositionstart -> compositionend -> immediate keydown(Enter, isComposing=false, keyCode=13) before keyup
+      ta.dispatchEvent("compositionstart");
+      ta.dispatchEvent("compositionend");
+      const safariEv = ta.dispatchEvent("keydown", {
+        key: "Enter",
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 13,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(safariEv.defaultPrevented, false, "Safari IME commit Enter must not call preventDefault");
+      assert.equal(submitted.length, 0, "Safari IME commit Enter must not submit");
+
+      // Commit via Space (compositionstart -> compositionend -> keyup(' ')) followed immediately by keydown('Enter') DOES submit with zero delay
+      ta.dispatchEvent("compositionstart");
+      ta.dispatchEvent("compositionend");
+      ta.dispatchEvent("keyup", { key: " " });
+      const spaceThenEnterEv = ta.dispatchEvent("keydown", {
+        key: "Enter",
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 13,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(spaceThenEnterEv.defaultPrevented, true, "Desktop Enter after Space IME commit must preventDefault");
+      assert.equal(submitted.length, 1, "Desktop Enter after Space IME commit must submit immediately");
+      assert.equal(submitted[0].prompt, "你好");
+    } finally {
+      composer.destroy();
+      overlays.destroy();
+      store.destroy();
+    }
+  }
+
+  // 4) Elicitation custom textarea & Image Studio textarea also respect mobile Enter & IME
+  {
+    const { doc, win } = createFakeDom();
+    win.navigator = {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+    };
+    const triggered = [];
+    const strip = createInteractiveCardsStrip({
+      doc,
+      win,
+      cards: [
+        {
+          cardId: "elicit-1",
+          kind: "elicitation",
+          title: "Pick style",
+          status: "pending",
+          elicitation: {
+            questions: [
+              {
+                title: "Pick style",
+                mode: "single",
+                allowCustomInput: true,
+                options: [{ index: 0, label: "Concise" }],
+              },
+            ],
+          },
+        },
+      ],
+      onTriggerAction: (p) => triggered.push(p),
+    });
+    const elTa = strip.element.querySelector("[data-elicit-custom-input]");
+    assert.equal(elTa.getAttribute("enterkeyhint"), "enter");
+    elTa.value = "Custom line 1";
+    elTa.dispatchEvent("input");
+    const elEv = elTa.dispatchEvent("keydown", {
+      key: "Enter",
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+    });
+    assert.equal(elEv.defaultPrevented, false);
+    assert.equal(triggered.length, 0);
+    strip.destroy();
+
+    const store = createAppStore({ doc, win, themeStorage: createMemoryStorage() });
+    const drafts = createDraftStore({ storage: createMemoryStorage() });
+    const overlays = createOverlayManager({ doc, win, autoAttach: true });
+    const svContainer = doc.createElement("div");
+    doc.body.appendChild(svContainer);
+    let genCalls = 0;
+    const sv = createSecondaryViews({
+      container: svContainer,
+      store,
+      drafts,
+      overlays,
+      api: {
+        getLibrary: async () => ({ items: [] }),
+        streamChatMessage: () => {
+          genCalls += 1;
+          return { promise: Promise.resolve({}), abort: () => {} };
+        },
+      },
+      doc,
+      win,
+      initialView: "images",
+      autoLoad: false,
+    });
+    sv.render();
+    const stTa = svContainer.querySelector("[data-studio-prompt]");
+    assert.equal(stTa.getAttribute("enterkeyhint"), "enter");
+    stTa.value = "A sunset\nover mountains";
+    stTa.dispatchEvent("input", { target: stTa });
+    const stEv = stTa.dispatchEvent("keydown", {
+      key: "Enter",
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+    });
+    assert.equal(stEv.defaultPrevented, false);
+    assert.equal(genCalls, 0);
+    sv.destroy();
+    overlays.destroy();
+    store.destroy();
+  }
+});
+
+// ============================================================================
+// Issue 5: Max 9 Attachments Per Message (Client Enforcement & Partial Batch Preservation)
+// ============================================================================
+test("Issue 5: composer enforces max 9 attachments per message without dropping first 9", async () => {
+  const { doc, win } = createFakeDom();
+  const store = createAppStore({ doc, win, themeStorage: createMemoryStorage() });
+  const drafts = createDraftStore({ storage: createMemoryStorage() });
+  const overlays = createOverlayManager({ doc, win, autoAttach: true });
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+
+  const uploadCalls = [];
+  const cancelCalls = [];
+  const submitted = [];
+  let failOnceForName = "";
+
+  const makeFile = (name, size = 128, type = "text/plain") => ({
+    name,
+    size,
+    type,
+  });
+
+  const api = {
+    uploadFileStream: (file, opts) => {
+      uploadCalls.push({ name: file.name, uploadId: opts.uploadId, batchId: opts.batchId });
+      if (failOnceForName && file.name === failOnceForName) {
+        failOnceForName = "";
+        return {
+          uploadId: opts.uploadId,
+          promise: Promise.reject(new ApiError("Transient failure", { status: 503, code: "UPSTREAM_BUSY" })),
+          cancel: async () => {},
+        };
+      }
+      return {
+        uploadId: opts.uploadId,
+        promise: Promise.resolve({
+          ok: true,
+          uploadId: opts.uploadId,
+          uploadPath: `staged://${opts.uploadId}`,
+          name: file.name,
+          mimeType: file.type,
+          size: file.size,
+        }),
+        cancel: async () => {
+          cancelCalls.push(opts.uploadId);
+        },
+      };
+    },
+    cancelFileUpload: async (uploadId) => {
+      cancelCalls.push(uploadId);
+      return { ok: true };
+    },
+  };
+
+  const toasts = [];
+  const origToast = overlays.toast.bind(overlays);
+  overlays.toast = (msg, opts) => {
+    toasts.push({ msg, opts });
+    return origToast(msg, opts);
+  };
+
+  const composer = createComposer({
+    container,
+    store,
+    drafts,
+    overlays,
+    api,
+    doc,
+    win,
+    onSubmit: async (payload) => {
+      submitted.push(payload);
+    },
+  });
+
+  try {
+    // 1) Attach 7 files, then drop/pick 5 files -> first 2 accepted (reaching 9), 3 rejected with 0 network calls
+    const first7 = Array.from({ length: 7 }, (_, i) => makeFile(`doc-${i + 1}.txt`));
+    await composer.enqueueFiles(first7, { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 7);
+    assert.equal(uploadCalls.length, 7);
+    const firstBatchId = uploadCalls[0].batchId;
+    assert.ok(firstBatchId && /^batch_/.test(firstBatchId), "uploadFileStream must carry X-Upload-Batch batchId");
+    assert.ok(uploadCalls.every((c) => c.batchId === firstBatchId));
+
+    const next5 = Array.from({ length: 5 }, (_, i) => makeFile(`extra-${i + 1}.txt`));
+    await composer.enqueueFiles(next5, { source: "drop" });
+    const snapAt9 = composer.getState();
+    assert.equal(snapAt9.attachments.length, 9, "Must cap strictly at 9 attachments");
+    assert.equal(uploadCalls.length, 9, "Excess 3 files must trigger 0 network upload calls");
+    assert.deepEqual(
+      snapAt9.attachments.map((a) => a.name),
+      [
+        "doc-1.txt", "doc-2.txt", "doc-3.txt", "doc-4.txt", "doc-5.txt",
+        "doc-6.txt", "doc-7.txt", "extra-1.txt", "extra-2.txt",
+      ],
+    );
+    assert.equal(snapAt9.canSubmit, true, "First 9 attachments must remain intact and submittable");
+    assert.ok(
+      toasts.some((t) => t.msg === UI_COPY.composer.maxAttachmentsReached && t.opts?.type === "warning"),
+      "Must toast exact maxAttachmentsReached warning",
+    );
+
+    // 2) With 9 files attached, adding a 10th via picker/paste/folder rejects cleanly without mutating 1..9
+    const prevToastCount = toasts.length;
+    await composer.enqueueFiles([makeFile("tenth.pdf", 256, "application/pdf")], { source: "paste" });
+    assert.equal(composer.getState().attachments.length, 9);
+    assert.equal(uploadCalls.length, 9);
+    assert.equal(toasts.length, prevToastCount + 1);
+
+    await composer.enqueueCodeFolder([
+      { name: "a.js", webkitRelativePath: "proj/a.js", size: 64, type: "text/javascript" },
+      { name: "b.js", webkitRelativePath: "proj/b.js", size: 64, type: "text/javascript" },
+    ]);
+    assert.equal(composer.getState().attachments.length, 9);
+    assert.equal(uploadCalls.length, 9);
+
+    // 3) Removing 1 attachment frees a slot and triggers DELETE; adding a replacement (with retry) succeeds back to 9
+    const victim = composer.getState().attachments[8];
+    await composer.cancelAttachment(victim.itemId);
+    assert.equal(composer.getState().attachments.length, 8);
+    assert.ok(cancelCalls.includes(victim.uploadId), "Removing an attachment must cancel/DELETE its uploadId");
+
+    failOnceForName = "replacement.png";
+    await composer.enqueueFiles([makeFile("replacement.png", 512, "image/png")], { source: "picker" });
+    assert.equal(composer.getState().attachments.length, 9);
+    const failedRepl = composer.getState().attachments.find((a) => a.name === "replacement.png");
+    assert.equal(failedRepl.status, "failed");
+    // Retry failed item among 9 succeeds in-place (count stays 9)
+    await composer.retryAttachment(failedRepl.itemId);
+    const snapRetried = composer.getState();
+    assert.equal(snapRetried.attachments.length, 9);
+    assert.equal(snapRetried.uploadedCount, 9);
+    assert.equal(snapRetried.canSubmit, true);
+
+    // 4) Submitting 9 files succeeds and rotates batchId for the next message
+    composer.setText("Analyze all 9 files");
+    const subRes = await composer.submit();
+    assert.equal(subRes.submitted, true);
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].uploads.length, 9);
+
+    // Next upload uses a fresh batchId
+    await composer.enqueueFiles([makeFile("after-submit.txt")], { source: "picker" });
+    const nextBatchId = uploadCalls[uploadCalls.length - 1].batchId;
+    assert.notEqual(nextBatchId, firstBatchId, "batchId must rotate after submit");
+
+    // 5) Restoring a draft containing >9 attachments caps cleanly at 9
+    const oversizedDraftAtts = Array.from({ length: 12 }, (_, i) => ({
+      uploadId: `upl_draft_${i + 1}`,
+      uploadPath: `staged://upl_draft_${i + 1}`,
+      name: `draft-${i + 1}.txt`,
+      mimeType: "text/plain",
+      size: 64,
+      kind: "file",
+    }));
+    drafts.saveDraft("conv-cap-9", { text: "Draft text", attachments: oversizedDraftAtts });
+    const loadedDraft = drafts.loadDraft("conv-cap-9");
+    assert.equal(loadedDraft.attachments.length, 9, "draft-store sanitizeAttachmentsList must cap at 9");
+  } finally {
     composer.destroy();
     overlays.destroy();
     store.destroy();

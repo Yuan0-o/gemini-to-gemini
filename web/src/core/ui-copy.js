@@ -104,6 +104,7 @@ export const UI_COPY = deepFreeze({
     cancelUpload: "Cancel",
     retryUpload: "Retry",
     removeAttachment: "Remove attachment",
+    maxAttachmentsReached: "You can attach up to 9 files per message.",
   },
 
   streaming: {

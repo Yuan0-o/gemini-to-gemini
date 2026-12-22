@@ -2,6 +2,7 @@ import https from "node:https";
 import { normalizeProxyUrl, createProxyAgent } from "./proxy-net.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   createRelayError,
   isAllowedGoogleUrl,
   sanitizeMediaFilename,
@@ -210,6 +211,9 @@ export function buildStreamGenerateRequest({
   const normThinking = normalizeThinkingLevel(thinkingLevel);
   const normTools = normalizeRpcTools(tools);
   const normUploads = normalizeUploadEntries(uploads);
+  if (normUploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    throw createRelayError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.");
+  }
   const normGemId = String(gemId || "").trim();
   const isTemporary = Boolean(temporary);
   const useGoogleWire = wireFormat === "google";

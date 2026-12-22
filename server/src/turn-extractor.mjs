@@ -6,6 +6,7 @@ import {
   signMediaToken as relaySignMediaToken,
 } from "./relay-provider.mjs";
 import { synthesizeDocumentFiles, dropSynthesizedCodeFiles, stripFileExecutionSource, isCodeExecutionCard, mimeForFormat, healGeneratedFileMetadata, normalizeFileFormatBadge } from "./document-files.mjs";
+import { assetStreamUrl, getUserAssetStore } from "./user-asset-store.mjs";
 
 export { synthesizeDocumentFiles } from "./document-files.mjs";
 
@@ -16,7 +17,7 @@ export { synthesizeDocumentFiles } from "./document-files.mjs";
  * use this exact selector so anything extracted can also be downloaded.
  */
 export const GENERATED_FILE_CHIP_SELECTOR =
-  "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], a[download]";
+  "generated-file, generated-file-chip, file-preview-chip, file-download-chip, generated-file-senna-preview, remy-output-artifact-card, remy-artifact-card, [data-test-id*='generated-file'], [data-test-id*='file-chip'], [data-test-id*='download-file'], a[download]";
 export const GENERATED_FILE_NAME_SELECTOR =
   ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .artifact-title, .card-title, .title, .label";
 export const CLICK_ONLY_DOWNLOAD_BUTTON_SELECTOR =
@@ -2208,7 +2209,9 @@ function __createBrowserTurnExtractor() {
         : fileNode.querySelector(
             ".file-name-lr, [class*='file-name'], [class*='filename'], [data-test-id*='filename'], [data-test-id*='file-name'], .file-title, .artifact-title, .card-title, .title, .label"
           );
-      const typeEl = isAnchor ? null : fileNode.querySelector(".file-type-lr, [class*='file-type'], .subtitle");
+      const typeEl = isAnchor
+        ? null
+        : fileNode.querySelector(".file-type-lr, [class*='file-type'], .artifact-subtitle, .subtitle");
       const btnEl = isAnchor ? null : fileNode.querySelector("button[aria-label]");
       const iconImg = isAnchor ? null : fileNode.querySelector("img.file-icon-lr, img");
       if (iconImg) visitedMediaNodes.add(iconImg);
@@ -2228,8 +2231,41 @@ function __createBrowserTurnExtractor() {
           anchorEl?.href ||
           ""
       ).trim();
+      const normalizeWorkspaceExportUrl = (rawUrl, preferredExt = "") => {
+        const s = String(rawUrl || "").trim();
+        if (!s) return "";
+        const docMatch = s.match(
+          /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)(?:\/([^?#]*))?/i
+        );
+        if (docMatch) {
+          const kind = docMatch[1].toLowerCase();
+          const docId = docMatch[2];
+          const tail = String(docMatch[3] || "").toLowerCase();
+          if (tail.startsWith("export")) return s;
+          const validExport = ["pdf", "docx", "xlsx", "pptx", "csv", "tsv", "md", "txt", "html", "rtf", "odt", "ods", "odp"];
+          const ext = validExport.includes(preferredExt)
+            ? preferredExt
+            : preferredExt === "doc" ? "docx"
+            : preferredExt === "xls" ? "xlsx"
+            : preferredExt === "ppt" ? "pptx"
+            : kind === "spreadsheets" ? "xlsx"
+            : kind === "presentation" ? "pptx" : "docx";
+          return `https://docs.google.com/${kind}/d/${docId}/export?format=${ext}`;
+        }
+        const driveMatch = s.match(
+          /^https:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i
+        );
+        if (driveMatch) {
+          return `https://drive.google.com/uc?id=${driveMatch[1]}&export=download`;
+        }
+        if (/^https:\/\/(?:docs|drive)\.google\.com\//i.test(s)) {
+          if (/\/export\b|[?&]export=download\b/i.test(s)) return s;
+          return "";
+        }
+        return s;
+      };
       // Only keep URLs that can become a signed stream or a blob binding;
-      // never leak arbitrary hrefs into the DTO.
+      // never leak arbitrary hrefs or non-export Workspace HTML viewer URLs into the DTO.
       if (
         upstreamUrl &&
         !upstreamUrl.startsWith("blob:") &&
@@ -2237,6 +2273,7 @@ function __createBrowserTurnExtractor() {
       ) {
         upstreamUrl = "";
       }
+      const rawWorkspaceHref = upstreamUrl;
       upstreamUrl = resolveBlobMapUrl(upstreamUrl);
 
       const downloadAttrName = String(
@@ -2273,20 +2310,33 @@ function __createBrowserTurnExtractor() {
       const badgeExt = (() => {
         const aliases = {
           WORD: "docx", MICROSOFTWORD: "docx", WORDDOCUMENT: "docx", DOCXDOCUMENT: "docx",
+          GOOGLEDOCS: "docx", GOOGLEDOC: "docx", DOCS: "docx", DOCUMENT: "docx",
           DOCX: "docx", DOC: "doc", EXCEL: "xlsx", MICROSOFTEXCEL: "xlsx",
+          GOOGLESHEETS: "xlsx", GOOGLESHEET: "xlsx", SHEETS: "xlsx",
           SPREADSHEET: "xlsx", XLSX: "xlsx", XLS: "xls", POWERPOINT: "pptx",
+          GOOGLESLIDES: "pptx", GOOGLESLIDE: "pptx", SLIDES: "pptx",
           PRESENTATION: "pptx", PPTX: "pptx", PPT: "ppt", PDF: "pdf",
           CSV: "csv", TSV: "tsv", MARKDOWN: "md", MD: "md", TXT: "txt",
-          HTML: "html", JSON: "json", ZIP: "zip", RTF: "rtf",
+          HTML: "html", JSON: "json", ZIP: "zip", ARCHIVE: "zip", RTF: "rtf",
+          PNG: "png", JPG: "jpg", JPEG: "jpg", WEBP: "webp", GIF: "gif", SVG: "svg", IMAGE: "png",
+          MP4: "mp4", WEBM: "webm", VIDEO: "mp4",
+          MP3: "mp3", WAV: "wav", OGG: "ogg", AUDIO: "wav",
+          PYTHON: "py", PY: "py", JS: "js", JAVASCRIPT: "js", TS: "ts", CSS: "css", SQL: "sql", XML: "xml", YAML: "yaml", YML: "yml",
         };
         const compact = fileType.replace(/[^A-Z0-9]/g, "");
         if (aliases[compact]) return aliases[compact];
         for (const token of fileType.split(/[^A-Z0-9]+/).filter(Boolean)) {
           if (aliases[token]) return aliases[token];
         }
+        if (/docs\.google\.com\/spreadsheets\/d\//i.test(rawWorkspaceHref)) return "xlsx";
+        if (/docs\.google\.com\/presentation\/d\//i.test(rawWorkspaceHref)) return "pptx";
+        if (/docs\.google\.com\/document\/d\//i.test(rawWorkspaceHref)) return "docx";
         return /^[A-Z0-9]{2,6}$/.test(compact) && compact !== "FILE" ? compact.toLowerCase() : "";
       })();
-      const knownFilenameExt = /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip|rtf|epub|odt|ods|odp|png|jpe?g|gif|webp|mp3|mp4)$/i.test(filename || "");
+      if (upstreamUrl && !upstreamUrl.startsWith("blob:")) {
+        upstreamUrl = normalizeWorkspaceExportUrl(upstreamUrl, badgeExt);
+      }
+      const knownFilenameExt = /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip|rtf|epub|odt|ods|odp|png|jpe?g|gif|webp|svg|mp3|wav|ogg|mp4|webm|py|js|mjs|cjs|ts|tsx|jsx|css|sql|xml|ya?ml|sh|tar|gz|tgz|7z)$/i.test(filename || "");
       if (filename && badgeExt && !knownFilenameExt) {
         filename = `${filename.replace(/\.+$/, "")}.${badgeExt}`;
       }
@@ -2481,23 +2531,43 @@ function __createBrowserTurnExtractor() {
         return;
       }
 
-      // 2. Official Task-mode <remy-output-artifact-card>
-      if (tag === "remy-output-artifact-card" || cls.includes("remy-output-artifact-card")) {
+      // 2. Official Task-mode <remy-output-artifact-card> / <remy-artifact-card>
+      if (
+        tag === "remy-output-artifact-card" ||
+        tag === "remy-artifact-card" ||
+        cls.includes("remy-output-artifact-card") ||
+        cls.includes("remy-artifact-card")
+      ) {
         const linkEl = safeLowerTag(cardNode) === "a" ? cardNode : cardNode.querySelector("a[href]");
         const href = String(
           cardNode.getAttribute("href") || (linkEl ? linkEl.href || linkEl.getAttribute("href") : "") || ""
         ).trim();
-        const title = cleanTextNoIcons(cardNode.querySelector(".artifact-title, .title"));
-        const subtitle = cleanTextNoIcons(cardNode.querySelector(".artifact-subtitle, .subtitle"));
+        const title = cleanTextNoIcons(cardNode.querySelector(".artifact-title, .file-title, .card-title, .title"));
+        const subtitle = cleanTextNoIcons(cardNode.querySelector(".artifact-subtitle, .file-type-lr, [class*='file-type'], .subtitle"));
         const iconEl = cardNode.querySelector("img.artifact-icon, img");
         const thumbUrl = iconEl ? pickUpstreamUrl(iconEl, []) : "";
+        const isWorkspaceHref = /(?:docs|drive|sheets|slides)\.google\.com\/(?:document\/d\/|spreadsheets\/d\/|presentation\/d\/|file\/d\/|uc\b)/i.test(href);
+        const isGoogleAssetHref = /^https:\/\/[^/]*(?:googleusercontent\.com|usercontent\.google\.com|storage\.googleapis\.com)\//i.test(href);
+        const hasDownloadBtn = Boolean(
+          cardNode.querySelector(
+            "button[aria-label*='Download' i], button[aria-label*='Export' i], button[aria-label*='下载'], button[aria-label*='导出'], a[download], .download-icon-button"
+          )
+        );
+        const hasKnownFileExt = /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip|rtf|epub|odt|ods|odp|png|jpe?g|webp|gif|svg|mp4|webm|mp3|wav|ogg|py|js|mjs|cjs|ts|tsx|jsx|css|sql|xml|ya?ml|sh|tar|gz|tgz|7z)(?:[?#]|$)/i.test(`${title} ${href}`);
+        const hasFileTypeSubtitle = /\b(?:docx?|xlsx?|pptx?|pdf|csv|tsv|zip|html?|markdown|md|txt|json|rtf|google\s+(?:docs?|sheets?|slides?)|word|excel|powerpoint|spreadsheet|presentation|image|png|jpe?g|webp|gif|svg|video|mp4|webm|audio|mp3|wav|ogg|python|archive)\b/i.test(subtitle);
+        const isExternalWebArticle =
+          Boolean(href) &&
+          /^https?:\/\//i.test(href) &&
+          !isWorkspaceHref &&
+          !isGoogleAssetHref &&
+          !hasDownloadBtn &&
+          !hasKnownFileExt &&
+          !hasFileTypeSubtitle;
         const cardType = /(?:docs|drive|sheets|slides)\.google\.com\//i.test(href) ? "workspace" : "web";
-        // Artifact cards that point at a document/export are downloadable
-        // files in addition to rich cards.
-        if (
-          /\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|md|txt|html?|json|zip)(?:[?#]|$)/i.test(`${title} ${href}`) ||
-          /docs\.google\.com\/[^?#]*\/export\b|drive\.google\.com\/uc\b[^?#]*export=download/i.test(href)
-        ) {
+        // Extract as downloadable generated file whenever the Task artifact card
+        // carries a download/export button, known file extension, file-type subtitle
+        // badge, or Google Workspace/Drive/usercontent document URL (excluding pure web articles).
+        if (!isExternalWebArticle && (hasDownloadBtn || hasKnownFileExt || hasFileTypeSubtitle || isWorkspaceHref || isGoogleAssetHref)) {
           extractGeneratedFile(cardNode, { source: "artifact" });
         }
         const dedupeKey = `${cardType}|${href || title}`;
@@ -3834,7 +3904,7 @@ function __createBrowserTurnExtractor() {
     }
     for (const extraCard of findDeepAll(
       rootEl,
-      "youtube-card, yt-card, base-video, maps-card, place-card, map-place-card, workspace-card, drive-card, docs-card, gmail-card, calendar-card, remy-output-artifact-card, web-card, link-preview-card, rich-card, [data-card-type], [data-rich-card], .youtube-card, .base-video-card, .maps-card, .place-card, .workspace-card, .remy-output-artifact-card, .rich-card"
+      "youtube-card, yt-card, base-video, maps-card, place-card, map-place-card, workspace-card, drive-card, docs-card, gmail-card, calendar-card, remy-output-artifact-card, remy-artifact-card, web-card, link-preview-card, rich-card, [data-card-type], [data-rich-card], .youtube-card, .base-video-card, .maps-card, .place-card, .workspace-card, .remy-output-artifact-card, .remy-artifact-card, .rich-card"
     )) {
       extractRichCard(extraCard);
     }
@@ -5033,7 +5103,11 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
     const wasBlobSource = blobResolution.wasBlob;
     if (wasBlobSource && blobResolution.resolved) stats.blobResolved += 1;
     const existingStreamUrl =
-      typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
+      typeof raw.streamUrl === "string" &&
+      (raw.streamUrl.startsWith("/api/gemini/media/") || raw.streamUrl.startsWith("/api/gemini/assets/"))
+        ? raw.streamUrl
+        : "";
+    const existingAssetId = String(raw.assetId || "").trim();
 
     let streamUrl = "";
     const urlExt = inferMediaExtFromUrl(upstreamUrl);
@@ -5068,7 +5142,14 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       String(raw.mediaId || "").trim() ||
       createStableId("med", `${turnSeed}|media|${rawKind}|${i}`);
 
-    if (upstreamUrl) {
+    if (existingAssetId && existingStreamUrl.startsWith("/api/gemini/assets/")) {
+      if (seen.has(existingStreamUrl)) {
+        noteDrop(rawKind, "duplicate", existingStreamUrl);
+        continue;
+      }
+      seen.add(existingStreamUrl);
+      streamUrl = existingStreamUrl;
+    } else if (upstreamUrl) {
       if (!isAllowedGoogleUrl(upstreamUrl)) {
         // Strictly drop non-allowlisted / SSRF / data: / blob: / javascript: URLs,
         // but count and surface the drop instead of losing media silently.
@@ -5187,7 +5268,11 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
       fallbackUrl = fife.fallbackUrl;
     }
     const existingStreamUrl =
-      typeof raw.streamUrl === "string" && raw.streamUrl.startsWith("/api/gemini/media/") ? raw.streamUrl : "";
+      typeof raw.streamUrl === "string" &&
+      (raw.streamUrl.startsWith("/api/gemini/media/") || raw.streamUrl.startsWith("/api/gemini/assets/"))
+        ? raw.streamUrl
+        : "";
+    const existingAssetId = String(raw.assetId || "").trim();
 
     const mediaId =
       String(raw.mediaId || "").trim() ||
@@ -5345,7 +5430,30 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
       raw.upstreamUrl || raw.url || raw.href || raw._upstreamUrl || ""
     ).trim();
     const blobResolution = resolveBlobUpstream(rawUpstream, options);
-    const upstreamUrl = blobResolution.url;
+    let upstreamUrl = blobResolution.url;
+    // Normalize Google Docs/Sheets/Slides/Drive HTML viewer URLs to direct
+    // export/download endpoints so media-stream-relay never gets 401 text/html.
+    if (upstreamUrl && /^https:\/\/(?:docs|drive)\.google\.com\//i.test(upstreamUrl)) {
+      const dm = upstreamUrl.match(
+        /^https:\/\/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)(?:\/([^?#]*))?/i
+      );
+      const gm = upstreamUrl.match(/^https:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+      if (dm && !String(dm[3] || "").toLowerCase().startsWith("export")) {
+        const k = dm[1].toLowerCase();
+        const exportFmt = ["pdf", "docx", "xlsx", "pptx", "csv", "tsv", "md", "txt", "html", "rtf", "odt", "ods", "odp"].includes(format)
+          ? format
+          : format === "doc" ? "docx"
+          : format === "xls" ? "xlsx"
+          : format === "ppt" ? "pptx"
+          : k === "spreadsheets" ? "xlsx"
+          : k === "presentation" ? "pptx" : "docx";
+        upstreamUrl = `https://docs.google.com/${k}/d/${dm[2]}/export?format=${exportFmt}`;
+      } else if (gm) {
+        upstreamUrl = `https://drive.google.com/uc?id=${gm[1]}&export=download`;
+      } else if (!/\/export\b|[?&]export=download\b/i.test(upstreamUrl)) {
+        upstreamUrl = "";
+      }
+    }
     const blobMime = blobResolution.resolved ? blobResolution.mimeType : "";
     const specificMime = [blobMime, healed.mimeType, raw.mimeType]
       .map((m) => String(m || "").trim())
@@ -5982,4 +6090,144 @@ export function normalizeConversationTurns(rawTurns, options = {}) {
     }
     return turn;
   });
+}
+
+/**
+ * Capture real bytes for unresolved in-page `blob:https://gemini.google.com/...`
+ * media rendered on `<model-response>` `<img>`/`<video>`/`<audio>` (e.g. Task-mode
+ * inline blobs with no separate HTTPS network response in `_recentGoogleMedia`),
+ * store them into `UserAssetStore` (`source: "generated-media"`), and bind
+ * `assetId` + `streamUrl` so `normalizeExtractedTurn` preserves them cleanly.
+ */
+export async function captureUnresolvedBlobMediaFromPage(
+  page,
+  rawTurn,
+  { runtime = null, userId = "", cid = "", turnIndex = 0, assetStore = undefined, maxBytes = 50 * 1024 * 1024 } = {}
+) {
+  if (!page || typeof page.evaluate !== "function" || !rawTurn || typeof rawTurn !== "object") {
+    return rawTurn;
+  }
+  if (rawTurn.role !== "model" && rawTurn.role !== "assistant") return rawTurn;
+  const mediaList = Array.isArray(rawTurn.media) ? rawTurn.media : [];
+  if (mediaList.length === 0) return rawTurn;
+  const owner = String(userId || "").trim();
+  const cleanCid = String(cid || "").trim().replace(/^c_/, "");
+  if (!owner) return rawTurn;
+  const store = assetStore === false ? null : assetStore || getUserAssetStore();
+  if (!store || typeof store.put !== "function") return rawTurn;
+
+  const slotId = String(runtime?.slotId || "").trim();
+  const turnSeed = `${slotId}|${cleanCid}|${Number.isInteger(turnIndex) ? turnIndex : 0}|model`;
+  let mutated = false;
+  const nextMedia = [];
+
+  for (let i = 0; i < mediaList.length; i += 1) {
+    const raw = mediaList[i];
+    if (!raw || typeof raw !== "object") {
+      nextMedia.push(raw);
+      continue;
+    }
+    const rawKind = String(raw.kind || "image").trim().toLowerCase();
+    const rawUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
+    if (!rawUrl.startsWith("blob:") || (rawKind !== "image" && rawKind !== "video" && rawKind !== "audio")) {
+      nextMedia.push(raw);
+      continue;
+    }
+    // If runtime already mapped this blob: URL to a Google HTTPS URL, let normal path sign it
+    const mapped = resolveBlobUpstream(rawUrl, { runtime });
+    if (mapped.resolved && isAllowedGoogleUrl(mapped.url)) {
+      nextMedia.push(raw);
+      continue;
+    }
+    try {
+      const captured = await page
+        .evaluate(
+          async ({ blobUrl, limit }) => {
+            try {
+              const r = await fetch(blobUrl);
+              if (!r.ok) return null;
+              const blob = await r.blob();
+              if (!blob || blob.size <= 0 || blob.size > limit) return null;
+              const ab = await blob.arrayBuffer();
+              const bytes = new Uint8Array(ab);
+              let binary = "";
+              const chunk = 0x8000;
+              for (let offset = 0; offset < bytes.length; offset += chunk) {
+                binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+              }
+              return { b64: btoa(binary), mimeType: String(blob.type || "") };
+            } catch {
+              return null;
+            }
+          },
+          { blobUrl: rawUrl, limit: maxBytes }
+        )
+        .catch(() => null);
+      if (captured?.b64) {
+        const buffer = Buffer.from(captured.b64, "base64");
+        if (buffer.length > 0 && buffer.length <= maxBytes) {
+          const defaultMime =
+            rawKind === "video" ? "video/mp4" : rawKind === "audio" ? "audio/mpeg" : "image/png";
+          const mimeType = sanitizeMimeType(captured.mimeType || raw.mimeType || defaultMime, defaultMime);
+          const ext = MIME_TO_EXT[mimeType] || (rawKind === "video" ? "mp4" : rawKind === "audio" ? "mp3" : "png");
+          const filename = sanitizeMediaFilename(
+            raw.filename || raw.name || `${rawKind}-${i + 1}.${ext}`,
+            `${rawKind}-${i + 1}.${ext}`
+          );
+          const mediaId =
+            String(raw.mediaId || "").trim() || createStableId("med", `${turnSeed}|media|${rawKind}|${i}`);
+          const meta = store.put({
+            ownerUserId: owner,
+            slotId,
+            cid: cleanCid,
+            turnIndex: Number.isInteger(turnIndex) ? turnIndex : 0,
+            itemIndex: i,
+            slotKind: "media",
+            mediaId,
+            filename,
+            mimeType,
+            kind: rawKind,
+            source: "generated-media",
+            buffer,
+          });
+          if (meta?.assetId) {
+            mutated = true;
+            nextMedia.push({
+              ...raw,
+              mediaId,
+              assetId: meta.assetId,
+              mimeType: meta.mimeType,
+              filename: meta.filename,
+              upstreamUrl: "",
+              url: "",
+              src: "",
+              streamUrl: assetStreamUrl(meta.assetId),
+            });
+            continue;
+          }
+        }
+      }
+    } catch {}
+    nextMedia.push(raw);
+  }
+
+  if (!mutated) return rawTurn;
+  const nextUnres = rawTurn.unresolvedBlobMedia && typeof rawTurn.unresolvedBlobMedia === "object"
+    ? { ...rawTurn.unresolvedBlobMedia }
+    : { image: 0, video: 0, audio: 0, file: 0, total: 0 };
+  const remainingByKind = { image: 0, video: 0, audio: 0 };
+  for (const m of nextMedia) {
+    const u = String(m?.upstreamUrl || m?.url || m?.src || "").trim();
+    const k = String(m?.kind || "image").trim().toLowerCase();
+    if (u.startsWith("blob:") && k in remainingByKind) remainingByKind[k] += 1;
+  }
+  nextUnres.image = remainingByKind.image;
+  nextUnres.video = remainingByKind.video;
+  nextUnres.audio = remainingByKind.audio;
+  nextUnres.total = nextUnres.image + nextUnres.video + nextUnres.audio + (Number(nextUnres.file) || 0);
+  return {
+    ...rawTurn,
+    media: nextMedia,
+    unresolvedBlobMedia: nextUnres,
+  };
 }

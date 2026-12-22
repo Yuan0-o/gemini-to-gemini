@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import express from "express";
 import { createMediaStreamRelay } from "./media-stream-relay.mjs";
-import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
+import { MAX_ATTACHMENTS_PER_MESSAGE, createUploadStreamRelay } from "./upload-stream-relay.mjs";
 import { ensurePendingUserTurn } from "./pending-turn.mjs";
 import { slotNickname } from "./slot-nickname.mjs";
 import {
@@ -21,6 +21,7 @@ import {
   compareConversationOrder,
   createSlotError,
   formatSafeErrorResponse,
+  prepareConversationsForChronologicalSort,
 } from "./slot-pool.mjs";
 import {
   getAllowedLocalSlotIds,
@@ -1851,12 +1852,31 @@ export function createWorkspaceRouter({
       taskTakeoverAvailable,
     };
   };
+  const isTaskConversationItem = (it) => {
+    if (!it || typeof it !== "object") return false;
+    if (String(it.mode || "").trim().toLowerCase() === "task") return true;
+    if (it.hasTask === true) return true;
+    if (typeof it.url === "string" && /\/agent\//i.test(it.url)) return true;
+    return false;
+  };
+
   // An existing conversation already known to be a task (logical record,
-  // active task stream job, or local cache) may continue / open its computer
+  // user_conversations.mode, active task stream job, or local cache) may continue / open its computer
   // even when the upstream toggle is not visible on the current page.
   const isKnownTaskConversation = (ctx, cid) => {
     if (normalizeChatMode(ctx?.logicalConv?.mode) === "task") return true;
     const cleanCid = normalizeCid(cid);
+    if (cleanCid && ctx?.runtime?.isKnownTaskCid?.(cleanCid)) return true;
+    if (cleanCid && dbHandle) {
+      try {
+        const row = dbHandle
+          .prepare(
+            "SELECT mode FROM user_conversations WHERE slot_id = ? AND cid IN (?, ?) AND deleted_at IS NULL LIMIT 1"
+          )
+          .get(String(ctx?.slotId || ""), cleanCid, `c_${cleanCid}`);
+        if (String(row?.mode || "").trim().toLowerCase() === "task") return true;
+      } catch {}
+    }
     if (cleanCid) {
       for (const job of streamJobs.values()) {
         if (
@@ -1926,20 +1946,38 @@ export function createWorkspaceRouter({
     const out = [];
     const seen = new Set();
     const kindCounts = new Map();
+    const stagedList = Array.isArray(stagedFiles) ? stagedFiles : [];
     // assetId is only claimed when the staged bytes are in hand (they are
     // persisted to the user asset store on successful send); RPC-path
     // uploads without staged bytes never get a dangling assetId.
-    const stagedIds = new Set(
-      (Array.isArray(stagedFiles) ? stagedFiles : [])
-        .map((f) => String(f?.uploadId || "").trim())
-        .filter(Boolean)
-    );
+    const stagedById = new Map();
+    for (const f of stagedList) {
+      const uid = String(f?.uploadId || "").trim();
+      if (uid) stagedById.set(uid, f);
+    }
     const addMeta = (item) => {
       if (!item || typeof item !== "object") return;
-      const name = String(item.name || item.filename || item.originalName || "").trim();
+      const uploadId = String(item.uploadId || "").trim();
+      const matchedStaged = uploadId ? stagedById.get(uploadId) || null : null;
+      const name = String(
+        item.name || item.filename || item.originalName || matchedStaged?.name || matchedStaged?.filename || ""
+      ).trim();
       if (!name) return;
-      const mimeType = String(item.mimeType || item.mime || item.type || "application/octet-stream").trim();
-      const size = Number.isFinite(Number(item.size)) ? Math.max(0, Math.floor(Number(item.size))) : 0;
+      const rawMime = String(item.mimeType || item.mime || item.type || "").trim();
+      const mimeType =
+        (rawMime && rawMime !== "application/octet-stream"
+          ? rawMime
+          : String(matchedStaged?.mimeType || rawMime || "application/octet-stream")).trim();
+      const rawSize = Number(item.size);
+      const stagedSize = Buffer.isBuffer(matchedStaged?.buffer)
+        ? matchedStaged.buffer.length
+        : Number(matchedStaged?.size);
+      const size =
+        Number.isFinite(rawSize) && rawSize > 0
+          ? Math.floor(rawSize)
+          : Number.isFinite(stagedSize) && stagedSize > 0
+            ? Math.floor(stagedSize)
+            : 0;
       const inferredKind = mimeType.startsWith("image/")
         ? "image"
         : mimeType.startsWith("video/")
@@ -1948,18 +1986,24 @@ export function createWorkspaceRouter({
             ? "audio"
             : "file";
       const kind = String(item.kind || inferredKind).trim().toLowerCase() || "file";
-      const key = `${name}|${mimeType}|${size}`;
+      const itemMediaId = String(item.mediaId || "").trim();
+      // Never collapse two distinct same-size attachments (e.g. two pasted screenshots);
+      // dedupe strictly by uploadId/mediaId when available.
+      const key = uploadId
+        ? `u:${uploadId}`
+        : itemMediaId
+          ? `m:${itemMediaId}`
+          : `f:${name}|${mimeType}|${size}|${out.length}`;
       if (seen.has(key)) return;
       seen.add(key);
       const kindOrdinal = kindCounts.get(kind) || 0;
       kindCounts.set(kind, kindOrdinal + 1);
-      const uploadId = String(item.uploadId || "").trim();
       const assetId =
-        ownerUserId && uploadId && (stagedIds.has(uploadId) || Buffer.isBuffer(item.buffer))
+        ownerUserId && uploadId && (stagedById.has(uploadId) || Buffer.isBuffer(item.buffer))
           ? userAssetIdFor(ownerUserId, `upload|${uploadId}`)
           : String(item.assetId || "");
       out.push({
-        mediaId: String(item.mediaId || item.uploadId || "").slice(0, 120),
+        mediaId: String(itemMediaId || uploadId || "").slice(0, 120),
         ...(assetId ? { assetId } : {}),
         ...(Number.isInteger(turnIndex) && turnIndex >= 0 ? { turnIndex } : {}),
         itemIndex: out.length,
@@ -1971,7 +2015,7 @@ export function createWorkspaceRouter({
       });
     };
     if (Array.isArray(uploads)) uploads.forEach(addMeta);
-    if (Array.isArray(stagedFiles)) stagedFiles.forEach(addMeta);
+    stagedList.forEach(addMeta);
     return out;
   };
 
@@ -1982,6 +2026,7 @@ export function createWorkspaceRouter({
     if (!resolvedAssetStore || !Array.isArray(stagedFiles) || stagedFiles.length === 0) return 0;
     const cleanCid = normalizeCid(cid);
     if (!cleanCid) return 0;
+    const assetOwnerId = ctx.effectiveOwnerUserId || ctx.userId;
     let stored = 0;
     const kindCounts = new Map();
     const resolvedTurnIndex = Number.isInteger(turnIndex) && turnIndex >= 0 ? turnIndex : -1;
@@ -1998,7 +2043,7 @@ export function createWorkspaceRouter({
         const kindOrdinal = kindCounts.get(kind) || 0;
         kindCounts.set(kind, kindOrdinal + 1);
         const meta = resolvedAssetStore.put({
-          ownerUserId: ctx.userId,
+          ownerUserId: assetOwnerId,
           slotId: slotId || ctx.slotId,
           cid: cleanCid,
           turnIndex: resolvedTurnIndex,
@@ -2244,76 +2289,333 @@ export function createWorkspaceRouter({
     return healTurns(out);
   };
 
-  // Heal turns whose attachments were lost (upstream extraction missed the
-  // chips / older cache snapshots): persisted attachmentsMeta from the
-  // clean timeline is the durable record of what the user uploaded.
-  const mergeAttachmentsMetaIntoTurns = (cid, turns) => {
-    if (!migrationManager || !Array.isArray(turns) || turns.length === 0) return turns;
+  // Authoritative asset-first healing for user attachments: gathers durable
+  // upload metadata from BOTH `migrationManager.getCleanTimeline(cid)` AND
+  // `UserAssetStore`, always upgrades ephemeral `/api/gemini/media/...` URLs
+  // to durable `/api/gemini/assets/:assetId` (with original filenames), matches
+  // across reordered mixed turns by (assetId/mediaId -> non-generic name+kind ->
+  // (kind, kindOrdinal) -> itemIndex), and unions any missing durable items
+  // (e.g. non-image PDF/DOCX chips omitted by upstream DOM).
+  const GENERIC_ATT_NAME_RE =
+    /^(?:uploaded[-_ ]?image(?:\.[a-z0-9]+)?|attachment(?:\.[a-z0-9]+)?|asset(?:\.[a-z0-9]+)?|image(?:\.[a-z0-9]+)?|file(?:\.[a-z0-9]+)?)$/i;
+  const isGenericAttName = (name = "") => {
+    const s = String(name ?? "").trim();
+    return !s || GENERIC_ATT_NAME_RE.test(s);
+  };
+  const inferAttKind = (att = {}) => {
+    const k = String(att?.kind || "").trim().toLowerCase();
+    if (k === "image" || k === "video" || k === "audio" || k === "file") return k;
+    const mime = String(att?.mimeType || "").trim().toLowerCase();
+    if (mime.startsWith("image/")) return "image";
+    if (mime.startsWith("video/")) return "video";
+    if (mime.startsWith("audio/")) return "audio";
+    return "file";
+  };
+
+  const mergeAttachmentsMetaIntoTurns = (
+    cid,
+    turns,
+    { upstreamCid = "", slotId = "", ownerUserId = "" } = {}
+  ) => {
+    if (!Array.isArray(turns) || turns.length === 0) return turns;
     let timeline = [];
-    try { timeline = migrationManager.getCleanTimeline(cid) || []; } catch { return turns; }
-    const metaUserTurns = timeline.filter(
-      (t) => t?.role === "user" && Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0,
+    if (migrationManager) {
+      try {
+        timeline = migrationManager.getCleanTimeline(cid) || [];
+      } catch {
+        timeline = [];
+      }
+    }
+    const allTimelineUsers = timeline.filter((x) => x?.role === "user");
+    const metaUserTurns = allTimelineUsers.filter(
+      (t) => Array.isArray(t.attachmentsMeta) && t.attachmentsMeta.length > 0
     );
-    if (metaUserTurns.length === 0) return turns;
+    const candidateCids = Array.from(
+      new Set([cid, upstreamCid].map(normalizeCid).filter(Boolean))
+    );
+    const totalInputUsers = turns.filter((t) => t?.role === "user").length;
     let userOrdinal = -1;
-    return turns.map((t) => {
+
+    return turns.map((t, idx) => {
       if (t?.role !== "user") return t;
       userOrdinal += 1;
-      const existingAtts = Array.isArray(t.userAttachments) ? t.userAttachments : [];
-      const needsHeal =
-        existingAtts.length === 0 ||
-        existingAtts.some((a) => !a?.streamUrl && !a?.assetId);
-      if (!needsHeal) return t;
+      const tIdx = Number.isInteger(t.turnIndex) && t.turnIndex >= 0 ? t.turnIndex : idx;
       const prompt = String(t.markdown || "").trim();
-      const allUser = timeline.filter((x) => x?.role === "user");
-      const byOrdinal = allUser[userOrdinal];
-      const candidate =
-        byOrdinal && Array.isArray(byOrdinal.attachmentsMeta) && byOrdinal.attachmentsMeta.length > 0 &&
+
+      // 1. Collect durable descriptors from clean timeline
+      const byOrdinal = allTimelineUsers[userOrdinal];
+      const timelineCandidate =
+        byOrdinal &&
+        Array.isArray(byOrdinal.attachmentsMeta) &&
+        byOrdinal.attachmentsMeta.length > 0 &&
         (!prompt || String(byOrdinal.markdown || "").trim() === prompt)
           ? byOrdinal
           : metaUserTurns.find((e) => prompt && String(e.markdown || "").trim() === prompt);
-      if (!candidate) return t;
-      const metaAtts = candidate.attachmentsMeta.map((a, i) => {
-        const live = a.assetId && resolvedAssetStore ? resolvedAssetStore.getMeta(a.assetId) : null;
-        const stub = !live && a.assetId && resolvedAssetStore ? resolvedAssetStore.getStubMeta?.(a.assetId) : null;
-        const hasRecord = Boolean(a.assetId && (!resolvedAssetStore || live || stub));
-        const assetExpired = Boolean(
-          stub &&
-            String(stub.source || "").toLowerCase() === "upload" &&
-            String(stub.kind || "file").toLowerCase() === "file"
-        );
-        return {
-          mediaId: String(a.mediaId || ""),
-          ...(a.assetId ? { assetId: String(a.assetId) } : {}),
-          kind: String(a.kind || "file"),
-          name: String(a.name || "attachment"),
-          mimeType: String(a.mimeType || "application/octet-stream"),
-          size: Number(a.size) || null,
-          turnIndex: Number.isInteger(t.turnIndex) ? t.turnIndex : -1,
-          itemIndex: Number.isInteger(a.itemIndex) && a.itemIndex >= 0 ? a.itemIndex : i,
-          ...(Number.isInteger(a.kindOrdinal) && a.kindOrdinal >= 0 ? { kindOrdinal: a.kindOrdinal } : {}),
-          slotKind: "userAttachment",
-          streamUrl: hasRecord ? assetStreamUrl(a.assetId) : "",
-          ...(assetExpired ? { assetExpired: true } : {}),
-        };
+
+      const durableByKey = new Map();
+      const durableList = [];
+      const pushDurable = (entry) => {
+        if (!entry) return;
+        const key = entry.assetId
+          ? `a:${entry.assetId}`
+          : entry.mediaId
+            ? `m:${entry.mediaId}`
+            : `i:${entry.itemIndex}|${entry.name}`;
+        if (durableByKey.has(key)) return;
+        durableByKey.set(key, entry);
+        durableList.push(entry);
+      };
+
+      const resolveStoreRecord = (a) => {
+        if (!resolvedAssetStore) return { live: null, stub: null };
+        let live = a?.assetId ? resolvedAssetStore.getMeta(a.assetId) : null;
+        let stub = !live && a?.assetId ? resolvedAssetStore.getStubMeta?.(a.assetId) : null;
+        if (!live && !stub && a?.mediaId) {
+          for (const c of candidateCids) {
+            live = resolvedAssetStore.findByMedia({ cid: c, mediaId: a.mediaId, slotId });
+            if (live) break;
+            stub = resolvedAssetStore.findStubByMedia?.({ cid: c, mediaId: a.mediaId, slotId });
+            if (stub) break;
+          }
+        }
+        return { live, stub };
+      };
+
+      if (timelineCandidate) {
+        const kindCounts = new Map();
+        timelineCandidate.attachmentsMeta.forEach((a, i) => {
+          const { live, stub } = resolveStoreRecord(a);
+          const rec = live || stub;
+          const resolvedAssetId = String(rec?.assetId || a.assetId || "").trim();
+          const hasRecord = Boolean(resolvedAssetId && (!resolvedAssetStore || live || stub));
+          const assetExpired = Boolean(
+            stub &&
+              String(stub.source || "").toLowerCase() === "upload" &&
+              String(stub.kind || "file").toLowerCase() === "file"
+          );
+          const kind = inferAttKind(rec || a);
+          const seqOrd = kindCounts.get(kind) || 0;
+          kindCounts.set(kind, seqOrd + 1);
+          const kindOrdinal =
+            Number.isInteger(Number(rec?.kindOrdinal)) && Number(rec.kindOrdinal) >= 0
+              ? Number(rec.kindOrdinal)
+              : Number.isInteger(Number(a.kindOrdinal)) && Number(a.kindOrdinal) >= 0
+                ? Number(a.kindOrdinal)
+                : seqOrd;
+          const itemIndex =
+            Number.isInteger(Number(rec?.itemIndex)) && Number(rec.itemIndex) >= 0
+              ? Number(rec.itemIndex)
+              : Number.isInteger(Number(a.itemIndex)) && Number(a.itemIndex) >= 0
+                ? Number(a.itemIndex)
+                : i;
+          pushDurable({
+            mediaId: String(rec?.mediaId || a.mediaId || ""),
+            ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+            kind,
+            name: String(rec?.filename || a.name || "attachment"),
+            mimeType: String(rec?.mimeType || a.mimeType || "application/octet-stream"),
+            size: Number(rec?.size) > 0 ? Number(rec.size) : (Number(a.size) || null),
+            turnIndex: tIdx,
+            itemIndex,
+            kindOrdinal,
+            slotKind: "userAttachment",
+            streamUrl: hasRecord ? assetStreamUrl(resolvedAssetId) : "",
+            ...(assetExpired ? { assetExpired: true } : {}),
+          });
+        });
+      }
+
+      // 2. Collect durable descriptors directly from UserAssetStore for this turn
+      if (resolvedAssetStore && typeof resolvedAssetStore.listForConversationTurn === "function") {
+        const storeMatches = [];
+        for (const c of candidateCids) {
+          const found = resolvedAssetStore.listForConversationTurn({
+            cid: c,
+            slotId,
+            ownerUserId,
+            slotKind: "userAttachment",
+            turnIndex: tIdx,
+            includeStubs: true,
+          });
+          if (found.length) storeMatches.push(...found);
+        }
+        if (storeMatches.length === 0 && totalInputUsers === 1 && userOrdinal === 0) {
+          for (const c of candidateCids) {
+            const legacy = resolvedAssetStore
+              .listForConversationTurn({
+                cid: c,
+                slotId,
+                ownerUserId,
+                slotKind: "userAttachment",
+                turnIndex: -1,
+                includeStubs: true,
+              })
+              .filter((m) => Number(m.turnIndex) < 0);
+            if (legacy.length) storeMatches.push(...legacy);
+          }
+        }
+        const kindCounts = new Map();
+        for (const rec of storeMatches) {
+          const kind = inferAttKind(rec);
+          const seqOrd = kindCounts.get(kind) || 0;
+          kindCounts.set(kind, seqOrd + 1);
+          const kindOrdinal =
+            Number.isInteger(Number(rec.kindOrdinal)) && Number(rec.kindOrdinal) >= 0
+              ? Number(rec.kindOrdinal)
+              : seqOrd;
+          const itemIndex =
+            Number.isInteger(Number(rec.itemIndex)) && Number(rec.itemIndex) >= 0
+              ? Number(rec.itemIndex)
+              : durableList.length;
+          const assetExpired = Boolean(
+            rec.hasBytes === false &&
+              String(rec.source || "").toLowerCase() === "upload" &&
+              String(rec.kind || "file").toLowerCase() === "file"
+          );
+          pushDurable({
+            mediaId: String(rec.mediaId || ""),
+            assetId: String(rec.assetId || ""),
+            kind,
+            name: String(rec.filename || "attachment"),
+            mimeType: String(rec.mimeType || "application/octet-stream"),
+            size: Number(rec.size) > 0 ? Number(rec.size) : null,
+            turnIndex: tIdx,
+            itemIndex,
+            kindOrdinal,
+            slotKind: "userAttachment",
+            streamUrl: assetStreamUrl(rec.assetId),
+            ...(assetExpired ? { assetExpired: true } : {}),
+          });
+        }
+      }
+
+      if (durableList.length === 0) return t;
+      durableList.sort((a, b) => (a.itemIndex ?? 0) - (b.itemIndex ?? 0));
+
+      const existingAtts = Array.isArray(t.userAttachments) ? t.userAttachments : [];
+      if (existingAtts.length === 0) {
+        return { ...t, userAttachments: durableList };
+      }
+
+      // Compute per-kind ordinals on existing DOM attachments and upgrade EVERY
+      // attachment (even those with ephemeral /api/gemini/media/... URLs!) to
+      // its durable UserAssetStore record, then union any missing durable items.
+      const existingKindCounts = new Map();
+      const existingEntries = existingAtts.map((a, i) => {
+        const kind = inferAttKind(a);
+        const seqOrd = existingKindCounts.get(kind) || 0;
+        existingKindCounts.set(kind, seqOrd + 1);
+        const kindOrdinal =
+          Number.isInteger(Number(a?.kindOrdinal)) && Number(a.kindOrdinal) >= 0
+            ? Number(a.kindOrdinal)
+            : seqOrd;
+        return { att: a, kind, kindOrdinal, idx: i };
       });
-      if (existingAtts.length === 0) return { ...t, userAttachments: metaAtts };
-      // Heal existing attachments in place from durable meta (assetId /
-      // streamUrl) matched by name, then by position.
+
+      const usedDurable = new Set();
+      const merged = [];
+
+      const pickDurableMatch = (entry) => {
+        const a = entry.att || {};
+        const aAssetId = String(a.assetId || "").trim();
+        const aMediaId = String(a.mediaId || a.id || "").trim();
+        const aName = String(a.name || a.filename || "").trim();
+        const aNameLower = aName.toLowerCase();
+
+        // 1. Exact assetId or mediaId
+        for (let j = 0; j < durableList.length; j += 1) {
+          if (usedDurable.has(j)) continue;
+          const m = durableList[j];
+          if (
+            (aAssetId && m.assetId === aAssetId) ||
+            (aMediaId && m.mediaId && m.mediaId === aMediaId)
+          ) {
+            return j;
+          }
+        }
+        // 2. Non-generic exact name + kind
+        if (!isGenericAttName(aName)) {
+          for (let j = 0; j < durableList.length; j += 1) {
+            if (usedDurable.has(j)) continue;
+            const m = durableList[j];
+            if (m.name.toLowerCase() === aNameLower && m.kind === entry.kind) {
+              return j;
+            }
+          }
+        }
+        // 3. Same (kind, kindOrdinal)
+        for (let j = 0; j < durableList.length; j += 1) {
+          if (usedDurable.has(j)) continue;
+          const m = durableList[j];
+          if (m.kind === entry.kind && m.kindOrdinal === entry.kindOrdinal) {
+            return j;
+          }
+        }
+        // 4. Exact itemIndex fallback
+        for (let j = 0; j < durableList.length; j += 1) {
+          if (usedDurable.has(j)) continue;
+          const m = durableList[j];
+          if (m.itemIndex === entry.idx && m.kind === entry.kind) {
+            return j;
+          }
+        }
+        return -1;
+      };
+
+      for (const entry of existingEntries) {
+        const a = entry.att || {};
+        const matchIdx = pickDurableMatch(entry);
+        if (matchIdx < 0) {
+          merged.push({ ...a, _orderKey: durableList.length + entry.idx });
+          continue;
+        }
+        usedDurable.add(matchIdx);
+        const m = durableList[matchIdx];
+        const aName = String(a.name || a.filename || "").trim();
+        const resolvedName =
+          isGenericAttName(aName) && !isGenericAttName(m.name)
+            ? m.name
+            : !isGenericAttName(m.name) && m.assetId
+              ? m.name
+              : aName || m.name;
+        const aMime = String(a.mimeType || "").trim();
+        const resolvedMime =
+          (!aMime || aMime === "application/octet-stream" || isGenericAttName(aName)) && m.mimeType
+            ? m.mimeType
+            : aMime || m.mimeType;
+        const resolvedStreamUrl = m.streamUrl || a.streamUrl || "";
+        const resolvedMediaId = m.assetId ? (m.mediaId || a.mediaId || "") : (a.mediaId || m.mediaId || "");
+        merged.push({
+          ...a,
+          mediaId: resolvedMediaId,
+          ...(m.assetId ? { assetId: m.assetId } : {}),
+          kind: m.kind,
+          name: resolvedName,
+          mimeType: resolvedMime,
+          size: Number(m.size) > 0 ? Number(m.size) : (Number(a.size) || null),
+          turnIndex: tIdx,
+          itemIndex: m.itemIndex,
+          kindOrdinal: m.kindOrdinal,
+          slotKind: "userAttachment",
+          streamUrl: resolvedStreamUrl,
+          ...(m.assetExpired ? { assetExpired: true } : {}),
+          _orderKey: m.itemIndex,
+        });
+      }
+
+      // Union missing durable items (e.g. report.pdf dropped by Gemini DOM in mixed turn)
+      for (let j = 0; j < durableList.length; j += 1) {
+        if (usedDurable.has(j)) continue;
+        merged.push({ ...durableList[j], _orderKey: durableList[j].itemIndex });
+      }
+
+      merged.sort((a, b) => (a._orderKey ?? 0) - (b._orderKey ?? 0));
       return {
         ...t,
-        userAttachments: existingAtts.map((a, i) => {
-          if (a?.streamUrl || a?.assetId) return a;
-          const match =
-            metaAtts.find((m) => m.name === String(a?.name || a?.filename || "")) || metaAtts[i];
-          if (!match?.assetId) return a;
-          return {
-            ...a,
-            mediaId: a.mediaId || match.mediaId,
-            assetId: match.assetId,
-            streamUrl: match.streamUrl,
-          };
-        }),
+        userAttachments: merged.map(({ _orderKey, ...rest }, i) => ({
+          ...rest,
+          itemIndex: Number.isInteger(rest.itemIndex) && rest.itemIndex >= 0 ? rest.itemIndex : i,
+        })),
       };
     });
   };
@@ -3245,16 +3547,46 @@ export function createWorkspaceRouter({
         const stamp = Number(syncedAt) || Number(list?.syncedAt) || 0;
         if (stamp > listSyncedAt) listSyncedAt = stamp;
         for (const arr of [list?.pinnedItems || [], list?.items || []]) {
-          (Array.isArray(arr) ? arr : []).forEach((it, idx) => {
+          let chatRank = 0;
+          for (const it of (Array.isArray(arr) ? arr : [])) {
             const c = normalizeCid(it?.cid || it?.id);
-            if (c && (overwrite || !enrichByCid.has(c))) {
+            if (!c) continue;
+            const isTask = isTaskConversationItem(it);
+            if (isTask) {
+              if (overwrite || !enrichByCid.has(c)) {
+                enrichByCid.set(c, {
+                  ...it,
+                  mode: "task",
+                  hasTask: true,
+                  upstreamRank: null,
+                  upstreamRankSyncedAt: 0,
+                  url: `https://gemini.google.com/agent/${c}`,
+                });
+              }
+              continue;
+            }
+            const rankIdx = chatRank++;
+            if (overwrite || !enrichByCid.has(c)) {
               enrichByCid.set(c, {
                 ...it,
-                upstreamRank: idx,
+                upstreamRank: rankIdx,
                 upstreamRankSyncedAt: stamp || Number(it?.upstreamRankSyncedAt) || 0,
               });
             }
-          });
+          }
+        }
+        for (const tIt of (Array.isArray(list?.taskItems) ? list.taskItems : [])) {
+          const c = normalizeCid(tIt?.cid || tIt?.id);
+          if (c && (overwrite || !enrichByCid.has(c))) {
+            enrichByCid.set(c, {
+              ...tIt,
+              mode: "task",
+              hasTask: true,
+              upstreamRank: null,
+              upstreamRankSyncedAt: 0,
+              url: `https://gemini.google.com/agent/${c}`,
+            });
+          }
         }
       };
       if (localCache) collectEnrichment(localCache.getConversationList(slotId));
@@ -3268,16 +3600,21 @@ export function createWorkspaceRouter({
               cursor: "", limit: Math.max(limit || 40, 40), q: "", query: "", force, signal: tracker.signal,
             });
             if (fresh && Array.isArray(fresh.items)) {
+              const freshAll = [...fresh.items, ...(fresh.pinnedItems || []), ...(fresh.taskItems || [])];
               freshCidSet = new Set(
-                [...fresh.items, ...(fresh.pinnedItems || [])]
+                freshAll
                   .map((it) => normalizeCid(it?.cid || it?.id)).filter(Boolean)
               );
               const syncedAt = Date.now();
               collectEnrichment(fresh, { overwrite: true, syncedAt });
               if (!q) localCache?.saveConversationList(slotId, fresh);
-              for (const it of [...fresh.items, ...(fresh.pinnedItems || [])]) {
+              for (const it of freshAll) {
+                const isTask = isTaskConversationItem(it);
                 slotPool.updateConversationMeta?.(slotId, it?.cid, {
-                  title: it?.title || null, isPinned: Boolean(it?.pinned), preserveOrder: true,
+                  title: it?.title || null,
+                  isPinned: Boolean(it?.pinned),
+                  preserveOrder: true,
+                  ...(isTask ? { mode: "task" } : {}),
                 });
               }
               slotPool.syncUpstreamRanks?.(slotId, fresh, { syncedAt });
@@ -3303,12 +3640,20 @@ export function createWorkspaceRouter({
           const src = (!it.originSlotId || it.originSlotId === slotId)
             ? enrichByCid.get(normalizeCid(it.cid)) : null;
           const betterTitle = src && !isGenericConversationTitle(src.title) ? src.title : it.title;
+          const isTask = isTaskConversationItem(it) || isTaskConversationItem(src);
+          const cleanCid = normalizeCid(it.cid || it.id);
           return {
             ...it,
             title: betterTitle,
-            upstreamRank: it.upstreamRank ?? src?.upstreamRank ?? null,
-            upstreamRankSyncedAt:
-              Math.max(Number(it.upstreamRankSyncedAt) || 0, Number(src?.upstreamRankSyncedAt) || 0),
+            mode: isTask ? "task" : normalizeChatMode(it.mode),
+            hasTask: isTask,
+            upstreamRank: isTask ? null : (it.upstreamRank ?? src?.upstreamRank ?? null),
+            upstreamRankSyncedAt: isTask
+              ? 0
+              : Math.max(Number(it.upstreamRankSyncedAt) || 0, Number(src?.upstreamRankSyncedAt) || 0),
+            url: isTask
+              ? `https://gemini.google.com/agent/${cleanCid}`
+              : (it.url || `https://gemini.google.com/app/${cleanCid}`),
           };
         };
         result = { ...result, items: result.items.map(enrich), pinnedItems: result.pinnedItems.map(enrich) };
@@ -3325,14 +3670,18 @@ export function createWorkspaceRouter({
             if (slotPool.getConversationOwner?.(c, slotId)) continue;
             const title = String(src?.title || "").trim() || "New chat";
             if (q && !title.toLowerCase().includes(q.toLowerCase())) continue;
+            const isTask = isTaskConversationItem(src);
             unassigned.push({
               cid: c, id: c, title,
               pinned: Boolean(src?.pinned || src?.isPinned), isPinned: Boolean(src?.pinned || src?.isPinned),
               updatedAt: Number(src?.updatedAt || src?.last_message_at || src?.updated_at) || 0,
-              upstreamRank: Number.isInteger(src?.upstreamRank) ? src.upstreamRank : null,
-              upstreamRankSyncedAt: Number(src?.upstreamRankSyncedAt) || listSyncedAt,
+              upstreamRank: !isTask && Number.isInteger(src?.upstreamRank) ? src.upstreamRank : null,
+              upstreamRankSyncedAt: isTask ? 0 : (Number(src?.upstreamRankSyncedAt) || listSyncedAt),
+              mode: isTask ? "task" : "chat",
+              hasTask: isTask,
+              originSlotId: slotId,
               snippet: "", localConvId: "",
-              url: `https://gemini.google.com/app/${c}`,
+              url: isTask ? `https://gemini.google.com/agent/${c}` : `https://gemini.google.com/app/${c}`,
               isTemp: false, isGenerating: false,
               ownerUserId: "", ownerUsername: "", unassigned: true,
             });
@@ -3439,6 +3788,7 @@ export function createWorkspaceRouter({
                 isGenerating: true,
                 activeRequestId: job.requestId,
                 mode: job.mode || "chat",
+                hasTask: normalizeChatMode(job.mode) === "task",
                 model: job.model || "",
                 originSlotId: job.slotId,
               });
@@ -3447,16 +3797,20 @@ export function createWorkspaceRouter({
           }
           const pinnedIdx = filteredPinned.findIndex((p) => normalizeCid(p?.cid) === jobCid);
           if (pinnedIdx >= 0) {
+            const existingPin = filteredPinned[pinnedIdx];
+            const pinIsTask = isTaskConversationItem(existingPin) || normalizeChatMode(job.mode) === "task";
             filteredPinned[pinnedIdx] = {
-              ...filteredPinned[pinnedIdx],
+              ...existingPin,
               isGenerating: true,
               activeRequestId: job.requestId,
+              ...(pinIsTask ? { mode: "task", hasTask: true, upstreamRank: null, upstreamRankSyncedAt: 0 } : {}),
             };
             continue;
           }
           const idx = filteredItems.findIndex((i) => normalizeCid(i?.cid) === jobCid);
           if (idx >= 0) {
             const existing = filteredItems[idx];
+            const itemIsTask = isTaskConversationItem(existing) || normalizeChatMode(job.mode) === "task";
             filteredItems[idx] = {
               ...existing,
               title: isGenericConversationTitle(existing.title)
@@ -3464,19 +3818,24 @@ export function createWorkspaceRouter({
                 : existing.title,
               isGenerating: true,
               activeRequestId: job.requestId,
+              ...(itemIsTask ? { mode: "task", hasTask: true, upstreamRank: null, upstreamRankSyncedAt: 0 } : {}),
             };
           } else {
+            const jobIsTask = normalizeChatMode(job.mode) === "task";
             filteredItems.unshift({
               cid: jobCid,
               id: jobCid,
               title: job.provisionalTitle || "New chat",
               pinned: false,
               updatedAt: job.startedAt || Date.now(),
-              url: `https://gemini.google.com/app/${jobCid}`,
+              url: jobIsTask
+                ? `https://gemini.google.com/agent/${jobCid}`
+                : `https://gemini.google.com/app/${jobCid}`,
               isTemp: false,
               isGenerating: true,
               activeRequestId: job.requestId,
-              mode: job.mode || "chat",
+              mode: jobIsTask ? "task" : (job.mode || "chat"),
+              hasTask: jobIsTask,
               model: job.model || "",
               originSlotId: job.slotId,
             });
@@ -3513,12 +3872,29 @@ export function createWorkspaceRouter({
             if (lc) {
               if (seenLogicalIds.has(lc.localConvId)) continue;
               seenLogicalIds.add(lc.localConvId);
+              const mergedMode =
+                isTaskConversationItem(it) || normalizeChatMode(lc.mode) === "task"
+                  ? "task"
+                  : normalizeChatMode(lc.mode || it.mode);
+              const isTask = mergedMode === "task";
+              const mergedUpdatedAt =
+                Number(it.updatedAt) > 0
+                  ? Number(it.updatedAt)
+                  : Number(lc.updatedAt) || 0;
               out.push({
                 ...it,
                 cid: lc.localConvId,
                 id: lc.localConvId,
                 originSlotId: lc.activeSlotId || it.originSlotId || slotId,
                 title: isGenericConversationTitle(it.title) && lc.title ? lc.title : it.title,
+                updatedAt: mergedUpdatedAt,
+                mode: mergedMode,
+                hasTask: isTask,
+                model: sanitizeRequestedModel(lc.model || it.model),
+                ...(isTask ? { upstreamRank: null, upstreamRankSyncedAt: 0 } : {}),
+                url: isTask
+                  ? `https://gemini.google.com/agent/${lc.localConvId}`
+                  : (it.url || `https://gemini.google.com/app/${lc.localConvId}`),
               });
             } else {
               out.push(it);
@@ -3562,19 +3938,25 @@ export function createWorkspaceRouter({
             ? enrichByCid.get(normalizeCid(lc.upstreamConvId)) ||
               enrichByCid.get(normalizeCid(lc.localConvId))
             : null;
+          const itemMode = normalizeChatMode(lc.mode || lc.taskMeta?.mode);
+          const isTask = itemMode === "task";
           const item = {
             cid: lc.localConvId,
             id: lc.localConvId,
             title: lc.title || "New chat",
             pinned: Boolean(lc.pinned),
             updatedAt: Number(lc.updatedAt) || 0,
-            upstreamRank: Number.isInteger(rankSrc?.upstreamRank) ? rankSrc.upstreamRank : null,
-            upstreamRankSyncedAt: Number(rankSrc?.upstreamRankSyncedAt) || listSyncedAt,
+            upstreamRank: !isTask && Number.isInteger(rankSrc?.upstreamRank) ? rankSrc.upstreamRank : null,
+            upstreamRankSyncedAt: isTask ? 0 : (Number(rankSrc?.upstreamRankSyncedAt) || listSyncedAt),
             isTemp: false,
             isGenerating: false,
-            mode: normalizeChatMode(lc.mode || lc.taskMeta?.mode),
+            mode: itemMode,
+            hasTask: isTask,
             model: sanitizeRequestedModel(lc.model),
             originSlotId: lc.activeSlotId || slotId,
+            url: isTask
+              ? `https://gemini.google.com/agent/${lc.localConvId}`
+              : `https://gemini.google.com/app/${lc.localConvId}`,
           };
           if (lc.pinned) {
             enrichedPinned.push(item);
@@ -3604,22 +3986,46 @@ export function createWorkspaceRouter({
       const finalPinned = filteredPinned.filter(notTombstonedItem);
       filteredPinned.length = 0;
       filteredPinned.push(...finalPinned);
-      // Chronological order after all merges/appends: newer local
-      // sends first, then upstream_rank asc (unassigned chats keep
-      // their true Gemini position), then unranked by updatedAt.
+      // Unified chronological order after all merges/appends: Chat & Task
+      // interleave cleanly by true last-activity timestamp across all slots
+      // while preserving ranked Chat order and unassigned upstream positions.
       if (!dbBacked) {
-        // Upstream list order is the rank for non-DB pages.
-        filteredItems.forEach((it, idx) => {
-          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = idx;
+        // Upstream list order is the rank for non-DB Chat pages; Tasks stay unranked.
+        let chatRank = 0;
+        for (const it of filteredItems) {
+          if (isTaskConversationItem(it)) {
+            it.upstreamRank = null;
+            it.upstreamRankSyncedAt = 0;
+            continue;
+          }
+          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = chatRank;
           if (!it.upstreamRankSyncedAt) it.upstreamRankSyncedAt = listSyncedAt || Date.now();
-        });
-        filteredPinned.forEach((it, idx) => {
-          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = idx;
+          chatRank += 1;
+        }
+        let pinChatRank = 0;
+        for (const it of filteredPinned) {
+          if (isTaskConversationItem(it)) {
+            it.upstreamRank = null;
+            it.upstreamRankSyncedAt = 0;
+            continue;
+          }
+          if (it.upstreamRank === null || it.upstreamRank === undefined) it.upstreamRank = pinChatRank;
           if (!it.upstreamRankSyncedAt) it.upstreamRankSyncedAt = listSyncedAt || Date.now();
-        });
+          pinChatRank += 1;
+        }
       }
+      prepareConversationsForChronologicalSort(filteredItems);
+      prepareConversationsForChronologicalSort(filteredPinned);
       filteredItems.sort(compareConversationOrder);
       filteredPinned.sort(compareConversationOrder);
+      for (const it of filteredItems) {
+        delete it._sortTs;
+        delete it._sortSubGroup;
+      }
+      for (const it of filteredPinned) {
+        delete it._sortTs;
+        delete it._sortSubGroup;
+      }
 
       let pageItems = filteredItems;
       let pageHasMore = result?.hasMore;
@@ -3787,10 +4193,15 @@ export function createWorkspaceRouter({
                     fresh.turns.length > 0
                   ) {
                     const mediaUrls = getConversationMediaUrls(runtime, upstreamCid);
+                    const healedFreshTurns = mergeAttachmentsMetaIntoTurns(cid, fresh.turns, {
+                      upstreamCid,
+                      slotId,
+                      ownerUserId: cacheOwnerUserId,
+                    });
                     localCache.saveConversationText(slotId, upstreamCid, {
                       userId: cacheOwnerUserId,
                       title: fresh.title || "",
-                      turns: fresh.turns,
+                      turns: healedFreshTurns,
                       taskMeta: fresh.taskMeta || null,
                       model: fresh.model || "",
                       mode: fresh.mode || "",
@@ -3828,24 +4239,30 @@ export function createWorkspaceRouter({
                       extra: buildTurnExtra(t),
                       sourceSlotId: slotId,
                       sourceUpstreamCid: upstreamCid,
+                      touchConversation: false,
                     });
                   }
                 }
               } catch {}
             }
+            const healedCachedTurns = mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns, {
+              upstreamCid,
+              slotId,
+              ownerUserId: cacheOwnerUserId,
+            });
             scheduleFilePrefetch(
               runtime,
               cacheOwnerUserId,
               upstreamCid,
-              ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), activeJob)
+              ensurePendingUserTurn(healedCachedTurns, activeJob)
             );
             res.json({
               ok: true,
               ...cachedConv,
               turns: ensurePendingUserTurn(
                 isSharedRead
-                  ? withShareTokenAssetUrls(mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns), ctx.shareToken)
-                  : mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns),
+                  ? withShareTokenAssetUrls(healedCachedTurns, ctx.shareToken)
+                  : healedCachedTurns,
                 activeJob
               ),
               mode: normalizeChatMode(cachedConv.mode || cachedConv.taskMeta?.mode),
@@ -3891,11 +4308,26 @@ export function createWorkspaceRouter({
       }
       if (result && Array.isArray(result.turns)) {
         for (const t of result.turns) recordTurnMediaAssets(ctx, upstreamCid, t);
+        const detectedConvMode = normalizeChatMode(result.mode || result.taskMeta?.mode);
+        if (detectedConvMode === "task") {
+          runtime?.rememberTaskCid?.(upstreamCid);
+        }
         // Reading a chat must not bump it to #1 in Recent.
-        slotPool.updateConversationMeta?.(slotId, upstreamCid, { title: result.title || null, preserveOrder: true });
+        slotPool.updateConversationMeta?.(slotId, upstreamCid, {
+          title: result.title || null,
+          preserveOrder: true,
+          ...(detectedConvMode === "task" ? { mode: "task" } : {}),
+        });
       }
       if (result && Array.isArray(result.turns)) {
-        result.turns = ensurePendingUserTurn(mergeAttachmentsMetaIntoTurns(cid, result.turns), activeJob);
+        result.turns = ensurePendingUserTurn(
+          mergeAttachmentsMetaIntoTurns(cid, result.turns, {
+            upstreamCid,
+            slotId,
+            ownerUserId: cacheOwnerUserId,
+          }),
+          activeJob
+        );
       }
       const lastResTurn =
         Array.isArray(result?.turns) && result.turns.length > 0
@@ -3953,6 +4385,7 @@ export function createWorkspaceRouter({
                 extra: buildTurnExtra(t),
                 sourceSlotId: slotId,
                 sourceUpstreamCid: upstreamCid,
+                touchConversation: false,
               });
             }
           }
@@ -4437,6 +4870,14 @@ export function createWorkspaceRouter({
         dedupedUploads.push(entry.raw);
       }
     }
+    if (dedupedUploads.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      sendWorkspaceError(
+        req,
+        res,
+        createSlotError(400, "UNSUPPORTED_FILE", "You can attach up to 9 files per message.")
+      );
+      return;
+    }
 
     const requestId = String(body.requestId || "").trim() || generateRequestId("chat");
     const isTemporary = Boolean(body.temporary);
@@ -4470,6 +4911,7 @@ export function createWorkspaceRouter({
     pruneStreamJobs();
     const jobController = new AbortController();
     const provisionalTitle = deriveProvisionalTitleFromPrompt(body.prompt);
+    const assetOwnerId = ctx.effectiveOwnerUserId || ctx.userId;
     const job = {
       requestId,
       userId: ctx.userId,
@@ -4478,7 +4920,7 @@ export function createWorkspaceRouter({
       localConvId: normalizeCid(ctx.logicalConv?.localConvId || ctx.cid),
       upstreamCid: normalizeCid(ctx.logicalConv?.upstreamConvId || ctx.cid),
       prompt: String(body.prompt || "").trim(),
-      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, [], ctx.userId),
+      attachmentsMeta: buildTurnAttachmentsMeta(body.uploads, [], assetOwnerId),
       provisionalTitle,
       mode: requestedMode,
       model: String(requestedModel || ""),
@@ -4548,17 +4990,22 @@ export function createWorkspaceRouter({
               slotId: ctx.slotId,
               userId: ctx.effectiveOwnerUserId || ctx.userId,
               isTemp: isTemporary,
+              lastMessageAt: isTemporary ? 0 : (job.startedAt || Date.now()),
+              mode: requestedMode,
             });
+          }
+          if (requestedMode === "task") {
+            ctx.runtime?.rememberTaskCid?.(nextCid);
           }
           if (!isTemporary) {
             invalidateSlotListSwr(ctx.slotId);
             if (slotPool?.localTextCache?.enabled) {
               slotPool.localTextCache.upsertPendingConversation?.(ctx.slotId, nextCid, {
-                userId: ctx.userId,
+                userId: assetOwnerId,
                 prompt: body.prompt,
                 mode: requestedMode,
                 model: requestedModel || "",
-                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
+                userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId),
               });
             }
             emitUserWorkspaceEvent(ctx.userId, {
@@ -4621,7 +5068,7 @@ export function createWorkspaceRouter({
           );
         }
         stagedFiles = consumed.files;
-        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
+        job.attachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId);
       }
 
       let deferredDonePayload = null;
@@ -4668,6 +5115,42 @@ export function createWorkspaceRouter({
       let activeUpstreamCid = normalizeCid(logicalConv?.upstreamConvId || ctx.cid);
       let resolvedLocalCid = normalizeCid(logicalConv?.localConvId || ctx.cid);
 
+      const computeSentUserTurnIndex = (
+        slotForLookup,
+        upstreamForLookup,
+        localForLookup,
+        turnFromResult,
+        isFirstOrMigrated
+      ) => {
+        if (Number.isInteger(turnFromResult?.turnIndex) && turnFromResult.turnIndex >= 1) {
+          return turnFromResult.turnIndex - 1;
+        }
+        if (isFirstOrMigrated) return 0;
+        try {
+          const rawRec = slotPool?.localTextCache?.enabled
+            ? slotPool.localTextCache.getRawConversationRecord?.(slotForLookup, upstreamForLookup)
+            : null;
+          if (Array.isArray(rawRec?.turns)) {
+            const len = rawRec.turns.length;
+            if (len > 0 && rawRec.turns[len - 1]?.role === "user") {
+              return len - 1;
+            }
+            return len;
+          }
+          if (migrationManager && localForLookup) {
+            const dt = migrationManager.getDisplayTimelineWithMapping?.(localForLookup) || [];
+            const lastUser = [...dt].reverse().find((t) => t?.role === "user");
+            if (Number.isInteger(lastUser?.upstreamTurnIndex) && lastUser.upstreamTurnIndex >= 0) {
+              return lastUser.upstreamTurnIndex;
+            }
+            if (Number.isInteger(lastUser?.turnIndex) && lastUser.turnIndex >= 0) {
+              return lastUser.turnIndex;
+            }
+          }
+        } catch {}
+        return 0;
+      };
+
       if (needsLazyMigration) {
         // Only allow cross-slot failover for admins (prevents multi-tenant cross-slot leaks for normal users)
         let fallbackSlots = [];
@@ -4680,7 +5163,9 @@ export function createWorkspaceRouter({
           } catch {}
         }
 
-        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
+        const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+          turnIndex: 0,
+        });
         const migOutcome = await migrationManager.executeLazyMigrationOrSend({
           localConvId: resolvedLocalCid,
           ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
@@ -4785,8 +5270,18 @@ export function createWorkspaceRouter({
                 upstreamConvId: activeUpstreamCid || resolvedLocalCid,
                 mode: requestedMode,
                 model: requestedModel || "",
+                touch: true,
               });
-              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId);
+              const directSentUserTurnIndex = computeSentUserTurnIndex(
+                ctx.slotId,
+                activeUpstreamCid || resolvedLocalCid,
+                resolvedLocalCid,
+                result?.turn,
+                !ctx.cid
+              );
+              const turnAttachmentsMeta = buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+                turnIndex: directSentUserTurnIndex,
+              });
               migrationManager.appendCleanTurn(resolvedLocalCid, {
                 role: "user",
                 markdown: String(body.prompt || ""),
@@ -4828,35 +5323,25 @@ export function createWorkspaceRouter({
         isDeletedOnSlot(ctx.slotId, ctx.cid) || isDeletedOnSlot(activeSlotIdAfterSend, finalCid)
       );
       if (!deletedDuringStream && ownerRegisterCid && typeof slotPool.registerConversationOwner === "function") {
+        const doneTs = Date.now();
         slotPool.registerConversationOwner(ownerRegisterCid, {
           slotId: activeSlotIdAfterSend,
           userId: ctx.effectiveOwnerUserId || ctx.userId,
           isTemp: isTemporary,
+          lastMessageAt: isTemporary ? 0 : doneTs,
+          mode: requestedMode,
         });
+        if (requestedMode === "task") {
+          activeRuntimeAfterSend?.rememberTaskCid?.(ownerRegisterCid);
+        }
       }
-      let sentUserTurnIndex = -1;
-      if (Number.isInteger(result?.turn?.turnIndex) && result.turn.turnIndex >= 1) {
-        sentUserTurnIndex = result.turn.turnIndex - 1;
-      } else if (!ctx.cid || needsLazyMigration) {
-        sentUserTurnIndex = 0;
-      } else {
-        try {
-          const rawRec = slotPool?.localTextCache?.enabled
-            ? slotPool.localTextCache.getRawConversationRecord?.(activeSlotIdAfterSend, ownerRegisterCid)
-            : null;
-          if (Array.isArray(rawRec?.turns)) {
-            sentUserTurnIndex = rawRec.turns.length;
-          } else if (migrationManager && finalCid) {
-            const dt = migrationManager.getDisplayTimelineWithMapping?.(finalCid) || [];
-            const lastUser = [...dt].reverse().find((t) => t?.role === "user");
-            if (Number.isInteger(lastUser?.upstreamTurnIndex) && lastUser.upstreamTurnIndex >= 0) {
-              sentUserTurnIndex = lastUser.upstreamTurnIndex;
-            } else if (Number.isInteger(lastUser?.turnIndex) && lastUser.turnIndex >= 0) {
-              sentUserTurnIndex = lastUser.turnIndex;
-            }
-          }
-        } catch {}
-      }
+      const sentUserTurnIndex = computeSentUserTurnIndex(
+        activeSlotIdAfterSend,
+        ownerRegisterCid,
+        finalCid,
+        result?.turn,
+        !ctx.cid || needsLazyMigration
+      );
       if (!deletedDuringStream && !isTemporary && ownerRegisterCid) {
         // Cross-device: persist upload bytes bound to this conversation
         // (both upstream and local alias when they differ).
@@ -4887,8 +5372,10 @@ export function createWorkspaceRouter({
         recordTurnMediaAssets({ ...ctx, slotId: activeSlotIdAfterSend }, ownerRegisterCid, result.turn, body.prompt);
         slotPool.updateConversationMeta?.(activeSlotIdAfterSend, ownerRegisterCid, {
           // Follow-ups must not clobber a renamed/official title.
-          title: ctx.cid ? null : provisionalTitle || null, lastMessageAt: Date.now(),
+          title: ctx.cid ? null : provisionalTitle || null,
+          lastMessageAt: Date.now(),
           snippet: String(result.turn.markdown || "").slice(0, 200) || null,
+          mode: requestedMode,
         });
       }
       invalidateSlotListSwr(activeSlotIdAfterSend);
@@ -4904,7 +5391,7 @@ export function createWorkspaceRouter({
         if (result?.turn && (!result?.stopped || hasTurnContent)) {
           const mediaUrlMap = extractMediaUrlMapFromTurn(result.turn, activeRuntimeAfterSend, ownerRegisterCid);
           slotPool.localTextCache.appendChatTurnText(activeSlotIdAfterSend, ownerRegisterCid, {
-            userId: ctx.effectiveOwnerUserId || ctx.userId,
+            userId: assetOwnerId,
             prompt: body.prompt,
             modelTurn: result.turn,
             model: requestedModel || "",
@@ -4913,7 +5400,9 @@ export function createWorkspaceRouter({
             stopped: Boolean(result?.stopped),
             isContinuation: Boolean(ctx.cid) && !needsLazyMigration,
             mediaUrlMap,
-            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, ctx.userId),
+            userAttachments: buildTurnAttachmentsMeta(body.uploads, stagedFiles, assetOwnerId, {
+              turnIndex: sentUserTurnIndex,
+            }),
           });
           scheduleSmartTitleSync(activeSlotIdAfterSend, ownerRegisterCid, provisionalTitle);
         } else if (result?.stopped) {
@@ -5215,6 +5704,21 @@ export function createWorkspaceRouter({
           });
         } catch {}
       }
+      slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+        lastMessageAt: Date.now(),
+        snippet: String(editRes?.turn?.markdown || "").slice(0, 200) || null,
+      });
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: ctx.cid,
+            ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
+            activeSlotId: ctx.slotId,
+            upstreamConvId: upstreamCid,
+            touch: true,
+          });
+        } catch {}
+      }
       slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
@@ -5292,6 +5796,21 @@ export function createWorkspaceRouter({
             thinking: regenRes.turn.thinking || {},
             sourceSlotId: ctx.slotId,
             sourceUpstreamCid: upstreamCid,
+          });
+        } catch {}
+      }
+      slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+        lastMessageAt: Date.now(),
+        snippet: String(regenRes?.turn?.markdown || "").slice(0, 200) || null,
+      });
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: ctx.cid,
+            ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
+            activeSlotId: ctx.slotId,
+            upstreamConvId: upstreamCid,
+            touch: true,
           });
         } catch {}
       }
@@ -5400,6 +5919,21 @@ export function createWorkspaceRouter({
             thinking: modRes.turn.thinking || {},
             sourceSlotId: ctx.slotId,
             sourceUpstreamCid: upstreamCid,
+          });
+        } catch {}
+      }
+      slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+        lastMessageAt: Date.now(),
+        snippet: String(modRes?.turn?.markdown || "").slice(0, 200) || null,
+      });
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: ctx.cid,
+            ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
+            activeSlotId: ctx.slotId,
+            upstreamConvId: upstreamCid,
+            touch: true,
           });
         } catch {}
       }
@@ -5605,6 +6139,10 @@ export function createWorkspaceRouter({
       }
       if (!fileId && queryFileId) fileId = queryFileId;
 
+      if (isKnownTaskConversation(ctx, targetCid)) {
+        targetRuntime?.rememberTaskCid?.(targetCid);
+      }
+
       if (typeof chatApi.downloadGeneratedFile !== "function") {
         throw createSlotError(501, "UPSTREAM_BUSY", "The generated-file download endpoint is not enabled");
       }
@@ -5803,7 +6341,7 @@ export function createWorkspaceRouter({
     attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
     try {
-      await chatApi.approveDeepResearch(
+      const drRes = await chatApi.approveDeepResearch(
         ctx.runtime,
         {
           userId: ctx.userId,
@@ -5817,6 +6355,21 @@ export function createWorkspaceRouter({
         },
         broadcastEvent
       );
+      slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+        lastMessageAt: Date.now(),
+        snippet: String(drRes?.turn?.markdown || "").slice(0, 200) || null,
+      });
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: ctx.cid,
+            ownerUserId: ctx.effectiveOwnerUserId || ctx.userId,
+            activeSlotId: ctx.slotId,
+            upstreamConvId: upstreamCid,
+            touch: true,
+          });
+        } catch {}
+      }
     } catch (err) {
       if (!job.terminalEmitted) {
         const mapped = classifySlotError(err);
@@ -5968,8 +6521,105 @@ export function createWorkspaceRouter({
 
     attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
+    const persistResumedTaskTurn = (settledTurn, { mode = jobMode, promptLabel = "" } = {}) => {
+      if (!settledTurn || typeof settledTurn !== "object") return false;
+      const assetOwner = ctx.effectiveOwnerUserId || ctx.userId;
+      const resolvedMode = mode === "task" ? "task" : (isKnownTaskConversation(ctx, upstreamCid || ctx.cid) ? "task" : "chat");
+      if (resolvedMode === "task") {
+        ctx.runtime?.rememberTaskCid?.(upstreamCid);
+      }
+      slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+        lastMessageAt: Date.now(),
+        snippet: String(settledTurn.markdown || "").slice(0, 200) || null,
+        mode: resolvedMode,
+      });
+      if (migrationManager && ctx.cid) {
+        try {
+          migrationManager.ensureLogicalConversation({
+            localConvId: ctx.cid,
+            ownerUserId: assetOwner,
+            activeSlotId: ctx.slotId,
+            upstreamConvId: upstreamCid,
+            mode: resolvedMode,
+            touch: true,
+          });
+          if (typeof settledTurn.markdown === "string") {
+            const timeline = migrationManager.getCleanTimeline(ctx.cid) || [];
+            const last = timeline[timeline.length - 1];
+            if (last && last.role === "assistant" && typeof migrationManager.syncRegenerateTimeline === "function") {
+              migrationManager.syncRegenerateTimeline(ctx.cid, {
+                displayTurnIndex: Math.max(0, timeline.length - 1),
+                newAssistantMarkdown: settledTurn.markdown,
+                thinking: settledTurn.thinking || {},
+                extra: buildTurnExtra(settledTurn),
+                sourceSlotId: ctx.slotId,
+                sourceUpstreamCid: upstreamCid,
+              });
+            } else {
+              migrationManager.appendCleanTurn(ctx.cid, {
+                role: "assistant",
+                markdown: settledTurn.markdown,
+                thinking: settledTurn.thinking || {},
+                extra: buildTurnExtra(settledTurn),
+                sourceSlotId: ctx.slotId,
+                sourceUpstreamCid: upstreamCid,
+              });
+            }
+          }
+        } catch {}
+      }
+      let persistedToCache = false;
+      if (slotPool?.localTextCache?.enabled && !isDeletedOnSlot(ctx.slotId, upstreamCid)) {
+        try {
+          const rawRec = slotPool.localTextCache.getRawConversationRecord?.(ctx.slotId, upstreamCid);
+          const mediaUrlMap = extractMediaUrlMapFromTurn(settledTurn, ctx.runtime, upstreamCid);
+          if (rawRec && Array.isArray(rawRec.turns) && rawRec.turns.length > 0) {
+            const updatedTurns = rawRec.turns.map((t) => ({ ...t }));
+            const lastIdx = updatedTurns.length - 1;
+            const targetIdx =
+              Number.isInteger(settledTurn.turnIndex) && settledTurn.turnIndex >= 0 && settledTurn.turnIndex < updatedTurns.length && updatedTurns[settledTurn.turnIndex]?.role === "model"
+                ? settledTurn.turnIndex
+                : updatedTurns[lastIdx]?.role === "model"
+                  ? lastIdx
+                  : -1;
+            if (targetIdx >= 0) {
+              updatedTurns[targetIdx] = { ...updatedTurns[targetIdx], ...settledTurn, role: "model", turnIndex: targetIdx };
+            } else {
+              updatedTurns.push({ ...settledTurn, role: "model", turnIndex: updatedTurns.length });
+            }
+            slotPool.localTextCache.saveConversationText(ctx.slotId, upstreamCid, {
+              userId: assetOwner,
+              title: rawRec.title || "",
+              turns: updatedTurns,
+              taskMeta: { ...(rawRec.taskMeta || {}), mode: resolvedMode, pendingConfirmation: false },
+              model: rawRec.model || "",
+              mode: resolvedMode,
+              mediaUrlMap,
+            });
+            persistedToCache = true;
+          } else {
+            slotPool.localTextCache.appendChatTurnText(ctx.slotId, upstreamCid, {
+              userId: assetOwner,
+              prompt: promptLabel,
+              modelTurn: settledTurn,
+              mode: resolvedMode,
+              hasComputerUse: resolvedMode === "task",
+              isContinuation: true,
+              mediaUrlMap,
+            });
+            persistedToCache = true;
+          }
+        } catch {}
+      }
+      scheduleFilePrefetch(ctx.runtime, assetOwner, upstreamCid, [settledTurn]);
+      scheduleMediaPrefetch(ctx.runtime, assetOwner, upstreamCid, [settledTurn]);
+      recordTurnMediaAssets(ctx, upstreamCid, settledTurn, promptLabel);
+      return persistedToCache;
+    };
+
+    let persistedConfirmCache = false;
     try {
-      await chatApi.confirmTurnAction(
+      const confirmRes = await chatApi.confirmTurnAction(
         ctx.runtime,
         {
           userId: ctx.userId,
@@ -5985,7 +6635,17 @@ export function createWorkspaceRouter({
         },
         broadcastEvent
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      if (!job.deleted && confirmRes?.turn) {
+        persistedConfirmCache = persistResumedTaskTurn(confirmRes.turn, { mode: jobMode });
+      } else if (!job.deleted) {
+        slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+          lastMessageAt: Date.now(),
+          mode: jobMode,
+        });
+      }
+      if (!persistedConfirmCache) {
+        slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      }
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       if (!job.terminalEmitted) {
@@ -6015,7 +6675,9 @@ export function createWorkspaceRouter({
       for (const sub of Array.from(job.subscribers)) {
         sub.close();
       }
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      if (!persistedConfirmCache) {
+        slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      }
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       ctx.runtime?.clearAbort?.(requestId);
@@ -6055,6 +6717,11 @@ export function createWorkspaceRouter({
     // ~30s POST SSE disconnects NEVER abort upstream interactive generation or trigger client rollback!
     pruneStreamJobs();
     const jobController = new AbortController();
+    const upstreamCid = resolveUpstreamCid(ctx);
+    const jobMode =
+      normalizeChatMode(body.mode) === "task" || isKnownTaskConversation(ctx, upstreamCid || ctx.cid)
+        ? "task"
+        : "chat";
     const job = {
       requestId,
       userId: ctx.userId,
@@ -6062,7 +6729,7 @@ export function createWorkspaceRouter({
       cid: normalizeCid(ctx.cid),
       prompt: actionLabel || cardKind || "interactive_action",
       provisionalTitle: "",
-      mode: normalizeChatMode(body.mode),
+      mode: jobMode,
       model: "",
       isTemporary: false,
       startedAt: Date.now(),
@@ -6086,7 +6753,6 @@ export function createWorkspaceRouter({
       });
     }
 
-    const upstreamCid = resolveUpstreamCid(ctx);
     const pinLocalCid = hasMigratedAlias(ctx) ? normalizeCid(ctx.cid) : "";
     const broadcastEvent = (eventName, data = {}) => {
       const safeEvent = String(eventName || "message").replace(/[\r\n]/g, "").trim() || "message";
@@ -6145,8 +6811,9 @@ export function createWorkspaceRouter({
 
     attachResToStreamJob(job, req, res, { afterSeq: 0, heartbeatMs: sseHeartbeatIntervalMs });
 
+    let persistedInteractiveCache = false;
     try {
-      await chatApi.triggerInteractiveCardAction(
+      const interRes = await chatApi.triggerInteractiveCardAction(
         ctx.runtime,
         {
           userId: ctx.userId,
@@ -6168,7 +6835,103 @@ export function createWorkspaceRouter({
         },
         broadcastEvent
       );
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      if (!job.deleted) {
+        const assetOwner = ctx.effectiveOwnerUserId || ctx.userId;
+        const settledTurn = interRes?.turn || null;
+        if (jobMode === "task") {
+          ctx.runtime?.rememberTaskCid?.(upstreamCid);
+        }
+        slotPool.updateConversationMeta?.(ctx.slotId, upstreamCid, {
+          lastMessageAt: Date.now(),
+          snippet: String(settledTurn?.markdown || "").slice(0, 200) || null,
+          mode: jobMode,
+        });
+        if (migrationManager && ctx.cid) {
+          try {
+            migrationManager.ensureLogicalConversation({
+              localConvId: ctx.cid,
+              ownerUserId: assetOwner,
+              activeSlotId: ctx.slotId,
+              upstreamConvId: upstreamCid,
+              mode: jobMode,
+              touch: true,
+            });
+            if (settledTurn && typeof settledTurn.markdown === "string") {
+              const timeline = migrationManager.getCleanTimeline(ctx.cid) || [];
+              const last = timeline[timeline.length - 1];
+              if (last && last.role === "assistant" && typeof migrationManager.syncRegenerateTimeline === "function") {
+                migrationManager.syncRegenerateTimeline(ctx.cid, {
+                  displayTurnIndex: Math.max(0, timeline.length - 1),
+                  newAssistantMarkdown: settledTurn.markdown,
+                  thinking: settledTurn.thinking || {},
+                  extra: buildTurnExtra(settledTurn),
+                  sourceSlotId: ctx.slotId,
+                  sourceUpstreamCid: upstreamCid,
+                });
+              } else {
+                migrationManager.appendCleanTurn(ctx.cid, {
+                  role: "assistant",
+                  markdown: settledTurn.markdown,
+                  thinking: settledTurn.thinking || {},
+                  extra: buildTurnExtra(settledTurn),
+                  sourceSlotId: ctx.slotId,
+                  sourceUpstreamCid: upstreamCid,
+                });
+              }
+            }
+          } catch {}
+        }
+        if (settledTurn && !isDeletedOnSlot(ctx.slotId, upstreamCid)) {
+          if (slotPool?.localTextCache?.enabled) {
+            try {
+              const rawRec = slotPool.localTextCache.getRawConversationRecord?.(ctx.slotId, upstreamCid);
+              const mediaUrlMap = extractMediaUrlMapFromTurn(settledTurn, ctx.runtime, upstreamCid);
+              if (rawRec && Array.isArray(rawRec.turns) && rawRec.turns.length > 0) {
+                const updatedTurns = rawRec.turns.map((t) => ({ ...t }));
+                const lastIdx = updatedTurns.length - 1;
+                const targetIdx =
+                  Number.isInteger(settledTurn.turnIndex) && settledTurn.turnIndex >= 0 && settledTurn.turnIndex < updatedTurns.length && updatedTurns[settledTurn.turnIndex]?.role === "model"
+                    ? settledTurn.turnIndex
+                    : updatedTurns[lastIdx]?.role === "model"
+                      ? lastIdx
+                      : -1;
+                if (targetIdx >= 0) {
+                  updatedTurns[targetIdx] = { ...updatedTurns[targetIdx], ...settledTurn, role: "model", turnIndex: targetIdx };
+                } else {
+                  updatedTurns.push({ ...settledTurn, role: "model", turnIndex: updatedTurns.length });
+                }
+                slotPool.localTextCache.saveConversationText(ctx.slotId, upstreamCid, {
+                  userId: assetOwner,
+                  title: rawRec.title || "",
+                  turns: updatedTurns,
+                  taskMeta: { ...(rawRec.taskMeta || {}), mode: jobMode, pendingConfirmation: false },
+                  model: rawRec.model || "",
+                  mode: jobMode,
+                  mediaUrlMap,
+                });
+                persistedInteractiveCache = true;
+              } else {
+                slotPool.localTextCache.appendChatTurnText(ctx.slotId, upstreamCid, {
+                  userId: assetOwner,
+                  prompt: actionLabel || cardKind || "",
+                  modelTurn: settledTurn,
+                  mode: jobMode,
+                  hasComputerUse: jobMode === "task",
+                  isContinuation: true,
+                  mediaUrlMap,
+                });
+                persistedInteractiveCache = true;
+              }
+            } catch {}
+          }
+          scheduleFilePrefetch(ctx.runtime, assetOwner, upstreamCid, [settledTurn]);
+          scheduleMediaPrefetch(ctx.runtime, assetOwner, upstreamCid, [settledTurn]);
+          recordTurnMediaAssets(ctx, upstreamCid, settledTurn, actionLabel || cardKind || "");
+        }
+      }
+      if (!persistedInteractiveCache) {
+        slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      }
       invalidateSlotListSwr(ctx.slotId);
     } catch (err) {
       if (!job.terminalEmitted) {
@@ -6211,7 +6974,9 @@ export function createWorkspaceRouter({
       for (const sub of Array.from(job.subscribers)) {
         sub.close();
       }
-      slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      if (!persistedInteractiveCache) {
+        slotPool?.localTextCache?.invalidateConversationText?.(ctx.slotId, upstreamCid);
+      }
       invalidateSlotListSwr(ctx.slotId);
       slotPool.clearRequestOwner?.(requestId);
       ctx.runtime?.clearAbort?.(requestId);
@@ -7126,10 +7891,60 @@ export function createWorkspaceRouter({
       } catch {
         // Watch job exits silently on transient page close
       } finally {
+        const lastModelTurn = Array.isArray(lastSnap?.turns)
+          ? [...lastSnap.turns].reverse().find((t) => t?.role === "model") || null
+          : null;
+        if (!job.deleted && lastSnap && Array.isArray(lastSnap.turns) && lastSnap.turns.length > 0 && !isDeletedOnSlot(ctx.slotId, cleanCid)) {
+          const resolvedWatchMode =
+            normalizeChatMode(lastSnap.mode || lastSnap.taskMeta?.mode || watchMode) === "task" ||
+            Boolean(lastSnap.taskMeta?.hasComputerUse)
+              ? "task"
+              : "chat";
+          if (resolvedWatchMode === "task") {
+            ctx.runtime?.rememberTaskCid?.(cleanCid);
+          }
+          const watchOwner = ctx.effectiveOwnerUserId || ctx.userId;
+          slotPool.updateConversationMeta?.(ctx.slotId, cleanCid, {
+            lastMessageAt: Date.now(),
+            snippet: String(lastModelTurn?.markdown || "").slice(0, 200) || null,
+            mode: resolvedWatchMode,
+          });
+          if (migrationManager) {
+            try {
+              migrationManager.ensureLogicalConversation({
+                localConvId: cleanCid,
+                ownerUserId: watchOwner,
+                title: lastSnap.title || "New chat",
+                activeSlotId: ctx.slotId,
+                upstreamConvId: cleanCid,
+                mode: resolvedWatchMode,
+                model: sanitizeRequestedModel(lastSnap.model),
+                touch: true,
+              });
+            } catch {}
+          }
+          if (slotPool?.localTextCache?.enabled) {
+            try {
+              const mediaUrls = getConversationMediaUrls(ctx.runtime, cleanCid);
+              slotPool.localTextCache.saveConversationText(ctx.slotId, cleanCid, {
+                userId: watchOwner,
+                title: lastSnap.title || "",
+                turns: lastSnap.turns,
+                taskMeta: lastSnap.taskMeta || null,
+                model: lastSnap.model || "",
+                mode: resolvedWatchMode,
+                mediaUrlMap: mediaUrls,
+              });
+            } catch {}
+          }
+          scheduleFilePrefetch(ctx.runtime, watchOwner, cleanCid, lastSnap.turns);
+          scheduleMediaPrefetch(ctx.runtime, watchOwner, cleanCid, lastSnap.turns);
+          if (lastModelTurn) {
+            recordTurnMediaAssets(ctx, cleanCid, lastModelTurn);
+          }
+          invalidateSlotListSwr(ctx.slotId);
+        }
         if (!job.terminalEmitted) {
-          const lastModelTurn = Array.isArray(lastSnap?.turns)
-            ? [...lastSnap.turns].reverse().find((t) => t?.role === "model") || null
-            : null;
           emitWatchEvent("done", {
             stopped: Boolean(job.stopping),
             hasComputer: Boolean(lastSnap?.taskMeta?.hasComputerUse),

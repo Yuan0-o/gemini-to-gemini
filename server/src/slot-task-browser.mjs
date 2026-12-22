@@ -32,6 +32,19 @@ export function createTaskBrowserError(status, code, message) {
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+function urlMatchesConversationCid(rawUrl, cid) {
+  const u = String(rawUrl || "");
+  const clean = String(cid || "").replace(/^c_/, "").trim();
+  if (!u || !clean) return false;
+  const enc = encodeURIComponent(clean);
+  return (
+    u.includes(`/app/${clean}`) ||
+    u.includes(`/app/${enc}`) ||
+    u.includes(`/agent/${clean}`) ||
+    u.includes(`/agent/${enc}`)
+  );
+}
+
 export function isProtectedHostPageUrl(rawUrl) {
   const raw = String(rawUrl || "").trim();
   if (!raw) return false;
@@ -484,7 +497,7 @@ export class SlotTaskBrowserController {
     if (pinned) st.pinned.delete(cid);
     const primary = runtime?.page || null;
     const primaryUrl = primary && typeof primary.url === "function" ? String(primary.url() || "") : "";
-    if (primary && primaryUrl.includes(`/app/${cid}`)) return primary;
+    if (primary && urlMatchesConversationCid(primaryUrl, cid)) return primary;
     if (!create) {
       // Synthetic/test runtimes without a context: fall back to their page.
       if (primary && !runtime?.context) return primary;
@@ -505,10 +518,20 @@ export class SlotTaskBrowserController {
       const origin = primaryUrl && /^https?:\/\//.test(primaryUrl)
         ? new URL(primaryUrl).origin
         : "https://gemini.google.com";
-      await page.goto(`${origin}/app/${encodeURIComponent(cid)}`, {
+      const preferAgent = Boolean(runtime?.isKnownTaskCid?.(cid));
+      const firstPath = preferAgent ? `/agent/${encodeURIComponent(cid)}` : `/app/${encodeURIComponent(cid)}`;
+      await page.goto(`${origin}${firstPath}`, {
         waitUntil: "domcontentloaded",
         timeout: 30_000,
       }).catch(() => {});
+      const landed = typeof page.url === "function" ? String(page.url() || "") : "";
+      if (landed && !urlMatchesConversationCid(landed, cid)) {
+        const altPath = preferAgent ? `/app/${encodeURIComponent(cid)}` : `/agent/${encodeURIComponent(cid)}`;
+        await page.goto(`${origin}${altPath}`, {
+          waitUntil: "domcontentloaded",
+          timeout: 30_000,
+        }).catch(() => {});
+      }
       return page;
     }
     return primary;
@@ -781,7 +804,7 @@ export class SlotTaskBrowserController {
       throw createTaskBrowserError(409, "UPSTREAM_BUSY", "Task browser page closed");
     }
     const urlBefore = typeof page.url === "function" ? String(page.url() || "") : "";
-    if (urlBefore && !urlBefore.includes(`/app/${clean}`)) {
+    if (urlBefore && !urlMatchesConversationCid(urlBefore, clean)) {
       await this.release(runtime, { userId: uid, cid: clean, reason: "url_drift", force: true }).catch(() => {});
       throw createTaskBrowserError(403, "FORBIDDEN", "Task browser navigated away; control released");
     }
@@ -838,7 +861,7 @@ export class SlotTaskBrowserController {
     // Popup / URL-drift guard after dispatch.
     const urlAfter = typeof page.url === "function" ? String(page.url() || "") : "";
     const pagesAfter = page.context?.()?.pages?.()?.length ?? runtime?.context?.pages?.()?.length ?? null;
-    if ((urlAfter && !urlAfter.includes(`/app/${clean}`)) ||
+    if ((urlAfter && !urlMatchesConversationCid(urlAfter, clean)) ||
         (pagesBefore !== null && pagesAfter !== null && pagesAfter > pagesBefore)) {
       try {
         const pages = page.context?.()?.pages?.() || runtime?.context?.pages?.() || [];
