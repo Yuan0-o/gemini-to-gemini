@@ -6,6 +6,8 @@ import { ensurePendingUserTurn } from "./pending-turn.mjs";
 import { slotNickname } from "./slot-nickname.mjs";
 import {
   DEFAULT_LOCAL_PROXY_URL,
+  canonicalGoogleMediaUrlKey,
+  inferSlotKindFromMediaId,
   isAllowedGoogleUrl,
   isSameGoogleSite,
   sanitizeMimeType,
@@ -106,6 +108,7 @@ import { taskBrowserController } from "./slot-task-browser.mjs";
 import {
   assetStreamUrl,
   getUserAssetStore,
+  matchesSlotKind,
   serveUserAsset,
   userAssetIdFor,
 } from "./user-asset-store.mjs";
@@ -1236,7 +1239,7 @@ export function createWorkspaceRouter({
             const mediaId = String(item.mediaId || item.id || "").trim();
             if (!mediaId) continue;
             if (item.assetId && resolvedAssetStore.getMeta(item.assetId)) continue;
-            if (resolvedAssetStore.findByMedia({ cid: cleanCid, mediaId, slotId })) continue;
+            if (resolvedAssetStore.findByMedia({ cid: cleanCid, mediaId, slotId, slotKind })) continue;
             const reg = mediaUrls instanceof Map ? mediaUrls.get(mediaId) : null;
             const decoded = !reg?.url && item.streamUrl ? decodeMediaTokenFromStreamUrl(item.streamUrl) : null;
             const upstreamUrl = String(reg?.url || decoded?.url || "").trim();
@@ -1271,10 +1274,10 @@ export function createWorkspaceRouter({
           try {
             if (isDeletedOnSlot(slotId, cleanCid) || isDeletedAnySlot(cleanCid)) continue;
             if (task.assetId && resolvedAssetStore.getMeta(task.assetId)) continue;
-            if (resolvedAssetStore.findByMedia({ cid: cleanCid, mediaId: task.mediaId, slotId })) continue;
+            if (resolvedAssetStore.findByMedia({ cid: cleanCid, mediaId: task.mediaId, slotId, slotKind: task.slotKind })) continue;
             const existingStub =
               (task.assetId && resolvedAssetStore.getStubMeta?.(task.assetId)) ||
-              resolvedAssetStore.findStubByMedia?.({ cid: cleanCid, mediaId: task.mediaId, slotId });
+              resolvedAssetStore.findStubByMedia?.({ cid: cleanCid, mediaId: task.mediaId, slotId, slotKind: task.slotKind });
             const fetched = await fetchUpstreamAssetBytes(runtime, task.upstreamUrl, {
               fallbackUrl: task.fallbackUrl,
               kind: task.kind,
@@ -2191,69 +2194,165 @@ export function createWorkspaceRouter({
               turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
             })
           : t?.generatedFiles;
-        const resolveAssetFor = (item) => {
+        const resolveAssetFor = (item, { slotKind = "", turnIndex = -1, itemIndex = -1, kindOrdinal = -1 } = {}) => {
           // Live bytes OR persisted byte-less stub (post-30d / LRU eviction):
           // keep emitting the asset URL so /api/gemini/assets/:assetId can
           // transparently re-fetch on demand (or return 410 ATTACHMENT_EXPIRED
           // for non-refetchable uploaded docs) without blanking migrated chats.
           if (item?.assetId) {
-            if (!resolvedAssetStore) return { assetId: item.assetId, streamUrl: assetStreamUrl(item.assetId), assetExpired: false };
-            const live = resolvedAssetStore.getMeta(item.assetId);
-            if (live) return { assetId: live.assetId, streamUrl: assetStreamUrl(live.assetId), assetExpired: false };
-            const stub = resolvedAssetStore.getStubMeta?.(item.assetId);
-            if (stub) {
-              return {
-                assetId: stub.assetId,
-                streamUrl: assetStreamUrl(stub.assetId),
-                assetExpired: String(stub.source || "").toLowerCase() === "upload" && String(stub.kind || "file").toLowerCase() === "file",
-              };
+              if (!resolvedAssetStore) return { assetId: item.assetId, streamUrl: assetStreamUrl(item.assetId), assetExpired: false };
+              const live = resolvedAssetStore.getMeta(item.assetId);
+              if (live && matchesSlotKind(live, slotKind)) {
+                return { assetId: live.assetId, streamUrl: assetStreamUrl(live.assetId), assetExpired: false };
+              }
+              const stub = resolvedAssetStore.getStubMeta?.(item.assetId);
+              if (stub && matchesSlotKind(stub, slotKind)) {
+                return {
+                  assetId: stub.assetId,
+                  streamUrl: assetStreamUrl(stub.assetId),
+                  assetExpired: String(stub.source || "").toLowerCase() === "upload" && String(stub.kind || "file").toLowerCase() === "file",
+                };
+              }
             }
-          }
-          if (resolvedAssetStore && item?.mediaId) {
             const candidateCids = Array.from(new Set([cid, t?.sourceUpstreamCid].map(normalizeCid).filter(Boolean)));
-            for (const c of candidateCids) {
-              try {
-                const live = resolvedAssetStore.findByMedia({ cid: c, mediaId: item.mediaId });
-                if (live) return { assetId: live.assetId, streamUrl: assetStreamUrl(live.assetId), assetExpired: false };
-                const stub = resolvedAssetStore.findStubByMedia?.({ cid: c, mediaId: item.mediaId });
-                if (stub) {
-                  return {
-                    assetId: stub.assetId,
-                    streamUrl: assetStreamUrl(stub.assetId),
-                    assetExpired: String(stub.source || "").toLowerCase() === "upload" && String(stub.kind || "file").toLowerCase() === "file",
-                  };
-                }
-              } catch {}
+            const targetSlotId = String(t?.sourceSlotId || "").trim();
+            if (resolvedAssetStore && item?.mediaId) {
+              for (const c of candidateCids) {
+                try {
+                  const live = resolvedAssetStore.findByMedia({ cid: c, mediaId: item.mediaId, slotId: targetSlotId, slotKind });
+                  if (live && matchesSlotKind(live, slotKind)) {
+                    return { assetId: live.assetId, streamUrl: assetStreamUrl(live.assetId), assetExpired: false };
+                  }
+                  const stub = resolvedAssetStore.findStubByMedia?.({ cid: c, mediaId: item.mediaId, slotId: targetSlotId, slotKind });
+                  if (stub && matchesSlotKind(stub, slotKind)) {
+                    return {
+                      assetId: stub.assetId,
+                      streamUrl: assetStreamUrl(stub.assetId),
+                      assetExpired: String(stub.source || "").toLowerCase() === "upload" && String(stub.kind || "file").toLowerCase() === "file",
+                    };
+                  }
+                } catch {}
+              }
             }
-          }
-          return { assetId: String(item?.assetId || ""), streamUrl: "", assetExpired: false };
-        };
+            if (resolvedAssetStore && slotKind === "media" && typeof resolvedAssetStore.findGeneratedMedia === "function") {
+              for (const c of candidateCids) {
+                try {
+                  const found = resolvedAssetStore.findGeneratedMedia({
+                    cid: c,
+                    slotId: targetSlotId,
+                    turnIndex,
+                    kind: inferAttKind(item),
+                    kindOrdinal,
+                    itemIndex,
+                    mediaId: item?.mediaId || "",
+                    assetId: item?.assetId || "",
+                    includeStubs: true,
+                  });
+                  if (found) {
+                    return { assetId: found.assetId, streamUrl: assetStreamUrl(found.assetId), assetExpired: false };
+                  }
+                } catch {}
+              }
+            } else if (resolvedAssetStore && slotKind === "userAttachment" && typeof resolvedAssetStore.findUserAttachment === "function") {
+              for (const c of candidateCids) {
+                try {
+                  const found = resolvedAssetStore.findUserAttachment({
+                    cid: c,
+                    slotId: targetSlotId,
+                    turnIndex,
+                    kind: inferAttKind(item),
+                    kindOrdinal,
+                    itemIndex,
+                    filename: item?.name || item?.filename || "",
+                    mediaId: item?.mediaId || "",
+                    assetId: item?.assetId || "",
+                    includeStubs: true,
+                  });
+                  if (found) {
+                    return {
+                      assetId: found.assetId,
+                      streamUrl: assetStreamUrl(found.assetId),
+                      assetExpired: found.hasBytes === false && String(found.source || "").toLowerCase() === "upload" && String(found.kind || "file").toLowerCase() === "file",
+                    };
+                  }
+                } catch {}
+              }
+            }
+            return { assetId: String(item?.assetId || ""), streamUrl: "", assetExpired: false };
+          };
+        const resolvedTurnIdx = Number.isInteger(t?.turnIndex) && t.turnIndex >= 0 ? t.turnIndex : idx;
+        const mediaKindCounts = new Map();
         const media = Array.isArray(t?.media)
-          ? t.media.map((m) => {
-              if (m?.streamUrl) return m;
-              const resolved = resolveAssetFor(m);
+          ? t.media.map((m, mIdx) => {
+              const mKind = inferAttKind(m);
+              const seqOrd = mediaKindCounts.get(mKind) || 0;
+              mediaKindCounts.set(mKind, seqOrd + 1);
+              const kindOrdinal =
+                Number.isInteger(Number(m?.kindOrdinal)) && Number(m.kindOrdinal) >= 0
+                  ? Number(m.kindOrdinal)
+                  : seqOrd;
+              if (m?.streamUrl && String(m.streamUrl).startsWith("/api/gemini/assets/")) {
+                return { ...m, slotKind: "media", kindOrdinal };
+              }
+              const resolved = resolveAssetFor(m, {
+                slotKind: "media",
+                turnIndex: resolvedTurnIdx,
+                itemIndex: Number.isInteger(Number(m?.itemIndex)) && Number(m.itemIndex) >= 0 ? Number(m.itemIndex) : mIdx,
+                kindOrdinal,
+              });
               return {
                 ...m,
+                slotKind: "media",
+                kindOrdinal,
                 ...(resolved.assetId ? { assetId: resolved.assetId } : {}),
-                streamUrl: resolved.streamUrl,
+                streamUrl: resolved.streamUrl || m?.streamUrl || "",
               };
             })
           : t?.media;
+        const attKindCounts = new Map();
         const userAttachments =
           Array.isArray(t?.userAttachments) && t.userAttachments.length > 0
-            ? t.userAttachments.map((a) => {
-                if (a?.streamUrl) return a;
-                const resolved = resolveAssetFor(a);
+            ? t.userAttachments.map((a, aIdx) => {
+                const aKind = inferAttKind(a);
+                const seqOrd = attKindCounts.get(aKind) || 0;
+                attKindCounts.set(aKind, seqOrd + 1);
+                const kindOrdinal =
+                  Number.isInteger(Number(a?.kindOrdinal)) && Number(a.kindOrdinal) >= 0
+                    ? Number(a.kindOrdinal)
+                    : seqOrd;
+                if (a?.streamUrl && String(a.streamUrl).startsWith("/api/gemini/assets/")) {
+                  return { ...a, slotKind: "userAttachment", kindOrdinal };
+                }
+                const resolved = resolveAssetFor(a, {
+                  slotKind: "userAttachment",
+                  turnIndex: resolvedTurnIdx,
+                  itemIndex: Number.isInteger(Number(a?.itemIndex)) && Number(a.itemIndex) >= 0 ? Number(a.itemIndex) : aIdx,
+                  kindOrdinal,
+                });
                 return {
                   ...a,
+                  slotKind: "userAttachment",
+                  kindOrdinal,
                   ...(resolved.assetId ? { assetId: resolved.assetId } : {}),
-                  streamUrl: resolved.streamUrl,
+                  streamUrl: resolved.streamUrl || a?.streamUrl || "",
                   ...(resolved.assetExpired ? { assetExpired: true } : {}),
                 };
               })
             : Array.isArray(t?.attachmentsMeta) && t.attachmentsMeta.length > 0
               ? t.attachmentsMeta.map((a, i) => {
-                  const resolved = resolveAssetFor(a);
+                  const aKind = inferAttKind(a);
+                  const seqOrd = attKindCounts.get(aKind) || 0;
+                  attKindCounts.set(aKind, seqOrd + 1);
+                  const kindOrdinal =
+                    Number.isInteger(Number(a?.kindOrdinal)) && Number(a.kindOrdinal) >= 0
+                      ? Number(a.kindOrdinal)
+                      : seqOrd;
+                  const resolved = resolveAssetFor(a, {
+                    slotKind: "userAttachment",
+                    turnIndex: resolvedTurnIdx,
+                    itemIndex: Number.isInteger(a.itemIndex) && a.itemIndex >= 0 ? a.itemIndex : i,
+                    kindOrdinal,
+                  });
                   return {
                     mediaId: String(a.mediaId || ""),
                     ...(resolved.assetId || a.assetId ? { assetId: String(resolved.assetId || a.assetId) } : {}),
@@ -2261,9 +2360,9 @@ export function createWorkspaceRouter({
                     name: String(a.name || "attachment"),
                     mimeType: String(a.mimeType || "application/octet-stream"),
                     size: Number(a.size) || null,
-                    turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
+                    turnIndex: resolvedTurnIdx,
                     itemIndex: Number.isInteger(a.itemIndex) && a.itemIndex >= 0 ? a.itemIndex : i,
-                    ...(Number.isInteger(a.kindOrdinal) && a.kindOrdinal >= 0 ? { kindOrdinal: a.kindOrdinal } : {}),
+                    kindOrdinal,
                     slotKind: "userAttachment",
                     streamUrl: resolved.streamUrl,
                     ...(resolved.assetExpired ? { assetExpired: true } : {}),
@@ -2391,12 +2490,14 @@ export function createWorkspaceRouter({
       const resolveStoreRecord = (a) => {
         if (!resolvedAssetStore) return { live: null, stub: null };
         let live = a?.assetId ? resolvedAssetStore.getMeta(a.assetId) : null;
+        if (live && !matchesSlotKind(live, "userAttachment")) live = null;
         let stub = !live && a?.assetId ? resolvedAssetStore.getStubMeta?.(a.assetId) : null;
+        if (stub && !matchesSlotKind(stub, "userAttachment")) stub = null;
         if (!live && !stub && a?.mediaId) {
           for (const c of candidateCids) {
-            live = resolvedAssetStore.findByMedia({ cid: c, mediaId: a.mediaId, slotId });
+            live = resolvedAssetStore.findByMedia({ cid: c, mediaId: a.mediaId, slotId, slotKind: "userAttachment" });
             if (live) break;
-            stub = resolvedAssetStore.findStubByMedia?.({ cid: c, mediaId: a.mediaId, slotId });
+            stub = resolvedAssetStore.findStubByMedia?.({ cid: c, mediaId: a.mediaId, slotId, slotKind: "userAttachment" });
             if (stub) break;
           }
         }
@@ -2640,6 +2741,215 @@ export function createWorkspaceRouter({
         })),
       };
     });
+  };
+
+  // Symmetric strict role-separated healing for model-generated media (`slotKind: "media"`).
+  // Upgrades ephemeral `/api/gemini/media/...` URLs to durable `/api/gemini/assets/:assetId`
+  // from `UserAssetStore`, strips any model media token whose decoded upstream URL collides
+  // with a user-uploaded attachment in the same conversation, and restores live `slotKind: "media"`
+  // records when an upstream `blob:` missed hydration (without ever crossing into `userAttachment`).
+  const healGeneratedMediaIntoTurns = (
+    cid,
+    turns,
+    { upstreamCid = "", slotId = "", ownerUserId = "", runtime = null } = {}
+  ) => {
+    if (!Array.isArray(turns) || turns.length === 0) return turns;
+    const candidateCids = Array.from(new Set([cid, upstreamCid].map(normalizeCid).filter(Boolean)));
+    const userUploadUrlKeys = new Set();
+    const regUrls = runtime && candidateCids[0] ? getConversationMediaUrls(runtime, candidateCids[0]) : null;
+
+    for (const t of turns) {
+      if (t?.role !== "user") continue;
+      for (const a of Array.isArray(t.userAttachments) ? t.userAttachments : []) {
+        const mid = String(a?.mediaId || a?.id || "").trim();
+        const reg = mid && regUrls instanceof Map ? regUrls.get(mid) : null;
+        const decoded = a?.streamUrl ? decodeMediaTokenFromStreamUrl(a.streamUrl) : null;
+        for (const rawU of [reg?.url, decoded?.url, a?._upstreamUrl, a?.upstreamUrl, a?.url]) {
+          const key = canonicalGoogleMediaUrlKey(rawU);
+          if (key) userUploadUrlKeys.add(key);
+        }
+      }
+    }
+
+    let timelineModelCount = -1;
+    if (migrationManager) {
+      try {
+        const tl = migrationManager.getCleanTimeline(cid) || [];
+        if (tl.length > 0) {
+          timelineModelCount = tl.filter((x) => x && x.role !== "user" && !x.isMigrationInjection && x.role !== "bridge_result").length;
+        }
+      } catch {}
+    }
+    const inputModelCount = turns.filter((t) => t && t.role !== "user").length;
+    const timelineAligned = timelineModelCount < 0 || timelineModelCount === inputModelCount;
+
+    return turns.map((t, idx) => {
+      if (!t || t.role === "user") return t;
+      const tIdx = Number.isInteger(t.turnIndex) && t.turnIndex >= 0 ? t.turnIndex : idx;
+      const rawMedia = Array.isArray(t.media) ? t.media : [];
+
+      if (rawMedia.length > 0) {
+        const kindCounts = new Map();
+        const nextMedia = rawMedia.map((m, mIdx) => {
+          if (!m || typeof m !== "object") return m;
+          const kind = inferAttKind(m);
+          const seqOrd = kindCounts.get(kind) || 0;
+          kindCounts.set(kind, seqOrd + 1);
+          const kindOrdinal =
+            Number.isInteger(Number(m.kindOrdinal)) && Number(m.kindOrdinal) >= 0
+              ? Number(m.kindOrdinal)
+              : seqOrd;
+          const itemIndex =
+            Number.isInteger(Number(m.itemIndex)) && Number(m.itemIndex) >= 0
+              ? Number(m.itemIndex)
+              : mIdx;
+
+          let safeStreamUrl = String(m.streamUrl || "");
+          if (safeStreamUrl.startsWith("/api/gemini/media/") && userUploadUrlKeys.size > 0) {
+            const decoded = decodeMediaTokenFromStreamUrl(safeStreamUrl);
+            const tokKey = decoded?.url ? canonicalGoogleMediaUrlKey(decoded.url) : "";
+            if (tokKey && userUploadUrlKeys.has(tokKey)) {
+              safeStreamUrl = "";
+            }
+          }
+
+          let matchedRec = null;
+          if (resolvedAssetStore && typeof resolvedAssetStore.findGeneratedMedia === "function") {
+            for (const c of candidateCids) {
+              const rec = resolvedAssetStore.findGeneratedMedia({
+                cid: c,
+                slotId,
+                ownerUserId,
+                turnIndex: tIdx,
+                kind,
+                kindOrdinal,
+                itemIndex,
+                mediaId: String(m.mediaId || m.id || ""),
+                assetId: String(m.assetId || ""),
+                includeStubs: true,
+              });
+              if (rec) {
+                matchedRec = rec;
+                break;
+              }
+            }
+          }
+
+          if (matchedRec?.assetId) {
+            return {
+              ...m,
+              assetId: matchedRec.assetId,
+              slotKind: "media",
+              turnIndex: tIdx,
+              itemIndex,
+              kindOrdinal,
+              mimeType: m.mimeType || matchedRec.mimeType || "image/png",
+              streamUrl: assetStreamUrl(matchedRec.assetId),
+            };
+          }
+
+          let cleanAssetId = String(m.assetId || "").trim();
+          if (cleanAssetId && resolvedAssetStore) {
+            const checkMeta =
+              resolvedAssetStore.getMeta(cleanAssetId) ||
+              resolvedAssetStore.getStubMeta?.(cleanAssetId) ||
+              null;
+            if (checkMeta && !matchesSlotKind(checkMeta, "media")) {
+              cleanAssetId = "";
+              if (safeStreamUrl.startsWith("/api/gemini/assets/")) safeStreamUrl = "";
+            }
+          }
+
+          const { assetId: _dropAssetId, ...restM } = m;
+          return {
+            ...restM,
+            ...(cleanAssetId ? { assetId: cleanAssetId } : {}),
+            slotKind: "media",
+            turnIndex: tIdx,
+            itemIndex,
+            kindOrdinal,
+            streamUrl: safeStreamUrl,
+          };
+        });
+        return { ...t, media: nextMedia };
+      }
+
+      if (
+        timelineAligned &&
+        resolvedAssetStore &&
+        typeof resolvedAssetStore.listForConversationTurn === "function"
+      ) {
+        const liveByAssetId = new Map();
+        for (const c of candidateCids) {
+          const found = resolvedAssetStore.listForConversationTurn({
+            cid: c,
+            slotId,
+            ownerUserId,
+            slotKind: "media",
+            turnIndex: tIdx,
+            includeStubs: false,
+          });
+          for (const rec of found) {
+            if (rec?.assetId && matchesSlotKind(rec, "media") && !liveByAssetId.has(rec.assetId)) {
+              liveByAssetId.set(rec.assetId, rec);
+            }
+          }
+        }
+        if (liveByAssetId.size > 0) {
+          const restored = Array.from(liveByAssetId.values()).map((rec, i) => ({
+            mediaId: String(rec.mediaId || `med_${rec.assetId.slice(4, 20)}`),
+            assetId: rec.assetId,
+            turnIndex: tIdx,
+            itemIndex: Number.isInteger(rec.itemIndex) && rec.itemIndex >= 0 ? rec.itemIndex : i,
+            kindOrdinal: Number.isInteger(rec.kindOrdinal) && rec.kindOrdinal >= 0 ? rec.kindOrdinal : i,
+            slotKind: "media",
+            kind: inferAttKind(rec),
+            streamUrl: assetStreamUrl(rec.assetId),
+            posterUrl: "",
+            alt: "",
+            width: 0,
+            height: 0,
+            aspectRatio: "",
+            durationSec: null,
+            mimeType: rec.mimeType || "image/png",
+            prompt: "",
+          }));
+          return { ...t, media: restored };
+        }
+      }
+
+      return t;
+    });
+  };
+
+  const alignModelTurnMediaCoords = (turn, modelTurnIndex) => {
+    if (!turn || typeof turn !== "object") return turn;
+    const tIdx = Number.isInteger(modelTurnIndex) && modelTurnIndex >= 0 ? modelTurnIndex : turn.turnIndex;
+    const kindCounts = new Map();
+    const nextMedia = Array.isArray(turn.media)
+      ? turn.media.map((m, i) => {
+          if (!m || typeof m !== "object") return m;
+          const kind = inferAttKind(m);
+          const seqOrd = kindCounts.get(kind) || 0;
+          kindCounts.set(kind, seqOrd + 1);
+          const kindOrdinal =
+            Number.isInteger(Number(m.kindOrdinal)) && Number(m.kindOrdinal) >= 0
+              ? Number(m.kindOrdinal)
+              : seqOrd;
+          return {
+            ...m,
+            slotKind: "media",
+            ...(Number.isInteger(tIdx) && tIdx >= 0 ? { turnIndex: tIdx } : {}),
+            itemIndex: i,
+            kindOrdinal,
+          };
+        })
+      : turn.media;
+    return {
+      ...turn,
+      ...(Number.isInteger(tIdx) && tIdx >= 0 ? { turnIndex: tIdx } : {}),
+      ...(nextMedia ? { media: nextMedia } : {}),
+    };
   };
 
   const resolveMappedUpstreamTurnIndex = (ctx, displayTurnIndex) => {
@@ -2938,12 +3248,33 @@ export function createWorkspaceRouter({
           ownerUserId: stubMeta.ownerUserId,
         });
 
+        const stubByMid = new Map(candidateStubs.map((st) => [st.mediaId, st]));
         const urlsByMediaId = new Map();
         const registryMap = getConversationMediaUrls(targetRuntime, targetUpstreamCid);
         const items = Array.isArray(refreshResult?.items) ? refreshResult.items : [];
         for (const item of items) {
           const mid = String(item?.mediaId || "").trim();
           if (!mid) continue;
+          const matchingStub = stubByMid.get(mid) || (mid === stubMeta.mediaId ? stubMeta : null);
+          const expectedSk = String(
+            matchingStub?.slotKind || inferSlotKindFromMediaId(mid)
+          ).trim();
+          if (item?.slotKind && expectedSk && String(item.slotKind).trim() !== expectedSk) {
+            continue;
+          }
+          if (item?.assetId && String(item?.streamUrl || "").startsWith("/api/gemini/assets/")) {
+            urlsByMediaId.set(mid, {
+              assetId: String(item.assetId),
+              directAssetStreamUrl: String(item.streamUrl),
+              upstreamUrl: "",
+              fallbackUrl: "",
+              slotKind: String(item.slotKind || expectedSk),
+              filename: String(item?.filename || ""),
+              mimeType: String(item?.mimeType || ""),
+              kind: String(item?.kind || ""),
+            });
+            continue;
+          }
           const reg = registryMap instanceof Map ? registryMap.get(mid) : null;
           const decoded = item?.streamUrl ? decodeMediaTokenFromStreamUrl(item.streamUrl) : null;
           const upstreamUrl = String(item?._upstreamUrl || item?.upstreamUrl || reg?.url || decoded?.url || "").trim();
@@ -2952,6 +3283,7 @@ export function createWorkspaceRouter({
           urlsByMediaId.set(mid, {
             upstreamUrl,
             fallbackUrl,
+            slotKind: String(item?.slotKind || expectedSk),
             filename: String(item?.filename || reg?.filename || ""),
             mimeType: String(item?.mimeType || reg?.mimeType || ""),
             kind: String(item?.kind || reg?.kind || ""),
@@ -2996,6 +3328,40 @@ export function createWorkspaceRouter({
         // Retry once if the cached batch predated this stub being added.
         urlsByMediaId = await runCoalescedRefresh({ forceFresh: true });
         targetInfo = urlsByMediaId.get(stubMeta.mediaId);
+      }
+      if (targetInfo?.slotKind && stubMeta.slotKind && targetInfo.slotKind !== stubMeta.slotKind) {
+        targetInfo = null;
+      }
+      if (targetInfo?.assetId && !targetInfo?.upstreamUrl && resolvedAssetStore) {
+        const liveCaptured =
+          resolvedAssetStore.getMeta(targetInfo.assetId) ||
+          resolvedAssetStore.getMeta(stubMeta.assetId);
+        if (liveCaptured && matchesSlotKind(liveCaptured, stubMeta.slotKind || inferSlotKindFromMediaId(stubMeta.mediaId))) {
+          const capturedBuf = resolvedAssetStore.readBuffer(liveCaptured);
+          if (capturedBuf && capturedBuf.length > 0) {
+            let finalMeta = liveCaptured;
+            if (liveCaptured.assetId !== stubMeta.assetId) {
+              const rebound = resolvedAssetStore.put({
+                assetId: stubMeta.assetId,
+                ownerUserId: stubMeta.ownerUserId,
+                slotId: targetSlotId,
+                cid: stubMeta.cid || targetUpstreamCid,
+                turnIndex: stubMeta.turnIndex,
+                itemIndex: stubMeta.itemIndex,
+                kindOrdinal: stubMeta.kindOrdinal,
+                slotKind: stubMeta.slotKind,
+                mediaId: stubMeta.mediaId,
+                filename: stubMeta.filename || liveCaptured.filename || targetInfo.filename,
+                mimeType: liveCaptured.mimeType || targetInfo.mimeType || stubMeta.mimeType,
+                kind: stubMeta.kind || liveCaptured.kind || targetInfo.kind || "image",
+                source: stubMeta.source || "generated-media",
+                buffer: capturedBuf,
+              });
+              if (rebound) finalMeta = rebound;
+            }
+            return { meta: finalMeta, buffer: capturedBuf, cached: false };
+          }
+        }
       }
       if (!targetInfo?.upstreamUrl) {
         if (String(stubMeta.source || "").toLowerCase() === "upload") {
@@ -4185,6 +4551,7 @@ export function createWorkspaceRouter({
           runtime,
           allowSharedRead: Boolean(isSharedRead),
           isAdmin: ctx.isAdmin,
+          assetStore: resolvedAssetStore,
         });
         if (cachedConv) {
           // Hydrate RAM mediaRegistry from cached _upstreamUrls so a later
@@ -4259,11 +4626,15 @@ export function createWorkspaceRouter({
                     fresh.turns.length > 0
                   ) {
                     const mediaUrls = getConversationMediaUrls(runtime, upstreamCid);
-                    const healedFreshTurns = mergeAttachmentsMetaIntoTurns(cid, fresh.turns, {
-                      upstreamCid,
-                      slotId,
-                      ownerUserId: cacheOwnerUserId,
-                    });
+                    const healedFreshTurns = healGeneratedMediaIntoTurns(
+                      cid,
+                      mergeAttachmentsMetaIntoTurns(cid, fresh.turns, {
+                        upstreamCid,
+                        slotId,
+                        ownerUserId: cacheOwnerUserId,
+                      }),
+                      { upstreamCid, slotId, ownerUserId: cacheOwnerUserId, runtime }
+                    );
                     localCache.saveConversationText(slotId, upstreamCid, {
                       userId: cacheOwnerUserId,
                       title: fresh.title || "",
@@ -4326,11 +4697,15 @@ export function createWorkspaceRouter({
                 }
               } catch {}
             }
-            const healedCachedTurns = mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns, {
-              upstreamCid,
-              slotId,
-              ownerUserId: cacheOwnerUserId,
-            });
+            const healedCachedTurns = healGeneratedMediaIntoTurns(
+              cid,
+              mergeAttachmentsMetaIntoTurns(cid, cachedConv.turns, {
+                upstreamCid,
+                slotId,
+                ownerUserId: cacheOwnerUserId,
+              }),
+              { upstreamCid, slotId, ownerUserId: cacheOwnerUserId, runtime }
+            );
             scheduleFilePrefetch(
               runtime,
               cacheOwnerUserId,
@@ -4394,11 +4769,15 @@ export function createWorkspaceRouter({
       }
       if (result && Array.isArray(result.turns)) {
         result.turns = ensurePendingUserTurn(
-          mergeAttachmentsMetaIntoTurns(cid, result.turns, {
-            upstreamCid,
-            slotId,
-            ownerUserId: cacheOwnerUserId,
-          }),
+          healGeneratedMediaIntoTurns(
+            cid,
+            mergeAttachmentsMetaIntoTurns(cid, result.turns, {
+              upstreamCid,
+              slotId,
+              ownerUserId: cacheOwnerUserId,
+            }),
+            { upstreamCid, slotId, ownerUserId: cacheOwnerUserId, runtime }
+          ),
           activeJob
         );
       }
@@ -4785,6 +5164,11 @@ export function createWorkspaceRouter({
         result?.refreshed && typeof result.refreshed === "object" ? { ...result.refreshed } : {};
       const missingIds = Array.isArray(result?.missingIds) ? [...result.missingIds] : [];
       const kindById = new Map(descriptors.filter((d) => d.kind).map((d) => [d.mediaId, d.kind]));
+      const slotKindById = new Map(
+        descriptors
+          .map((d) => [d.mediaId, String(d.slotKind || inferSlotKindFromMediaId(d.mediaId)).trim()])
+          .filter(([, sk]) => Boolean(sk))
+      );
       const isPosterTokenValid = (posterUrl) => {
         const match = String(posterUrl || "").match(/\/api\/gemini\/media\/([^/?#]+)/);
         if (!match) return false;
@@ -4799,6 +5183,12 @@ export function createWorkspaceRouter({
         const itemId = String(item?.mediaId || "").trim();
         const expectedKind = kindById.get(itemId);
         if (expectedKind && String(item?.kind || "").toLowerCase() !== expectedKind) {
+          delete refreshed[itemId];
+          if (!missingIds.includes(itemId)) missingIds.push(itemId);
+          return false;
+        }
+        const expectedSlotKind = slotKindById.get(itemId);
+        if (expectedSlotKind && item?.slotKind && String(item.slotKind).trim() !== expectedSlotKind) {
           delete refreshed[itemId];
           if (!missingIds.includes(itemId)) missingIds.push(itemId);
           return false;
@@ -5404,11 +5794,13 @@ export function createWorkspaceRouter({
                 sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
               });
               if (result?.turn && typeof result.turn.markdown === "string") {
+                const alignedDirectTurn = alignModelTurnMediaCoords(result.turn, directSentUserTurnIndex + 1);
+                result.turn = alignedDirectTurn;
                 migrationManager.appendCleanTurn(resolvedLocalCid, {
                   role: "assistant",
-                  markdown: result.turn.markdown,
-                  thinking: result.turn.thinking || {},
-                  extra: buildTurnExtra(result.turn),
+                  markdown: alignedDirectTurn.markdown,
+                  thinking: alignedDirectTurn.thinking || {},
+                  extra: buildTurnExtra(alignedDirectTurn),
                   sourceSlotId: ctx.slotId,
                   sourceUpstreamCid: activeUpstreamCid || resolvedLocalCid,
                 });
@@ -5456,6 +5848,10 @@ export function createWorkspaceRouter({
         result?.turn,
         !ctx.cid || needsLazyMigration
       );
+      const sentModelTurnIndex = sentUserTurnIndex >= 0 ? sentUserTurnIndex + 1 : -1;
+      if (result?.turn && sentModelTurnIndex >= 0) {
+        result.turn = alignModelTurnMediaCoords(result.turn, sentModelTurnIndex);
+      }
       if (!deletedDuringStream && !isTemporary && ownerRegisterCid) {
         // Cross-device: persist upload bytes bound to this conversation
         // (both upstream and local alias when they differ).
@@ -5793,6 +6189,18 @@ export function createWorkspaceRouter({
 
     try {
       const upstreamCid = ctx.logicalConv?.upstreamConvId || ctx.cid;
+      resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+        cid: upstreamCid,
+        slotId: ctx.slotId,
+        minTurnIndex: upstreamTurnIndex,
+      });
+      if (ctx.cid && normalizeCid(ctx.cid) !== normalizeCid(upstreamCid)) {
+        resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+          cid: ctx.cid,
+          slotId: ctx.slotId,
+          minTurnIndex: turnIndex,
+        });
+      }
       const editRes = await chatApi.editUserTurn(
         ctx.runtime,
         {
@@ -5895,6 +6303,18 @@ export function createWorkspaceRouter({
 
     try {
       const upstreamCid = ctx.logicalConv?.upstreamConvId || ctx.cid;
+      resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+        cid: upstreamCid,
+        slotId: ctx.slotId,
+        exactTurnIndex: upstreamTurnIndex,
+      });
+      if (ctx.cid && normalizeCid(ctx.cid) !== normalizeCid(upstreamCid)) {
+        resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+          cid: ctx.cid,
+          slotId: ctx.slotId,
+          exactTurnIndex: turnIndex,
+        });
+      }
       const regenRes = await chatApi.regenerateTurn(
         ctx.runtime,
         {
@@ -6022,6 +6442,18 @@ export function createWorkspaceRouter({
 
     const upstreamCid = resolveUpstreamCid(ctx);
     try {
+      resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+        cid: upstreamCid,
+        slotId: ctx.slotId,
+        exactTurnIndex: upstreamTurnIndex,
+      });
+      if (ctx.cid && normalizeCid(ctx.cid) !== normalizeCid(upstreamCid)) {
+        resolvedAssetStore?.purgeGeneratedMediaFromTurn?.({
+          cid: ctx.cid,
+          slotId: ctx.slotId,
+          exactTurnIndex: turnIndex,
+        });
+      }
       const modRes = await chatApi.modifyResponse(
         ctx.runtime,
         {
@@ -7513,6 +7945,9 @@ export function createWorkspaceRouter({
             : !ctx.cid
               ? 0
               : -1;
+        if (result?.turn && studioUserTurnIndex >= 0) {
+          result.turn = alignModelTurnMediaCoords(result.turn, studioUserTurnIndex + 1);
+        }
         persistUploadAssets(ctx, stagedFiles, finalCid, ctx.slotId, { turnIndex: studioUserTurnIndex });
       }
       if (!deletedDuringGenerate && finalCid && result?.turn) {

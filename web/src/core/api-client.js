@@ -362,13 +362,25 @@ export function buildMediaDescriptor(item = {}) {
     rawKindOrdinal !== undefined && rawKindOrdinal !== null && rawKindOrdinal !== ""
       ? Number(rawKindOrdinal)
       : -1;
+  const resolvedSlotKind = String(
+    item?.slotKind ||
+      (item?.isUserAttachment
+        ? "userAttachment"
+        : /^(?:upl|att)_/i.test(mediaId)
+          ? "userAttachment"
+          : /^(?:gf|gfile)_/i.test(mediaId)
+            ? "generatedFile"
+            : /^med_/i.test(mediaId)
+              ? "media"
+              : "")
+  ).trim();
   return {
     mediaId,
     ...( ["image", "video", "audio", "file"].includes(kind) ? { kind } : {}),
     ...(Number.isInteger(turnIndex) && turnIndex >= 0 ? { turnIndex } : {}),
     ...(Number.isInteger(itemIndex) && itemIndex >= 0 ? { itemIndex } : {}),
     ...(Number.isInteger(kindOrdinal) && kindOrdinal >= 0 ? { kindOrdinal } : {}),
-    ...(item?.slotKind ? { slotKind: String(item.slotKind) } : {}),
+    ...(resolvedSlotKind ? { slotKind: resolvedSlotKind } : {}),
     ...(item?.filename || item?.name
       ? { filename: String(item.filename || item.name).slice(0, 240) }
       : {}),

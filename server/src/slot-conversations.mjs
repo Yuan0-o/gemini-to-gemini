@@ -3,7 +3,9 @@ import {
   MEDIA_TOKEN_TTL_MS,
   RELAY_ERROR_CODES,
   buildMediaStreamUrl,
+  canonicalGoogleMediaUrlKey,
   createRelayError,
+  inferSlotKindFromMediaId,
   isAllowedGoogleUrl,
   sanitizeMediaFilename,
   sanitizeMimeType,
@@ -13,6 +15,7 @@ import {
   BROWSER_TURN_EXTRACTOR_SCRIPT,
   GENERATED_FILE_CHIP_SELECTOR,
   captureUnresolvedBlobMediaFromPage,
+  collectUserAttachmentUrlKeysFromRawTurns,
   createStableId,
   hydrateMultiStepElicitationCard,
   normalizeConversationTurns,
@@ -2379,6 +2382,7 @@ async function extractRawConversationFromUpstream(
         }
 
         const rawTurns = Array.isArray(extracted?.rawTurns) ? extracted.rawTurns : [];
+        const disallowedUserAttachmentUrlKeys = collectUserAttachmentUrlKeysFromRawTurns(rawTurns, rt);
 
         for (let rIdx = 0; rIdx < rawTurns.length; rIdx += 1) {
           const rawTurn = rawTurns[rIdx];
@@ -2388,17 +2392,28 @@ async function extractRawConversationFromUpstream(
               timeoutMs: 2500,
             });
           }
-          if (
-            !isTemp &&
-            userId &&
+          const hasCaptureCandidateBlob =
             rawTurn?.role === "model" &&
-            Number(rawTurn?.unresolvedBlobMedia?.total || 0) > 0
-          ) {
+            (Number(rawTurn?.unresolvedBlobMedia?.total || 0) > 0 ||
+              (Array.isArray(rawTurn?.media) &&
+                rawTurn.media.some((m) => {
+                  const u = String(m?.upstreamUrl || m?.url || m?.src || "").trim();
+                  if (!u.startsWith("blob:")) return false;
+                  const mappedUrl = typeof rt?.resolveBlobMediaUrl === "function" ? rt.resolveBlobMediaUrl(u) : "";
+                  if (!mappedUrl) return true;
+                  const mappedKey = canonicalGoogleMediaUrlKey(mappedUrl);
+                  return Boolean(
+                    (mappedKey && disallowedUserAttachmentUrlKeys.has(mappedKey)) ||
+                      rt?.isKnownUserAttachmentUrl?.(mappedUrl)
+                  );
+                })));
+          if (!isTemp && userId && hasCaptureCandidateBlob) {
             rawTurns[rIdx] = await captureUnresolvedBlobMediaFromPage(page, rawTurn, {
               runtime: rt,
               userId,
               cid,
               turnIndex: rIdx,
+              disallowedUserAttachmentUrlKeys,
             });
           }
         }
@@ -3263,6 +3278,16 @@ function invokeStrictRuntimeMediaSigner(runtime, userId, meta) {
     shared: Boolean(meta?.shared),
     ownerUserId: String(meta?.ownerUserId || ""),
     ...(meta?.fallbackUrl ? { fallbackUrl: String(meta.fallbackUrl) } : {}),
+    ...(meta?.slotKind ? { slotKind: String(meta.slotKind) } : {}),
+    ...(Number.isInteger(Number(meta?.turnIndex)) && Number(meta.turnIndex) >= 0
+      ? { turnIndex: Number(meta.turnIndex) }
+      : {}),
+    ...(Number.isInteger(Number(meta?.itemIndex)) && Number(meta.itemIndex) >= 0
+      ? { itemIndex: Number(meta.itemIndex) }
+      : {}),
+    ...(Number.isInteger(Number(meta?.kindOrdinal)) && Number(meta.kindOrdinal) >= 0
+      ? { kindOrdinal: Number(meta.kindOrdinal) }
+      : {}),
   };
   if (typeof runtime.signMediaToken === "function") {
     signed = runtime.signMediaToken(resolvedUserId, {
@@ -3411,8 +3436,27 @@ function collectFreshCandidatesFromRawTurns(rawTurns, { slotId, cid, runtime = n
 
     if (Array.isArray(turn.media)) {
       for (let mIdx = 0; mIdx < turn.media.length; mIdx++) {
-        const rec = registeredById.get(turn.media[mIdx].mediaId);
-        if (rec) pushCandidate(rec, tIdx, "media", mIdx);
+        const m = turn.media[mIdx];
+        const rec = registeredById.get(m.mediaId);
+        if (rec) {
+          pushCandidate(rec, tIdx, "media", mIdx);
+        } else if (m?.assetId && String(m.streamUrl || "").startsWith("/api/gemini/assets/")) {
+          pushCandidate(
+            {
+              mediaId: m.mediaId,
+              assetId: String(m.assetId),
+              directStreamUrl: String(m.streamUrl),
+              upstreamUrl: "",
+              kind: String(m.kind || "image").toLowerCase(),
+              filename: String(m.filename || m.name || "image.png"),
+              mimeType: String(m.mimeType || "image/png"),
+              kindOrdinal: m.kindOrdinal,
+            },
+            tIdx,
+            "media",
+            mIdx
+          );
+        }
       }
     }
     if (Array.isArray(turn.userAttachments)) {
@@ -3547,13 +3591,29 @@ export async function refreshMediaTokens(
   for (let reqIdx = 0; reqIdx < targetIds.length; reqIdx += 1) {
     const reqId = targetIds[reqIdx];
     const prevEntry = activeRegistry.get(reqId) || null;
+    const desc = descriptorById.get(reqId) || null;
+    const expectedSlotKind =
+      String(desc?.slotKind || "").trim() ||
+      String(prevEntry?.slotKind || "").trim() ||
+      inferSlotKindFromMediaId(reqId);
+    const slotKindCompatible = (cand) =>
+      Boolean(cand && (!expectedSlotKind || cand.slotKind === expectedSlotKind));
+
     let candidate = freshById.get(reqId) || null;
+    if (candidate && !slotKindCompatible(candidate)) {
+      candidate = null;
+    }
 
     // Resilient matching when Google rotates signed query parameters on the upstream URL
     if (!candidate && prevEntry) {
       if (prevEntry.urlPathKey) {
         candidate =
-          freshList.find((c) => c.urlPathKey === prevEntry.urlPathKey && c.kind === prevEntry.kind) || null;
+          freshList.find(
+            (c) =>
+              slotKindCompatible(c) &&
+              c.urlPathKey === prevEntry.urlPathKey &&
+              c.kind === prevEntry.kind
+          ) || null;
       }
       if (!candidate && prevEntry.turnIndex >= 0 && prevEntry.itemIndex >= 0) {
         const slotKey = `${prevEntry.turnIndex}|${prevEntry.slotKind}|${prevEntry.itemIndex}`;
@@ -3563,6 +3623,7 @@ export async function refreshMediaTokens(
         candidate =
           freshList.find(
             (c) =>
+              slotKindCompatible(c) &&
               c.turnIndex === prevEntry.turnIndex &&
               c.slotKind === prevEntry.slotKind &&
               c.itemIndex === prevEntry.itemIndex &&
@@ -3572,6 +3633,7 @@ export async function refreshMediaTokens(
           const sameTurnAndKind = freshList.filter(
             (c) =>
               !usedFreshCandidates.has(c) &&
+              slotKindCompatible(c) &&
               c.turnIndex === prevEntry.turnIndex &&
               c.slotKind === prevEntry.slotKind &&
               c.kind === prevEntry.kind
@@ -3591,81 +3653,95 @@ export async function refreshMediaTokens(
     // the client/stub sends stable coordinates, so a single requested id can
     // match its exact fresh candidate even among many media items or when
     // Gemini shifts mixed [PDF, PNG] itemIndex and renames "uploaded-image.png".
-    if (!candidate) {
-      const desc = descriptorById.get(reqId);
-      if (desc) {
-        const descKind = String(desc.kind || "").trim().toLowerCase();
-        const descTurn = Number.isInteger(Number(desc.turnIndex)) ? Number(desc.turnIndex) : -1;
-        const descItem = Number.isInteger(Number(desc.itemIndex)) ? Number(desc.itemIndex) : -1;
-        const rawDescOrd = desc.kindOrdinal;
-        const descKindOrdinal =
-          rawDescOrd !== undefined &&
-          rawDescOrd !== null &&
-          rawDescOrd !== "" &&
-          Number.isInteger(Number(rawDescOrd)) &&
-          Number(rawDescOrd) >= 0
-            ? Number(rawDescOrd)
-            : -1;
-        const descSlotKind = String(desc.slotKind || "").trim();
-        const descName = String(desc.filename || "").trim().toLowerCase();
-        if (descTurn >= 0 && descItem >= 0) {
-          candidate =
-            freshList.find(
-              (c) =>
-                !usedFreshCandidates.has(c) &&
-                c.turnIndex === descTurn &&
-                c.itemIndex === descItem &&
-                (!descSlotKind || c.slotKind === descSlotKind) &&
-                (!descKind || c.kind === descKind)
-            ) || null;
-        }
-        if (!candidate && descName) {
-          const byName = freshList.filter(
+    if (!candidate && desc) {
+      const descKind = String(desc.kind || "").trim().toLowerCase();
+      const descTurn = Number.isInteger(Number(desc.turnIndex)) ? Number(desc.turnIndex) : -1;
+      const descItem = Number.isInteger(Number(desc.itemIndex)) ? Number(desc.itemIndex) : -1;
+      const rawDescOrd = desc.kindOrdinal;
+      const descKindOrdinal =
+        rawDescOrd !== undefined &&
+        rawDescOrd !== null &&
+        rawDescOrd !== "" &&
+        Number.isInteger(Number(rawDescOrd)) &&
+        Number(rawDescOrd) >= 0
+          ? Number(rawDescOrd)
+          : -1;
+      const descSlotKind = String(desc.slotKind || "").trim() || expectedSlotKind;
+      const descName = String(desc.filename || "").trim().toLowerCase();
+      if (descTurn >= 0 && descItem >= 0) {
+        candidate =
+          freshList.find(
             (c) =>
               !usedFreshCandidates.has(c) &&
-              String(c.filename || "").trim().toLowerCase() === descName &&
-              (!descKind || c.kind === descKind) &&
-              (descTurn < 0 || c.turnIndex === descTurn)
-          );
-          if (byName.length === 1) candidate = byName[0];
-        }
-        // Fallback #3: within-turn kindOrdinal (or unique single candidate of that kind)
-        // resolves mixed turns like [report.pdf (itemIndex 0), diagram.png (itemIndex 1)]
-        // where Gemini mounts images first (aIdx 0) as "uploaded-image.png".
-        if (!candidate && descTurn >= 0 && descKind) {
-          const sameTurnAndKind = freshList.filter(
-            (c) =>
-              !usedFreshCandidates.has(c) &&
+              slotKindCompatible(c) &&
               c.turnIndex === descTurn &&
+              c.itemIndex === descItem &&
               (!descSlotKind || c.slotKind === descSlotKind) &&
-              c.kind === descKind
-          );
-          if (descKindOrdinal >= 0) {
-            candidate =
-              sameTurnAndKind.find((c) => c.kindOrdinal === descKindOrdinal) ||
-              sameTurnAndKind[descKindOrdinal] ||
-              null;
-          }
-          if (!candidate && sameTurnAndKind.length === 1) {
-            candidate = sameTurnAndKind[0];
-          }
+              (!descKind || c.kind === descKind)
+          ) || null;
+      }
+      if (!candidate && descName) {
+        const byName = freshList.filter(
+          (c) =>
+            !usedFreshCandidates.has(c) &&
+            slotKindCompatible(c) &&
+            (!descSlotKind || c.slotKind === descSlotKind) &&
+            String(c.filename || "").trim().toLowerCase() === descName &&
+            (!descKind || c.kind === descKind) &&
+            (descTurn < 0 || c.turnIndex === descTurn)
+        );
+        if (byName.length === 1) candidate = byName[0];
+      }
+      // Fallback #3: within-turn kindOrdinal (or unique single candidate of that kind)
+      // resolves mixed turns like [report.pdf (itemIndex 0), diagram.png (itemIndex 1)]
+      // where Gemini mounts images first (aIdx 0) as "uploaded-image.png".
+      if (!candidate && descTurn >= 0 && descKind) {
+        const sameTurnAndKind = freshList.filter(
+          (c) =>
+            !usedFreshCandidates.has(c) &&
+            slotKindCompatible(c) &&
+            c.turnIndex === descTurn &&
+            (!descSlotKind || c.slotKind === descSlotKind) &&
+            c.kind === descKind
+        );
+        if (descKindOrdinal >= 0) {
+          candidate =
+            sameTurnAndKind.find((c) => c.kindOrdinal === descKindOrdinal) ||
+            sameTurnAndKind[descKindOrdinal] ||
+            null;
+        }
+        if (!candidate && sameTurnAndKind.length === 1) {
+          candidate = sameTurnAndKind[0];
         }
       }
     }
 
-    // Post-restart / local-cache recovery: when RAM mediaRegistry was cleared on restart and Google rotated
-    // ephemeral /rd-gg/ signed URLs (changing the URL-hashed mediaId), match by position in freshList ONLY
-    // when the counts line up exactly (requested order == conversation order). A single requested id against
-    // many fresh candidates is ambiguous and must miss (404) rather than return the wrong media/kind.
-    if (
-      !candidate &&
-      !prevEntry &&
-      freshList.length > 0 &&
-      freshList.length === targetIds.length &&
-      disallowedBySlot.size === 0
-    ) {
-      const positional = freshList[reqIdx] && !usedFreshCandidates.has(freshList[reqIdx]) ? freshList[reqIdx] : null;
-      candidate = positional || null;
+    // Post-restart / local-cache recovery: positional fallback is STRICTLY
+    // scoped within the same slotKind so a userAttachment can NEVER satisfy a
+    // generated-media request (or vice versa).
+    if (!candidate && !prevEntry && freshList.length > 0 && disallowedBySlot.size === 0) {
+      const freshSameRole = expectedSlotKind
+        ? freshList.filter((c) => c.slotKind === expectedSlotKind)
+        : freshList;
+      const targetsSameRole = expectedSlotKind
+        ? targetIds.filter((id) => {
+            const idSlotKind =
+              String(descriptorById.get(id)?.slotKind || "").trim() ||
+              String(activeRegistry.get(id)?.slotKind || "").trim() ||
+              inferSlotKindFromMediaId(id);
+            return idSlotKind === expectedSlotKind;
+          })
+        : targetIds;
+      if (freshSameRole.length > 0 && freshSameRole.length === targetsSameRole.length) {
+        const roleReqIdx = targetsSameRole.indexOf(reqId);
+        const positional =
+          roleReqIdx >= 0 && freshSameRole[roleReqIdx] && !usedFreshCandidates.has(freshSameRole[roleReqIdx])
+            ? freshSameRole[roleReqIdx]
+            : null;
+        if (positional && slotKindCompatible(positional)) {
+          candidate = positional;
+        }
+      }
     }
 
     if (!candidate) {
@@ -3676,6 +3752,23 @@ export async function refreshMediaTokens(
       continue;
     }
     usedFreshCandidates.add(candidate);
+
+    if (candidate.assetId && candidate.directStreamUrl && !candidate.upstreamUrl) {
+      const refreshedItem = {
+        mediaId: reqId,
+        assetId: candidate.assetId,
+        slotKind: candidate.slotKind,
+        kind: candidate.kind,
+        streamUrl: candidate.directStreamUrl,
+        posterUrl: "",
+        filename: candidate.filename,
+        mimeType: candidate.mimeType,
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      };
+      items.push(refreshedItem);
+      refreshed[reqId] = refreshedItem;
+      continue;
+    }
 
     if (!isAllowedGoogleUrl(candidate.upstreamUrl)) {
       throw createRelayError(403, "FORBIDDEN", "Blocked by security policy: the upstream media URL is not on the trusted Google HTTPS allowlist");
@@ -3689,6 +3782,10 @@ export async function refreshMediaTokens(
       mimeType: candidate.mimeType,
       cid: normCid,
       mediaId: reqId,
+      slotKind: candidate.slotKind,
+      turnIndex: candidate.turnIndex,
+      itemIndex: candidate.itemIndex,
+      kindOrdinal: candidate.kindOrdinal,
       shared: Boolean(allowInternalSharedRead),
       ownerUserId,
     });
@@ -3702,6 +3799,10 @@ export async function refreshMediaTokens(
         mimeType: "image/jpeg",
         cid: normCid,
         mediaId: reqId,
+        slotKind: candidate.slotKind,
+        turnIndex: candidate.turnIndex,
+        itemIndex: candidate.itemIndex,
+        kindOrdinal: candidate.kindOrdinal,
         shared: Boolean(allowInternalSharedRead),
         ownerUserId,
       });
@@ -3730,6 +3831,7 @@ export async function refreshMediaTokens(
 
     const refreshedItem = {
       mediaId: reqId,
+      slotKind: candidate.slotKind,
       kind: candidate.kind,
       streamUrl: signedMain.streamUrl,
       posterUrl,

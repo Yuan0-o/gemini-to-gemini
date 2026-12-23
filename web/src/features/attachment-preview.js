@@ -397,6 +397,16 @@ export function openAttachmentPreview({
   const size = Number(attachment.size) > 0 ? Number(attachment.size) : 0;
   const mediaId = String(attachment.mediaId || attachment.fileId || "").trim();
   const assetId = String(attachment.assetId || "").trim();
+  const slotKind = String(
+    attachment.slotKind ||
+      (attachment.isUserAttachment
+        ? "userAttachment"
+        : attachment.fileId || /^(?:gf|gfile)_/i.test(mediaId) || attachment.source === "canvas" || attachment.source === "artifact"
+          ? "generatedFile"
+          : /^med_/i.test(mediaId)
+            ? "media"
+            : "userAttachment")
+  ).trim();
   const cacheMediaKey = mediaId || assetId;
   const assetExpired = Boolean(attachment.assetExpired);
   const descriptor = buildMediaDescriptor({ ...attachment, mediaId });
@@ -572,6 +582,8 @@ export function openAttachmentPreview({
       const { blob } = await resolveMediaBlob({
         cid,
         mediaId: cacheMediaKey,
+        slotKind,
+        assetId,
         streamUrl,
         fetchBlob: fetchNetwork,
         ...(mediaCache ? { cache: mediaCache } : {}),

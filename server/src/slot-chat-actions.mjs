@@ -5,12 +5,14 @@ import {
   DEFAULT_LOCAL_PROXY_URL,
   MAX_ATTACHMENTS_PER_MESSAGE,
   RELAY_ERROR_CODES,
+  canonicalGoogleMediaUrlKey,
   createRelayError,
   isAllowedGoogleHost,
   isAllowedGoogleUrl,
   isSameGoogleSite,
   sanitizeMediaFilename,
   sanitizeMimeType,
+  verifyMediaToken,
 } from "./relay-provider.mjs";
 import { Readable } from "node:stream";
 import {
@@ -1882,20 +1884,51 @@ export async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, c
     });
     workingTurn = { ...workingTurn, canvases: resolvedCanvases };
   }
+  let disallowedUserAttachmentUrlKeys = null;
+  const hasBlobMedia =
+    Array.isArray(workingTurn?.media) &&
+    workingTurn.media.some((m) => String(m?.upstreamUrl || m?.url || m?.src || "").trim().startsWith("blob:"));
   if (
     resolveFrames &&
     page &&
     !isPageClosed(page) &&
     userId &&
-    Number(workingTurn?.unresolvedBlobMedia?.total || 0) > 0 &&
+    (Number(workingTurn?.unresolvedBlobMedia?.total || 0) > 0 || hasBlobMedia) &&
     !runtime?.isTempSession?.(cid)
   ) {
-    workingTurn = await captureUnresolvedBlobMediaFromPage(page, workingTurn, {
-      runtime,
-      userId: String(userId || ""),
-      cid: String(cid || ""),
-      turnIndex,
-    });
+    try {
+      const userUrls = await page
+        .evaluate(() => {
+          const urls = [];
+          const userNodes = document.querySelectorAll("user-query, .user-query, [data-role='user']");
+          for (const node of userNodes) {
+            const mediaEls = node.querySelectorAll("img[src], video[src], audio[src], source[src]");
+            for (const el of mediaEls) {
+              const s = String(el.getAttribute("src") || el.currentSrc || "").trim();
+              if (s && /^https?:\/\//i.test(s)) urls.push(s);
+            }
+          }
+          return urls;
+        })
+        .catch(() => []);
+      if (Array.isArray(userUrls) && userUrls.length > 0) {
+        disallowedUserAttachmentUrlKeys = new Set();
+        for (const u of userUrls) {
+          const k = canonicalGoogleMediaUrlKey(u);
+          if (k) disallowedUserAttachmentUrlKeys.add(k);
+          runtime?.markKnownUserAttachmentUrl?.(u);
+        }
+      }
+    } catch {}
+    if (String(cid || "").trim()) {
+      workingTurn = await captureUnresolvedBlobMediaFromPage(page, workingTurn, {
+        runtime,
+        userId: String(userId || ""),
+        cid: String(cid || ""),
+        turnIndex,
+        disallowedUserAttachmentUrlKeys,
+      });
+    }
   }
   // No prompt in scope (draft switch / canvas sync / stop / dismiss
   // re-normalization): recover the preceding user prompt from the DOM
@@ -1912,6 +1945,7 @@ export async function normalizeTurnWithGenUi(page, rawTurn, { runtime, userId, c
     userId: String(userId || ""),
     runtime,
     prompt: effectivePrompt,
+    ...(disallowedUserAttachmentUrlKeys ? { disallowedUserAttachmentUrlKeys } : {}),
   });
 }
 
@@ -2133,6 +2167,7 @@ export async function runPageStreamingLoop({
         extendDeadlineTo(loopStartedAt + DEFAULT_TASK_TIMEOUT_MS);
       }
       if (hasObservedActivity) {
+        activeRecord.latestRawTurn = snap.rawTurn;
         if (Number.isInteger(snap.turnIndex) && snap.turnIndex >= 0) {
           lastTurnIndex = snap.turnIndex;
           activeRecord.turnIndex = lastTurnIndex;
@@ -2642,8 +2677,10 @@ export async function runPageStreamingLoop({
       tripletEmitter.setCid(finalSnap.cid);
     }
     if (finalSnap?.found && finalSnap?.rawTurn) {
+      activeRecord.latestRawTurn = finalSnap.rawTurn;
       if (Number.isInteger(finalSnap.turnIndex) && finalSnap.turnIndex >= 0) {
         lastTurnIndex = finalSnap.turnIndex;
+        activeRecord.turnIndex = lastTurnIndex;
       }
       const norm = await normalizeTurnWithGenUi(page, finalSnap.rawTurn, {
         runtime,
@@ -2823,10 +2860,16 @@ export async function readModelTurnSnapshotFromPage(
         )
       );
 
-      const allTurnNodes = Array.from(
+      const rawTurnNodes = Array.from(
         document.querySelectorAll("user-query, model-response, [data-role='user'], [data-role='model']")
       );
-      const modelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+      const allTurnNodes = rawTurnNodes.filter(
+        (el) => !rawTurnNodes.some((other) => other !== el && el.contains(other))
+      );
+      const rawModelNodes = Array.from(document.querySelectorAll("model-response, [data-role='model']"));
+      const modelNodes = rawModelNodes.filter(
+        (el) => !rawModelNodes.some((other) => other !== el && el.contains(other))
+      );
       const responseContainers = Array.from(document.querySelectorAll("response-container")).filter(
         (rc) =>
           !rc.closest("model-response, [data-role='model']") &&
@@ -5793,6 +5836,49 @@ export async function streamChatMessage(runtime, params = {}, emit) {
           }
           const resolvedCid = loopRes.cid || extractCidFromUrl(page.url?.()) || tripletEmitter.getCid();
           if (resolvedCid) tripletEmitter.setCid(resolvedCid);
+
+          if (!isTemporary && resolvedCid && loopRes?.turn && activeRecord.latestRawTurn) {
+            const mediaList = Array.isArray(loopRes.turn.media) ? loopRes.turn.media : [];
+            const rawMediaList = Array.isArray(activeRecord.latestRawTurn.media)
+              ? activeRecord.latestRawTurn.media
+              : [];
+            const rawHasBlob = rawMediaList.some((m) =>
+              String(m?.upstreamUrl || m?.url || m?.src || "").trim().startsWith("blob:")
+            );
+            const hasLateCidOrUncapturedBlob =
+              mediaList.some((m) => {
+                const su = String(m?.streamUrl || "");
+                const match = su.match(/\/api\/gemini\/media\/([^/?#]+)/);
+                if (match) {
+                  try {
+                    const p = verifyMediaToken(decodeURIComponent(match[1]), {
+                      store: activeRt?.configStore || activeRt?.store,
+                    });
+                    if (String(p?.c || "") !== String(resolvedCid).replace(/^c_/, "")) return true;
+                  } catch {
+                    return true;
+                  }
+                }
+                return rawHasBlob && !m?.assetId;
+              }) || (rawHasBlob && mediaList.length === 0);
+            if (hasLateCidOrUncapturedBlob) {
+              const reNorm = await normalizeTurnWithGenUi(page, activeRecord.latestRawTurn, {
+                runtime: activeRt,
+                userId,
+                cid: resolvedCid,
+                turnIndex: activeRecord.turnIndex,
+                resolveFrames: true,
+                prompt: promptText,
+              }).catch(() => null);
+              if (reNorm && (Array.isArray(reNorm.media) && reNorm.media.length > 0)) {
+                loopRes.turn = {
+                  ...loopRes.turn,
+                  media: reNorm.media,
+                };
+                activeRecord.latestTurn = loopRes.turn;
+              }
+            }
+          }
 
           if (isTemporary && resolvedCid) {
             runtime.markTempSession?.(resolvedCid);

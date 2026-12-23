@@ -30,6 +30,7 @@ import {
 import {
   DEFAULT_LOCAL_PROXY_URL,
   RELAY_ERROR_CODES,
+  canonicalGoogleMediaUrlKey,
   createRelayError,
   isAllowedGoogleUrl,
   signMediaToken as relaySignMediaToken,
@@ -973,7 +974,9 @@ export function matchRecentGoogleMediaForBlob(
     (cleanCt.startsWith("text/") && cleanCt !== "text/javascript" && cleanCt !== "text/html")
       ? "file"
       : "");
-  const fresh = recent.filter((item) => item && now - (item.recordedAt || 0) <= 120_000);
+  const fresh = recent.filter(
+    (item) => item && item.isKnownUserAttachment !== true && now - (item.recordedAt || 0) <= 120_000
+  );
   const kindMatches = (item) => !kind || !item.kind || item.kind === kind;
   const lengthMatches = (item) => {
     const itemLen = Number(item.total || item.cl) || 0;
@@ -983,27 +986,30 @@ export function matchRecentGoogleMediaForBlob(
   };
   const ctMatches = (item) => !cleanCt || !item.ct || item.ct === cleanCt;
   const exact = (item) => kindMatches(item) && ctMatches(item) && lengthMatches(item);
+  const notDirectImgThumb = (item) => !item.isDirectImgTag && !item.isFifeResizedThumb;
 
   if (cl > 0 || total > 0) {
     // Strict page isolation: when the caller's page is known, never bind a
-    // blob to media recorded on another tab/user's page.
+    // blob to media recorded on another tab/user's page. Prefer fetch/xhr
+    // responses over direct <img> tag / resized thumbnail loads.
     const pageOk = (item) => !page || item.page === page;
     const matched =
+      fresh.find((item) => item.usedCount === 0 && pageOk(item) && notDirectImgThumb(item) && exact(item)) ||
+      fresh.find((item) => pageOk(item) && notDirectImgThumb(item) && exact(item)) ||
       fresh.find((item) => item.usedCount === 0 && pageOk(item) && exact(item)) ||
       fresh.find((item) => pageOk(item) && exact(item)) ||
       null;
     if (matched) return matched;
   }
   // Fallback: most recent unused generated media of the same kind, same page
-  // when page identity is known. Images keep the tighter generated-path-only
-  // rule; video/audio cards are rare enough that any recent same-kind entry
-  // on the page is a safe bind.
+  // when page identity is known. Images NEVER heuristically bind to direct
+  // <img> tag loads or FIFE-resized user-upload thumbnails (e.g. <user-query>).
   for (let idx = fresh.length - 1; idx >= 0; idx -= 1) {
     const item = fresh[idx];
     if (now - item.recordedAt > 60_000) continue;
     if (item.usedCount > 0) continue;
     if (!kindMatches(item)) continue;
-    if (kind === "image" && !item.isGenPath) continue;
+    if (kind === "image" && (!item.isGenPath || item.isDirectImgTag || item.isFifeResizedThumb)) continue;
     if (page && item.page !== page) continue;
     return item;
   }
@@ -1073,6 +1079,7 @@ export class GeminiSlotRuntime {
     // Zero-tampering Node-side blob: -> Google HTTPS media mapper (generated image/video/audio)
     this._recentGoogleMedia = [];
     this._blobMediaMap = new Map();
+    this._knownUserAttachmentUrlKeys = new Set();
 
     // Health & models lightweight metadata caches (zero binary blobs)
     this._inFlight = {
@@ -1818,10 +1825,44 @@ export class GeminiSlotRuntime {
     return url && isAllowedGoogleUrl(url) ? url : src;
   }
 
+  markKnownUserAttachmentUrl(rawUrl) {
+    const key = canonicalGoogleMediaUrlKey(rawUrl);
+    if (!key) return;
+    if (!this._knownUserAttachmentUrlKeys) {
+      this._knownUserAttachmentUrlKeys = new Set();
+    }
+    this._knownUserAttachmentUrlKeys.delete(key);
+    this._knownUserAttachmentUrlKeys.add(key);
+    while (this._knownUserAttachmentUrlKeys.size > 512) {
+      const oldest = this._knownUserAttachmentUrlKeys.values().next().value;
+      if (!oldest) break;
+      this._knownUserAttachmentUrlKeys.delete(oldest);
+    }
+    if (Array.isArray(this._recentGoogleMedia) && this._recentGoogleMedia.length > 0) {
+      this._recentGoogleMedia = this._recentGoogleMedia.filter(
+        (item) => canonicalGoogleMediaUrlKey(item?.url) !== key
+      );
+    }
+    if (this._blobMediaMap instanceof Map && this._blobMediaMap.size > 0) {
+      for (const [bUrl, entry] of Array.from(this._blobMediaMap.entries())) {
+        const u = typeof entry === "string" ? entry : String(entry?.url || "");
+        if (canonicalGoogleMediaUrlKey(u) === key) {
+          this._blobMediaMap.delete(bUrl);
+        }
+      }
+    }
+  }
+
+  isKnownUserAttachmentUrl(rawUrl) {
+    const key = canonicalGoogleMediaUrlKey(rawUrl);
+    return Boolean(key && this._knownUserAttachmentUrlKeys?.has(key));
+  }
+
   recordBlobMediaUrl(blobUrl, upstreamUrl, mimeType = "") {
     const bUrl = String(blobUrl ?? "").trim();
     const uUrl = String(upstreamUrl ?? "").trim();
     if (!bUrl.startsWith("blob:") || !uUrl) return;
+    if (this.isKnownUserAttachmentUrl(uUrl)) return;
     if (!isAllowedGoogleUrl(uUrl)) {
       let host = "";
       try {
@@ -1861,8 +1902,13 @@ export class GeminiSlotRuntime {
     const url = typeof entry === "string" ? entry : String(entry.url || "").trim();
     const mimeType = typeof entry === "object" && entry ? String(entry.mimeType || "").trim() : "";
     if (!url || !isAllowedGoogleUrl(url)) return null;
+    const resolvedUrl = this.resolveMediaRedirectUrl(url);
+    if (this.isKnownUserAttachmentUrl(url) || this.isKnownUserAttachmentUrl(resolvedUrl)) {
+      this._blobMediaMap.delete(src);
+      return null;
+    }
     return {
-      url: this.resolveMediaRedirectUrl(url),
+      url: resolvedUrl,
       mimeType,
     };
   }
@@ -3068,7 +3114,72 @@ export class GeminiSlotRuntime {
               return;
             }
 
-            if (st === 200 || st === 206) {
+            const reqObj = typeof resp.request === "function" ? resp.request() : null;
+            const resourceType = String(
+              typeof reqObj?.resourceType === "function" ? reqObj.resourceType() : ""
+            )
+              .trim()
+              .toLowerCase();
+            const isDirectImgTag = resourceType === "image";
+            const isFifeResizedThumb =
+              /^https:\/\/lh\d+\.googleusercontent\.com\/gg\/[^=?#]+=(?:[whs]\d+)(?!0(?:[?#]|$))/i.test(finalUrl);
+
+            if (st === 304 && !this.isKnownUserAttachmentUrl(finalUrl)) {
+              if (!Array.isArray(this._recentGoogleMedia)) {
+                this._recentGoogleMedia = [];
+              }
+              const now = this.pool?.nowFn?.() ?? Date.now();
+              const existing = this._recentGoogleMedia.find((item) => item.url === finalUrl);
+              if (existing) {
+                existing.recordedAt = now;
+                if (respPage) existing.page = respPage;
+                if (!isDirectImgTag) existing.isDirectImgTag = false;
+              } else if (!isDirectImgTag && !isFifeResizedThumb) {
+                const urlKind = mediaKindFromUrlExtension(finalUrl);
+                const isRdGg = /\/rd-gg(?:-dl|-film)?\//i.test(finalUrl);
+                let classified = null;
+                if (ct || urlKind || /\/(?:rd-gg|rd-gg-dl|rd-gg-film|gg|gg-dl)\//i.test(finalUrl)) {
+                  const inferredCt =
+                    ct ||
+                    (urlKind === "video" || /rd-gg-film/i.test(finalUrl)
+                      ? "video/mp4"
+                      : urlKind === "audio"
+                        ? "audio/mpeg"
+                        : "image/png");
+                  classified = classifyGoogleMediaResponse({
+                    url: finalUrl,
+                    ct: inferredCt,
+                    cl,
+                    contentDisposition,
+                  });
+                }
+                if (!classified && isRdGg) {
+                  classified = {
+                    kind: /film/i.test(finalUrl) ? "video" : "image",
+                    isGenPath: true,
+                    cl: Number(cl) || 0,
+                  };
+                }
+                if (classified) {
+                  this._recentGoogleMedia.push({
+                    url: finalUrl,
+                    kind: classified.kind,
+                    ct,
+                    cl,
+                    total: contentRangeTotal || cl || 0,
+                    isGenPath: classified.isGenPath,
+                    isDirectImgTag,
+                    isFifeResizedThumb,
+                    page: respPage,
+                    usedCount: 0,
+                    recordedAt: now,
+                  });
+                  if (this._recentGoogleMedia.length > 256) {
+                    this._recentGoogleMedia.splice(0, this._recentGoogleMedia.length - 256);
+                  }
+                }
+              }
+            } else if ((st === 200 || st === 206) && !this.isKnownUserAttachmentUrl(finalUrl)) {
               const classified = classifyGoogleMediaResponse({ url: finalUrl, ct, cl, contentDisposition });
               if (classified) {
                 if (!Array.isArray(this._recentGoogleMedia)) {
@@ -3084,6 +3195,7 @@ export class GeminiSlotRuntime {
                   if (total > 0) existing.total = total;
                   if (cl > 0 && !existing.cl) existing.cl = cl;
                   if (respPage && !existing.page) existing.page = respPage;
+                  if (!isDirectImgTag) existing.isDirectImgTag = false;
                 } else {
                   this._recentGoogleMedia.push({
                     url: finalUrl,
@@ -3092,6 +3204,8 @@ export class GeminiSlotRuntime {
                     cl,
                     total,
                     isGenPath: classified.isGenPath,
+                    isDirectImgTag,
+                    isFifeResizedThumb,
                     page: respPage,
                     usedCount: 0,
                     recordedAt: now,
@@ -3192,6 +3306,7 @@ export class GeminiSlotRuntime {
     this._cidPageMap.clear();
     this._recentGoogleMedia = [];
     this._blobMediaMap?.clear?.();
+    this._knownUserAttachmentUrlKeys?.clear?.();
     const idleExtras = this._extraIdlePages.splice(0, this._extraIdlePages.length);
     for (const extraPage of idleExtras) {
       try {

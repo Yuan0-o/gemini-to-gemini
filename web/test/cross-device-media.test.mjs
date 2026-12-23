@@ -21,7 +21,7 @@ test("buildMediaDescriptor keeps stable coordinates including kindOrdinal, drops
   });
   assert.equal(buildMediaDescriptor({ kind: "image" }), null);
   assert.deepEqual(buildMediaDescriptor({ fileId: "gfile_1", kind: "bogus", turnIndex: -1 }),
-    { mediaId: "gfile_1" });
+    { mediaId: "gfile_1", slotKind: "generatedFile" });
 });
 
 test("fetchMediaWithRecovery recovers 404/410 on /api/gemini/assets/*, but never retries 410 ATTACHMENT_EXPIRED or deleted chat", async () => {

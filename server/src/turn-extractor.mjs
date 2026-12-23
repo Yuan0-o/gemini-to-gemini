@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  canonicalGoogleMediaUrlKey,
   isAllowedGoogleUrl,
   sanitizeMediaFilename,
   sanitizeMimeType,
@@ -618,6 +619,27 @@ function invokeMediaTokenSigner(meta, options) {
     meta?.fallbackUrl && isAllowedGoogleUrl(String(meta.fallbackUrl).trim()) && String(meta.fallbackUrl).trim() !== upstreamUrl
       ? String(meta.fallbackUrl).trim()
       : "";
+  const slotKind = String(meta?.slotKind || "").trim();
+  const turnIndex =
+    Number.isInteger(Number(meta?.turnIndex)) && Number(meta.turnIndex) >= 0
+      ? Number(meta.turnIndex)
+      : Number.isInteger(Number(options?.turnIndex)) && Number(options.turnIndex) >= 0
+        ? Number(options.turnIndex)
+        : -1;
+  const itemIndex =
+    Number.isInteger(Number(meta?.itemIndex)) && Number(meta.itemIndex) >= 0
+      ? Number(meta.itemIndex)
+      : -1;
+  const kindOrdinal =
+    Number.isInteger(Number(meta?.kindOrdinal)) && Number(meta.kindOrdinal) >= 0
+      ? Number(meta.kindOrdinal)
+      : -1;
+  const roleClaims = {
+    ...(slotKind ? { slotKind } : {}),
+    ...(turnIndex >= 0 ? { turnIndex } : {}),
+    ...(itemIndex >= 0 ? { itemIndex } : {}),
+    ...(kindOrdinal >= 0 ? { kindOrdinal } : {}),
+  };
   try {
     if (typeof customSigner === "function") {
       if (customSigner === relaySignMediaToken || customSigner.length <= 1) {
@@ -640,6 +662,7 @@ function invokeMediaTokenSigner(meta, options) {
           mediaId: meta?.mediaId || "",
           shared: Boolean(options?.sharedRead),
           ownerUserId: options?.ownerUserId || "",
+          ...roleClaims,
         });
       } else {
         result = customSigner(resolvedUserId, {
@@ -657,6 +680,7 @@ function invokeMediaTokenSigner(meta, options) {
           mediaId: meta?.mediaId || "",
           shared: Boolean(options?.sharedRead),
           ownerUserId: options?.ownerUserId || "",
+          ...roleClaims,
         });
       }
     } else if (typeof runtime?.signMediaToken === "function") {
@@ -671,6 +695,7 @@ function invokeMediaTokenSigner(meta, options) {
         mediaId: meta?.mediaId || "",
         shared: Boolean(options?.sharedRead),
         ownerUserId: options?.ownerUserId || "",
+        ...roleClaims,
       });
     } else {
       if (!resolvedUserId || !resolvedSlotId) return "";
@@ -690,6 +715,7 @@ function invokeMediaTokenSigner(meta, options) {
         mediaId: meta?.mediaId || "",
         shared: Boolean(options?.sharedRead),
         ownerUserId: options?.ownerUserId || "",
+        ...roleClaims,
       });
     }
   } catch {
@@ -4634,11 +4660,11 @@ function __createBrowserTurnExtractor() {
     if (containers.length > 0) {
       for (const c of containers) {
         const uq = c.querySelector("user-query, .user-query, [data-role='user']");
+        const mr = c.querySelector("model-response, .model-response, [data-role='model']");
         if (uq) {
           const uTurn = extractUserTurnElement(uq);
-          if (uTurn.markdown || uTurn.userAttachments.length > 0) turns.push(uTurn);
+          if (uTurn.markdown || uTurn.userAttachments.length > 0 || mr) turns.push(uTurn);
         }
-        const mr = c.querySelector("model-response, .model-response, [data-role='model']");
         if (mr) {
           turns.push(extractModelTurnElement(mr));
         }
@@ -4976,6 +5002,9 @@ function normalizeRichCards(rawCards, options, turnSeed) {
           filename: `card-thumb-${i + 1}.jpg`,
           mimeType: "image/jpeg",
           mediaId: createStableId("med", `${turnSeed}|card_thumb|${i}`),
+          slotKind: "richCard",
+          turnIndex: options?.turnIndex,
+          itemIndex: i,
         },
         options
       );
@@ -5070,6 +5099,11 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
   if (!Array.isArray(rawMediaList)) return { media: [], stats };
   const out = [];
   const seen = new Set();
+  const kindCounts = new Map();
+  const disallowedKeys =
+    options?.disallowedUserAttachmentUrlKeys instanceof Set
+      ? options.disallowedUserAttachmentUrlKeys
+      : null;
   const noteDrop = (kind, reason, upstreamUrl = "") => {
     if (reason === "blob") stats.droppedUnresolvedBlob += 1;
     else if (reason === "host") {
@@ -5099,9 +5133,21 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
     const rawUpstreamUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
     const blobResolution = resolveBlobUpstream(rawUpstreamUrl, options);
     let upstreamUrl = blobResolution.url;
-    const blobResolvedMime = blobResolution.resolved ? blobResolution.mimeType : "";
+    let blobResolved = blobResolution.resolved;
     const wasBlobSource = blobResolution.wasBlob;
-    if (wasBlobSource && blobResolution.resolved) stats.blobResolved += 1;
+    if (wasBlobSource && blobResolved) {
+      const resolvedKey = canonicalGoogleMediaUrlKey(upstreamUrl);
+      const isPoisonedUserUpload = Boolean(
+        (resolvedKey && disallowedKeys?.has(resolvedKey)) ||
+          options?.runtime?.isKnownUserAttachmentUrl?.(upstreamUrl)
+      );
+      if (isPoisonedUserUpload) {
+        upstreamUrl = rawUpstreamUrl;
+        blobResolved = false;
+      }
+    }
+    const blobResolvedMime = blobResolved ? blobResolution.mimeType : "";
+    if (wasBlobSource && blobResolved) stats.blobResolved += 1;
     const existingStreamUrl =
       typeof raw.streamUrl === "string" &&
       (raw.streamUrl.startsWith("/api/gemini/media/") || raw.streamUrl.startsWith("/api/gemini/assets/"))
@@ -5142,6 +5188,12 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       String(raw.mediaId || "").trim() ||
       createStableId("med", `${turnSeed}|media|${rawKind}|${i}`);
 
+    const seqKindOrdinal = kindCounts.get(rawKind) || 0;
+    const kindOrdinal =
+      Number.isInteger(Number(raw.kindOrdinal)) && Number(raw.kindOrdinal) >= 0
+        ? Number(raw.kindOrdinal)
+        : seqKindOrdinal;
+
     if (existingAssetId && existingStreamUrl.startsWith("/api/gemini/assets/")) {
       if (seen.has(existingStreamUrl)) {
         noteDrop(rawKind, "duplicate", existingStreamUrl);
@@ -5153,7 +5205,15 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       if (!isAllowedGoogleUrl(upstreamUrl)) {
         // Strictly drop non-allowlisted / SSRF / data: / blob: / javascript: URLs,
         // but count and surface the drop instead of losing media silently.
-        noteDrop(rawKind, wasBlobSource && !blobResolution.resolved ? "blob" : "host", upstreamUrl);
+        noteDrop(rawKind, wasBlobSource && !blobResolved ? "blob" : "host", upstreamUrl);
+        continue;
+      }
+      const upstreamKey = canonicalGoogleMediaUrlKey(upstreamUrl);
+      if (
+        (upstreamKey && disallowedKeys?.has(upstreamKey)) ||
+        options?.runtime?.isKnownUserAttachmentUrl?.(upstreamUrl)
+      ) {
+        noteDrop(rawKind, "host", upstreamUrl);
         continue;
       }
       if (seen.has(upstreamUrl)) {
@@ -5161,7 +5221,20 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
         continue;
       }
       seen.add(upstreamUrl);
-      streamUrl = invokeMediaTokenSigner({ url: upstreamUrl, kind: rawKind, filename, mimeType, mediaId }, options);
+      streamUrl = invokeMediaTokenSigner(
+        {
+          url: upstreamUrl,
+          kind: rawKind,
+          filename,
+          mimeType,
+          mediaId,
+          slotKind: "media",
+          turnIndex: options?.turnIndex,
+          itemIndex: i,
+          kindOrdinal,
+        },
+        options
+      );
     } else if (existingStreamUrl) {
       if (seen.has(existingStreamUrl)) {
         noteDrop(rawKind, "duplicate", existingStreamUrl);
@@ -5174,6 +5247,8 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       continue;
     }
 
+    kindCounts.set(rawKind, Math.max(seqKindOrdinal + 1, kindOrdinal + 1));
+
     // Poster URL (for video/audio cover); poster may itself be a blob: URL.
     const posterResolution = resolveBlobUpstream(
       String(raw.posterUpstreamUrl || raw.posterUrl || raw.poster || "").trim(),
@@ -5183,7 +5258,16 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
     let posterUrl = "";
     if (posterUpstreamUrl && isAllowedGoogleUrl(posterUpstreamUrl)) {
       posterUrl = invokeMediaTokenSigner(
-        { url: posterUpstreamUrl, kind: "image", filename: `poster-${i + 1}.jpg`, mimeType: "image/jpeg" },
+        {
+          url: posterUpstreamUrl,
+          kind: "image",
+          filename: `poster-${i + 1}.jpg`,
+          mimeType: "image/jpeg",
+          slotKind: "media",
+          turnIndex: options?.turnIndex,
+          itemIndex: i,
+          kindOrdinal,
+        },
         options
       );
     } else if (posterUpstreamUrl.startsWith("/api/gemini/media/")) {
@@ -5198,6 +5282,7 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       options.onMediaRegistered({
         mediaId,
         kind: rawKind,
+        kindOrdinal,
         upstreamUrl,
         posterUpstreamUrl: isAllowedGoogleUrl(posterUpstreamUrl) ? posterUpstreamUrl : "",
         filename,
@@ -5216,6 +5301,7 @@ function normalizeMediaList(rawMediaList, options, turnSeed) {
       ...(raw.assetId ? { assetId: String(raw.assetId) } : {}),
       turnIndex: Number.isInteger(options?.turnIndex) ? options.turnIndex : -1,
       itemIndex: i,
+      kindOrdinal,
       slotKind: "media",
       kind: rawKind,
       streamUrl,
@@ -5256,16 +5342,20 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
     const kind = inferKindFromMimeOrName(raw.kind, mimeType, name);
     const size = parseHumanByteSize(raw.size);
 
-    const attachmentBlob = resolveBlobUpstream(
-      String(raw.upstreamUrl || raw.url || raw.src || "").trim(),
-      options
-    );
+    const rawAttUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
+    const attachmentBlob = resolveBlobUpstream(rawAttUrl, options);
     let upstreamUrl = attachmentBlob.url;
     let fallbackUrl = "";
     if (kind === "image" && upstreamUrl) {
       const fife = upgradeGoogleFifeUrl(upstreamUrl);
       upstreamUrl = fife.url;
       fallbackUrl = fife.fallbackUrl;
+    }
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
+      options?.runtime?.markKnownUserAttachmentUrl?.(upstreamUrl);
+    }
+    if (fallbackUrl && isAllowedGoogleUrl(fallbackUrl)) {
+      options?.runtime?.markKnownUserAttachmentUrl?.(fallbackUrl);
     }
     const existingStreamUrl =
       typeof raw.streamUrl === "string" &&
@@ -5274,25 +5364,36 @@ function normalizeUserAttachments(rawAttachments, options, turnSeed) {
         : "";
     const existingAssetId = String(raw.assetId || "").trim();
 
-    const mediaId =
-      String(raw.mediaId || "").trim() ||
-      createStableId("att", `${turnSeed}|att|${kind}|${name}|${i}`);
-    let streamUrl = "";
-    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
-      streamUrl = invokeMediaTokenSigner(
-        { url: upstreamUrl, fallbackUrl, kind, filename: name, mimeType, mediaId },
-        options
-      );
-    } else if (existingStreamUrl) {
-      streamUrl = existingStreamUrl;
-    }
-
     const dedupeKey = upstreamUrl || `${name}|${size ?? ""}|${mimeType}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
     const kindOrdinal = kindCounts.get(kind) || 0;
     kindCounts.set(kind, kindOrdinal + 1);
+
+    const mediaId =
+      String(raw.mediaId || "").trim() ||
+      createStableId("att", `${turnSeed}|att|${kind}|${name}|${i}`);
+    let streamUrl = "";
+    if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
+      streamUrl = invokeMediaTokenSigner(
+        {
+          url: upstreamUrl,
+          fallbackUrl,
+          kind,
+          filename: name,
+          mimeType,
+          mediaId,
+          slotKind: "userAttachment",
+          turnIndex: options?.turnIndex,
+          itemIndex: i,
+          kindOrdinal,
+        },
+        options
+      );
+    } else if (existingStreamUrl) {
+      streamUrl = existingStreamUrl;
+    }
 
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl) && typeof options?.onMediaRegistered === "function") {
       options.onMediaRegistered({
@@ -5471,7 +5572,16 @@ function normalizeGeneratedFiles(rawList, options, turnSeed) {
     let extractionState = "pending";
     if (upstreamUrl && isAllowedGoogleUrl(upstreamUrl)) {
       streamUrl = invokeMediaTokenSigner(
-        { url: upstreamUrl, kind: "file", filename, mimeType, mediaId: fileId },
+        {
+          url: upstreamUrl,
+          kind: "file",
+          filename,
+          mimeType,
+          mediaId: fileId,
+          slotKind: "generatedFile",
+          turnIndex: turnIdx,
+          itemIndex: i,
+        },
         options
       );
       extractionState = "ready";
@@ -6075,13 +6185,43 @@ export function normalizeExtractedTurn(rawTurn, options = {}) {
   };
 }
 
+export function collectUserAttachmentUrlKeysFromRawTurns(rawTurns = [], runtime = null) {
+  const keys = new Set();
+  if (!Array.isArray(rawTurns)) return keys;
+  for (const t of rawTurns) {
+    if (String(t?.role || "").trim().toLowerCase() !== "user") continue;
+    const atts = Array.isArray(t?.userAttachments) ? t.userAttachments : [];
+    for (const att of atts) {
+      if (!att || typeof att !== "object") continue;
+      for (const rawU of [att.upstreamUrl, att.url, att.src, att._upstreamUrl]) {
+        const u = String(rawU || "").trim();
+        if (!u) continue;
+        const key = canonicalGoogleMediaUrlKey(u);
+        if (key) {
+          keys.add(key);
+          runtime?.markKnownUserAttachmentUrl?.(u);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
 export function normalizeConversationTurns(rawTurns, options = {}) {
   if (!Array.isArray(rawTurns)) return [];
+  const disallowedUserAttachmentUrlKeys =
+    options?.disallowedUserAttachmentUrlKeys instanceof Set
+      ? new Set(options.disallowedUserAttachmentUrlKeys)
+      : new Set();
+  for (const k of collectUserAttachmentUrlKeysFromRawTurns(rawTurns, options?.runtime)) {
+    disallowedUserAttachmentUrlKeys.add(k);
+  }
   let previousUserPrompt = String(options.prompt || "");
   return rawTurns.map((raw, idx) => {
     const role = String(raw?.role || "").toLowerCase();
     const turn = normalizeExtractedTurn(raw, {
       ...options,
+      disallowedUserAttachmentUrlKeys,
       turnIndex: idx,
       previousUserPrompt,
     });
@@ -6102,7 +6242,15 @@ export function normalizeConversationTurns(rawTurns, options = {}) {
 export async function captureUnresolvedBlobMediaFromPage(
   page,
   rawTurn,
-  { runtime = null, userId = "", cid = "", turnIndex = 0, assetStore = undefined, maxBytes = 50 * 1024 * 1024 } = {}
+  {
+    runtime = null,
+    userId = "",
+    cid = "",
+    turnIndex = 0,
+    assetStore = undefined,
+    maxBytes = 50 * 1024 * 1024,
+    disallowedUserAttachmentUrlKeys = null,
+  } = {}
 ) {
   if (!page || typeof page.evaluate !== "function" || !rawTurn || typeof rawTurn !== "object") {
     return rawTurn;
@@ -6112,7 +6260,7 @@ export async function captureUnresolvedBlobMediaFromPage(
   if (mediaList.length === 0) return rawTurn;
   const owner = String(userId || "").trim();
   const cleanCid = String(cid || "").trim().replace(/^c_/, "");
-  if (!owner) return rawTurn;
+  if (!owner || !cleanCid) return rawTurn;
   const store = assetStore === false ? null : assetStore || getUserAssetStore();
   if (!store || typeof store.put !== "function") return rawTurn;
 
@@ -6120,6 +6268,7 @@ export async function captureUnresolvedBlobMediaFromPage(
   const turnSeed = `${slotId}|${cleanCid}|${Number.isInteger(turnIndex) ? turnIndex : 0}|model`;
   let mutated = false;
   const nextMedia = [];
+  const kindCounts = new Map();
 
   for (let i = 0; i < mediaList.length; i += 1) {
     const raw = mediaList[i];
@@ -6128,14 +6277,28 @@ export async function captureUnresolvedBlobMediaFromPage(
       continue;
     }
     const rawKind = String(raw.kind || "image").trim().toLowerCase();
+    const seqKindOrd = kindCounts.get(rawKind) || 0;
+    const kindOrdinal =
+      Number.isInteger(Number(raw.kindOrdinal)) && Number(raw.kindOrdinal) >= 0
+        ? Number(raw.kindOrdinal)
+        : seqKindOrd;
+    if (rawKind === "image" || rawKind === "video" || rawKind === "audio") {
+      kindCounts.set(rawKind, Math.max(seqKindOrd + 1, kindOrdinal + 1));
+    }
     const rawUrl = String(raw.upstreamUrl || raw.url || raw.src || "").trim();
     if (!rawUrl.startsWith("blob:") || (rawKind !== "image" && rawKind !== "video" && rawKind !== "audio")) {
       nextMedia.push(raw);
       continue;
     }
-    // If runtime already mapped this blob: URL to a Google HTTPS URL, let normal path sign it
+    // If runtime already mapped this blob: URL to a non-poisoned Google HTTPS URL, let normal path sign it.
     const mapped = resolveBlobUpstream(rawUrl, { runtime });
-    if (mapped.resolved && isAllowedGoogleUrl(mapped.url)) {
+    const mappedKey = mapped.resolved ? canonicalGoogleMediaUrlKey(mapped.url) : "";
+    const isPoisonedMappedUrl = Boolean(
+      mapped.resolved &&
+        ((mappedKey && disallowedUserAttachmentUrlKeys?.has(mappedKey)) ||
+          runtime?.isKnownUserAttachmentUrl?.(mapped.url))
+    );
+    if (mapped.resolved && isAllowedGoogleUrl(mapped.url) && !isPoisonedMappedUrl) {
       nextMedia.push(raw);
       continue;
     }
@@ -6182,6 +6345,7 @@ export async function captureUnresolvedBlobMediaFromPage(
             cid: cleanCid,
             turnIndex: Number.isInteger(turnIndex) ? turnIndex : 0,
             itemIndex: i,
+            kindOrdinal,
             slotKind: "media",
             mediaId,
             filename,
@@ -6196,6 +6360,7 @@ export async function captureUnresolvedBlobMediaFromPage(
               ...raw,
               mediaId,
               assetId: meta.assetId,
+              kindOrdinal,
               mimeType: meta.mimeType,
               filename: meta.filename,
               upstreamUrl: "",

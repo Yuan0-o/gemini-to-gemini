@@ -1394,6 +1394,8 @@ export async function downloadMediaItem(item, {
     const resolved = await resolveMediaBlob({
       cid: effectiveCid,
       mediaId: normalized.mediaId,
+      slotKind: normalized.slotKind || (normalized.isUserAttachment ? "userAttachment" : "media"),
+      assetId: normalized.assetId || "",
       streamUrl: normalized.streamUrl,
       fetchBlob,
     });
@@ -1556,7 +1558,14 @@ export function createMediaGallery({
     };
     if (streaming) {
       el.src = item.streamUrl;
-      void resolveMediaBlob({ cid: item.cid || cid, mediaId: item.mediaId, streamUrl: item.streamUrl, fetchBlob })
+      void resolveMediaBlob({
+        cid: item.cid || cid,
+        mediaId: item.mediaId,
+        slotKind: item.slotKind || (item.isUserAttachment ? "userAttachment" : "media"),
+        assetId: item.assetId || "",
+        streamUrl: item.streamUrl,
+        fetchBlob,
+      })
         .then(({ blob, fromCache }) => {
           if (destroyed || !blob) return;
           if (fromCache) {
@@ -1569,7 +1578,14 @@ export function createMediaGallery({
         .catch(() => {});
       return;
     }
-    void resolveMediaBlob({ cid: item.cid || cid, mediaId: item.mediaId, streamUrl: item.streamUrl, fetchBlob })
+    void resolveMediaBlob({
+      cid: item.cid || cid,
+      mediaId: item.mediaId,
+      slotKind: item.slotKind || (item.isUserAttachment ? "userAttachment" : "media"),
+      assetId: item.assetId || "",
+      streamUrl: item.streamUrl,
+      fetchBlob,
+    })
       .then(({ blob }) => {
         if (destroyed) return;
         if (blob) {
@@ -2502,6 +2518,8 @@ export function createUserImageThumbnails({
       void resolveMediaBlob({
         cid: item.cid || cid,
         mediaId: item.mediaId,
+        slotKind: item.slotKind || "userAttachment",
+        assetId: item.assetId || "",
         streamUrl: item.streamUrl,
         fetchBlob: async () => {
           const fetched = await apiClient.fetchMediaWithRecovery({

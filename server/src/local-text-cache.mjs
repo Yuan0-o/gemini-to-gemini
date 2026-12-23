@@ -1,7 +1,12 @@
-import { isAllowedGoogleUrl, sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
+import {
+  canonicalGoogleMediaUrlKey,
+  isAllowedGoogleUrl,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+} from "./relay-provider.mjs";
 import { isConversationTombstoned } from "./db.mjs";
 import { dropSynthesizedCodeFiles, healGeneratedFileMetadata, stripFileExecutionSource } from "./document-files.mjs";
-import { assetStreamUrl, getUserAssetStore } from "./user-asset-store.mjs";
+import { assetStreamUrl, getUserAssetStore, matchesSlotKind } from "./user-asset-store.mjs";
 import { hasTaskTurnSignals } from "./task-policy.mjs";
 
 /**
@@ -244,26 +249,182 @@ export function mergePreserveUserAttachments(incomingTurns = [], existingTurns =
   });
 }
 
+function collectUserUploadUrlKeysFromTurns(turns = [], mediaUrlMap = null) {
+  const keys = new Set();
+  if (!Array.isArray(turns)) return keys;
+  for (const t of turns) {
+    if (t?.role !== "user") continue;
+    const atts = Array.isArray(t?.userAttachments) ? t.userAttachments : [];
+    for (const a of atts) {
+      const mid = String(a?.mediaId || a?.id || "").trim();
+      const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
+      for (const rawU of [reg?.url, a?._upstreamUrl, a?.upstreamUrl, a?.url, a?.src]) {
+        const key = canonicalGoogleMediaUrlKey(rawU);
+        if (key) keys.add(key);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
+ * Generated-media persistence guard: preserves durable `assetId` / `mediaId`
+ * on model turns' `turn.media` across periodic background syncs without ever
+ * touching user turns, resurrecting media on regenerated text-only turns, or
+ * copying poisoned user-upload URLs.
+ */
+export function mergePreserveGeneratedMedia(incomingTurns = [], existingTurns = []) {
+  if (!Array.isArray(incomingTurns) || !Array.isArray(existingTurns)) return incomingTurns;
+  const incomingModelTurns = incomingTurns.filter((t) => t?.role === "model");
+  const existingModelTurns = existingTurns.filter((t) => t?.role === "model");
+  if (existingModelTurns.length === 0 || incomingModelTurns.length < existingModelTurns.length) {
+    return incomingTurns;
+  }
+  const userUploadUrlKeys = new Set([
+    ...collectUserUploadUrlKeysFromTurns(incomingTurns),
+    ...collectUserUploadUrlKeysFromTurns(existingTurns),
+  ]);
+
+  let modelOrdinal = -1;
+  return incomingTurns.map((t) => {
+    if (t?.role !== "model") return t;
+    modelOrdinal += 1;
+    const candidate = existingModelTurns[modelOrdinal];
+    if (!candidate) return t;
+    const incomingMedia = Array.isArray(t.media) ? t.media : [];
+    const existingMedia = Array.isArray(candidate.media) ? candidate.media : [];
+    if (incomingMedia.length === 0 || existingMedia.length === 0) return t;
+
+    const incEntries = annotateKindOrdinals(incomingMedia);
+    const exEntries = annotateKindOrdinals(existingMedia);
+    const usedEx = new Set();
+
+    const findMatch = (incE) => {
+      const inc = incE.item || {};
+      const incAssetId = String(inc.assetId || "").trim();
+      const incMediaId = String(inc.mediaId || inc.id || "").trim();
+      // 1. Exact assetId or mediaId
+      for (let j = 0; j < exEntries.length; j += 1) {
+        if (usedEx.has(j)) continue;
+        const ex = exEntries[j].item || {};
+        if (
+          (incAssetId && String(ex.assetId || "").trim() === incAssetId) ||
+          (incMediaId && String(ex.mediaId || ex.id || "").trim() === incMediaId)
+        ) {
+          return j;
+        }
+      }
+      // 2. Exact (kind, kindOrdinal)
+      for (let j = 0; j < exEntries.length; j += 1) {
+        if (usedEx.has(j)) continue;
+        if (exEntries[j].kind === incE.kind && exEntries[j].kindOrdinal === incE.kindOrdinal) {
+          return j;
+        }
+      }
+      // 3. Exact (itemIndex, kind)
+      for (let j = 0; j < exEntries.length; j += 1) {
+        if (usedEx.has(j)) continue;
+        if (exEntries[j].itemIndex === incE.itemIndex && exEntries[j].kind === incE.kind) {
+          return j;
+        }
+      }
+      return -1;
+    };
+
+    const nextMedia = incEntries.map((incE) => {
+      const inc = incE.item || {};
+      const incUpstreamRaw = String(inc._upstreamUrl || "").trim();
+      const incUpstreamKey = canonicalGoogleMediaUrlKey(incUpstreamRaw);
+      const safeIncUpstream =
+        incUpstreamRaw && (!incUpstreamKey || !userUploadUrlKeys.has(incUpstreamKey))
+          ? incUpstreamRaw
+          : "";
+
+      const matchIdx = findMatch(incE);
+      if (matchIdx < 0) {
+        const { _upstreamUrl: _dropU, ...restInc } = inc;
+        return {
+          ...restInc,
+          kindOrdinal: incE.kindOrdinal,
+          slotKind: "media",
+          ...(safeIncUpstream ? { _upstreamUrl: safeIncUpstream } : {}),
+        };
+      }
+      usedEx.add(matchIdx);
+      const exE = exEntries[matchIdx];
+      const ex = exE.item || {};
+      const exSlotKind = String(ex.slotKind || "").trim();
+      const exIsSafeMedia =
+        (!exSlotKind || exSlotKind === "media") &&
+        !/^(?:upl|att)_/i.test(String(ex.mediaId || ex.id || "").trim());
+      const resolvedAssetId = String(
+        inc.assetId || (exIsSafeMedia ? ex.assetId : "") || ""
+      ).trim();
+      const resolvedMediaId = resolvedAssetId && exIsSafeMedia
+        ? String(ex.mediaId || inc.mediaId || "").trim()
+        : String(inc.mediaId || (exIsSafeMedia ? ex.mediaId : "") || "").trim();
+      const exUpstreamRaw = exIsSafeMedia ? String(ex._upstreamUrl || "").trim() : "";
+      const exUpstreamKey = canonicalGoogleMediaUrlKey(exUpstreamRaw);
+      const safeExUpstream =
+        exUpstreamRaw && (!exUpstreamKey || !userUploadUrlKeys.has(exUpstreamKey))
+          ? exUpstreamRaw
+          : "";
+      const resolvedUpstreamUrl = safeIncUpstream || safeExUpstream;
+      const { _upstreamUrl: _dropExU, ...restEx } = exIsSafeMedia ? ex : {};
+      const { _upstreamUrl: _dropIncU, ...restInc } = inc;
+
+      return {
+        ...restEx,
+        ...restInc,
+        mediaId: resolvedMediaId,
+        ...(resolvedAssetId ? { assetId: resolvedAssetId } : {}),
+        kind: incE.kind || exE.kind,
+        kindOrdinal: incE.kindOrdinal,
+        slotKind: "media",
+        ...(resolvedUpstreamUrl ? { _upstreamUrl: resolvedUpstreamUrl } : {}),
+        ...(resolvedAssetId ? { streamUrl: assetStreamUrl(resolvedAssetId) } : {}),
+      };
+    });
+
+    return { ...t, media: nextMedia };
+  });
+}
+
 export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, { cid = "" } = {}) {
   if (!Array.isArray(turns)) return { turns: [], hasMedia: false };
   let hasMedia = false;
+  const userUploadUrlKeys = collectUserUploadUrlKeysFromTurns(turns, mediaUrlMap);
 
   const cleaned = turns.map((t, idx) => {
     const role = t?.role === "user" ? "user" : "model";
     const rawMedia = Array.isArray(t?.media) ? t.media : [];
+    const mediaKindCounts = new Map();
     const media = rawMedia.map((m, mIdx) => {
       hasMedia = true;
       const mid = String(m?.mediaId || m?.id || "").trim();
       const reg = mid && mediaUrlMap instanceof Map ? mediaUrlMap.get(mid) : null;
       const candidateUpstream = String(reg?.url || m?._upstreamUrl || "").trim();
-      const safeUpstream = isAllowedGoogleUrl(candidateUpstream) ? candidateUpstream : "";
+      const candidateKey = canonicalGoogleMediaUrlKey(candidateUpstream);
+      const safeUpstream =
+        isAllowedGoogleUrl(candidateUpstream) &&
+        (!candidateKey || !userUploadUrlKeys.has(candidateKey))
+          ? candidateUpstream
+          : "";
+      const mediaKind = String(m?.kind || reg?.kind || "image").toLowerCase();
+      const seqOrd = mediaKindCounts.get(mediaKind) || 0;
+      mediaKindCounts.set(mediaKind, seqOrd + 1);
+      const kindOrdinal =
+        Number.isInteger(Number(m?.kindOrdinal)) && Number(m.kindOrdinal) >= 0
+          ? Number(m.kindOrdinal)
+          : seqOrd;
       return {
         mediaId: mid,
         ...(m?.assetId ? { assetId: String(m.assetId) } : {}),
         turnIndex: Number.isInteger(t?.turnIndex) ? t.turnIndex : idx,
         itemIndex: mIdx,
+        kindOrdinal,
         slotKind: "media",
-        kind: String(m?.kind || reg?.kind || "image"),
+        kind: mediaKind,
         name: sanitizeMediaFilename(m?.name || m?.filename || reg?.filename || "media"),
         mimeType: sanitizeMimeType(m?.mimeType || reg?.mimeType || "image/png"),
         size: Number.isFinite(Number(m?.size)) ? Number(m.size) : null,
@@ -427,6 +588,7 @@ export function sanitizeTurnsForLocalTextCache(turns = [], mediaUrlMap = null, {
 export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId = "", slotId = "", cid = "", sharedRead = false, ownerUserId = "", assetStore = undefined } = {}) {
   if (!Array.isArray(storedTurns)) return { turns: [], missingMediaSign: false };
   let missingMediaSign = false;
+  const userUploadUrlKeys = collectUserUploadUrlKeysFromTurns(storedTurns);
 
   const resolvedAssetStore = assetStore === false ? null : assetStore || getUserAssetStore();
   const applyResolvedAssetMeta = (publicItem, meta, { isStub = false } = {}) => {
@@ -459,40 +621,79 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     }
     return base;
   };
-  const signOne = (item, { isUserAttachment = false, turnIndex = -1 } = {}) => {
-    const upstream = String(item?._upstreamUrl || "").trim();
+  const signOne = (item, { slotKind = "media", turnIndex = -1 } = {}) => {
+    let upstream = String(item?._upstreamUrl || "").trim();
     const { _upstreamUrl, ...publicItem } = item || {};
+    if (slotKind === "media" && upstream) {
+      const upKey = canonicalGoogleMediaUrlKey(upstream);
+      if (upKey && userUploadUrlKeys.has(upKey)) {
+        upstream = "";
+      }
+    }
+    const resolvedItemTurn =
+      Number.isInteger(Number(publicItem.turnIndex)) && Number(publicItem.turnIndex) >= 0
+        ? Number(publicItem.turnIndex)
+        : turnIndex;
+    const resolvedItemIdx =
+      Number.isInteger(Number(publicItem.itemIndex)) && Number(publicItem.itemIndex) >= 0
+        ? Number(publicItem.itemIndex)
+        : -1;
+    const resolvedKindOrd =
+      Number.isInteger(Number(publicItem.kindOrdinal)) && Number(publicItem.kindOrdinal) >= 0
+        ? Number(publicItem.kindOrdinal)
+        : -1;
+
     // Server-persisted bytes win over re-signing a possibly-expired
-    // upstream URL: assetId directly, (cid, mediaId), or coordinate lookup
-    // for user attachments whose upstream mediaId rotated (`att_...` vs `upl_...`).
-    // Byte-less stubs (after 30d/LRU eviction) keep their asset URL so the
-    // asset route can transparently re-fetch on demand ("delete as never") or
-    // return a clean 410 ATTACHMENT_EXPIRED for non-refetchable uploaded docs.
+    // upstream URL: assetId directly, (cid, mediaId), or role-scoped coordinate
+    // lookup. Byte-less stubs (after 30d/LRU eviction) keep their asset URL so
+    // the asset route can transparently re-fetch on demand ("delete as never")
+    // or return a clean 410 ATTACHMENT_EXPIRED for non-refetchable uploaded docs.
     if (publicItem.assetId) {
       if (!resolvedAssetStore) {
         return { ...publicItem, streamUrl: assetStreamUrl(publicItem.assetId) };
       }
       const liveById = resolvedAssetStore.getMeta(publicItem.assetId);
       if (liveById) {
-        return applyResolvedAssetMeta(publicItem, liveById, { isStub: false });
+        if (matchesSlotKind(liveById, slotKind)) {
+          return applyResolvedAssetMeta(publicItem, liveById, { isStub: false });
+        }
+        delete publicItem.assetId;
+      } else {
+        try {
+          const stub = resolvedAssetStore.getStubMeta?.(publicItem.assetId);
+          if (stub) {
+            if (matchesSlotKind(stub, slotKind)) {
+              return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
+            }
+            delete publicItem.assetId;
+          }
+        } catch {}
       }
-      try {
-        const stub = resolvedAssetStore.getStubMeta?.(publicItem.assetId);
-        if (stub) return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
-      } catch {}
     }
     if (resolvedAssetStore && cid && publicItem.mediaId) {
       try {
-        const meta = resolvedAssetStore.findByMedia({ cid, mediaId: publicItem.mediaId });
-        if (meta) {
+        const meta = resolvedAssetStore.findByMedia({
+          cid,
+          mediaId: publicItem.mediaId,
+          slotId,
+          slotKind,
+        });
+        if (meta && matchesSlotKind(meta, slotKind)) {
           return applyResolvedAssetMeta(publicItem, meta, { isStub: false });
         }
-        const stub = resolvedAssetStore.findStubByMedia?.({ cid, mediaId: publicItem.mediaId });
-        if (stub) return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
+        const stub = resolvedAssetStore.findStubByMedia?.({
+          cid,
+          mediaId: publicItem.mediaId,
+          slotId,
+          slotKind,
+        });
+        if (stub && matchesSlotKind(stub, slotKind)) {
+          return applyResolvedAssetMeta(publicItem, stub, { isStub: true });
+        }
       } catch {}
     }
     if (
-      isUserAttachment &&
+      slotKind === "userAttachment" &&
       resolvedAssetStore &&
       cid &&
       typeof resolvedAssetStore.findUserAttachment === "function"
@@ -502,20 +703,33 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           cid,
           slotId,
           ownerUserId: ownerUserId || "",
-          turnIndex:
-            Number.isInteger(Number(publicItem.turnIndex)) && Number(publicItem.turnIndex) >= 0
-              ? Number(publicItem.turnIndex)
-              : turnIndex,
+          turnIndex: resolvedItemTurn,
           kind: inferAttachmentKind(publicItem),
-          kindOrdinal:
-            Number.isInteger(Number(publicItem.kindOrdinal)) && Number(publicItem.kindOrdinal) >= 0
-              ? Number(publicItem.kindOrdinal)
-              : -1,
-          itemIndex:
-            Number.isInteger(Number(publicItem.itemIndex)) && Number(publicItem.itemIndex) >= 0
-              ? Number(publicItem.itemIndex)
-              : -1,
+          kindOrdinal: resolvedKindOrd,
+          itemIndex: resolvedItemIdx,
           filename: publicItem.name || publicItem.filename || "",
+          mediaId: publicItem.mediaId || "",
+          includeStubs: true,
+        });
+        if (found) {
+          return applyResolvedAssetMeta(publicItem, found, { isStub: found.hasBytes === false });
+        }
+      } catch {}
+    } else if (
+      slotKind === "media" &&
+      resolvedAssetStore &&
+      cid &&
+      typeof resolvedAssetStore.findGeneratedMedia === "function"
+    ) {
+      try {
+        const found = resolvedAssetStore.findGeneratedMedia({
+          cid,
+          slotId,
+          ownerUserId: ownerUserId || "",
+          turnIndex: resolvedItemTurn,
+          kind: inferAttachmentKind(publicItem),
+          kindOrdinal: resolvedKindOrd,
+          itemIndex: resolvedItemIdx,
           mediaId: publicItem.mediaId || "",
           includeStubs: true,
         });
@@ -540,6 +754,10 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           mimeType: publicItem.mimeType || "application/octet-stream",
           cid,
           mediaId: publicItem.mediaId || publicItem.fileId || "",
+          slotKind,
+          ...(resolvedItemTurn >= 0 ? { turnIndex: resolvedItemTurn } : {}),
+          ...(resolvedItemIdx >= 0 ? { itemIndex: resolvedItemIdx } : {}),
+          ...(resolvedKindOrd >= 0 ? { kindOrdinal: resolvedKindOrd } : {}),
           shared: Boolean(sharedRead),
           ownerUserId: ownerUserId || "",
         });
@@ -566,6 +784,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           kind: "image",
           filename: "thumbnail.jpg",
           mimeType: "image/jpeg",
+          slotKind: "richCard",
         });
         const streamUrl = typeof signed === "string" ? signed : String(signed?.streamUrl || "");
         if (streamUrl) {
@@ -587,15 +806,31 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
           })
         )
       : [];
+    const mediaKindCounts = new Map();
+    const rehydratedMedia = Array.isArray(t?.media)
+      ? t.media.map((m, mIdx) => {
+          const kind = inferAttachmentKind(m);
+          const seqOrd = mediaKindCounts.get(kind) || 0;
+          mediaKindCounts.set(kind, seqOrd + 1);
+          const kindOrdinal =
+            Number.isInteger(Number(m?.kindOrdinal)) && Number(m.kindOrdinal) >= 0
+              ? Number(m.kindOrdinal)
+              : seqOrd;
+          return signOne(
+            { itemIndex: mIdx, kindOrdinal, ...m },
+            { slotKind: "media", turnIndex: resolvedTurnIndex }
+          );
+        })
+      : [];
     return {
     ...t,
     markdown: stripFileExecutionSource(String(t?.markdown ?? ""), healedFiles),
-    media: Array.isArray(t?.media) ? t.media.map((m) => signOne(m)) : [],
+    media: rehydratedMedia,
     richCards: Array.isArray(t?.richCards) ? t.richCards.map(signRichCard) : [],
     userAttachments: Array.isArray(t?.userAttachments)
       ? t.userAttachments.map((a) => {
           if (a?._upstreamUrl || a?.assetId || (cid && (a?.mediaId || resolvedAssetStore))) {
-            return signOne(a, { isUserAttachment: true, turnIndex: resolvedTurnIndex });
+            return signOne(a, { slotKind: "userAttachment", turnIndex: resolvedTurnIndex });
           }
           const { _upstreamUrl, ...rest } = a || {};
           if (rest.kind === "image" || String(rest.mimeType || "").startsWith("image/")) {
@@ -608,7 +843,7 @@ export function rehydrateCachedTurns(storedTurns = [], { runtime = null, userId 
     // previously cached conversations without an upstream re-sync.
     generatedFiles: healedFiles.map((gf) => {
           if (gf?._upstreamUrl || gf?.assetId || (cid && (gf?.mediaId || gf?.fileId))) {
-            const signed = signOne({ ...gf, kind: "file" });
+            const signed = signOne({ ...gf, kind: "file" }, { slotKind: "generatedFile", turnIndex: resolvedTurnIndex });
             const { kind: _kind, ...rest } = signed;
             return { ...rest, mediaId: rest.mediaId || rest.fileId || "" };
           }
@@ -1057,7 +1292,10 @@ export class LocalTextCacheStore {
     try {
       const existingRec = this.getRawConversationRecord(sid, normCid);
       const mergedTurns = existingRec?.turns?.length
-        ? mergePreserveUserAttachments(turns, existingRec.turns)
+        ? mergePreserveGeneratedMedia(
+            mergePreserveUserAttachments(turns, existingRec.turns),
+            existingRec.turns
+          )
         : turns;
       const { turns: safeTurns, hasMedia } = sanitizeTurnsForLocalTextCache(mergedTurns, mediaUrlMap, { cid: normCid });
       const turnsJson = JSON.stringify(safeTurns);
@@ -1392,7 +1630,7 @@ export class LocalTextCacheStore {
     }
   }
 
-  getConversationForUser(slotId, cid, { userId = "", runtime = null, allowSharedRead = false, isAdmin = false } = {}) {
+  getConversationForUser(slotId, cid, { userId = "", runtime = null, allowSharedRead = false, isAdmin = false, assetStore = undefined } = {}) {
     const rec = this.getRawConversationRecord(slotId, cid);
     if (!rec || !Array.isArray(rec.turns) || rec.turns.length === 0) return null;
     const uid = String(userId || "").trim();
@@ -1406,6 +1644,7 @@ export class LocalTextCacheStore {
       cid: rec.cid,
       sharedRead: Boolean(allowSharedRead),
       ownerUserId: rec.userId || "",
+      ...(assetStore !== undefined ? { assetStore } : {}),
     });
     if (missingMediaSign) {
       // Fall back to live upstream extraction when a media URL was not yet captured for token re-signing

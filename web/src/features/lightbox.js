@@ -495,6 +495,8 @@ export function createLightbox({
       void resolveMediaBlob({
         cid: active.cid || cid,
         mediaId: active.mediaId,
+        slotKind: active.slotKind || (active.isUserAttachment ? "userAttachment" : "media"),
+        assetId: active.assetId || "",
         streamUrl: active.streamUrl,
         fetchBlob: async () => {
           const fetched = await apiClient.fetchMediaWithRecovery({

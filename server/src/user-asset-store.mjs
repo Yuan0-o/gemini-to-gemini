@@ -24,7 +24,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { sanitizeMediaFilename, sanitizeMimeType } from "./relay-provider.mjs";
+import {
+  inferSlotKindFromMediaId,
+  sanitizeMediaFilename,
+  sanitizeMimeType,
+} from "./relay-provider.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -54,7 +58,39 @@ function normCid(value = "") {
 }
 
 function sha256Hex(seed) {
-  return crypto.createHash("sha256").update(String(seed ?? "")).digest("hex");
+  return crypto.createHash("sha256").update(Buffer.isBuffer(seed) ? seed : String(seed ?? "")).digest("hex");
+}
+
+export function effectiveSlotKindOfMeta(meta) {
+  if (!meta || typeof meta !== "object") return "";
+  const sk = norm(meta.slotKind);
+  if (sk === "userAttachment" || sk === "media" || sk === "generatedFile" || sk === "richCard") {
+    return sk;
+  }
+  const src = norm(meta.source).toLowerCase();
+  const mid = norm(meta.mediaId);
+  if (src === "upload" || /^(?:upl|att)_/i.test(mid)) return "userAttachment";
+  if (src === "generated-media" || /^med_/i.test(mid)) return "media";
+  if (src === "generated-file" || /^(?:gf|gfile)_/i.test(mid)) return "generatedFile";
+  return "";
+}
+
+export function matchesSlotKind(meta, expectedSlotKind = "") {
+  const want = norm(expectedSlotKind);
+  if (!want) return true;
+  const actual = effectiveSlotKindOfMeta(meta);
+  if (!actual) return false;
+  if (want === "userAttachment") {
+    return actual === "userAttachment" && norm(meta?.source).toLowerCase() !== "generated-media";
+  }
+  if (want === "media") {
+    return (
+      actual === "media" &&
+      norm(meta?.source).toLowerCase() !== "upload" &&
+      !/^(?:upl|att)_/i.test(norm(meta?.mediaId))
+    );
+  }
+  return actual === want;
 }
 
 /**
@@ -142,6 +178,33 @@ export class UserAssetStore {
         } catch {}
       }
     }
+    // Self-heal poisoned generated-media entries whose SHA-256 matches a
+    // userAttachment in the same conversation (RC2/RC3 artifact from <=0e73fb7).
+    const groups = new Map();
+    for (const meta of this.index.values()) {
+      const cleanCid = normCid(meta.cid);
+      if (!cleanCid) continue;
+      const gKey = `${norm(meta.ownerUserId)}|${cleanCid}`;
+      let list = groups.get(gKey);
+      if (!list) {
+        list = [];
+        groups.set(gKey, list);
+      }
+      list.push(meta);
+    }
+    for (const group of groups.values()) {
+      const uploadShas = new Set(
+        group
+          .filter((m) => matchesSlotKind(m, "userAttachment") && m.sha256)
+          .map((m) => m.sha256)
+      );
+      if (uploadShas.size === 0) continue;
+      for (const m of group) {
+        if (matchesSlotKind(m, "media") && m.sha256 && uploadShas.has(m.sha256)) {
+          this.deleteEntry(m);
+        }
+      }
+    }
     return this.index;
   }
 
@@ -224,14 +287,16 @@ export class UserAssetStore {
    * serving, since this lookup is deliberately owner-agnostic so shared-read
    * viewers can reach the owner's stored bytes.
    */
-  findByMedia({ cid = "", mediaId = "", slotId = "" } = {}) {
+  findByMedia({ cid = "", mediaId = "", slotId = "", slotKind = "" } = {}) {
     const cleanCid = normCid(cid);
     const mid = norm(mediaId);
     const sid = norm(slotId);
+    const wantSk = inferSlotKindFromMediaId(mid, slotKind);
     if (!cleanCid || !mid) return null;
     for (const meta of Array.from(this._ensureIndex().values())) {
       if (normCid(meta.cid) !== cleanCid || norm(meta.mediaId) !== mid) continue;
       if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (wantSk && !matchesSlotKind(meta, wantSk)) continue;
       if (meta.hasBytes === false) continue;
       if (this.isExpired(meta)) {
         this.evictBytes(meta, "expired");
@@ -243,14 +308,16 @@ export class UserAssetStore {
   }
 
   /** Find a persisted byte-less stub by conversation + stable media identity. */
-  findStubByMedia({ cid = "", mediaId = "", slotId = "" } = {}) {
+  findStubByMedia({ cid = "", mediaId = "", slotId = "", slotKind = "" } = {}) {
     const cleanCid = normCid(cid);
     const mid = norm(mediaId);
     const sid = norm(slotId);
+    const wantSk = inferSlotKindFromMediaId(mid, slotKind);
     if (!cleanCid || !mid) return null;
     for (const meta of Array.from(this._ensureIndex().values())) {
       if (normCid(meta.cid) !== cleanCid || norm(meta.mediaId) !== mid) continue;
       if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (wantSk && !matchesSlotKind(meta, wantSk)) continue;
       if (meta.hasBytes !== false) {
         if (this.isExpired(meta)) {
           this.evictBytes(meta, "expired");
@@ -306,7 +373,7 @@ export class UserAssetStore {
       if (normCid(meta.cid) !== cleanCid) continue;
       if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
       if (owner && norm(meta.ownerUserId) !== owner) continue;
-      if (sk && norm(meta.slotKind) !== sk) continue;
+      if (sk && !matchesSlotKind(meta, sk)) continue;
       if (wantTurn >= 0 && Number(meta.turnIndex) !== wantTurn) continue;
       if (meta.hasBytes !== false && this.isExpired(meta)) {
         this.evictBytes(meta, "expired");
@@ -349,27 +416,30 @@ export class UserAssetStore {
     mediaId = "",
     assetId = "",
     includeStubs = true,
+    allowConversationWideSingleFallback = false,
   } = {}) {
+    const cleanMid = norm(mediaId);
+    if (/^(?:med|gf|gfile)_/i.test(cleanMid)) return null;
+
     const cleanAssetId = norm(assetId);
     if (cleanAssetId) {
       const live = this.getMeta(cleanAssetId);
-      if (live) return live;
+      if (live && matchesSlotKind(live, "userAttachment")) return live;
       if (includeStubs) {
         const stub = this.getStubMeta(cleanAssetId);
-        if (stub) return stub;
+        if (stub && matchesSlotKind(stub, "userAttachment")) return stub;
       }
     }
 
     const cleanCid = normCid(cid);
-    const cleanMid = norm(mediaId);
     if (!cleanCid) return null;
 
     if (cleanMid) {
-      const live = this.findByMedia({ cid: cleanCid, mediaId: cleanMid, slotId });
-      if (live) return live;
+      const live = this.findByMedia({ cid: cleanCid, mediaId: cleanMid, slotId, slotKind: "userAttachment" });
+      if (live && matchesSlotKind(live, "userAttachment")) return live;
       if (includeStubs) {
-        const stub = this.findStubByMedia({ cid: cleanCid, mediaId: cleanMid, slotId });
-        if (stub) return stub;
+        const stub = this.findStubByMedia({ cid: cleanCid, mediaId: cleanMid, slotId, slotKind: "userAttachment" });
+        if (stub && matchesSlotKind(stub, "userAttachment")) return stub;
       }
     }
 
@@ -427,13 +497,132 @@ export class UserAssetStore {
       if (byItemIdx) return byItemIdx;
     }
 
-    // Safe single-item fallback when called without turnIndex/ordinal (e.g. media-stream-relay)
-    if (wantTurn < 0 && wantKindOrd < 0 && wantItemIdx < 0 && cleanKind) {
+    // 5. Turnless single-item fallback ONLY when caller verified userAttachment role
+    if (
+      allowConversationWideSingleFallback === true &&
+      wantTurn < 0 &&
+      wantKindOrd < 0 &&
+      wantItemIdx < 0 &&
+      cleanKind &&
+      (/^(?:upl|att)_/i.test(cleanMid) || cleanAssetId !== "")
+    ) {
       const sameKind = candidates.filter((m) => norm(m.kind).toLowerCase() === cleanKind);
       if (sameKind.length === 1) return sameKind[0];
     }
 
     return null;
+  }
+
+  /**
+   * Symmetric coordinate-based lookup strictly for model-generated media
+   * (`slotKind: "media"`). Never scans across turns and never touches `userAttachment`.
+   */
+  findGeneratedMedia({
+    cid = "",
+    slotId = "",
+    ownerUserId = "",
+    turnIndex = -1,
+    kind = "",
+    kindOrdinal = -1,
+    itemIndex = -1,
+    mediaId = "",
+    assetId = "",
+    includeStubs = true,
+  } = {}) {
+    const cleanMid = norm(mediaId);
+    if (/^(?:upl|att|gf|gfile)_/i.test(cleanMid)) return null;
+
+    const cleanAssetId = norm(assetId);
+    if (cleanAssetId) {
+      const live = this.getMeta(cleanAssetId);
+      if (live && matchesSlotKind(live, "media")) return live;
+      if (includeStubs) {
+        const stub = this.getStubMeta(cleanAssetId);
+        if (stub && matchesSlotKind(stub, "media")) return stub;
+      }
+    }
+
+    const cleanCid = normCid(cid);
+    if (!cleanCid) return null;
+
+    if (cleanMid) {
+      const live = this.findByMedia({ cid: cleanCid, mediaId: cleanMid, slotId, slotKind: "media" });
+      if (live && matchesSlotKind(live, "media")) return live;
+      if (includeStubs) {
+        const stub = this.findStubByMedia({ cid: cleanCid, mediaId: cleanMid, slotId, slotKind: "media" });
+        if (stub && matchesSlotKind(stub, "media")) return stub;
+      }
+    }
+
+    const wantTurn = Number.isInteger(Number(turnIndex)) && Number(turnIndex) >= 0 ? Number(turnIndex) : -1;
+    if (wantTurn < 0) return null;
+
+    const candidates = this.listForConversationTurn({
+      cid: cleanCid,
+      slotId,
+      ownerUserId,
+      slotKind: "media",
+      turnIndex: wantTurn,
+      includeStubs,
+    });
+    if (candidates.length === 0) return null;
+
+    const cleanKind = norm(kind).toLowerCase();
+    const wantKindOrd = Number.isInteger(Number(kindOrdinal)) && Number(kindOrdinal) >= 0 ? Number(kindOrdinal) : -1;
+    const wantItemIdx = Number.isInteger(Number(itemIndex)) && Number(itemIndex) >= 0 ? Number(itemIndex) : -1;
+
+    if (cleanKind && wantKindOrd >= 0) {
+      const byKindOrd = candidates.find(
+        (m) => norm(m.kind).toLowerCase() === cleanKind && Number(m.kindOrdinal) === wantKindOrd
+      );
+      if (byKindOrd) return byKindOrd;
+    }
+
+    if (wantItemIdx >= 0) {
+      const byItemIdx = candidates.find(
+        (m) => Number(m.itemIndex) === wantItemIdx && (!cleanKind || norm(m.kind).toLowerCase() === cleanKind)
+      );
+      if (byItemIdx) return byItemIdx;
+    }
+
+    if (wantKindOrd < 0 && wantItemIdx < 0 && cleanKind) {
+      const sameKindInTurn = candidates.filter((m) => norm(m.kind).toLowerCase() === cleanKind);
+      if (sameKindInTurn.length === 1) return sameKindInTurn[0];
+    }
+
+    return null;
+  }
+
+  /**
+   * Delete generated-media (`slotKind === "media"`) entries on a specific model
+   * turn (regenerate / modify) or from `minTurnIndex` onward (edit user turn),
+   * never touching `userAttachment` entries.
+   */
+  purgeGeneratedMediaFromTurn({
+    cid = "",
+    slotId = "",
+    ownerUserId = "",
+    minTurnIndex = 0,
+    exactTurnIndex = -1,
+  } = {}) {
+    const cleanCid = normCid(cid);
+    if (!cleanCid) return 0;
+    const sid = norm(slotId);
+    const owner = norm(ownerUserId);
+    const exact = Number.isInteger(Number(exactTurnIndex)) && Number(exactTurnIndex) >= 0 ? Number(exactTurnIndex) : -1;
+    const minTurn = Number.isInteger(Number(minTurnIndex)) && Number(minTurnIndex) >= 0 ? Number(minTurnIndex) : 0;
+    let removed = 0;
+    for (const meta of Array.from(this._ensureIndex().values())) {
+      if (normCid(meta.cid) !== cleanCid) continue;
+      if (sid && meta.slotId && norm(meta.slotId) !== sid) continue;
+      if (owner && norm(meta.ownerUserId) !== owner) continue;
+      if (!matchesSlotKind(meta, "media")) continue;
+      const tIdx = Number(meta.turnIndex);
+      if (!Number.isInteger(tIdx) || tIdx < 0) continue;
+      const matchesTurn = exact >= 0 ? tIdx === exact : tIdx >= minTurn;
+      if (matchesTurn && this.deleteEntry(meta)) removed += 1;
+    }
+    return removed;
   }
 
   /** Read bytes for a meta previously returned by getMeta/findByMedia. */
@@ -524,6 +713,7 @@ export class UserAssetStore {
         : userAssetIdFor(owner, identitySeed);
     if (!assetId) return null;
 
+    const incomingSha = sha256Hex(buffer);
     const existing = this.getMeta(assetId);
     if (existing) {
       // Same logical asset: heal binding fields, keep original bytes/TTL.
@@ -544,6 +734,20 @@ export class UserAssetStore {
       if (changed) {
         try { this._writeMeta(existing); } catch {}
       }
+      if (matchesSlotKind(existing, "userAttachment") && normCid(existing.cid) && existing.sha256) {
+        const boundCid = normCid(existing.cid);
+        for (const m of Array.from(this._ensureIndex().values())) {
+          if (
+            m.assetId !== existing.assetId &&
+            normCid(m.cid) === boundCid &&
+            (!m.ownerUserId || m.ownerUserId === owner) &&
+            matchesSlotKind(m, "media") &&
+            m.sha256 === existing.sha256
+          ) {
+            this.deleteEntry(m);
+          }
+        }
+      }
       return existing;
     }
 
@@ -558,6 +762,38 @@ export class UserAssetStore {
           : -1;
 
     const resolvedSource = pickStr(source, stub?.source);
+    const resolvedSlotKind =
+      pickStr(slotKind, stub?.slotKind) ||
+      inferSlotKindFromMediaId(pickStr(mediaId, stub?.mediaId)) ||
+      (resolvedSource === "upload" ? "userAttachment" : resolvedSource === "generated-media" ? "media" : "");
+    const resolvedCid = cleanCid || normCid(stub?.cid);
+
+    // Poisoning guard: generated media in a conversation must NEVER have the
+    // exact byte hash of a userAttachment upload in the same conversation.
+    if (resolvedSlotKind === "media" && resolvedCid) {
+      for (const existingUpload of this._ensureIndex().values()) {
+        if (
+          normCid(existingUpload.cid) === resolvedCid &&
+          (!existingUpload.ownerUserId || existingUpload.ownerUserId === owner) &&
+          matchesSlotKind(existingUpload, "userAttachment") &&
+          existingUpload.sha256 === incomingSha
+        ) {
+          return null;
+        }
+      }
+    } else if (resolvedSlotKind === "userAttachment" && resolvedCid) {
+      for (const m of Array.from(this._ensureIndex().values())) {
+        if (
+          normCid(m.cid) === resolvedCid &&
+          (!m.ownerUserId || m.ownerUserId === owner) &&
+          matchesSlotKind(m, "media") &&
+          m.sha256 === incomingSha
+        ) {
+          this.deleteEntry(m);
+        }
+      }
+    }
+
     const resolvedKind = (pickStr(kind, stub?.kind) || "file").toLowerCase();
     const resolvedFilename = sanitizeMediaFilename(
       filename || stub?.filename,
@@ -577,18 +813,18 @@ export class UserAssetStore {
       assetId,
       ownerUserId: owner,
       slotId: pickStr(slotId, stub?.slotId),
-      cid: cleanCid || normCid(stub?.cid),
+      cid: resolvedCid,
       turnIndex: pickNonNeg(turnIndex, stub?.turnIndex),
       itemIndex: pickNonNeg(itemIndex, stub?.itemIndex),
       kindOrdinal: pickNonNeg(kindOrdinal, stub?.kindOrdinal),
-      slotKind: pickStr(slotKind, stub?.slotKind),
+      slotKind: resolvedSlotKind,
       mediaId: pickStr(mediaId, stub?.mediaId),
       filename: resolvedFilename,
       mimeType: resolvedMimeType,
       kind: resolvedKind,
       source: resolvedSource,
       size: buffer.length,
-      sha256: sha256Hex(buffer),
+      sha256: incomingSha,
       hasBytes: true,
       createdAt: now,
       lastAccessAt: now,
@@ -621,6 +857,19 @@ export class UserAssetStore {
     if (Number.isInteger(kindOrdinal) && kindOrdinal >= 0) meta.kindOrdinal = kindOrdinal;
     if (norm(mediaId)) meta.mediaId = norm(mediaId);
     try { this._writeMeta(meta); } catch {}
+    if (matchesSlotKind(meta, "userAttachment") && cleanCid && meta.sha256) {
+      for (const m of Array.from(this._ensureIndex().values())) {
+        if (
+          m.assetId !== meta.assetId &&
+          normCid(m.cid) === cleanCid &&
+          (!m.ownerUserId || m.ownerUserId === meta.ownerUserId) &&
+          matchesSlotKind(m, "media") &&
+          m.sha256 === meta.sha256
+        ) {
+          this.deleteEntry(m);
+        }
+      }
+    }
     return meta;
   }
 

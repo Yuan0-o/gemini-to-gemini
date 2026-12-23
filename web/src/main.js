@@ -16,7 +16,7 @@ import { createSlotPicker } from "./features/slot-picker.js";
 import { draftStore } from "./core/draft-store.js";
 import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
-import { createApiClient, generateRequestId, translateError } from "./core/api-client.js";
+import { buildMediaDescriptor, createApiClient, generateRequestId, translateError } from "./core/api-client.js";
 import { registerDefaultLightbox, revokeAllTrackedBlobUrls } from "./features/media-gallery.js";
 import {
   AUTH_BROADCAST_CHANNEL,
@@ -3749,7 +3749,60 @@ function createAppController() {
       const ids = (Array.isArray(mediaIds) ? mediaIds : []).map((id) => String(id || "").trim()).filter(Boolean);
       if (ids.length > 0 && typeof api.refreshMediaTokens === "function") {
         try {
-          const refreshed = await api.refreshMediaTokens({ cid: cleanCid, mediaIds: ids, shareToken: activeShareToken });
+          const itemById = new Map();
+          for (let tIdx = 0; tIdx < turns.length; tIdx += 1) {
+            const t = turns[tIdx];
+            const resolvedTurnIdx = Number.isInteger(t?.turnIndex) && t.turnIndex >= 0 ? t.turnIndex : tIdx;
+            const mediaKindCounts = new Map();
+            for (let mIdx = 0; mIdx < (Array.isArray(t?.media) ? t.media.length : 0); mIdx += 1) {
+              const m = t.media[mIdx];
+              const mid = String(m?.mediaId || "").trim();
+              const k = String(m?.kind || "image").trim().toLowerCase();
+              const ord = mediaKindCounts.get(k) || 0;
+              mediaKindCounts.set(k, ord + 1);
+              if (mid && !itemById.has(mid)) {
+                itemById.set(mid, {
+                  ...m,
+                  slotKind: "media",
+                  turnIndex: Number.isInteger(m?.turnIndex) && m.turnIndex >= 0 ? m.turnIndex : resolvedTurnIdx,
+                  itemIndex: Number.isInteger(m?.itemIndex) && m.itemIndex >= 0 ? m.itemIndex : mIdx,
+                  kindOrdinal: Number.isInteger(m?.kindOrdinal) && m.kindOrdinal >= 0 ? m.kindOrdinal : ord,
+                });
+              }
+            }
+            for (let fIdx = 0; fIdx < (Array.isArray(t?.generatedFiles) ? t.generatedFiles.length : 0); fIdx += 1) {
+              const gf = t.generatedFiles[fIdx];
+              const fid = String(gf?.mediaId || gf?.fileId || "").trim();
+              if (fid && !itemById.has(fid)) {
+                itemById.set(fid, {
+                  ...gf,
+                  mediaId: fid,
+                  kind: "file",
+                  slotKind: "generatedFile",
+                  turnIndex: Number.isInteger(gf?.turnIndex) && gf.turnIndex >= 0 ? gf.turnIndex : resolvedTurnIdx,
+                  itemIndex: Number.isInteger(gf?.itemIndex) && gf.itemIndex >= 0 ? gf.itemIndex : fIdx,
+                });
+              }
+            }
+          }
+          const mediaDescriptors = ids
+            .map((id) => {
+              const matched = itemById.get(id);
+              if (matched) return buildMediaDescriptor(matched);
+              const fallbackSlotKind = /^(?:gf|gfile)_/i.test(id) ? "generatedFile" : "media";
+              return buildMediaDescriptor({
+                mediaId: id,
+                slotKind: fallbackSlotKind,
+                ...(Number.isInteger(Number(turnIndex)) && Number(turnIndex) >= 0 ? { turnIndex: Number(turnIndex) } : {}),
+              });
+            })
+            .filter(Boolean);
+          const refreshed = await api.refreshMediaTokens({
+            cid: cleanCid,
+            mediaIds: ids,
+            mediaDescriptors,
+            shareToken: activeShareToken,
+          });
           const byId = new Map(
             (Array.isArray(refreshed?.items) ? refreshed.items : []).map((it) => [it.mediaId, it])
           );

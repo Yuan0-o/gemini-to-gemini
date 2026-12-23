@@ -6,13 +6,14 @@ import {
   DEFAULT_LOCAL_PROXY_URL,
   RELAY_ERROR_CODES,
   createRelayError,
+  inferSlotKindFromMediaId,
   isAllowedGoogleUrl,
   isSameGoogleSite,
   sanitizeMediaFilename,
   sanitizeMimeType,
   verifyMediaToken,
 } from "./relay-provider.mjs";
-import { getUserAssetStore, serveUserAsset } from "./user-asset-store.mjs";
+import { getUserAssetStore, matchesSlotKind, serveUserAsset } from "./user-asset-store.mjs";
 
 /**
  * Zero-buffering, zero-disk, zero-queue streaming media relay (M01):
@@ -292,6 +293,14 @@ export function createMediaStreamRelay({
       sharedReadAllowed = true;
     }
 
+    const tokenSlotKind = inferSlotKindFromMediaId(payload?.mid, payload?.sk);
+    const tokenTurnIndex =
+      Number.isInteger(Number(payload?.ti)) && Number(payload.ti) >= 0 ? Number(payload.ti) : -1;
+    const tokenItemIndex =
+      Number.isInteger(Number(payload?.ii)) && Number(payload.ii) >= 0 ? Number(payload.ii) : -1;
+    const tokenKindOrdinal =
+      Number.isInteger(Number(payload?.ko)) && Number(payload.ko) >= 0 ? Number(payload.ko) : -1;
+
     // Server asset cache first: bytes persisted on first successful relay
     // (or at upload time) survive upstream URL expiry, server restarts,
     // logout, and device switches. Authorization: asset owner, admin, or
@@ -299,22 +308,54 @@ export function createMediaStreamRelay({
     if (resolvedAssetStore && payload?.c) {
       try {
         let meta = payload?.mid
-          ? resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid })
+          ? resolvedAssetStore.findByMedia({
+              cid: payload.c,
+              mediaId: payload.mid,
+              slotId: payloadSlotId,
+              slotKind: tokenSlotKind,
+            })
           : null;
-        if (!meta && typeof resolvedAssetStore.findUserAttachment === "function") {
-          const fallbackOwner = String(payload?.ow || reqUserId || "").trim();
+        const fallbackOwner = String(payload?.ow || reqUserId || "").trim();
+        if (!meta && tokenSlotKind === "userAttachment" && typeof resolvedAssetStore.findUserAttachment === "function") {
           const candidateByCoord = resolvedAssetStore.findUserAttachment({
             cid: payload.c,
             slotId: payloadSlotId,
             ownerUserId: fallbackOwner,
+            turnIndex: tokenTurnIndex,
+            itemIndex: tokenItemIndex,
+            kindOrdinal: tokenKindOrdinal,
             kind: String(payload?.k || "").trim(),
             filename: String(payload?.fn || "").trim(),
             mediaId: String(payload?.mid || "").trim(),
             includeStubs: false,
+            allowConversationWideSingleFallback: tokenTurnIndex < 0,
           });
           if (candidateByCoord && candidateByCoord.hasBytes !== false) {
             meta = candidateByCoord;
           }
+        } else if (
+          !meta &&
+          tokenSlotKind === "media" &&
+          tokenTurnIndex >= 0 &&
+          typeof resolvedAssetStore.findGeneratedMedia === "function"
+        ) {
+          const candidateGen = resolvedAssetStore.findGeneratedMedia({
+            cid: payload.c,
+            slotId: payloadSlotId,
+            ownerUserId: fallbackOwner,
+            turnIndex: tokenTurnIndex,
+            itemIndex: tokenItemIndex,
+            kindOrdinal: tokenKindOrdinal,
+            kind: String(payload?.k || "").trim(),
+            mediaId: String(payload?.mid || "").trim(),
+            includeStubs: false,
+          });
+          if (candidateGen && candidateGen.hasBytes !== false) {
+            meta = candidateGen;
+          }
+        }
+        if (meta && tokenSlotKind && !matchesSlotKind(meta, tokenSlotKind)) {
+          meta = null;
         }
         if (meta) {
           const reqSlotId = String(req.user?.slotId ?? "").trim();
@@ -598,17 +639,27 @@ export function createMediaStreamRelay({
             cid: String(payload.c || ""),
             mediaId: String(payload.mid || ""),
             slotId: payloadSlotId,
+            slotKind: tokenSlotKind,
           });
+          const persistSlotKind = tokenSlotKind || existingStub?.slotKind || "media";
+          const persistSource =
+            persistSlotKind === "userAttachment"
+              ? "upload"
+              : existingStub?.source || (persistSlotKind === "generatedFile" ? "generated-file" : "generated-media");
           resolvedAssetStore.put({
             ...(existingStub?.assetId ? { assetId: existingStub.assetId } : {}),
             ownerUserId: String(payload.ow || payload.u || "").trim(),
             slotId: payloadSlotId,
             cid: String(payload.c || ""),
+            turnIndex: tokenTurnIndex,
+            itemIndex: tokenItemIndex,
+            kindOrdinal: tokenKindOrdinal,
+            slotKind: persistSlotKind,
             mediaId: String(payload.mid || ""),
             filename: payload.fn || "media.bin",
             mimeType: sanitizeMimeType(mimeHeader || payload.ct, "application/octet-stream"),
             kind: payload.k || "image",
-            source: existingStub?.source || "generated-media",
+            source: persistSource,
             buffer,
           });
         } catch {}
@@ -621,7 +672,12 @@ export function createMediaStreamRelay({
         payload?.c &&
         payload?.mid &&
         (crTotal === null || crTotal <= resolvedAssetStore.maxFileBytes) &&
-        !resolvedAssetStore.findByMedia({ cid: payload.c, mediaId: payload.mid, slotId: payloadSlotId })
+        !resolvedAssetStore.findByMedia({
+          cid: payload.c,
+          mediaId: payload.mid,
+          slotId: payloadSlotId,
+          slotKind: tokenSlotKind,
+        })
       ) {
         const bgKey = `${payloadSlotId}|${payload.c}|${payload.mid}`;
         if (!bgRangePersistInFlight.has(bgKey)) {

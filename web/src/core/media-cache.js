@@ -19,8 +19,10 @@
 
 export const LEGACY_MEDIA_CACHE_NAME = "gemini-media-v1";
 export const LEGACY_MEDIA_CACHE_INDEX_KEY = "gemini-media-cache-index-v1";
-export const MEDIA_CACHE_NAME_PREFIX = "gemini-media-v2:";
-export const MEDIA_CACHE_INDEX_KEY_PREFIX = "gemini-media-cache-index-v2:";
+export const LEGACY_V2_MEDIA_CACHE_NAME_PREFIX = "gemini-media-v2:";
+export const LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX = "gemini-media-cache-index-v2:";
+export const MEDIA_CACHE_NAME_PREFIX = "gemini-media-v3:";
+export const MEDIA_CACHE_INDEX_KEY_PREFIX = "gemini-media-cache-index-v3:";
 // Back-compat alias: the pre-isolation global bucket name.
 export const MEDIA_CACHE_NAME = LEGACY_MEDIA_CACHE_NAME;
 export const MEDIA_CACHE_MAX_BYTES = 200 * 1024 * 1024;
@@ -41,11 +43,18 @@ export function mediaCacheIndexKeyForUser(userId) {
   return uid ? `${MEDIA_CACHE_INDEX_KEY_PREFIX}${uid}` : "";
 }
 
-/** Token-independent stable key: cid + mediaId preferred, else URL sans token. */
-export function mediaCacheKey({ cid = "", mediaId = "", streamUrl = "" } = {}) {
+/** Token-independent stable key: role-separated /ua/ (userAttachment) vs /m/ (generated media). */
+export function mediaCacheKey({ cid = "", mediaId = "", slotKind = "", assetId = "", streamUrl = "" } = {}) {
   const c = String(cid || "").trim();
   const m = String(mediaId || "").trim();
-  if (m) return `${KEY_ORIGIN}/m/${encodeURIComponent(c || "-")}/${encodeURIComponent(m)}`;
+  const resolvedAssetId =
+    String(assetId || "").trim() ||
+    (String(streamUrl || "").match(/\/api\/gemini\/assets\/(ast_[a-f0-9]{32})\b/)?.[1] || "");
+  const isUserAtt =
+    String(slotKind || "").trim() === "userAttachment" || /^(?:upl|att)_/i.test(m);
+  const ns = isUserAtt ? "ua" : "m";
+  const idPart = m || resolvedAssetId;
+  if (idPart) return `${KEY_ORIGIN}/${ns}/${encodeURIComponent(c || "-")}/${encodeURIComponent(idPart)}`;
   const stripped = stripMediaToken(streamUrl);
   if (!stripped) return "";
   return `${KEY_ORIGIN}/u/${encodeURIComponent(stripped)}`;
@@ -158,12 +167,29 @@ export function createMediaCache({
     } catch {}
   }
 
-  /** Delete the pre-isolation global bucket/index exactly once per instance. */
+  /** Delete pre-v3 global (v1) and role-unisolated (v2) buckets/indices. */
   async function purgeLegacy() {
+    if (activeUserId) {
+      removeIndexKey(`${LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX}${activeUserId}`);
+      await deleteBucket(`${LEGACY_V2_MEDIA_CACHE_NAME_PREFIX}${activeUserId}`);
+    }
     if (legacyPurged) return;
     legacyPurged = true;
     removeIndexKey(LEGACY_MEDIA_CACHE_INDEX_KEY);
+    for (const key of listStorageKeys(storage)) {
+      if (key.startsWith(LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX)) removeIndexKey(key);
+    }
     await deleteBucket(LEGACY_MEDIA_CACHE_NAME);
+    if (cachesImpl && typeof cachesImpl.keys === "function") {
+      try {
+        const names = await cachesImpl.keys();
+        await Promise.all(
+          (Array.isArray(names) ? names : [])
+            .filter((name) => String(name).startsWith(LEGACY_V2_MEDIA_CACHE_NAME_PREFIX))
+            .map((name) => deleteBucket(name)),
+        );
+      } catch {}
+    }
   }
 
   /**
@@ -318,8 +344,16 @@ export function purgeAllMediaCaches(cache = defaultMediaCache) {
  *   successful non-empty blob, returns { blob, fromCache:false }.
  * With no active account the cache is bypassed entirely (fetch still runs).
  */
-export async function resolveMediaBlob({ cid = "", mediaId = "", streamUrl = "", fetchBlob, cache = defaultMediaCache } = {}) {
-  const key = mediaCacheKey({ cid, mediaId, streamUrl });
+export async function resolveMediaBlob({
+  cid = "",
+  mediaId = "",
+  slotKind = "",
+  assetId = "",
+  streamUrl = "",
+  fetchBlob,
+  cache = defaultMediaCache,
+} = {}) {
+  const key = mediaCacheKey({ cid, mediaId, slotKind, assetId, streamUrl });
   if (key) {
     const cached = await cache.getBlob(key);
     if (cached) return { blob: cached, fromCache: true, key };

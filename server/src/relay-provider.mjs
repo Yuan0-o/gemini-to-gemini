@@ -196,6 +196,41 @@ function resolveSecretKey(secretHex, store = defaultConfigStore) {
   return Buffer.from(resolved, "hex");
 }
 
+const ALLOWED_SLOT_KINDS = new Set(["media", "userAttachment", "generatedFile", "richCard"]);
+
+export function inferSlotKindFromMediaId(mediaId = "", explicitSlotKind = "") {
+  const explicit = String(explicitSlotKind ?? "").trim();
+  if (ALLOWED_SLOT_KINDS.has(explicit)) return explicit;
+  const mid = String(mediaId ?? "").trim();
+  if (/^(?:upl|att)_/i.test(mid)) return "userAttachment";
+  if (/^(?:gf|gfile)_/i.test(mid)) return "generatedFile";
+  if (/^med_/i.test(mid)) return "media";
+  return "";
+}
+
+export function canonicalGoogleMediaUrlKey(rawUrl = "") {
+  const raw = String(rawUrl ?? "").trim();
+  if (!raw || !/^https?:\/\//i.test(raw)) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    const host = parsed.hostname.toLowerCase();
+    let pathname = parsed.pathname || "/";
+    if (/^lh\d*\.googleusercontent\.com$/i.test(host)) {
+      pathname = pathname.replace(/=[A-Za-z0-9_-]+$/, "");
+    }
+    return `${parsed.protocol}//${host}${pathname}`;
+  } catch {
+    return "";
+  }
+}
+
+function parseNonNegIntClaim(v) {
+  if (v === undefined || v === null || v === "") return -1;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 ? n : -1;
+}
+
 export function buildMediaStreamUrl(token, { download = false } = {}) {
   const encoded = encodeURIComponent(String(token || ""));
   return download ? `/api/gemini/media/${encoded}?download=1` : `/api/gemini/media/${encoded}`;
@@ -228,6 +263,14 @@ export function signMediaToken(params = {}) {
     ow,
     fallbackUrl,
     fb,
+    slotKind,
+    sk,
+    turnIndex,
+    ti,
+    itemIndex,
+    ii,
+    kindOrdinal,
+    ko,
   } = params || {};
 
   const resolvedUserId = String(userId ?? u ?? "").trim();
@@ -282,6 +325,14 @@ export function signMediaToken(params = {}) {
   if (resolvedCid) payload.c = resolvedCid;
   const resolvedMediaId = String(mediaId ?? mid ?? "").trim().slice(0, 160);
   if (resolvedMediaId) payload.mid = resolvedMediaId;
+  const resolvedSlotKind = inferSlotKindFromMediaId(resolvedMediaId, slotKind ?? sk ?? "");
+  if (resolvedSlotKind) payload.sk = resolvedSlotKind;
+  const resolvedTi = parseNonNegIntClaim(turnIndex ?? ti);
+  if (resolvedTi >= 0) payload.ti = resolvedTi;
+  const resolvedIi = parseNonNegIntClaim(itemIndex ?? ii);
+  if (resolvedIi >= 0) payload.ii = resolvedIi;
+  const resolvedKo = parseNonNegIntClaim(kindOrdinal ?? ko);
+  if (resolvedKo >= 0) payload.ko = resolvedKo;
   if (shared === true || sh === 1 || sh === "1") payload.sh = 1;
   const resolvedOwner = String(ownerUserId ?? ow ?? "").trim().slice(0, 160);
   if (resolvedOwner && resolvedOwner !== resolvedUserId) payload.ow = resolvedOwner;
@@ -312,6 +363,10 @@ export function signMediaToken(params = {}) {
       ...payload,
       c: payload.c || "",
       mid: payload.mid || "",
+      sk: payload.sk || "",
+      ti: Number.isInteger(payload.ti) ? payload.ti : -1,
+      ii: Number.isInteger(payload.ii) ? payload.ii : -1,
+      ko: Number.isInteger(payload.ko) ? payload.ko : -1,
       sh: payload.sh || 0,
       ow: payload.ow || "",
       fb: payload.fb || "",
@@ -387,6 +442,13 @@ export function verifyMediaToken(token, { secretHex, nowMs = Date.now(), store =
     exp,
     c: typeof parsed.c === "string" ? parsed.c.trim().replace(/^c_/, "").slice(0, 128) : "",
     mid: typeof parsed.mid === "string" ? parsed.mid.trim().slice(0, 160) : "",
+    sk:
+      typeof parsed.sk === "string" && ALLOWED_SLOT_KINDS.has(parsed.sk.trim())
+        ? parsed.sk.trim()
+        : "",
+    ti: parseNonNegIntClaim(parsed.ti),
+    ii: parseNonNegIntClaim(parsed.ii),
+    ko: parseNonNegIntClaim(parsed.ko),
     sh: parsed.sh === 1 ? 1 : 0,
     ow: typeof parsed.ow === "string" ? parsed.ow.trim().slice(0, 160) : "",
     fb:

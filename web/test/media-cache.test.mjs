@@ -10,6 +10,8 @@ import {
   mediaCacheIndexKeyForUser,
   LEGACY_MEDIA_CACHE_NAME,
   LEGACY_MEDIA_CACHE_INDEX_KEY,
+  LEGACY_V2_MEDIA_CACHE_NAME_PREFIX,
+  LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX,
   MEDIA_CACHE_MAX_BYTES,
 } from "../src/core/media-cache.js";
 
@@ -113,33 +115,54 @@ test("cache hit makes zero network requests; miss caches only success", async ()
 
 test("media cache bucket and index are user-scoped; user B cannot read user A media", async () => {
   const env = fakeCacheEnv();
-  // Pre-existing legacy global bucket/index from before account isolation.
+  // Pre-existing legacy global (v1) and role-unisolated (v2) buckets/indices.
   env.buckets.set(LEGACY_MEDIA_CACHE_NAME, new Map([["legacy-key", new Blob(["legacy"])]]));
   env.mem.set(LEGACY_MEDIA_CACHE_INDEX_KEY, JSON.stringify([{ key: "legacy-key", size: 6, at: 1 }]));
+  env.buckets.set(
+    `${LEGACY_V2_MEDIA_CACHE_NAME_PREFIX}user_a`,
+    new Map([["https://media-cache.local/m/cid_a/med_a", new Blob(["poisoned-user-upload"])]]),
+  );
+  env.mem.set(
+    `${LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX}user_a`,
+    JSON.stringify([{ key: "https://media-cache.local/m/cid_a/med_a", size: 20, at: 1 }]),
+  );
 
   const cache = createMediaCache(env);
   await cache.setActiveUser("user_a");
-  assert.equal(cache.cacheName(), "gemini-media-v2:user_a");
-  assert.equal(cache.indexKey(), "gemini-media-cache-index-v2:user_a");
-  assert.equal(mediaCacheNameForUser("user_b"), "gemini-media-v2:user_b");
-  assert.equal(mediaCacheIndexKeyForUser("user_b"), "gemini-media-cache-index-v2:user_b");
-  // Legacy global bucket/index deleted on first use, never migrated.
+  assert.equal(cache.cacheName(), "gemini-media-v3:user_a");
+  assert.equal(cache.indexKey(), "gemini-media-cache-index-v3:user_a");
+  assert.equal(mediaCacheNameForUser("user_b"), "gemini-media-v3:user_b");
+  assert.equal(mediaCacheIndexKeyForUser("user_b"), "gemini-media-cache-index-v3:user_b");
+  // Legacy v1 and v2 buckets/indices deleted on first use, never migrated.
   assert.equal(env.buckets.has(LEGACY_MEDIA_CACHE_NAME), false);
   assert.equal(env.mem.has(LEGACY_MEDIA_CACHE_INDEX_KEY), false);
+  assert.equal(env.buckets.has(`${LEGACY_V2_MEDIA_CACHE_NAME_PREFIX}user_a`), false);
+  assert.equal(env.mem.has(`${LEGACY_V2_MEDIA_CACHE_INDEX_KEY_PREFIX}user_a`), false);
 
   const key = mediaCacheKey({ cid: "cid_a", mediaId: "med_a" });
   assert.equal(await cache.putBlob(key, new Blob(["a-image"], { type: "image/png" })), true);
-  assert.ok(env.mem.has("gemini-media-cache-index-v2:user_a"));
+  assert.ok(env.mem.has("gemini-media-cache-index-v3:user_a"));
   assert.equal(await (await cache.getBlob(key)).text(), "a-image");
+
+  // Role-separated keys: userAttachment (/ua/) and generated media (/m/) never collide
+  const uaKey = mediaCacheKey({ cid: "cid_a", mediaId: "shared_1", slotKind: "userAttachment" });
+  const genKey = mediaCacheKey({ cid: "cid_a", mediaId: "shared_1", slotKind: "media" });
+  assert.equal(uaKey, "https://media-cache.local/ua/cid_a/shared_1");
+  assert.equal(genKey, "https://media-cache.local/m/cid_a/shared_1");
+  assert.notEqual(uaKey, genKey);
+  assert.equal(
+    mediaCacheKey({ cid: "cid_a", mediaId: "upl_1" }),
+    "https://media-cache.local/ua/cid_a/upl_1",
+  );
 
   // Switch to user B: same key is a miss, B writes land in B's bucket only.
   await cache.setActiveUser("user_b");
-  assert.equal(cache.cacheName(), "gemini-media-v2:user_b");
+  assert.equal(cache.cacheName(), "gemini-media-v3:user_b");
   assert.equal(await cache.getBlob(key), null, "user B must not read user A cached media");
   assert.equal(await cache.putBlob(key, new Blob(["b-image"], { type: "image/png" })), true);
   assert.equal(await (await cache.getBlob(key)).text(), "b-image");
   assert.equal(
-    await env.buckets.get("gemini-media-v2:user_a").get(key).text(),
+    await env.buckets.get("gemini-media-v3:user_a").get(key).text(),
     "a-image",
     "user A bucket untouched by user B writes",
   );
@@ -162,9 +185,9 @@ test("purgeUser and purgeAll delete buckets and index keys", async () => {
   env.mem.set("gem_ui_theme_mode", "dark");
 
   await cache.purgeUser("user_a");
-  assert.equal(env.buckets.has("gemini-media-v2:user_a"), false);
-  assert.equal(env.mem.has("gemini-media-cache-index-v2:user_a"), false);
-  assert.equal(env.buckets.has("gemini-media-v2:user_b"), true, "other user bucket kept by purgeUser");
+  assert.equal(env.buckets.has("gemini-media-v3:user_a"), false);
+  assert.equal(env.mem.has("gemini-media-cache-index-v3:user_a"), false);
+  assert.equal(env.buckets.has("gemini-media-v3:user_b"), true, "other user bucket kept by purgeUser");
 
   await cache.purgeAll();
   assert.deepEqual(
