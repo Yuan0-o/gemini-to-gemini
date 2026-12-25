@@ -254,7 +254,7 @@ test("ui-copy: 100% 覆盖全部 9 大分类英文词条且递归冻结、零占
 
   assert.equal(Object.keys(UI_COPY.emptyStates).length, 9);
   assert.equal(HIGH_RISK_ACTION_KEYS.length, 5);
-  assert.equal(ERROR_CODES.length, 15);
+  assert.equal(ERROR_CODES.length, 16);
   assert.equal(Object.isFrozen(UI_COPY), true);
   assert.equal(Object.isFrozen(UI_COPY.nav), true);
   assert.equal(Object.isFrozen(UI_COPY.composer.thinkingLevels), true);
@@ -1078,7 +1078,7 @@ test("api-client: 媒体 410 单次无感续签、并发合流及二次仍 410 �
 });
 
 test("api-client: 12 枚举错误码分级脱敏映射、凭据清洗与拒绝明文写密钥", async () => {
-  assert.equal(API_ERROR_CODES.length, 15);
+  assert.equal(API_ERROR_CODES.length, 16);
 
   const sensitiveRaw =
     "socks5h://127.0.0.1:10808 ECONNREFUSED PROXY_10808_ERROR Bearer secretTok123 g_session=abc999 cfat_ABCdef123456 " +

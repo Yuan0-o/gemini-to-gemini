@@ -254,7 +254,8 @@ export function translateError(error, { role = "user", context = "" } = {}) {
       case "TASK_TOGGLE_UNVERIFIED":
       case "ATTACHMENT_EXPIRED":
       case "CAPTCHA_REQUIRED":
-      case "QUOTA_EXHAUSTED": {
+      case "QUOTA_EXHAUSTED":
+      case "SLOT_QUOTA_EXHAUSTED": {
         // Actionable server copy (which tool, re-upload, verify, quota
         // reset) must reach non-admins instead of a generic failure.
         const clean = redactDiagnosticText(rawMessage);
@@ -2007,6 +2008,82 @@ export function createApiClient({
   const getGeminiStatus = () => requestJson("/api/gemini/status");
   const getQuota = () => requestJson("/api/gemini/quota?refresh=1");
   const getSlotQuotas = () => requestJson("/api/auth/slots/quota");
+  const getSlotQuotasSwr = () => requestJson("/api/auth/slots/quota?mode=swr");
+
+  const streamSlotQuotas = ({ onSnapshot, onSlotQuota, onDone, onError } = {}) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const abort = () => {
+      try {
+        controller?.abort?.();
+      } catch {}
+    };
+    const promise = (async () => {
+      try {
+        const fetchFn = resolveFetch();
+        const res = await fetchFn("/api/auth/slots/quota/stream", {
+          method: "GET",
+          credentials: "same-origin",
+          headers: { Accept: "text/event-stream" },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!res || !res.ok || !res.body || typeof res.body.getReader !== "function") {
+          const fallback = await getSlotQuotas().catch(() => null);
+          if (fallback) {
+            onSnapshot?.(fallback);
+            onDone?.(fallback);
+          } else {
+            onError?.(new Error("Usage unavailable"));
+          }
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const dispatchBlock = (block) => {
+          const lines = block.split(/\r?\n/);
+          let ev = "message";
+          const dataLines = [];
+          for (const line of lines) {
+            if (line.startsWith("event:")) ev = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (!dataLines.length) return;
+          let payload = null;
+          try {
+            payload = JSON.parse(dataLines.join("\n"));
+          } catch {
+            return;
+          }
+          if (ev === "snapshot") onSnapshot?.(payload);
+          else if (ev === "slot_quota") onSlotQuota?.(payload);
+          else if (ev === "done") onDone?.(payload);
+          else if (ev === "error") onError?.(payload);
+        };
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buffer.indexOf("\n\n")) !== -1) {
+            const block = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (block.trim()) dispatchBlock(block);
+          }
+        }
+        if (buffer.trim()) dispatchBlock(buffer);
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        const fallback = await getSlotQuotas().catch(() => null);
+        if (fallback) {
+          onSnapshot?.(fallback);
+          onDone?.(fallback);
+        } else {
+          onError?.(err);
+        }
+      }
+    })();
+    return { abort, promise };
+  };
   const getModels = () => requestJson("/api/gemini/models");
 
   // ===== Conversations and temporary chats =====
@@ -2063,6 +2140,7 @@ export function createApiClient({
       tempId = "",
       imageAspectRatio = "",
       imageFormat = "",
+      migrateToActiveSlot = false,
     } = {},
     streamOpts = {},
   ) => {
@@ -2087,6 +2165,7 @@ export function createApiClient({
         ...(String(tempId || "").trim() ? { tempId: String(tempId).trim() } : {}),
         ...(imageAspectRatio ? { imageAspectRatio: String(imageAspectRatio) } : {}),
         ...(imageFormat ? { imageFormat: String(imageFormat) } : {}),
+        ...(migrateToActiveSlot === true ? { migrateToActiveSlot: true } : {}),
       },
     });
   };
@@ -2619,6 +2698,8 @@ export function createApiClient({
     getGeminiStatus,
     getQuota,
     getSlotQuotas,
+    getSlotQuotasSwr,
+    streamSlotQuotas,
     getModels,
     listConversations,
     getConversation,

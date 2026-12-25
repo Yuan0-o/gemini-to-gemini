@@ -339,15 +339,39 @@ export function createServerRuntime({
         let slotRow = null;
         try {
           slotRow = dbInstance
-            .prepare("SELECT id, name, description, enabled, account_tier FROM gemini_slots WHERE id = ?")
+            .prepare("SELECT id, name, description, enabled, account_tier, account_tier_source, quota_json, quota_fetched_at FROM gemini_slots WHERE id = ?")
             .get(entry.localSlotId);
-        } catch {}
+        } catch {
+          try {
+            slotRow = dbInstance
+              .prepare("SELECT id, name, description, enabled, account_tier FROM gemini_slots WHERE id = ?")
+              .get(entry.localSlotId);
+          } catch {}
+        }
         const enabled = Boolean(slotRow?.enabled);
         const rt = getLocalSlotRuntimeWithoutCreate(entry.localSlotId);
+        let quotaObj = rt?._quota || null;
+        if (!quotaObj && slotRow?.quota_json) {
+          try {
+            const parsed = JSON.parse(String(slotRow.quota_json));
+            if (parsed && typeof parsed === "object") quotaObj = parsed;
+          } catch {}
+        }
+        const quotaFetchedAtMs =
+          Number(rt?._quotaAt || 0) ||
+          Number(slotRow?.quota_fetched_at || 0) ||
+          (quotaObj?.fetchedAt ? Date.parse(quotaObj.fetchedAt) || 0 : 0);
+        const quotaStale = quotaObj ? (!quotaFetchedAtMs || Date.now() - quotaFetchedAtMs >= 5 * 60_000) : true;
+        const quotaStatus =
+          quotaObj?.supported === false
+            ? "unsupported"
+            : quotaObj?.fiveHour
+              ? "ok"
+              : rt?._quotaStatus || "pending";
         let status = "ready";
         if (!enabled) {
           status = "disabled";
-        } else if (rt?.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.googleSignedIn === false && !rt?._quota?.fiveHour) {
+        } else if (rt?.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.googleSignedIn === false && !quotaObj?.fiveHour) {
           // A fetched quota proves the Google session is alive; a stale
           // health probe (e.g. page left on /usage) must not label it
           // "Google sign-in needed".
@@ -373,7 +397,18 @@ export function createServerRuntime({
           isDefault: Boolean(entry.isDefault),
           isActive: Boolean(activeClean && activeClean === entry.target),
           lastUsedAt: Number(entry.lastUsedAt || 0),
-          quota: rt?._quota ? { fiveHour: rt._quota.fiveHour, weekly: rt._quota.weekly, blockedUntil: rt._quota.blockedUntil || null, fetchedAt: rt._quota.fetchedAt || null } : null,
+          quota: quotaObj
+            ? {
+                supported: quotaObj.supported !== false,
+                fiveHour: quotaObj.fiveHour || null,
+                weekly: quotaObj.weekly || null,
+                blockedUntil: quotaObj.blockedUntil || null,
+                fetchedAt: quotaObj.fetchedAt || (quotaFetchedAtMs ? new Date(quotaFetchedAtMs).toISOString() : null),
+                stale: quotaStale,
+                status: quotaStatus,
+              }
+            : null,
+          quotaStatus,
         });
       }
     }
@@ -1268,28 +1303,170 @@ export function createServerRuntime({
     });
   });
 
+  function formatQuotaPayload(q, fetchedAtMs = 0, fallbackStatus = "pending") {
+    if (!q || typeof q !== "object") return null;
+    if (q.supported === false) {
+      return {
+        supported: false,
+        fiveHour: null,
+        weekly: null,
+        blockedUntil: null,
+        fetchedAt: q.fetchedAt || (fetchedAtMs ? new Date(fetchedAtMs).toISOString() : null),
+        stale: false,
+        status: "unsupported",
+      };
+    }
+    if (!q.fiveHour) return null;
+    const at = Number(fetchedAtMs || 0) || (q.fetchedAt ? Date.parse(q.fetchedAt) || 0 : 0);
+    return {
+      supported: true,
+      fiveHour: q.fiveHour,
+      weekly: q.weekly || null,
+      blockedUntil: q.blockedUntil || null,
+      fetchedAt: q.fetchedAt || (at ? new Date(at).toISOString() : null),
+      stale: !at || Date.now() - at >= 5 * 60_000,
+      status: fallbackStatus === "error" ? "error" : "ok",
+    };
+  }
+
+  // Progressive SSE quota stream for the workspace picker:
+  // - Immediately emits cached/SQLite-persisted snapshot (<20ms)
+  // - Refreshes ONLY missing or >60s-stale enabled local slots via global concurrency-2 semaphore
+  // - Emits `slot_quota` per slot as each completes; closes with `done`
+  // - Honors client disconnect abort cleanly
+  app.get("/api/auth/slots/quota/stream", requireAuth, async (req, res) => {
+    slotPoolInstance?.recordUserActivity?.();
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    let closed = false;
+    req.on?.("close", () => {
+      closed = true;
+    });
+    const sendSse = (event, data) => {
+      if (closed || res.writableEnded) return;
+      try {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        closed = true;
+      }
+    };
+
+    try {
+      const activeSlotTarget = String(req.user.activeSlotTarget || req.user.slotId || "");
+      const initialAllowed = buildAllowedSlotsForUser(req.user.id, activeSlotTarget, req.user.role);
+      const initialQuotas = {};
+      for (const s of initialAllowed) {
+        if (s?.quota) initialQuotas[s.target] = s.quota;
+      }
+      sendSse("snapshot", { quotas: initialQuotas, allowedSlots: initialAllowed });
+
+      const entries = listAllowed(dbInstance, req.user.id);
+      const nowMs = Date.now();
+      const refreshTasks = entries.map(async (entry) => {
+        if (closed || entry.isRemote || !entry.localSlotId) return;
+        let slotEnabled = true;
+        try {
+          const row = dbInstance
+            .prepare("SELECT enabled FROM gemini_slots WHERE id = ?")
+            .get(entry.localSlotId);
+          slotEnabled = Boolean(row?.enabled);
+        } catch {}
+        if (!slotEnabled) return;
+
+        const rt =
+          getLocalSlotRuntimeWithoutCreate(entry.localSlotId) ||
+          slotPoolInstance?.getSlotRuntime?.(entry.localSlotId, { createIfMissing: true }) ||
+          null;
+        if (!rt?.getQuota) return;
+
+        const existingAt = Number(rt._quotaAt || 0);
+        const needsRefresh = !rt._quota || !existingAt || nowMs - existingAt >= 60_000;
+        if (!needsRefresh) return;
+
+        sendSse("slot_quota", { target: entry.target, status: "pending", quota: formatQuotaPayload(rt._quota, existingAt, "ok") });
+        try {
+          const q = await rt.getQuota({ refresh: true, maxAgeMs: 60_000, timeoutMs: 25_000 });
+          if (closed) return;
+          const payload = formatQuotaPayload(q, rt._quotaAt || 0, q?.status || rt._quotaStatus || "ok");
+          const status = payload?.status || q?.status || rt._quotaStatus || "error";
+          sendSse("slot_quota", { target: entry.target, status, quota: payload });
+        } catch {
+          if (closed) return;
+          sendSse("slot_quota", {
+            target: entry.target,
+            status: "error",
+            quota: formatQuotaPayload(rt._quota, rt._quotaAt || 0, "error"),
+          });
+        }
+      });
+
+      await Promise.allSettled(refreshTasks);
+      if (!closed) {
+        sendSse("done", {
+          ok: true,
+          allowedSlots: buildAllowedSlotsForUser(req.user.id, activeSlotTarget, req.user.role),
+        });
+      }
+    } catch {
+      if (!closed) sendSse("error", { code: "UPSTREAM_BUSY", error: "Usage unavailable" });
+    } finally {
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {}
+      }
+    }
+  });
+
   // Picker quota for EVERY allowed local slot (not just last-used):
-  // fetched in parallel on login/picker open, 60s-cached per slot.
+  // SWR fast-path returns cached/persisted quotas immediately when mode=swr
+  // or when staleOk=1, and schedules background refresh through the global concurrency-2 semaphore.
   app.get("/api/auth/slots/quota", requireAuth, async (req, res) => {
+    slotPoolInstance?.recordUserActivity?.();
     try {
       const entries = listAllowed(dbInstance, req.user.id);
+      const swrMode = String(req.query?.mode || "").toLowerCase() === "swr" || req.query?.staleOk === "1";
       const quotas = {};
-      await Promise.all(entries.map(async (entry) => {
+      const activeSlotTarget = String(req.user.activeSlotTarget || req.user.slotId || "");
+
+      if (swrMode) {
+        const nowMs = Date.now();
+        for (const entry of entries) {
+          if (entry.isRemote || !entry.localSlotId) continue;
+          const rt =
+            getLocalSlotRuntimeWithoutCreate(entry.localSlotId) ||
+            slotPoolInstance?.getSlotRuntime?.(entry.localSlotId, { createIfMissing: true }) ||
+            null;
+          const payload = formatQuotaPayload(rt?._quota, rt?._quotaAt || 0, rt?._quotaStatus || "ok");
+          if (payload) quotas[entry.target] = payload;
+          if (rt?.getQuota && (!rt._quota || !rt._quotaAt || nowMs - rt._quotaAt >= 60_000)) {
+            void rt.getQuota({ refresh: true, maxAgeMs: 60_000, timeoutMs: 25_000 }).catch(() => {});
+          }
+        }
+        res.json({
+          ok: true,
+          swr: true,
+          quotas,
+          allowedSlots: buildAllowedSlotsForUser(req.user.id, activeSlotTarget, req.user.role),
+        });
+        return;
+      }
+
+      await Promise.allSettled(entries.map(async (entry) => {
         if (entry.isRemote || !entry.localSlotId) return;
         const rt = getLocalSlotRuntimeWithoutCreate(entry.localSlotId) ||
           slotPoolInstance?.getSlotRuntime?.(entry.localSlotId, { createIfMissing: true }) || null;
         if (!rt?.getQuota) return;
         try {
-          const q = await rt.getQuota({ refresh: true });
-          if (q?.fiveHour) {
-            quotas[entry.target] = {
-              fiveHour: q.fiveHour, weekly: q.weekly,
-              blockedUntil: q.blockedUntil || null, fetchedAt: q.fetchedAt || null,
-            };
-          }
+          const q = await rt.getQuota({ refresh: true, maxAgeMs: 60_000, timeoutMs: 25_000 });
+          const payload = formatQuotaPayload(q, rt._quotaAt || 0, q?.status || rt._quotaStatus || "ok");
+          if (payload) quotas[entry.target] = payload;
         } catch {}
       }));
-      const activeSlotTarget = String(req.user.activeSlotTarget || req.user.slotId || "");
       res.json({
         ok: true,
         quotas,

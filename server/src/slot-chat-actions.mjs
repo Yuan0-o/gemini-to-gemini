@@ -663,6 +663,19 @@ function normalizeActionError(
   if (/auth|login|sign.?in|登录|SNlM0e|401/i.test(msg)) {
     return createRelayError(401, "SLOT_AUTH_EXPIRED", "The bound account's sign-in has expired. Please ask an administrator to verify it again.", err);
   }
+  if (
+    /quota.{0,24}(?:exhaust|exceed|reach|limit)|usage limit(?:s)? (?:reached|exceeded)|reached (?:your|the).{0,24}limit|out of quota|limit reached|额度已用完|已达(?:到)?.*?(?:上限|限额)|用量已达上限/i.test(
+      msg
+    )
+  ) {
+    const quotaErr = createRelayError(
+      429,
+      "SLOT_QUOTA_EXHAUSTED",
+      "This workspace has reached its usage quota. Switch or retry on your active workspace.",
+      err
+    );
+    return quotaErr;
+  }
   if (/busy|429|503|锁定|接管/i.test(msg)) {
     return createRelayError(503, "UPSTREAM_BUSY", "The upstream service is busy. Please try again later.", err);
   }

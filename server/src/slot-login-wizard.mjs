@@ -16,7 +16,11 @@ import {
   hasValidGeminiAuthCookies,
   isGoogleAuthUrl,
 } from "./gemini-auth-state.mjs";
-import { normalizeAccountTier, parseUsagePlanTier } from "./model-tier.mjs";
+import {
+  extractExplicitTierLabelInPage,
+  normalizeAccountTier,
+  parseUsagePlanTierDetail,
+} from "./model-tier.mjs";
 import { readQuotaInPage } from "./slot-quota.mjs";
 
 const GOOGLE_LOGIN_URL =
@@ -637,58 +641,8 @@ export async function inspectLoginPage(page, context) {
         }
       }
 
-      let googleTier = "";
-      if (onGemini) {
-        const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
-        const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
-        const TIER_TEXT_RE =
-          /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
-        const direct = document.querySelector(
-          ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
-        );
-        if (direct) {
-          const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
-          if (txt && !UPSELL_RE.test(txt)) googleTier = txt;
-        }
-        if (!googleTier) {
-          const cleanElText = (el) => {
-            try {
-              if (typeof el.cloneNode === "function") {
-                const clone = el.cloneNode(true);
-                const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
-                for (const ic of icons) ic.remove?.();
-                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
-              }
-            } catch {}
-            return String(el.textContent || "").replace(/\s+/g, " ").trim();
-          };
-          const containers = Array.from(
-            document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
-          );
-          for (const container of containers) {
-            for (const el of Array.from(container.querySelectorAll("span, div, a, button, p"))) {
-              if (
-                el.closest?.(
-                  "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
-                )
-              ) {
-                continue;
-              }
-              if (!isVis(el)) continue;
-              const txt = cleanElText(el);
-              if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
-              const actionAncestor = el.closest?.("a, button, [role='button']");
-              const checkNode = actionAncestor || el;
-              const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
-              const href = String(checkNode.getAttribute?.("href") || "");
-              if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
-              googleTier = txt;
-              break;
-            }
-            if (googleTier) break;
-          }
-        }
-      }
+      // Tier label is extracted strictly via shared extractExplicitTierLabelInPage() after evaluate.
+      const googleTier = "";
 
       return {
         url,
@@ -726,8 +680,15 @@ export async function inspectLoginPage(page, context) {
     cookies,
     domInfo: info,
   });
-  if (classified?.isSignedIn && info.googleTier) {
-    return { ...classified, googleTier: String(info.googleTier).trim() };
+  let googleTier = info.googleTier ? String(info.googleTier).trim() : "";
+  if (classified?.isSignedIn && info.onGemini && !googleTier && typeof page.evaluate === "function") {
+    try {
+      const strict = await page.evaluate(extractExplicitTierLabelInPage);
+      if (strict) googleTier = String(strict).trim();
+    } catch {}
+  }
+  if (classified?.isSignedIn && googleTier) {
+    return { ...classified, googleTier };
   }
   return classified;
 }
@@ -1593,14 +1554,15 @@ export class SlotLoginManager {
     );
     let storageSaved = !storageRequired;
     let usageTier = "";
+    let usageTierRaw = "";
     let resumeResult = null;
     try {
       if (storageRequired) {
         storageSaved = await this._persistSessionStorageState(session);
       }
+      // Always probe /usage on login finalization because /usage outranks chrome badge scraping.
       if (
         storageSaved &&
-        !verifiedTier &&
         session.context &&
         typeof session.context.newPage === "function"
       ) {
@@ -1611,7 +1573,9 @@ export class SlotLoginManager {
           await usagePage.waitForTimeout?.(1200);
           const snap = await usagePage.evaluate(readQuotaInPage);
           if (/gemini\.google\.com\/usage/i.test(String(snap?.url || ""))) {
-            usageTier = parseUsagePlanTier(snap?.text || "");
+            const detail = parseUsagePlanTierDetail(snap?.text || "");
+            usageTier = detail.tier;
+            usageTierRaw = detail.raw;
           }
         } catch {} finally {
           await usagePage?.close?.().catch(() => {});
@@ -1651,6 +1615,7 @@ export class SlotLoginManager {
               googleAccount: verifiedAccount,
               googleTier: verifiedTier,
               usageTier,
+              usageTierRaw,
               url: verifiedUrl,
               checkedAt,
             },

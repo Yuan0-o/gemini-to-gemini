@@ -870,6 +870,7 @@ test("unified error classifier maps all 9 enum codes accurately and strips stack
     { err: Object.assign(new Error("Resource not found"), { status: 404 }), code: "NOT_FOUND", status: 404 },
     { err: Object.assign(new Error("shared slot"), { status: 403, code: "SHARED_SLOT_ADMIN_ONLY" }), code: "SHARED_SLOT_ADMIN_ONLY", status: 403 },
     { err: Object.assign(new Error("Couldn't switch Gemini to Task"), { status: 502, code: "TASK_TOGGLE_UNVERIFIED" }), code: "TASK_TOGGLE_UNVERIFIED", status: 502 },
+    { err: Object.assign(new Error("This workspace has reached its usage quota"), { status: 429, code: "SLOT_QUOTA_EXHAUSTED" }), code: "SLOT_QUOTA_EXHAUSTED", status: 429 },
   ];
 
   const seenCodes = new Set();
@@ -3302,24 +3303,39 @@ test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycl
     assert.equal(rt.getAccountTier(), "pro");
     assert.equal(readDbTier("slot-alpha"), "");
 
-    // 2. Precedence: explicit DOM > usage > menu inference > DB seed
+    // 2. Approved A1 precedence: usageTier > explicitTier > verifiedDbSeed > inferred > unverifiedLegacySeed
+    // Unverified legacy seed (source='') yields to live menu inference
     rt.cachedGoogleProfile.seededTier = "plus";
+    rt.cachedGoogleProfile.seededTierSource = "";
     rt.cachedGoogleProfile.seededTierAt = fakeNow;
-    assert.equal(rt.getAccountTier(), "pro", "poisoned plus seed overridden by live pro menu");
+    assert.equal(rt.getAccountTier(), "pro", "unverified legacy plus seed yields to live pro menu");
+
+    // Verified DB seed (source='usage'|'badge'|'manual') is NEVER overridden by menu inference
+    rt.cachedGoogleProfile.seededTier = "free";
+    rt.cachedGoogleProfile.seededTierSource = "usage";
+    rt.cachedGoogleProfile.seededTierAt = fakeNow;
+    assert.equal(rt.getAccountTier(), "free", "verified free seed must NOT be overridden by pro menu inference");
 
     rt.cachedGoogleProfile.seededTier = "ultra";
+    rt.cachedGoogleProfile.seededTierSource = "usage";
     rt.cachedGoogleProfile.seededTierAt = fakeNow;
-    assert.equal(rt.getAccountTier(), "ultra", "ultra seed survives pro-capped menu scrape");
+    assert.equal(rt.getAccountTier(), "ultra", "verified ultra seed survives pro-capped menu scrape");
 
-    rt._setUsageTier("plus");
-    assert.equal(rt.getAccountTier(), "plus", "usage tier overrides menu inference and seed");
+    // Explicit badge vs usage: usageTier outranks explicitTier AND _setUsageTier persists its OWN clean tier
+    rt._setExplicitTier("plus");
+    assert.equal(rt.getAccountTier(), "plus");
     assert.equal(readDbTier("slot-alpha"), "plus");
 
-    rt._setExplicitTier("pro");
-    assert.equal(rt.getAccountTier(), "pro", "explicit DOM label overrides usage tier");
-    assert.equal(readDbTier("slot-alpha"), "pro");
+    rt._setUsageTier("free", "Current plan: Free");
+    assert.equal(rt.getAccountTier(), "free", "usage tier overrides stale explicit DOM badge");
+    assert.equal(readDbTier("slot-alpha"), "free", "_setUsageTier persists clean 'free', never stale 'plus'");
 
-    // 3. Stale tier TTL expiration lets live menu inference take over
+    // Subsequent stale badge scrape does NOT overwrite fresh usageTier in DB
+    rt._setExplicitTier("plus");
+    assert.equal(rt.getAccountTier(), "free", "fresh usageTier remains higher than explicit badge");
+    assert.equal(readDbTier("slot-alpha"), "free", "DB keeps authoritative usage tier");
+
+    // 3. Stale tier TTL expiration falls back to live menu inference (when no verified seed remains)
     menuModels = [
       { id: "auto", modeId: "m_auto", triggerLabel: "Auto", title: "Auto", subtitle: "", available: true, locked: false },
       { id: "helium", modeId: "m_hel", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", available: true, locked: false },
@@ -3593,5 +3609,129 @@ test("getQuota records /usage plan tier even with no quota bars and ignores redi
     );
   } finally {
     await pool.shutdownAll();
+  }
+});
+
+test("legacy unverified account_tier row heals on first /usage probe (A.6)", async () => {
+  seedIsolatedFixture();
+  db.prepare(
+    "UPDATE gemini_slots SET account_tier = 'plus', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0 WHERE id = 'slot-alpha'"
+  ).run();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    quotaSweepIntervalMs: 0,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  try {
+    const rt = pool.getSlotRuntime("slot-alpha");
+    rt.runConcurrentPageTask = async () => ({
+      vals: [0, 0],
+      text: "Current plan: Free\nCurrent usage 0% used\nWeekly limit 0% used",
+      url: "https://gemini.google.com/usage",
+    });
+    await rt.getQuota({ refresh: true });
+    const row = db
+      .prepare("SELECT account_tier, account_tier_source, account_tier_raw, account_tier_updated_at FROM gemini_slots WHERE id = 'slot-alpha'")
+      .get();
+    assert.equal(rt.getAccountTier(), "free");
+    assert.equal(row.account_tier, "free");
+    assert.equal(row.account_tier_source, "usage");
+    assert.match(row.account_tier_raw, /Current plan: Free/);
+    assert.ok(row.account_tier_updated_at > 0);
+  } finally {
+    await pool.shutdownAll();
+  }
+});
+
+test("quota persists in SQLite across restart, caps global concurrency at 2, and warms up even with explicit tier (B.5)", async () => {
+  seedIsolatedFixture();
+  const nowIso = new Date().toISOString();
+  for (let i = 1; i <= 6; i += 1) {
+    const sid = `slot-q-${i}`;
+    const pdir = path.join(TMP_SHM_DIR, sid);
+    fs.mkdirSync(pdir, { recursive: true });
+    db.prepare(
+      "INSERT OR REPLACE INTO gemini_slots(id, name, description, enabled, proxy_override, profile_dir, created_at, updated_at) VALUES (?, ?, '', 1, '', ?, ?, ?)"
+    ).run(sid, `Q${i}`, pdir, nowIso, nowIso);
+  }
+
+  let fakeNow = Date.parse("2026-12-25T15:00:00Z");
+  let activeFetches = 0;
+  let peakFetches = 0;
+  const pool1 = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    nowFn: () => fakeNow,
+    quotaConcurrency: 2,
+    quotaSweepIntervalMs: 0,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  try {
+    const tasks = [];
+    for (let i = 1; i <= 6; i += 1) {
+      const rt = pool1.getSlotRuntime(`slot-q-${i}`);
+      rt.runConcurrentPageTask = async () => {
+        activeFetches += 1;
+        peakFetches = Math.max(peakFetches, activeFetches);
+        await new Promise((r) => setTimeout(r, 25));
+        activeFetches -= 1;
+        return {
+          vals: [i * 10, 5],
+          text: `Current usage ${i * 10}% used\nWeekly limit 5% used`,
+          url: "https://gemini.google.com/usage",
+        };
+      };
+      tasks.push(rt.getQuota({ refresh: true }));
+    }
+    await Promise.all(tasks);
+    assert.ok(peakFetches <= 2, `expected peak concurrency <= 2, got ${peakFetches}`);
+  } finally {
+    await pool1.shutdownAll();
+  }
+
+  // Restart with a fresh SlotPoolManager — persisted quota must hydrate immediately
+  const pool2 = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    nowFn: () => fakeNow,
+    quotaConcurrency: 2,
+    quotaSweepIntervalMs: 0,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  try {
+    const rt1 = pool2.getSlotRuntime("slot-q-1");
+    assert.equal(rt1._quota?.fiveHour?.usedPct, 10);
+    assert.equal(rt1._quota?.fiveHour?.leftPct, 90);
+
+    // Warmup fetches quota even when explicit tier is ALREADY set (no longer gated on !_hasFreshAuthoritativeTier())
+    const rtAlpha = pool2.getSlotRuntime("slot-alpha");
+    rtAlpha._setExplicitTier("pro");
+    assert.equal(rtAlpha._hasFreshAuthoritativeTier(), true);
+    let alphaQuotaCalled = false;
+    rtAlpha.ensureReady = async () => {};
+    rtAlpha.checkHealth = async () => ({ googleSignedIn: true });
+    rtAlpha.getModels = async () => ({});
+    rtAlpha.runConcurrentPageTask = async () => {
+      alphaQuotaCalled = true;
+      return {
+        vals: [15, 20],
+        text: "Current usage 15% used\nWeekly limit 20% used",
+        url: "https://gemini.google.com/usage",
+      };
+    };
+    pool2.modules.conversations.listConversations = async () => ({ items: [] });
+    // Clear only alpha's quota timestamp so warmup sees it stale
+    rtAlpha._quota = null;
+    rtAlpha._quotaAt = 0;
+    await pool2.warmUpEnabledSlots();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(alphaQuotaCalled, true, "warmup must fetch quota even when explicit tier is already set");
+  } finally {
+    await pool2.shutdownAll();
   }
 });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSlotPicker, pickPreselectedSlotTarget } from "../src/features/slot-picker.js";
+import { createSlotPicker, formatSlotQuotaSummary, pickPreselectedSlotTarget } from "../src/features/slot-picker.js";
+import { resolveCrossSlotComposerMeta } from "../src/features/composer.js";
 
 class MockEl {
   constructor(tag) {
@@ -257,4 +258,131 @@ test("slot-picker: search input appears at >=7 slots and filters by name or node
   assert.equal(picker.getSelectedTarget(), "slot-6");
 
   picker.destroy();
+});
+
+test("slot-picker: stale age, Checking usage, unsupported, exhausted & in-place update preserve focus (B.5)", () => {
+  const nowMs = Date.parse("2026-12-25T15:00:00Z");
+  const stale = formatSlotQuotaSummary(
+    {
+      supported: true,
+      fiveHour: { leftPct: 97, usedPct: 3, exhausted: false },
+      weekly: { leftPct: 92, usedPct: 8, exhausted: false },
+      fetchedAt: new Date(nowMs - 12 * 60_000).toISOString(),
+    },
+    "ok",
+    nowMs,
+  );
+  assert.equal(stale.stale, true);
+  assert.equal(stale.text, "5h 97% · Wk 92% · 12m ago");
+
+  const pending = formatSlotQuotaSummary(null, "pending", nowMs);
+  assert.equal(pending.text, "Checking usage…");
+
+  const unsupported = formatSlotQuotaSummary({ supported: false }, "unsupported", nowMs);
+  assert.equal(unsupported.text, "Usage not tracked");
+
+  const resetIso = new Date(2026, 11, 25, 16, 40, 0).toISOString();
+  const exhausted = formatSlotQuotaSummary(
+    {
+      supported: true,
+      fiveHour: { leftPct: 0, usedPct: 100, exhausted: true, resetAt: resetIso },
+      weekly: { leftPct: 80, usedPct: 20, exhausted: false },
+      fetchedAt: new Date(nowMs).toISOString(),
+    },
+    "ok",
+    nowMs,
+  );
+  assert.equal(exhausted.exhausted, true);
+  assert.match(exhausted.text, /5h 0% \(resets 16:40\)/);
+
+  // In-place update preserves selected target and keyboard focus
+  const doc = mockDoc();
+  const slots = [
+    { target: "s1", name: "Mochi", enabled: true, status: "ready", tier: "pro", isDefault: true, lastUsedAt: 0 },
+    { target: "s2", name: "Pudding", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+  ];
+  const picker = createSlotPicker({ doc, slots });
+  picker.focusSelected();
+  picker.setQuotaChecking(true);
+  const sub0Before = picker.listElement.children[0].querySelectorAll((el) => el.classList.contains("gem-slot-sub"))[0];
+  assert.match(sub0Before.textContent, /Checking usage…/);
+
+  picker.updateSlotQuota(
+    "s1",
+    {
+      supported: true,
+      fiveHour: { leftPct: 0, usedPct: 100, exhausted: true, resetAt: resetIso },
+      weekly: { leftPct: 50, usedPct: 50, exhausted: false },
+      fetchedAt: new Date().toISOString(),
+    },
+    "ok",
+  );
+  const sub0After = picker.listElement.children[0].querySelectorAll((el) => el.classList.contains("gem-slot-sub"))[0];
+  assert.strictEqual(sub0After, sub0Before, "DOM node updated in place without rebuild");
+  assert.equal(sub0After.classList.contains("is-quota-exhausted"), true);
+  assert.equal(picker.getSelectedTarget(), "s1");
+  assert.equal(picker.listElement.children[0].focused, true);
+  picker.destroy();
+});
+
+test("resolveCrossSlotComposerMeta: nickname-safe, healthy vs exhausted auto-arm, Task/attachment explicit confirm (C.6)", () => {
+  const base = {
+    cid: "conv-123",
+    isTemporary: false,
+    mode: "chat",
+    activeSlotTarget: "slot-pudding",
+    activeConvOriginSlotId: "slot-mochi",
+    allowedSlots: [
+      { target: "slot-mochi", name: "Mochi", tier: "pro" },
+      { target: "slot-pudding", name: "Pudding", tier: "pro" },
+    ],
+    activeConvOriginQuota: {
+      supported: true,
+      fiveHour: { leftPct: 80, usedPct: 20, exhausted: false },
+      weekly: { leftPct: 70, usedPct: 30, exhausted: false },
+    },
+    activeConvHasAttachments: false,
+    migrateNextSend: false,
+  };
+
+  // Same slot -> not cross-slot
+  assert.equal(resolveCrossSlotComposerMeta({ ...base, activeConvOriginSlotId: "slot-pudding" }).isCrossSlot, false);
+
+  // Healthy cross-slot -> origin continues natively by default
+  const healthy = resolveCrossSlotComposerMeta(base);
+  assert.equal(healthy.isCrossSlot, true);
+  assert.equal(healthy.originName, "Mochi");
+  assert.equal(healthy.activeName, "Pudding");
+  assert.equal(healthy.originExhausted, false);
+  assert.equal(healthy.willMigrate, false);
+
+  // Exhausted normal chat -> pre-armed migration (with cancel support)
+  const exhaustedQuota = {
+    supported: true,
+    fiveHour: { leftPct: 0, usedPct: 100, exhausted: true, resetAt: new Date(2026, 11, 25, 16, 40, 0).toISOString() },
+    weekly: { leftPct: 50, usedPct: 50, exhausted: false },
+  };
+  const exChat = resolveCrossSlotComposerMeta({ ...base, activeConvOriginQuota: exhaustedQuota });
+  assert.equal(exChat.originExhausted, true);
+  assert.equal(exChat.autoArmed, true);
+  assert.equal(exChat.willMigrate, true);
+  assert.equal(exChat.resetClock, "16:40");
+
+  // User clicks Cancel -> not armed
+  const exCancelled = resolveCrossSlotComposerMeta({ ...base, activeConvOriginQuota: exhaustedQuota }, { exhaustionCancelled: true });
+  assert.equal(exCancelled.willMigrate, false);
+
+  // Exhausted Task chat or attachment chat -> requires explicit confirm
+  const exTask = resolveCrossSlotComposerMeta({ ...base, mode: "task", activeConvOriginQuota: exhaustedQuota });
+  assert.equal(exTask.requiresExplicitConfirm, true);
+  assert.equal(exTask.willMigrate, false);
+
+  const exAttach = resolveCrossSlotComposerMeta({ ...base, activeConvHasAttachments: true, activeConvOriginQuota: exhaustedQuota });
+  assert.equal(exAttach.requiresExplicitConfirm, true);
+  assert.equal(exAttach.willMigrate, false);
+
+  // Missing nickname in allowedSlots never leaks raw slot id
+  const fallbackMeta = resolveCrossSlotComposerMeta({ ...base, allowedSlots: [] });
+  assert.equal(fallbackMeta.originName, "another workspace");
+  assert.equal(fallbackMeta.activeName, "active workspace");
 });

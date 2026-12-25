@@ -548,6 +548,7 @@ export function createSidebar(options = {}) {
   let activeRenameBackdropEl = null;
   let activeSlotModalBackdropEl = null;
   let activeSlotModalPicker = null;
+  let activeSlotQuotaStream = null;
   let unsubscribeStore = null;
   let lastSidebarStoreSig = "";
   let lastSidebarStructureSig = "";
@@ -900,6 +901,10 @@ export function createSidebar(options = {}) {
   }
 
   function closeSlotSwitchModal() {
+    if (activeSlotQuotaStream) {
+      activeSlotQuotaStream.abort?.();
+      activeSlotQuotaStream = null;
+    }
     if (activeSlotModalPicker) {
       activeSlotModalPicker.destroy?.();
       activeSlotModalPicker = null;
@@ -2038,13 +2043,42 @@ export function createSidebar(options = {}) {
         onConfirm: (chosen) => confirmTarget(chosen),
       });
       activeSlotModalPicker = picker;
-      void api.getSlotQuotas?.().then((r) => {
-        if (activeSlotModalPicker !== picker) return;
-        if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
-          picker.setSlots(r.allowedSlots);
-          store.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
-        }
-      }).catch(() => {});
+      picker.setQuotaChecking?.(true);
+      if (typeof api.streamSlotQuotas === "function") {
+        activeSlotQuotaStream = api.streamSlotQuotas({
+          onSnapshot: (snap) => {
+            if (activeSlotModalPicker !== picker) return;
+            if (Array.isArray(snap?.allowedSlots) && snap.allowedSlots.length) {
+              store.setSlotSelectionState?.({ allowedSlots: snap.allowedSlots });
+              for (const s of snap.allowedSlots) {
+                if (s?.target && (s.quota || s.quotaStatus)) {
+                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+                }
+              }
+            }
+          },
+          onSlotQuota: ({ target, quota, status }) => {
+            if (activeSlotModalPicker !== picker) return;
+            picker.updateSlotQuota?.(target, quota, status || "");
+          },
+          onDone: (done) => {
+            if (activeSlotModalPicker !== picker) return;
+            if (Array.isArray(done?.allowedSlots) && done.allowedSlots.length) {
+              store.setSlotSelectionState?.({ allowedSlots: done.allowedSlots });
+            }
+          },
+        });
+      } else {
+        void api.getSlotQuotas?.().then((r) => {
+          if (activeSlotModalPicker !== picker) return;
+          if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
+            for (const s of r.allowedSlots) {
+              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+            }
+            store.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+          }
+        }).catch(() => {});
+      }
       switchBtn.disabled = !picker.getSelectedTarget() || picker.getSelectedTarget() === activeTarget;
       switchBtn.addEventListener("click", (ev) => {
         ev.stopPropagation?.();
@@ -2668,6 +2702,26 @@ export function createSidebar(options = {}) {
     titleSpan.className = "gem-ws-conv-title";
     titleSpan.textContent = item.title;
     selectBtn.appendChild(titleSpan);
+
+    const curState = store.getState();
+    const activeTarget = String(curState?.activeSlotTarget || curState?.user?.slotId || "").trim();
+    const itemOriginSlot = String(item.originSlotId || "").trim();
+    if (itemOriginSlot && activeTarget && itemOriginSlot !== activeTarget) {
+      const allowedList = Array.isArray(curState?.allowedSlots) ? curState.allowedSlots : [];
+      const match = allowedList.find((s) => {
+        const t = String(s?.target || "").trim();
+        return t === itemOriginSlot || t === `local:${itemOriginSlot}`;
+      });
+      const slotLabel = String(match?.name || "").trim();
+      if (slotLabel) {
+        const slotPill = doc.createElement("span");
+        slotPill.className = "gem-ws-conv-slot-pill";
+        slotPill.setAttribute("data-origin-slot", itemOriginSlot);
+        slotPill.textContent = slotLabel;
+        selectBtn.appendChild(slotPill);
+      }
+    }
+
     selectBtn.addEventListener("click", (ev) => {
       ev.stopPropagation?.();
       void selectConversation(item.cid);

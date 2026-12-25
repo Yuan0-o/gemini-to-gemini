@@ -94,13 +94,15 @@ import { disposeTaskBrowser, forceReleaseTaskForSlot } from "./slot-task-browser
 import {
   accountTierLabel,
   coerceModelForTier,
+  extractExplicitTierLabelInPage,
   filterModelsForTier,
   inferTierFromModels,
   modelsForTier,
   normalizeAccountTier,
-  parseUsagePlanTier,
+  parseUsagePlanTierDetail,
   resolveAccountTier,
 } from "./model-tier.mjs";
+export { extractExplicitTierLabelInPage };
 import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
 import { quotaFromSnapshot, readQuotaInPage } from "./slot-quota.mjs";
 /**
@@ -136,66 +138,6 @@ function normalizeGoogleAccountIdentity(raw) {
   if (!s || s === "not signed in" || s === "google account active") return "";
   const email = s.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
   return email ? email[0].toLowerCase() : s;
-}
-
-export function extractExplicitTierLabelInPage() {
-  const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
-  const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
-  const TIER_TEXT_RE =
-    /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
-  const direct = document.querySelector(
-    ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
-  );
-  if (direct) {
-    const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
-    if (txt && !UPSELL_RE.test(txt)) return txt;
-  }
-  const containers = Array.from(
-    document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
-  );
-  const isElVisible = (el) => {
-    if (!el || el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
-    if (typeof el.getBoundingClientRect === "function") {
-      const r = el.getBoundingClientRect();
-      if (r && r.width === 0 && r.height === 0) return false;
-    } else if (el.offsetParent === null) {
-      return false;
-    }
-    return true;
-  };
-  const cleanElText = (el) => {
-    try {
-      if (typeof el.cloneNode === "function") {
-        const clone = el.cloneNode(true);
-        const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
-        for (const ic of icons) ic.remove?.();
-        return String(clone.textContent || "").replace(/\s+/g, " ").trim();
-      }
-    } catch {}
-    return String(el.textContent || "").replace(/\s+/g, " ").trim();
-  };
-  for (const container of containers) {
-    const candidates = Array.from(container.querySelectorAll("span, div, a, button, p"));
-    for (const el of candidates) {
-      if (
-        el.closest?.(
-          "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
-        )
-      ) {
-        continue;
-      }
-      if (!isElVisible(el)) continue;
-      const txt = cleanElText(el);
-      if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
-      const actionAncestor = el.closest?.("a, button, [role='button']");
-      const checkNode = actionAncestor || el;
-      const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
-      const href = String(checkNode.getAttribute?.("href") || "");
-      if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
-      return txt;
-    }
-  }
-  return "";
 }
 
 function isTaskConversationItem(it) {
@@ -463,6 +405,7 @@ const ERROR_DEFAULT_STATUS = Object.freeze({
   SHARED_SLOT_ADMIN_ONLY: 403,
   SLOT_SELECTION_REQUIRED: 409,
   TASK_TOGGLE_UNVERIFIED: 502,
+  SLOT_QUOTA_EXHAUSTED: 429,
 });
 
 const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -479,6 +422,7 @@ const USER_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
   SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
   TASK_TOGGLE_UNVERIFIED: "Couldn't switch Gemini to Task, so nothing was sent. Please retry.",
+  SLOT_QUOTA_EXHAUSTED: "This workspace has reached its usage quota. Switch or retry on your active workspace.",
 });
 
 const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
@@ -495,6 +439,7 @@ const ADMIN_FRIENDLY_ERROR_MESSAGES = Object.freeze({
   SHARED_SLOT_ADMIN_ONLY: "This shared-account setting can only be changed by an administrator.",
   SLOT_SELECTION_REQUIRED: "Please choose a workspace to continue.",
   TASK_TOGGLE_UNVERIFIED: "Couldn't switch Gemini to Task, so nothing was sent. Please retry.",
+  SLOT_QUOTA_EXHAUSTED: "This workspace has reached its usage quota. Switch or retry on your active workspace.",
 });
 
 function createAbortError(reason = "REQUEST_ABORTED") {
@@ -1171,6 +1116,9 @@ export class GeminiSlotRuntime {
     this._nativeCdpBrowser = null;
     this._nativeCdpPort = 0;
     const seededTier = normalizeAccountTier(slotRow.account_tier || "");
+    const seededTierSource = String(slotRow.account_tier_source || "").trim().toLowerCase();
+    const seededTierRaw = String(slotRow.account_tier_raw || "").trim().slice(0, 120);
+    const seededTierUpdatedAt = Number(slotRow.account_tier_updated_at || 0) || 0;
     this.cachedGoogleProfile = {
       displayName: "",
       tier: "",
@@ -1178,9 +1126,27 @@ export class GeminiSlotRuntime {
       usageTier: "",
       usageTierAt: 0,
       seededTier,
-      seededTierAt: seededTier ? pool.nowFn() : 0,
+      seededTierSource,
+      seededTierRaw,
+      seededTierAt: seededTierUpdatedAt || (seededTier ? pool.nowFn() : 0),
       taskModeAvailable: false,
     };
+    this._lastQuota = null;
+    this._quota = null;
+    this._quotaAt = 0;
+    this._quotaStatus = "";
+    this._lastPostSendQuotaAt = 0;
+    this._postSendQuotaTimer = null;
+    if (slotRow.quota_json) {
+      try {
+        const parsedQuota = JSON.parse(String(slotRow.quota_json));
+        if (parsedQuota && typeof parsedQuota === "object") {
+          this._quota = parsedQuota;
+          this._quotaAt = Number(slotRow.quota_fetched_at || 0) || (parsedQuota.fetchedAt ? Date.parse(parsedQuota.fetchedAt) || 0 : 0);
+          this._quotaStatus = parsedQuota.supported === false ? "unsupported" : parsedQuota.fiveHour ? "ok" : "";
+        }
+      } catch {}
+    }
     this._lastScrapedModels = null;
     this._lastScrapedModelsAt = 0;
     this.lastRunningCids = [];
@@ -1266,29 +1232,107 @@ export class GeminiSlotRuntime {
     return tier === "pro" || tier === "ultra";
   }
 
-  // On-demand quota: cached 60s, pooled tab to /usage, never main page.
-  async getQuota({ refresh = false } = {}) {
+  _persistQuota(q, fetchedAtMs) {
+    if (!q || typeof q !== "object") return;
+    const payload = {
+      supported: q.supported,
+      fiveHour: q.fiveHour || null,
+      weekly: q.weekly || null,
+      blockedUntil: q.blockedUntil || null,
+      fetchedAt: q.fetchedAt || new Date(fetchedAtMs).toISOString(),
+      source: q.source || "dom",
+    };
+    try {
+      this.pool?.db
+        ?.prepare?.("UPDATE gemini_slots SET quota_json = ?, quota_fetched_at = ? WHERE id = ?")
+        .run(JSON.stringify(payload), Number(fetchedAtMs) || this.pool.nowFn(), this.slotId);
+    } catch {}
+  }
+
+  markQuotaStale() {
+    this._quotaAt = 0;
+    if (this._quota && typeof this._quota === "object") {
+      this._quota = { ...this._quota, stale: true };
+    }
+  }
+
+  schedulePostSendQuotaRefresh() {
     const now = this.pool.nowFn();
-    if (this._quota && (!refresh || now - this._quotaAt < 60_000)) return this._quota;
+    if (this.disposed || this.pool?._shuttingDown || this.isLoginLocked()) return;
+    if (this._postSendQuotaTimer) return;
+    const minIntervalMs = 90_000;
+    const elapsed = now - (this._lastPostSendQuotaAt || 0);
+    const delayMs = elapsed >= minIntervalMs ? 1500 : Math.max(1500, minIntervalMs - elapsed);
+    this._postSendQuotaTimer = setTimeout(() => {
+      this._postSendQuotaTimer = null;
+      if (this.disposed || this.pool?._shuttingDown || this.isLoginLocked()) return;
+      if (this.busy || this.queueDepth > 0) return;
+      this._lastPostSendQuotaAt = this.pool.nowFn();
+      void this.getQuota({ refresh: true, allowColdLaunch: false }).catch(() => {});
+    }, delayMs);
+    this._postSendQuotaTimer.unref?.();
+  }
+
+  // On-demand quota: persisted in SQLite, cached 60s, globally semaphore-limited,
+  // total 30s deadline covering tab acquisition too, never main page.
+  async getQuota({ refresh = false, allowColdLaunch = true, maxAgeMs = 60_000, timeoutMs = 30_000 } = {}) {
+    const now = this.pool.nowFn();
+    const ageLimit = Math.max(0, Number(maxAgeMs) || 60_000);
+    if (this._quota && (!refresh || (this._quotaAt > 0 && now - this._quotaAt < ageLimit))) {
+      return this._quota;
+    }
     if (this._quotaInFlight) return this._quotaInFlight;
+    if (!allowColdLaunch && (!this.context || this._isPageClosed())) {
+      return this._quota || { supported: null, fiveHour: null, weekly: null, fetchedAt: null, stale: true, status: "pending" };
+    }
     this._quotaInFlight = (async () => {
+      const releasePermit = await this.pool._acquireQuotaPermit();
+      const deadlineMs = Math.max(1000, Number(timeoutMs) || 30_000);
+      let timer = null;
       try {
-        const snap = await this.runConcurrentPageTask(async (rt) => {
-          await rt.page.goto("https://gemini.google.com/usage", { waitUntil: "domcontentloaded", timeout: 20000 });
-          await rt.page.waitForTimeout(1500);
-          return rt.page.evaluate(readQuotaInPage);
-        }, { timeoutMs: 30000 });
+        const workPromise = (async () => {
+          const snap = await this.runConcurrentPageTask(async (rt) => {
+            await rt.page.goto("https://gemini.google.com/usage", { waitUntil: "domcontentloaded", timeout: Math.min(20000, deadlineMs) });
+            if (typeof rt.page.waitForFunction === "function") {
+              await rt.page
+                .waitForFunction(
+                  () =>
+                    /\d{1,3}\s*%/.test(document.body?.innerText || "") ||
+                    document.querySelectorAll('mat-progress-bar[aria-valuenow], [role="progressbar"][aria-valuenow]').length >= 2,
+                  { timeout: 6000 }
+                )
+                .catch(() => {});
+              await rt.page.waitForTimeout?.(300);
+            } else {
+              await rt.page.waitForTimeout?.(300);
+            }
+            return rt.page.evaluate(readQuotaInPage);
+          }, { timeoutMs: deadlineMs });
+          return snap;
+        })();
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("QUOTA_FETCH_TIMEOUT")), deadlineMs);
+          timer.unref?.();
+        });
+        const snap = await Promise.race([workPromise, timeoutPromise]);
         const onUsagePage = !snap?.url || /gemini\.google\.com\/usage/i.test(String(snap.url));
         if (onUsagePage && snap?.text) {
-          const usageTier = parseUsagePlanTier(snap.text);
-          if (usageTier) this._setUsageTier(usageTier);
+          const usageDetail = parseUsagePlanTierDetail(snap.text);
+          if (usageDetail.tier) this._setUsageTier(usageDetail.tier, usageDetail.raw);
         }
-        const q = quotaFromSnapshot(snap, this.pool.nowFn());
+        const fetchedAtMs = this.pool.nowFn();
+        const q = quotaFromSnapshot(
+          onUsagePage ? { ...(snap || {}), settled: true } : snap,
+          fetchedAtMs
+        );
         if (q) {
-          this._quota = q; this._quotaAt = this.pool.nowFn();
+          this._quota = q;
+          this._quotaAt = fetchedAtMs;
+          this._quotaStatus = q.supported === false ? "unsupported" : "ok";
+          this._persistQuota(q, fetchedAtMs);
           // Usage page only renders quota for a signed-in account: repair
           // any stale signed-out health (probe ran while page was /usage).
-          if (this.lastHealth && !this.lastHealth.googleSignedIn) {
+          if (q.supported !== false && this.lastHealth && !this.lastHealth.googleSignedIn) {
             this.lastHealth = {
               ...this.lastHealth,
               online: true,
@@ -1298,9 +1342,20 @@ export class GeminiSlotRuntime {
             };
             this.lastError = "";
           }
+        } else {
+          this._quotaStatus = "error";
         }
-      } catch {}
-      return this._quota || { supported: null, fiveHour: null, weekly: null, fetchedAt: null, stale: true };
+      } catch {
+        this._quotaStatus = "error";
+      } finally {
+        if (timer) clearTimeout(timer);
+        releasePermit();
+      }
+      if (this._quota) {
+        const staleNow = this.pool.nowFn() - (this._quotaAt || 0) >= 5 * 60_000;
+        return { ...this._quota, stale: Boolean(this._quota.stale || staleNow), status: this._quotaStatus || (this._quota.supported === false ? "unsupported" : "ok") };
+      }
+      return { supported: null, fiveHour: null, weekly: null, fetchedAt: null, stale: true, status: this._quotaStatus || "error" };
     })().finally(() => { this._quotaInFlight = null; });
     return this._quotaInFlight;
   }
@@ -1310,36 +1365,40 @@ export class GeminiSlotRuntime {
     return this.pool.nowFn() - ts < ttl;
   }
 
+  _isVerifiedSeedSource(src) {
+    const s = String(src || "").trim().toLowerCase();
+    return s === "usage" || s === "badge" || s === "manual";
+  }
+
   _hasFreshAuthoritativeTier() {
     const p = this.cachedGoogleProfile || {};
-    const explicit = normalizeAccountTier(p.tier || "");
-    if (explicit && this._isFreshSignal(p.tierAt)) return true;
     const usage = normalizeAccountTier(p.usageTier || "");
     if (usage && this._isFreshSignal(p.usageTierAt)) return true;
+    const explicit = normalizeAccountTier(p.tier || "");
+    if (explicit && this._isFreshSignal(p.tierAt)) return true;
     return false;
   }
 
   getAccountTier() {
     const p = this.cachedGoogleProfile || {};
-    // 1. Explicit DOM plan label (highest precedence)
-    const explicit = normalizeAccountTier(p.tier || "");
-    if (explicit && this._isFreshSignal(p.tierAt)) return explicit;
-    // 2. Authoritative /usage page plan
+    // 1. Authoritative /usage page plan (highest precedence)
     const usage = normalizeAccountTier(p.usageTier || "");
     if (usage && this._isFreshSignal(p.usageTierAt)) return usage;
-    // 3. Live menu inference (capped at Pro; uses raw scraped models first, never backfilled)
+    // 2. Strict explicit DOM chrome badge
+    const explicit = normalizeAccountTier(p.tier || "");
+    if (explicit && this._isFreshSignal(p.tierAt)) return explicit;
+    // 3. Verified DB seed (usage | badge | manual) — NEVER overridden by menu inference
+    const seeded = normalizeAccountTier(p.seededTier || "");
+    const seededVerified = this._isVerifiedSeedSource(p.seededTierSource);
+    if (seeded && seededVerified) return seeded;
+    // 4. Hardened live menu inference fallback (capped at Pro, never persisted)
     const rawModels = Array.isArray(this._lastScrapedModels)
       ? this._lastScrapedModels
       : this.lastModels?.models;
     const inferred = inferTierFromModels(rawModels);
-    const seeded = normalizeAccountTier(p.seededTier || "");
+    if (inferred) return inferred;
+    // 5. Unverified legacy DB seed (source === '') — soft fallback until /usage probes
     const seededFresh = Boolean(seeded && this._isFreshSignal(p.seededTierAt));
-    if (inferred) {
-      // Menu inference caps at Pro; preserve authoritative Ultra DB seed while compatible with Pro menu
-      if (seededFresh && seeded === "ultra" && inferred === "pro") return "ultra";
-      return inferred;
-    }
-    // 4. Cold-boot DB seed fallback
     return seededFresh ? seeded : "";
   }
 
@@ -1352,38 +1411,78 @@ export class GeminiSlotRuntime {
     }
   }
 
-  _persistAccountTier(tier, { authoritative = false } = {}) {
+  _persistAccountTier(tier, { authoritative = false, source = "", raw = "" } = {}) {
     const clean = normalizeAccountTier(tier);
+    const prevTier = this.getAccountTier();
     this._syncHealthTierDisplay(clean);
     if (!authoritative || !clean) return;
+    const safeSource = String(source || "").trim().toLowerCase();
+    const safeRaw = String(raw || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const nowMs = this.pool.nowFn();
+    let changed = prevTier !== clean;
     try {
-      this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = ? WHERE id = ? AND account_tier != ?")
-        .run(clean, this.slotId, clean);
+      const existing = this.pool?.db
+        ?.prepare?.("SELECT account_tier, account_tier_source FROM gemini_slots WHERE id = ?")
+        .get(this.slotId);
+      if (!existing || existing.account_tier !== clean || existing.account_tier_source !== safeSource) {
+        changed = true;
+      }
+      this.pool?.db
+        ?.prepare?.(
+          "UPDATE gemini_slots SET account_tier = ?, account_tier_source = ?, account_tier_raw = ?, account_tier_updated_at = ? WHERE id = ?"
+        )
+        .run(clean, safeSource, safeRaw, nowMs, this.slotId);
     } catch {}
+    if (changed) {
+      try {
+        console.info("[tier] resolved", {
+          slotId: this.slotId,
+          prevTier: existingTierForLog(prevTier),
+          nextTier: clean,
+          source: safeSource,
+          raw: safeRaw,
+        });
+      } catch {}
+    }
+    function existingTierForLog(v) {
+      return v || "";
+    }
   }
 
-  _setExplicitTier(rawTier) {
+  _setExplicitTier(rawTier, raw = "") {
     const clean = normalizeAccountTier(rawTier);
     if (!clean) return "";
     const now = this.pool.nowFn();
     this.cachedGoogleProfile.tier = clean;
     this.cachedGoogleProfile.tierAt = now;
-    this.cachedGoogleProfile.seededTier = "";
-    this.cachedGoogleProfile.seededTierAt = 0;
-    this._persistAccountTier(clean, { authoritative: true });
+    const hasFreshUsage = Boolean(
+      normalizeAccountTier(this.cachedGoogleProfile.usageTier || "") &&
+      this._isFreshSignal(this.cachedGoogleProfile.usageTierAt)
+    );
+    if (!hasFreshUsage) {
+      this.cachedGoogleProfile.seededTier = "";
+      this.cachedGoogleProfile.seededTierSource = "";
+      this.cachedGoogleProfile.seededTierRaw = "";
+      this.cachedGoogleProfile.seededTierAt = 0;
+      this._persistAccountTier(clean, { authoritative: true, source: "badge", raw: raw || rawTier });
+    } else {
+      this._syncHealthTierDisplay(this.getAccountTier());
+    }
     return clean;
   }
 
-  _setUsageTier(rawTier) {
+  _setUsageTier(rawTier, raw = "") {
     const clean = normalizeAccountTier(rawTier);
     if (!clean) return "";
     const now = this.pool.nowFn();
     this.cachedGoogleProfile.usageTier = clean;
     this.cachedGoogleProfile.usageTierAt = now;
     this.cachedGoogleProfile.seededTier = "";
+    this.cachedGoogleProfile.seededTierSource = "";
+    this.cachedGoogleProfile.seededTierRaw = "";
     this.cachedGoogleProfile.seededTierAt = 0;
-    const effective = this.getAccountTier() || clean;
-    this._persistAccountTier(effective, { authoritative: true });
+    // Always persist /usage's own clean tier (never getAccountTier() which may hold a stale badge).
+    this._persistAccountTier(clean, { authoritative: true, source: "usage", raw: raw || rawTier });
     return clean;
   }
 
@@ -1395,6 +1494,8 @@ export class GeminiSlotRuntime {
       usageTier: "",
       usageTierAt: 0,
       seededTier: "",
+      seededTierSource: "",
+      seededTierRaw: "",
       seededTierAt: 0,
     };
     this._lastScrapedModels = null;
@@ -1403,13 +1504,17 @@ export class GeminiSlotRuntime {
     this.lastModelsAt = 0;
     this._quota = null;
     this._quotaAt = 0;
+    this._quotaStatus = "";
     if (this.lastHealth && typeof this.lastHealth === "object") {
       this.lastHealth.googleTier = "";
       this.lastHealth.accountTier = "";
     }
     if (clearDb) {
       try {
-        this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ? AND account_tier != ''")
+        this.pool?.db
+          ?.prepare?.(
+            "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0 WHERE id = ?"
+          )
           .run(this.slotId);
       } catch {}
     }
@@ -3761,56 +3866,7 @@ export class GeminiSlotRuntime {
             bodyText
           );
         const nameEl = document.querySelector(".mavatar-user-name, bard-sidenav .user-name");
-        const extractTier = () => {
-          const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
-          const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
-          const TIER_TEXT_RE =
-            /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
-          const direct = document.querySelector(
-            ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
-          );
-          if (direct) {
-            const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
-            if (txt && !UPSELL_RE.test(txt)) return txt;
-          }
-          const containers = Array.from(
-            document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
-          );
-          const cleanElText = (el) => {
-            try {
-              if (typeof el.cloneNode === "function") {
-                const clone = el.cloneNode(true);
-                const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
-                for (const ic of icons) ic.remove?.();
-                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
-              }
-            } catch {}
-            return String(el.textContent || "").replace(/\s+/g, " ").trim();
-          };
-          for (const container of containers) {
-            const candidates = Array.from(container.querySelectorAll("span, div, a, button, p"));
-            for (const el of candidates) {
-              if (
-                el.closest?.(
-                  "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
-                )
-              ) {
-                continue;
-              }
-              if (!isVis(el)) continue;
-              const txt = cleanElText(el);
-              if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
-              const actionAncestor = el.closest?.("a, button, [role='button']");
-              const checkNode = actionAncestor || el;
-              const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
-              const href = String(checkNode.getAttribute?.("href") || "");
-              if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
-              return txt;
-            }
-          }
-          return "";
-        };
-        const tierText = extractTier();
+        const tierText = "";
         const avatarImg =
           document.querySelector(
             'img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/ogw/"], img.mavatar-image[src*="googleusercontent.com"], a[aria-label*="Google Account"] img[src*="googleusercontent.com"], a[aria-label*="Google 账号"] img[src*="googleusercontent.com"], img.gb_Q[src*="googleusercontent.com"]'
@@ -3868,8 +3924,13 @@ export class GeminiSlotRuntime {
         this.invalidateConvCache(null);
       }
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
-      if (domInfo.tier && !/^\s*(upgrade|get|try)\b/i.test(domInfo.tier) && !/升级/.test(domInfo.tier)) {
-        this._setExplicitTier(domInfo.tier);
+      const strictBadgeTier =
+        domInfo.tier ||
+        (typeof this.page?.evaluate === "function"
+          ? await this.page.evaluate(extractExplicitTierLabelInPage).catch(() => "")
+          : "");
+      if (strictBadgeTier && !/^\s*(upgrade|get|try|subscribe|explore)\b/i.test(strictBadgeTier) && !/升级|订阅/.test(strictBadgeTier)) {
+        this._setExplicitTier(strictBadgeTier, strictBadgeTier);
       }
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
@@ -4067,8 +4128,13 @@ export class GeminiSlotRuntime {
                 el.querySelectorAll?.("mat-icon, .material-icons, .google-material-symbols") || []
               ).some((n) => /^lock(_outline)?$/i.test((n.textContent || "").trim()));
               const hasUpsellLink = Boolean(
-                el.querySelector?.('a[href*="one.google.com"], a[href*="upgrade"], [data-test-id*="upsell"]')
+                el.querySelector?.('a[href*="one.google.com"], a[href*="/subscriptions"], a[href*="explore-plan"], a[href*="upgrade"], [data-test-id*="upsell"]')
               );
+              const hasTierPillChip =
+                !checked &&
+                Array.from(
+                  el.querySelectorAll?.('.badge, [class*="badge"], [class*="pill"], [class*="chip"]') || []
+                ).some((n) => /^(?:pro|plus|ultra)$/i.test(String(n.textContent || "").trim()));
               const cls = `${String(el.className || "")} ${String(radio?.className || "")}`.toLowerCase();
               const locked =
                 el.getAttribute("aria-disabled") === "true" ||
@@ -4077,6 +4143,7 @@ export class GeminiSlotRuntime {
                 Boolean(radio?.hasAttribute?.("disabled")) ||
                 hasLockIcon ||
                 hasUpsellLink ||
+                hasTierPillChip ||
                 /\b(disabled|locked|upsell)\b/.test(cls) ||
                 /\b(upgrade|ultra only|pro only|plus only)\b|升级|仅限\s*(ultra|pro|plus)|需要\s*(ultra|pro|plus)/i.test(fullText);
               if (checked && !locked) activeModel = id;
@@ -4250,6 +4317,32 @@ export class SlotPoolManager extends EventEmitter {
     this._sharedBrowsers = new Map();
     this._sharedBrowserLaunches = new Map();
     this._idleTimer = null;
+
+    // Global quota fetch semaphore (default 2) + active-idle 5m background refresh
+    const envQuotaConc = Number(process.env.SLOT_QUOTA_CONCURRENCY);
+    this.maxQuotaConcurrency = Math.max(
+      1,
+      Number.isInteger(Number(options.quotaConcurrency)) && Number(options.quotaConcurrency) >= 1
+        ? Number(options.quotaConcurrency)
+        : Number.isInteger(envQuotaConc) && envQuotaConc >= 1
+          ? envQuotaConc
+          : 2
+    );
+    this._quotaActive = 0;
+    this._quotaWaiters = [];
+    this._lastUserActivityAt = this.nowFn();
+    const rawQuotaSweepMs = options.quotaSweepIntervalMs;
+    this.quotaSweepIntervalMs =
+      rawQuotaSweepMs !== undefined && rawQuotaSweepMs !== null && Number.isFinite(Number(rawQuotaSweepMs))
+        ? Math.max(0, Number(rawQuotaSweepMs))
+        : 5 * 60_000;
+    this._quotaSweepTimer = null;
+    if (this.quotaSweepIntervalMs > 0) {
+      this._quotaSweepTimer = setInterval(() => {
+        void this._runPeriodicQuotaSweep().catch(() => {});
+      }, this.quotaSweepIntervalMs);
+      this._quotaSweepTimer.unref?.();
+    }
 
     this.launchContextFn =
       this._hasCustomLauncher
@@ -5828,10 +5921,10 @@ export class SlotPoolManager extends EventEmitter {
           rt.cachedGoogleProfile.taskModeNegativeAt = 0;
 
           if (verifiedLogin.googleTier) {
-            rt._setExplicitTier(verifiedLogin.googleTier);
+            rt._setExplicitTier(verifiedLogin.googleTier, verifiedLogin.googleTier);
           }
           if (verifiedLogin.usageTier) {
-            rt._setUsageTier(verifiedLogin.usageTier);
+            rt._setUsageTier(verifiedLogin.usageTier, verifiedLogin.usageTierRaw || verifiedLogin.usageTier);
           }
 
           const nowMs = this.nowFn();
@@ -6053,6 +6146,16 @@ export class SlotPoolManager extends EventEmitter {
       clearInterval(this._localSyncTimer);
       this._localSyncTimer = null;
     }
+    if (this._quotaSweepTimer) {
+      clearInterval(this._quotaSweepTimer);
+      this._quotaSweepTimer = null;
+    }
+    for (const rt of this.runtimes.values()) {
+      if (rt?._postSendQuotaTimer) {
+        clearTimeout(rt._postSendQuotaTimer);
+        rt._postSendQuotaTimer = null;
+      }
+    }
     const slotIds = new Set(this.runtimes.keys());
     try {
       const rows = this.db.prepare("SELECT id FROM gemini_slots").all();
@@ -6214,9 +6317,60 @@ export class SlotPoolManager extends EventEmitter {
     }
   }
 
+  recordUserActivity() {
+    this._lastUserActivityAt = this.nowFn();
+  }
+
+  _acquireQuotaPermit() {
+    if (this._quotaActive < this.maxQuotaConcurrency) {
+      this._quotaActive += 1;
+      let released = false;
+      return Promise.resolve(() => {
+        if (released) return;
+        released = true;
+        this._quotaActive = Math.max(0, this._quotaActive - 1);
+        const next = this._quotaWaiters.shift();
+        if (next) next();
+      });
+    }
+    return new Promise((resolve) => {
+      this._quotaWaiters.push(() => {
+        this._quotaActive += 1;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          this._quotaActive = Math.max(0, this._quotaActive - 1);
+          const next = this._quotaWaiters.shift();
+          if (next) next();
+        });
+      });
+    });
+  }
+
+  async _runPeriodicQuotaSweep() {
+    if (this._shuttingDown) return;
+    const now = this.nowFn();
+    // Only sweep when at least one user was active in the last 15 minutes
+    if (now - (this._lastUserActivityAt || 0) > 15 * 60_000) return;
+    const staleThresholdMs = 5 * 60_000;
+    const tasks = [];
+    for (const rt of this.runtimes.values()) {
+      if (this._shuttingDown || !rt || rt.disposed || !rt.enabled || rt.isLoginLocked()) continue;
+      if (rt.busy || rt.queueDepth > 0) continue;
+      if (!rt.lastHealth?.googleSignedIn) continue;
+      if (rt._quotaAt > 0 && now - rt._quotaAt < staleThresholdMs) continue;
+      tasks.push(rt.getQuota({ refresh: true, allowColdLaunch: false, maxAgeMs: staleThresholdMs }).catch(() => {}));
+    }
+    if (tasks.length) {
+      await Promise.allSettled(tasks);
+    }
+  }
+
   async warmUpEnabledSlots() {
     const rows = this.db.prepare("SELECT * FROM gemini_slots WHERE enabled = 1 ORDER BY created_at ASC").all();
     const results = [];
+    const staleThresholdMs = 5 * 60_000;
     for (const row of rows) {
       if (this._shuttingDown || this.loginLocks.has(row.id)) continue;
       // 2C2G Shared-Browser Mode: only pre-warm slots that ALREADY have a persisted storage-state.json
@@ -6234,8 +6388,10 @@ export class SlotPoolManager extends EventEmitter {
         const health = await rt.checkHealth({ force: true });
         // Pre-warm models & sidebar conversations right after boot so first visitor loads in <20ms
         await rt.getModels({ force: false }).catch(() => {});
-        if (health?.googleSignedIn && !rt._hasFreshAuthoritativeTier()) {
-          void rt.getQuota({ refresh: false }).catch(() => {});
+        // Warm up quota for ALL signed-in slots whose persisted quota is missing or >5m stale
+        // (no longer gated on !_hasFreshAuthoritativeTier()). Concurrency is capped globally by _acquireQuotaPermit().
+        if (health?.googleSignedIn && (!rt._quotaAt || this.nowFn() - rt._quotaAt > staleThresholdMs)) {
+          void rt.getQuota({ refresh: true, maxAgeMs: staleThresholdMs }).catch(() => {});
         }
         const listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
         if (this.localTextCache?.enabled && listRes && Array.isArray(listRes.items)) {

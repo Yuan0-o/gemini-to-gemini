@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import {
   allowedModelIdsForTier,
   coerceModelForTier,
+  extractExplicitTierLabelInPage,
   filterModelsForTier,
   inferTierFromModels,
+  isUnavailableModelEntry,
   modelsForTier,
   normalizeAccountTier,
   parseUsagePlanTier,
+  parseUsagePlanTierDetail,
   resolveAccountTier,
 } from "../src/model-tier.mjs";
 import { sanitizeRequestedModel } from "../src/workspace-routes.mjs";
@@ -98,4 +101,98 @@ test("parseUsagePlanTier extracts owned plan and rejects upsell-only text", () =
   assert.equal(parseUsagePlanTier("Free\nUpgrade to Google AI Pro\nGet Google AI Ultra"), "free");
   assert.equal(parseUsagePlanTier("Usage\nUpgrade to Google AI Pro\nGet Google AI Ultra"), "");
   assert.equal(parseUsagePlanTier("Google AI Pro (Free trial)"), "pro");
+});
+
+test("parseUsagePlanTier rejects upsell shapes and matches Free prose (A.6)", () => {
+  // Two-line upsell card
+  assert.equal(parseUsagePlanTier("Upgrade for higher limits\nGoogle AI Plus"), "");
+  // Missing upsell verbs in old regex
+  assert.equal(parseUsagePlanTier("Subscribe to Google AI Plus"), "");
+  assert.equal(parseUsagePlanTier("Explore Google AI Plus"), "");
+  assert.equal(parseUsagePlanTier("Available on Google AI Plus and Pro"), "");
+  assert.equal(parseUsagePlanTier("Need more usage? Google AI Plus gives you higher limits"), "");
+  // Generic section headers without colon
+  assert.equal(parseUsagePlanTier("Subscription\nGoogle AI Plus"), "");
+  assert.equal(parseUsagePlanTier("Plan\nGoogle AI Plus"), "");
+  // Standalone paid tier near top (must NEVER promote Free to Plus/Pro)
+  assert.equal(parseUsagePlanTier("New\nPlus\nGet higher limits"), "");
+  assert.equal(parseUsagePlanTier("Pro\nTry it today"), "");
+  // Pricing line
+  assert.equal(parseUsagePlanTier("Google AI Plus — $9.99/mo"), "");
+  // Explicit Free prose matcher & Free fallback (absence of paid plan -> "")
+  assert.equal(parseUsagePlanTier("You're on the free version of Gemini\nUpgrade to Google AI Pro"), "free");
+  assert.equal(parseUsagePlanTier("Current plan: Free"), "free");
+  assert.equal(parseUsagePlanTier("Usage summary\n5h window 0% used"), "");
+  // Detail helper returns truncated raw snippet
+  const detail = parseUsagePlanTierDetail(`Current plan: ${"Google AI Pro ".repeat(15)}`);
+  assert.equal(detail.tier, "pro");
+  assert.ok(detail.raw.length <= 120);
+});
+
+test("isUnavailableModelEntry treats unchecked bare tier pill chips as locked (A.6)", () => {
+  assert.equal(isUnavailableModelEntry({ id: "neon", badge: "PRO" }), true);
+  assert.equal(isUnavailableModelEntry({ id: "helium", badge: "PLUS" }), true);
+  assert.equal(isUnavailableModelEntry({ id: "carbon", badge: "ULTRA" }), true);
+  assert.equal(isUnavailableModelEntry({ id: "neon", badge: "PRO", checked: true }), false);
+  assert.equal(isUnavailableModelEntry({ id: "neon", upsell: true }), true);
+  // Bare PRO pill on Neon means Free/Auto-only when inferring
+  assert.equal(
+    inferTierFromModels([{ id: "auto" }, { id: "neon", badge: "PRO" }]),
+    "free",
+  );
+  // Carbon still never inferred
+  assert.equal(inferTierFromModels([{ id: "carbon", badge: "ULTRA" }]), "");
+});
+
+test("extractExplicitTierLabelInPage rejects promo pills and one.google.com links (A.6)", () => {
+  const prevDoc = globalThis.document;
+  try {
+    const makeEl = ({ text = "", ariaLabel = "", href = "", visible = true, ancestor = null, isAction = false } = {}) => ({
+      textContent: text,
+      hidden: false,
+      isAction,
+      offsetParent: visible ? {} : null,
+      getBoundingClientRect: () => (visible ? { width: 40, height: 18 } : { width: 0, height: 0 }),
+      getAttribute: (k) => {
+        if (k === "aria-label") return ariaLabel;
+        if (k === "href") return href;
+        if (k === "aria-hidden") return "false";
+        return null;
+      },
+      closest: (sel) => {
+        if (!ancestor) return null;
+        if (sel.includes("a, button") && ancestor.isAction) return ancestor;
+        return null;
+      },
+    });
+
+    // Case 1: Promo card sibling badge inside bard-sidenav (no direct badge selector) -> ""
+    globalThis.document = {
+      querySelectorAll: () => [],
+    };
+    assert.equal(extractExplicitTierLabelInPage(), "");
+
+    // Case 2: Direct badge inside an upgrade / one.google.com link -> rejected
+    globalThis.document = {
+      querySelectorAll: () => [
+        makeEl({
+          text: "Google AI Plus",
+          ancestor: makeEl({ text: "Google AI Plus", href: "https://one.google.com/explore-plan/gemini-plus", isAction: true }),
+        }),
+        makeEl({
+          text: "Plus",
+          ancestor: makeEl({ text: "Plus Upgrade", isAction: true }),
+        }),
+      ],
+    };
+    assert.equal(extractExplicitTierLabelInPage(), "");
+
+    // Case 3: Genuine visible direct badge with no upsell -> accepted
+    globalThis.document = {
+      querySelectorAll: () => [makeEl({ text: "Pro" })],
+    };
+    assert.equal(extractExplicitTierLabelInPage(), "Pro");
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

@@ -116,6 +116,11 @@ db.exec(`
     task_mode_policy TEXT NOT NULL DEFAULT 'auto',
     task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only',
     account_tier TEXT NOT NULL DEFAULT '',
+    account_tier_source TEXT NOT NULL DEFAULT '',
+    account_tier_raw TEXT NOT NULL DEFAULT '',
+    account_tier_updated_at INTEGER NOT NULL DEFAULT 0,
+    quota_json TEXT NOT NULL DEFAULT '',
+    quota_fetched_at INTEGER NOT NULL DEFAULT 0,
     profile_dir TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -372,6 +377,21 @@ export function ensureTaskPolicyColumns(targetDb) {
     }
     if (!cols.has("account_tier")) {
       targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier TEXT NOT NULL DEFAULT '';");
+    }
+    if (!cols.has("account_tier_source")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier_source TEXT NOT NULL DEFAULT '';");
+    }
+    if (!cols.has("account_tier_raw")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier_raw TEXT NOT NULL DEFAULT '';");
+    }
+    if (!cols.has("account_tier_updated_at")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier_updated_at INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!cols.has("quota_json")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN quota_json TEXT NOT NULL DEFAULT '';");
+    }
+    if (!cols.has("quota_fetched_at")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN quota_fetched_at INTEGER NOT NULL DEFAULT 0;");
     }
   } catch {}
 }

@@ -31,6 +31,7 @@ export const ERROR_CODES = Object.freeze([
   "NODE_COOLING",
   "SLOT_SELECTION_REQUIRED",
   "TASK_TOGGLE_UNVERIFIED",
+  "SLOT_QUOTA_EXHAUSTED",
 ]);
 
 export const HIGH_RISK_ACTION_KEYS = Object.freeze([

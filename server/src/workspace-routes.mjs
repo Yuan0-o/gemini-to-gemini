@@ -1528,9 +1528,43 @@ export function createWorkspaceRouter({
     return Boolean(defaultLocal && curSlot === defaultLocal);
   };
 
+  function buildOriginSlotQuota(slotId) {
+    const sid = String(slotId || "").trim();
+    if (!sid) return null;
+    try {
+      const rt =
+        typeof slotPool?.runtimes?.get === "function"
+          ? slotPool.runtimes.get(sid)
+          : null;
+      let q = rt?._quota || null;
+      let fetchedAtMs = Number(rt?._quotaAt || 0);
+      if (!q && dbHandle) {
+        const row = dbHandle
+          .prepare("SELECT quota_json, quota_fetched_at FROM gemini_slots WHERE id = ?")
+          .get(sid);
+        if (row?.quota_json) {
+          q = JSON.parse(String(row.quota_json));
+          fetchedAtMs = Number(row.quota_fetched_at || 0);
+        }
+      }
+      if (!q || typeof q !== "object") return null;
+      const fetchedAt = q.fetchedAt || (fetchedAtMs ? new Date(fetchedAtMs).toISOString() : null);
+      return {
+        supported: q.supported !== false,
+        fiveHour: q.fiveHour || null,
+        weekly: q.weekly || null,
+        blockedUntil: q.blockedUntil || null,
+        fetchedAt,
+        stale: !fetchedAtMs || Date.now() - fetchedAtMs >= 5 * 60_000,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   function resolveIsolatedSlotContext(
     req,
-    { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false, allowTombstoned = false } = {}
+    { cid = "", allowDuringLogin = false, allowUnownedTemp = false, allowInternalSharedRead = false, allowTombstoned = false, skipOriginRouting = false } = {}
   ) {
     const userId = String(req.user?.id ?? "").trim();
     if (!userId) {
@@ -1654,7 +1688,9 @@ export function createWorkspaceRouter({
           (isAdmin || enabledAllowedLocalSlotIds(userId, boundSlotId).includes(candidate))
         ) {
           originSlotId = candidate;
-          effectiveSlotId = candidate;
+          if (!skipOriginRouting) {
+            effectiveSlotId = candidate;
+          }
         }
       } catch {}
     }
@@ -1704,6 +1740,50 @@ export function createWorkspaceRouter({
         rawLogical = null;
       }
     }
+    // When explicitly migrating to the user's active slot (skipOriginRouting),
+    // ensure a logical_conversations row anchored on originSlotId exists BEFORE
+    // computing isLogicalOwner/assertConversationAccess, so pre-logical legacy
+    // chats owned on originSlotId can migrate cleanly to boundSlotId.
+    if (skipOriginRouting && cleanCid && originSlotId && originSlotId !== boundSlotId && !logicalConv && migrationManager && !isSharedRead) {
+      const originOwnerCheck =
+        typeof slotPool.getConversationOwner === "function"
+          ? slotPool.getConversationOwner(cleanCid, originSlotId)
+          : null;
+      const canAnchor = Boolean(
+        isAdmin ||
+          originOwnerCheck?.userId === userId ||
+          (dbHandle &&
+            dbHandle
+              .prepare(
+                "SELECT 1 FROM user_conversations WHERE slot_id = ? AND user_id = ? AND deleted_at IS NULL AND (cid IN (?, ?) OR local_conv_id IN (?, ?)) LIMIT 1"
+              )
+              .get(originSlotId, userId, cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`))
+      );
+      if (canAnchor && !isDeletedAnySlot(cleanCid)) {
+        try {
+          let seedTitle = "New chat";
+          let seedMode = "chat";
+          if (dbHandle) {
+            const uRow = dbHandle
+              .prepare(
+                "SELECT title, mode FROM user_conversations WHERE slot_id = ? AND (cid IN (?, ?) OR local_conv_id IN (?, ?)) AND deleted_at IS NULL LIMIT 1"
+              )
+              .get(originSlotId, cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`);
+            if (uRow?.title) seedTitle = String(uRow.title);
+            if (uRow?.mode) seedMode = String(uRow.mode);
+          }
+          logicalConv = migrationManager.ensureLogicalConversation({
+            localConvId: cleanCid,
+            ownerUserId: originOwnerCheck?.userId || userId,
+            title: seedTitle,
+            activeSlotId: originSlotId,
+            upstreamConvId: cleanCid,
+            mode: seedMode,
+          });
+        } catch {}
+      }
+    }
+
     const logicalOwnerUserId = logicalConv?.ownerUserId || rawLogical?.owner_user_id || "";
     const isLogicalOwner = Boolean(logicalConv && logicalConv.ownerUserId === userId);
     const ownerInfo = cleanCid && typeof slotPool.getConversationOwner === "function"
@@ -1872,13 +1952,20 @@ export function createWorkspaceRouter({
     if (normalizeChatMode(ctx?.logicalConv?.mode) === "task") return true;
     const cleanCid = normalizeCid(cid);
     if (cleanCid && ctx?.runtime?.isKnownTaskCid?.(cleanCid)) return true;
+    const originRt =
+      ctx?.originSlotId && ctx.originSlotId !== ctx.slotId && typeof slotPool?.runtimes?.get === "function"
+        ? slotPool.runtimes.get(ctx.originSlotId)
+        : null;
+    if (cleanCid && originRt?.isKnownTaskCid?.(cleanCid)) return true;
     if (cleanCid && dbHandle) {
       try {
+        const slotA = String(ctx?.slotId || "");
+        const slotB = String(ctx?.originSlotId || slotA);
         const row = dbHandle
           .prepare(
-            "SELECT mode FROM user_conversations WHERE ((slot_id = ? AND cid IN (?, ?)) OR (local_conv_id <> '' AND local_conv_id IN (?, ?))) AND deleted_at IS NULL LIMIT 1"
+            "SELECT mode FROM user_conversations WHERE (((slot_id = ? OR slot_id = ?) AND cid IN (?, ?)) OR (local_conv_id <> '' AND local_conv_id IN (?, ?))) AND deleted_at IS NULL LIMIT 1"
           )
-          .get(String(ctx?.slotId || ""), cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`);
+          .get(slotA, slotB, cleanCid, `c_${cleanCid}`, cleanCid, `c_${cleanCid}`);
         if (String(row?.mode || "").trim().toLowerCase() === "task") return true;
       } catch {}
     }
@@ -4528,7 +4615,13 @@ export function createWorkspaceRouter({
               ...(resolvedModel ? { model: resolvedModel } : {}),
             },
             accountTier: effectiveSlotTier,
-            ...(!isSharedRead ? { originSlotId: slotId } : {}),
+            ...(!isSharedRead
+              ? {
+                  originSlotId: slotId,
+                  activeSlotId: ctx.activeSlotId || slotId,
+                  originSlotQuota: buildOriginSlotQuota(slotId),
+                }
+              : {}),
             turns: ensurePendingUserTurn(isSharedRead ? withShareTokenAssetUrls(cleanTurns, ctx.shareToken) : cleanTurns, activeMigJob),
             isTemporary: false,
             isUpstreamGenerating: Boolean(activeMigJob),
@@ -4735,7 +4828,13 @@ export function createWorkspaceRouter({
                 ...(cachedResolvedModel ? { model: cachedResolvedModel } : {}),
               },
               accountTier: effectiveSlotTier,
-              ...(!isSharedRead ? { originSlotId: slotId } : {}),
+              ...(!isSharedRead
+                ? {
+                    originSlotId: slotId,
+                    activeSlotId: ctx.activeSlotId || slotId,
+                    originSlotQuota: buildOriginSlotQuota(slotId),
+                  }
+                : {}),
               cid,
               ...(isSharedRead ? { readOnlyShared: true } : {}),
               ...(activeJob
@@ -4914,7 +5013,13 @@ export function createWorkspaceRouter({
           ...(finalLiveResolved.model ? { model: finalLiveResolved.model } : {}),
         },
         accountTier: effectiveSlotTier,
-        ...(!isSharedRead ? { originSlotId: slotId } : {}),
+        ...(!isSharedRead
+          ? {
+              originSlotId: slotId,
+              activeSlotId: ctx.activeSlotId || slotId,
+              originSlotQuota: buildOriginSlotQuota(slotId),
+            }
+          : {}),
         cid,
         ...(isSharedRead ? { readOnlyShared: true } : {}),
         ...(effectiveActiveJob
@@ -5262,16 +5367,21 @@ export function createWorkspaceRouter({
     // tempId and resolve with allowUnownedTemp so non-admins are not 403d
     // on their first temporary message; follow-ups carry the real
     // upstream temp cid (registered to this user as temp on first send).
+    slotPool?.recordUserActivity?.();
     const rawBodyCid = String(body.cid || "").trim();
     const bodyTempId =
       String(body.tempId || "").trim() ||
       (/^temp[_-]/i.test(rawBodyCid) ? rawBodyCid : "");
     const effectiveBodyCid = /^temp[_-]/i.test(rawBodyCid) ? "" : rawBodyCid;
+    const migrateToActiveSlot = Boolean(
+      body.migrateToActiveSlot === true && !body.temporary && effectiveBodyCid
+    );
     let ctx;
     try {
       ctx = resolveIsolatedSlotContext(req, {
         cid: effectiveBodyCid,
         allowUnownedTemp: Boolean(body.temporary),
+        skipOriginRouting: migrateToActiveSlot,
       });
     } catch (err) {
       sendWorkspaceError(req, res, err);
@@ -5281,6 +5391,104 @@ export function createWorkspaceRouter({
       !body.temporary && effectiveBodyCid && isKnownTaskConversation(ctx, resolveUpstreamCid(ctx) || ctx.cid)
     );
     const effectiveMode = continuingKnownTask ? "task" : requestedMode;
+
+    // Task-mode migration safety guard: block moving pending-confirmation/running Tasks
+    // and never silently degrade a Task chat onto a non-Task (e.g. Free) workspace.
+    const willMigrateCrossSlot = Boolean(
+      !body.temporary &&
+        migrationManager &&
+        ctx.logicalConv &&
+        ctx.logicalConv.activeSlotId &&
+        ctx.logicalConv.activeSlotId !== ctx.slotId
+    );
+    if (willMigrateCrossSlot && effectiveMode === "task") {
+      const originId = ctx.logicalConv.activeSlotId;
+      const upstreamForCheck = normalizeCid(ctx.logicalConv.upstreamConvId || ctx.cid);
+      const hasRunningOriginTask = Array.from(streamJobs.values()).some(
+        (j) =>
+          !j.done &&
+          !j.stopping &&
+          j.slotId === originId &&
+          (normalizeCid(j.cid) === upstreamForCheck || normalizeCid(j.cid) === normalizeCid(ctx.cid))
+      );
+      let hasPendingConfirm = false;
+      try {
+        const rawRec = slotPool?.localTextCache?.enabled
+          ? slotPool.localTextCache.getRawConversationRecord?.(originId, upstreamForCheck)
+          : null;
+        if (rawRec?.taskMeta?.pendingConfirmation) hasPendingConfirm = true;
+        if (!hasPendingConfirm && Array.isArray(rawRec?.turns)) {
+          hasPendingConfirm = rawRec.turns.some(
+            (t) =>
+              t?.actionConfirmation?.status === "pending" ||
+              (Array.isArray(t?.interactiveCards) && t.interactiveCards.some((c) => c?.status === "pending" && !c?.nonBlocking))
+          );
+        }
+      } catch {}
+      if (hasRunningOriginTask || hasPendingConfirm) {
+        sendWorkspaceError(
+          req,
+          res,
+          createSlotError(
+            409,
+            "FORBIDDEN",
+            "This Task is waiting for confirmation or running on another workspace. Complete or stop it before moving."
+          )
+        );
+        return;
+      }
+      const destAccess = taskAccessFor(req, ctx.slotId, ctx.runtime);
+      const destTier = normalizeAccountTier(slotPool.getSlotTier?.(ctx.slotId) || "");
+      if (!destAccess.policyAllowed || destTier === "free") {
+        sendWorkspaceError(
+          req,
+          res,
+          createSlotError(
+            403,
+            "FORBIDDEN",
+            "This workspace does not support Task mode. Choose a Pro/Ultra workspace or start a new Chat."
+          )
+        );
+        return;
+      }
+    }
+
+    // Pre-send exhaustion check: when continuing natively on an origin slot whose
+    // fresh (<60s) quota is known exhausted, fail fast with 429 SLOT_QUOTA_EXHAUSTED
+    // so the UI can offer immediate retry on the user's active workspace.
+    if (!body.temporary && !migrateToActiveSlot && ctx.cid && !willMigrateCrossSlot) {
+      const originRt = ctx.runtime;
+      const originQuota = originRt?._quota || null;
+      const originQuotaAt = Number(originRt?._quotaAt || 0);
+      const isFreshExhausted = Boolean(
+        originQuota &&
+          originQuota.supported !== false &&
+          originQuotaAt > 0 &&
+          Date.now() - originQuotaAt < 60_000 &&
+          (originQuota.fiveHour?.exhausted || originQuota.weekly?.exhausted)
+      );
+      if (isFreshExhausted) {
+        originRt?.markQuotaStale?.();
+        const quotaErr = createSlotError(
+          429,
+          "SLOT_QUOTA_EXHAUSTED",
+          "This workspace has reached its usage quota. Switch or retry on your active workspace."
+        );
+        res.status(429).json({
+          ok: false,
+          code: "SLOT_QUOTA_EXHAUSTED",
+          error: quotaErr.message,
+          originSlotId: ctx.originSlotId || ctx.slotId,
+          activeSlotId: ctx.activeSlotId || ctx.slotId,
+          blockedUntil: originQuota.blockedUntil || null,
+          canMigrateToActiveSlot: Boolean(
+            ctx.originSlotId && ctx.activeSlotId && ctx.originSlotId !== ctx.activeSlotId
+          ),
+        });
+        return;
+      }
+    }
+
     requestedModel = sanitizeRequestedModel(body.model, slotPool.getSlotTier?.(ctx.slotId) || "");
 
     // Task mode gate: real upstream capability + slot policy + task-allowed
@@ -5662,6 +5870,33 @@ export function createWorkspaceRouter({
       };
 
       if (needsLazyMigration) {
+        // Timeline backfill guard: if conversation_turns is empty for a legacy chat,
+        // backfill from localTextCache so packed migration context is never empty.
+        try {
+          const existingTimeline = migrationManager.getCleanTimeline(resolvedLocalCid);
+          if (!existingTimeline || existingTimeline.length === 0) {
+            const originSlotForBackfill = logicalConv.activeSlotId;
+            const originCidForBackfill = normalizeCid(logicalConv.upstreamConvId || ctx.cid);
+            const rawRec = slotPool?.localTextCache?.enabled
+              ? slotPool.localTextCache.getRawConversationRecord?.(originSlotForBackfill, originCidForBackfill)
+              : null;
+            if (Array.isArray(rawRec?.turns) && rawRec.turns.length > 0) {
+              for (const t of rawRec.turns) {
+                const role = t?.role === "user" ? "user" : "assistant";
+                const md = String(t?.markdown ?? t?.text ?? "").trim();
+                if (!md) continue;
+                migrationManager.appendCleanTurn(resolvedLocalCid, {
+                  role,
+                  markdown: md,
+                  attachmentsMeta: Array.isArray(t?.attachments) ? t.attachments : [],
+                  sourceSlotId: originSlotForBackfill,
+                  sourceUpstreamCid: originCidForBackfill,
+                });
+              }
+            }
+          }
+        } catch {}
+
         // Only allow cross-slot failover for admins (prevents multi-tenant cross-slot leaks for normal users)
         let fallbackSlots = [];
         if (dbHandle && isAdminUser(req.user)) {
@@ -5732,6 +5967,33 @@ export function createWorkspaceRouter({
             ? ctx.runtime
             : slotPool.getSlotRuntime(activeSlotIdAfterSend, { createIfMissing: true });
         activeUpstreamCid = normalizeCid(migOutcome.upstreamConvId || result?.cid || "");
+        // Ensure destination user_conversations row carries local_conv_id so the
+        // unified sidebar deduplicates old and new hops onto one row.
+        if (dbHandle && activeUpstreamCid && resolvedLocalCid) {
+          try {
+            const nowTs = Date.now();
+            dbHandle
+              .prepare(
+                `INSERT INTO user_conversations(slot_id, cid, user_id, created_at, updated_at, last_message_at, local_conv_id, mode)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(slot_id, cid) DO UPDATE SET
+                   local_conv_id = excluded.local_conv_id,
+                   updated_at = excluded.updated_at,
+                   last_message_at = excluded.last_message_at,
+                   mode = CASE WHEN excluded.mode <> '' THEN excluded.mode ELSE user_conversations.mode END`
+              )
+              .run(
+                activeSlotIdAfterSend,
+                activeUpstreamCid,
+                ctx.effectiveOwnerUserId || ctx.userId,
+                nowTs,
+                nowTs,
+                nowTs,
+                resolvedLocalCid,
+                effectiveMode
+              );
+          } catch {}
+        }
       } else {
         const executeDirectSend = async () => {
           const sendUpstreamCid = !isTemporary && logicalConv?.upstreamConvId ? logicalConv.upstreamConvId : ctx.cid;
@@ -5895,6 +6157,9 @@ export function createWorkspaceRouter({
         });
       }
       invalidateSlotListSwr(activeSlotIdAfterSend);
+      if (!deletedDuringStream && !isTemporary) {
+        activeRuntimeAfterSend?.schedulePostSendQuotaRefresh?.();
+      }
       const hasTurnContent = Boolean(
         result?.turn &&
           (String(result.turn.markdown || "").trim() ||
@@ -5976,11 +6241,24 @@ export function createWorkspaceRouter({
           });
         } else {
           const mapped = classifySlotError(err);
+          const isQuotaExhausted = mapped.code === "SLOT_QUOTA_EXHAUSTED";
+          if (isQuotaExhausted) {
+            ctx.runtime?.markQuotaStale?.();
+          }
           broadcastEvent("error", {
             code: mapped.code,
             status: mapped.status,
             message: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
             error: isAdminUser(req.user) ? mapped.adminMessage : mapped.message,
+            ...(isQuotaExhausted
+              ? {
+                  originSlotId: ctx.originSlotId || ctx.slotId,
+                  activeSlotId: ctx.activeSlotId || ctx.slotId,
+                  canMigrateToActiveSlot: Boolean(
+                    ctx.originSlotId && ctx.activeSlotId && ctx.originSlotId !== ctx.activeSlotId
+                  ),
+                }
+              : {}),
             ...(err?.reason ? { reason: String(err.reason) } : {}),
             ...(typeof err?.showRetry === "boolean" ? { showRetry: err.showRetry } : {}),
           });

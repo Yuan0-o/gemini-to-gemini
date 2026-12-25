@@ -617,6 +617,73 @@ function createTextSpan(doc, className, content) {
   return el;
 }
 
+function formatOriginResetClock(isoStr) {
+  if (!isoStr) return "";
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function lookupSlotDisplayName(allowedSlots, slotId, fallback) {
+  const id = String(slotId || "").trim();
+  if (!id || !Array.isArray(allowedSlots)) return fallback;
+  const match = allowedSlots.find((s) => {
+    const t = String(s?.target || "").trim();
+    return t === id || t === `local:${id}`;
+  });
+  return String(match?.name || "").trim() || fallback;
+}
+
+export function resolveCrossSlotComposerMeta(state, { exhaustionCancelled = false } = {}) {
+  if (!state || state.isTemporary || !state.cid) {
+    return { isCrossSlot: false };
+  }
+  const activeTarget = String(state.activeSlotTarget || state.user?.slotId || "").trim();
+  const originSlotId = String(state.activeConvOriginSlotId || "").trim();
+  if (!originSlotId || !activeTarget || originSlotId === activeTarget) {
+    return { isCrossSlot: false };
+  }
+  const allowed = Array.isArray(state.allowedSlots) ? state.allowedSlots : [];
+  const originName = lookupSlotDisplayName(allowed, originSlotId, "another workspace");
+  const activeName = lookupSlotDisplayName(allowed, activeTarget, "active workspace");
+  const originQuota =
+    state.activeConvOriginQuota ||
+    allowed.find((s) => {
+      const t = String(s?.target || "").trim();
+      return t === originSlotId || t === `local:${originSlotId}`;
+    })?.quota ||
+    null;
+  const five = originQuota?.fiveHour || null;
+  const weekly = originQuota?.weekly || null;
+  const fiveExhausted = Boolean(five && (five.exhausted || Number(five.leftPct) <= 0));
+  const weeklyExhausted = Boolean(weekly && (weekly.exhausted || Number(weekly.leftPct) <= 0));
+  const originExhausted = fiveExhausted || weeklyExhausted;
+  const resetIso = weeklyExhausted ? weekly?.resetAt : five?.resetAt || originQuota?.blockedUntil || null;
+  const resetClock = formatOriginResetClock(resetIso);
+  const leftPct = five && Number.isFinite(Number(five.leftPct)) ? Number(five.leftPct) : null;
+  const isTask = String(state.mode || "").toLowerCase() === "task";
+  const hasAttachments = Boolean(state.activeConvHasAttachments);
+  const requiresExplicitConfirm = isTask || hasAttachments;
+  const autoArmed = originExhausted && !requiresExplicitConfirm && !exhaustionCancelled;
+  const willMigrate = Boolean(state.migrateNextSend || autoArmed);
+  return {
+    isCrossSlot: true,
+    originSlotId,
+    activeTarget,
+    originName,
+    activeName,
+    originExhausted,
+    resetClock,
+    leftPct,
+    isTask,
+    hasAttachments,
+    requiresExplicitConfirm,
+    autoArmed,
+    willMigrate,
+  };
+}
+
 export function createComposer(options = {}) {
   const store = options.store ?? appStore;
   const drafts = options.drafts ?? draftStore;
@@ -663,6 +730,7 @@ export function createComposer(options = {}) {
   let uploadBatchId = generateUploadBatchId();
   let isDragOver = false;
   let openMenu = null; // null | "plus" | "model" | "aspect" | "format"
+  let exhaustionCancelledCid = "";
   let imageOptions = {
     aspectRatio: IMAGE_ASPECT_RATIOS[0],
     format: IMAGE_OUTPUT_FORMATS[0].id,
@@ -1957,6 +2025,9 @@ export function createComposer(options = {}) {
           _fileRef: a._fileRef instanceof Blob ? a._fileRef : null,
         }));
 
+      const crossMeta = resolveCrossSlotComposerMeta(st, {
+        exhaustionCancelled: Boolean(currentCid && exhaustionCancelledCid === currentCid),
+      });
       const payload = {
         cid:
           isCurrentTemporary() && /^temp[_-]/i.test(String(currentCid || ""))
@@ -1975,6 +2046,7 @@ export function createComposer(options = {}) {
         attachmentsPreview,
         gemId: st.activeGemId || null,
         temporary: isCurrentTemporary(),
+        ...(crossMeta.isCrossSlot && crossMeta.willMigrate ? { migrateToActiveSlot: true } : {}),
         ...(st.tools.includes("image_gen") ? { imageOptions: { ...imageOptions } } : {}),
       };
 
@@ -2480,6 +2552,69 @@ export function createComposer(options = {}) {
       dock.appendChild(queueBanner);
     }
 
+    // 1b. Cross-slot origin workspace context bar (nicknames only, never raw emails)
+    const fullStateForOrigin = store.getState();
+    const originMeta = resolveCrossSlotComposerMeta(fullStateForOrigin, {
+      exhaustionCancelled: Boolean(currentCid && exhaustionCancelledCid === currentCid),
+    });
+    if (originMeta.isCrossSlot) {
+      const originBar = doc.createElement("div");
+      originBar.className = `gem-origin-slot-bar${originMeta.originExhausted ? " is-exhausted" : ""}${originMeta.willMigrate ? " is-armed" : ""}`;
+      originBar.setAttribute("data-origin-slot-bar", "true");
+      originBar.setAttribute("role", "status");
+
+      const infoSpan = doc.createElement("span");
+      infoSpan.className = "gem-origin-slot-text";
+      const resetSuffix = originMeta.resetClock ? ` (resets ${originMeta.resetClock})` : "";
+      if (originMeta.originExhausted) {
+        if (originMeta.willMigrate) {
+          infoSpan.textContent = `${originMeta.originName} is out of quota${resetSuffix} — sending will continue on ${originMeta.activeName}`;
+        } else if (originMeta.requiresExplicitConfirm) {
+          const reason = originMeta.isTask ? "Task chat" : "attachments";
+          infoSpan.textContent = `${originMeta.originName} is out of quota${resetSuffix} — confirm to continue this ${reason} on ${originMeta.activeName}`;
+        } else {
+          infoSpan.textContent = `${originMeta.originName} is out of quota${resetSuffix} · Chat is on ${originMeta.originName}`;
+        }
+      } else if (originMeta.willMigrate) {
+        infoSpan.textContent = `Next message will continue on ${originMeta.activeName} (moving from ${originMeta.originName})`;
+      } else {
+        const quotaPart = originMeta.leftPct !== null ? ` (5h ${originMeta.leftPct}% left)` : "";
+        infoSpan.textContent = `Chat is on ${originMeta.originName}${quotaPart}`;
+      }
+      originBar.appendChild(infoSpan);
+
+      const actionBtn = doc.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.className = "gem-origin-slot-action";
+      if (originMeta.willMigrate) {
+        actionBtn.setAttribute("data-origin-action", "cancel-migrate");
+        actionBtn.textContent = "Cancel";
+        actionBtn.addEventListener("click", () => {
+          if (originMeta.autoArmed && currentCid) {
+            exhaustionCancelledCid = currentCid;
+          }
+          store.setMigrateNextSend?.(false);
+          render();
+        });
+      } else {
+        actionBtn.setAttribute("data-origin-action", "arm-migrate");
+        actionBtn.setAttribute(
+          "title",
+          "Moves this chat to your active workspace using a summary of earlier turns. Old binary attachments stay viewable here as placeholders."
+        );
+        actionBtn.textContent = originMeta.originExhausted
+          ? `Continue on ${originMeta.activeName}`
+          : `Move to ${originMeta.activeName}`;
+        actionBtn.addEventListener("click", () => {
+          if (exhaustionCancelledCid === currentCid) exhaustionCancelledCid = "";
+          store.setMigrateNextSend?.(true);
+          render();
+        });
+      }
+      originBar.appendChild(actionBtn);
+      dock.appendChild(originBar);
+    }
+
     // 2. Main input pill (standard mode / task mode / three-row image creation mode)
     const pill = doc.createElement("div");
     pill.className = [
@@ -2922,6 +3057,12 @@ export function createComposer(options = {}) {
       nextState.activeStream !== prevState.activeStream ||
       nextState.queueState !== prevState.queueState ||
       nextState.role !== prevState.role ||
+      nextState.activeConvOriginSlotId !== prevState.activeConvOriginSlotId ||
+      nextState.activeConvOriginQuota !== prevState.activeConvOriginQuota ||
+      nextState.activeConvHasAttachments !== prevState.activeConvHasAttachments ||
+      nextState.migrateNextSend !== prevState.migrateNextSend ||
+      nextState.activeSlotTarget !== prevState.activeSlotTarget ||
+      nextState.allowedSlots !== prevState.allowedSlots ||
       nextState.slotStatus?.taskModePolicy !== prevState.slotStatus?.taskModePolicy ||
       taskModeAvailableFromState(nextState) !== taskModeAvailableFromState(prevState);
 

@@ -580,6 +580,9 @@ export function createAppStore(options = {}) {
     slotStatus: initial.slotStatus ?? null,
     activeConvSlotTier: normalizeAccountTier(initial.activeConvSlotTier || ""),
     activeConvOriginSlotId: normalizeId(initial.activeConvOriginSlotId),
+    activeConvOriginQuota: initial.activeConvOriginQuota || null,
+    activeConvHasAttachments: Boolean(initial.activeConvHasAttachments),
+    migrateNextSend: Boolean(initial.migrateNextSend),
     relay: initial.relay ?? { mode: "local-10808-stream", proxyReachable: null },
     themeMode: initialThemeMode,
     resolvedTheme: resolveTheme(initialThemeMode),
@@ -873,6 +876,9 @@ export function createAppStore(options = {}) {
       patch.slotStatus = null;
       patch.activeConvSlotTier = "";
       patch.activeConvOriginSlotId = "";
+      patch.activeConvOriginQuota = null;
+      patch.activeConvHasAttachments = false;
+      patch.migrateNextSend = false;
       patch.models = [];
       patch.mode = prefs.mode || "chat";
       patch.model = (patch.mode === "task" ? prefs.taskModel : prefs.chatModel) || prefs.model || "";
@@ -1094,6 +1100,9 @@ export function createAppStore(options = {}) {
       slotStatus: null,
       activeConvSlotTier: "",
       activeConvOriginSlotId: "",
+      activeConvOriginQuota: null,
+      activeConvHasAttachments: false,
+      migrateNextSend: false,
       view: "chat",
       viewParams: {},
       cid: "",
@@ -1251,6 +1260,9 @@ export function createAppStore(options = {}) {
       tempId: resolvedTempId,
       activeConvSlotTier: "",
       activeConvOriginSlotId: "",
+      activeConvOriginQuota: null,
+      activeConvHasAttachments: false,
+      migrateNextSend: false,
       activeTurns: [],
       activeStream: createIdleStream(streamEpoch),
       queueState: null,
@@ -1520,6 +1532,8 @@ export function createAppStore(options = {}) {
     model = "",
     accountTier = "",
     originSlotId = "",
+    originSlotQuota = undefined,
+    hasAttachments = undefined,
     persistCidPrefs = true,
   } = {}) {
     const cleanCid = normalizeId(cid || state.cid);
@@ -1528,6 +1542,18 @@ export function createAppStore(options = {}) {
       normalizeId(originSlotId) || (sameCid ? state.activeConvOriginSlotId : "");
     const cleanConvTier =
       normalizeAccountTier(accountTier) || (sameCid ? state.activeConvSlotTier : "");
+    const nextOriginQuota =
+      originSlotQuota !== undefined
+        ? originSlotQuota
+        : sameCid
+          ? state.activeConvOriginQuota
+          : null;
+    const nextHasAttachments =
+      hasAttachments !== undefined
+        ? Boolean(hasAttachments)
+        : sameCid
+          ? Boolean(state.activeConvHasAttachments)
+          : false;
 
     const lookupAllowedSlotTier = (slotId) => {
       if (!slotId || !Array.isArray(state.allowedSlots)) return "";
@@ -1582,8 +1608,19 @@ export function createAppStore(options = {}) {
       model: nextModel,
       activeConvSlotTier: cleanConvTier,
       activeConvOriginSlotId: cleanOriginSlotId,
+      activeConvOriginQuota: nextOriginQuota,
+      activeConvHasAttachments: nextHasAttachments,
+      migrateNextSend: sameCid ? state.migrateNextSend : false,
       tools: nextTools,
     });
+  }
+
+  function setMigrateNextSend(flag) {
+    commit({ migrateNextSend: Boolean(flag) });
+  }
+
+  function updateActiveConvOriginQuota(quota) {
+    commit({ activeConvOriginQuota: quota || null });
   }
 
   function setTaskPanelState(patch = {}) {
@@ -1857,6 +1894,8 @@ export function createAppStore(options = {}) {
     clearQueueState,
     setMode,
     applyConversationContext,
+    setMigrateNextSend,
+    updateActiveConvOriginQuota,
     setTaskPanelState,
     setModel,
     setModels,

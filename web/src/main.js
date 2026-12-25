@@ -1447,15 +1447,50 @@ function createAppController() {
       });
       stepWrap.appendChild(picker.element);
 
-      // Fetch quota for ALL picker slots on login (Pudding included),
-      // not only the last-used/active one; update cards in place.
-      void api.getSlotQuotas?.().then((r) => {
-        if (submitting) return;
-        if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
-          picker.setSlots(r.allowedSlots);
-          appStore.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
-        }
-      }).catch(() => {});
+      // Fetch quota for ALL picker slots on login progressively via SSE (fallback to REST).
+      picker.setQuotaChecking?.(true);
+      let loginQuotaStream = null;
+      if (typeof api.streamSlotQuotas === "function") {
+        loginQuotaStream = api.streamSlotQuotas({
+          onSnapshot: (snap) => {
+            if (submitting) {
+              loginQuotaStream?.abort?.();
+              return;
+            }
+            if (Array.isArray(snap?.allowedSlots) && snap.allowedSlots.length) {
+              appStore.setSlotSelectionState?.({ allowedSlots: snap.allowedSlots });
+              for (const s of snap.allowedSlots) {
+                if (s?.target && (s.quota || s.quotaStatus)) {
+                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+                }
+              }
+            }
+          },
+          onSlotQuota: ({ target, quota, status }) => {
+            if (submitting) {
+              loginQuotaStream?.abort?.();
+              return;
+            }
+            picker.updateSlotQuota?.(target, quota, status || "");
+          },
+          onDone: (done) => {
+            if (submitting) return;
+            if (Array.isArray(done?.allowedSlots) && done.allowedSlots.length) {
+              appStore.setSlotSelectionState?.({ allowedSlots: done.allowedSlots });
+            }
+          },
+        });
+      } else {
+        void api.getSlotQuotas?.().then((r) => {
+          if (submitting) return;
+          if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
+            for (const s of r.allowedSlots) {
+              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+            }
+            appStore.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+          }
+        }).catch(() => {});
+      }
 
       continueBtn.disabled = !picker.getSelectedTarget();
       continueBtn.addEventListener("click", () => {
@@ -3082,12 +3117,20 @@ function createAppController() {
       const detectedMode = isAuthoritativeTask ? "task" : "chat";
       const rawModelCandidate =
         data?.model || data?.taskMeta?.model || savedPrefs?.model || knownSidebarItem?.model || "";
+      const convHasAttachments = turns.some(
+        (t) =>
+          (Array.isArray(t?.attachments) && t.attachments.length > 0) ||
+          (Array.isArray(t?.userAttachments) && t.userAttachments.length > 0) ||
+          (Array.isArray(t?.media) && t.media.length > 0)
+      );
       appStore.applyConversationContext?.({
         cid: cleanCid,
         mode: detectedMode,
         model: rawModelCandidate,
         accountTier: data?.accountTier || "",
         originSlotId: data?.originSlotId || knownSidebarItem?.originSlotId || "",
+        originSlotQuota: data?.originSlotQuota ?? null,
+        hasAttachments: convHasAttachments,
         persistCidPrefs: !data?.readOnlyShared,
       });
       const detectedModel = appStore.getState().model || "";
@@ -4045,9 +4088,13 @@ function createAppController() {
               ...(isTemporary && tempId ? { tempId } : {}),
               ...(chatImgAspectRatio ? { imageAspectRatio: chatImgAspectRatio } : {}),
               ...(chatImgFormat ? { imageFormat: chatImgFormat } : {}),
+              ...(payload.migrateToActiveSlot === true ? { migrateToActiveSlot: true } : {}),
             },
             opts,
           );
+    if (payload.migrateToActiveSlot === true) {
+      appStore.setMigrateNextSend?.(false);
+    }
 
     const streamRecord = {
       handle: null,
@@ -4196,6 +4243,18 @@ function createAppController() {
             syncViewVisibility(appStore.getState());
           }
           if (ev === "done") {
+            if (payload.migrateToActiveSlot === true && !data?.stopped) {
+              const stAfter = appStore.getState();
+              const nextOrigin = String(stAfter.activeSlotTarget || stAfter.user?.slotId || "").trim();
+              if (nextOrigin) {
+                appStore.applyConversationContext?.({
+                  cid: currentStreamCid || stAfter.cid,
+                  originSlotId: nextOrigin,
+                  originSlotQuota: null,
+                  persistCidPrefs: false,
+                });
+              }
+            }
             if (data?.hasComputer || data?.taskMeta?.hasComputerUse) {
               activeConvTaskMeta = {
                 ...(activeConvTaskMeta || {}),
@@ -4460,15 +4519,39 @@ function createAppController() {
       cid: meta?.cid || failedCid,
     });
     const allowRetry = meta?.showRetry !== false;
+    const isQuotaRetryMigrate =
+      errCodeUpper === "SLOT_QUOTA_EXHAUSTED" &&
+      Boolean(meta?.canMigrateToActiveSlot || (appStore.getState().activeConvOriginSlotId && appStore.getState().activeConvOriginSlotId !== (appStore.getState().activeSlotTarget || appStore.getState().user?.slotId)));
+    const activeSlotNickname = (() => {
+      const st = appStore.getState();
+      const target = String(st.activeSlotTarget || st.user?.slotId || "").trim();
+      const allowed = Array.isArray(st.allowedSlots) ? st.allowedSlots : [];
+      const found = allowed.find((s) => String(s?.target || "").trim() === target);
+      return String(found?.name || "").trim() || "active workspace";
+    })();
     chatErrorState = {
       message: message || UI_COPY.feedback.serviceUnavailable,
       canRetry: allowRetry
-        ? retryMode === "fetch"
-          ? Boolean(failedCid)
-          : Boolean(lastFailedSubmitPayload)
+        ? isQuotaRetryMigrate
+          ? Boolean(lastFailedSubmitPayload)
+          : retryMode === "fetch"
+            ? Boolean(failedCid)
+            : Boolean(lastFailedSubmitPayload)
         : false,
-      retryLabel: retryMode === "fetch" ? "Retry fetch" : UI_COPY.feedback.clickToRetry,
+      retryLabel: isQuotaRetryMigrate
+        ? `Retry on ${activeSlotNickname}`
+        : retryMode === "fetch"
+          ? "Retry fetch"
+          : UI_COPY.feedback.clickToRetry,
       retryAction: () => {
+        if (isQuotaRetryMigrate && lastFailedSubmitPayload) {
+          void handleChatSubmit({
+            ...lastFailedSubmitPayload,
+            requestId: generateRequestId(),
+            migrateToActiveSlot: true,
+          });
+          return;
+        }
         if (retryMode === "fetch" && failedCid) {
           const turnsNow = turnRenderer?.getTurns?.() || [];
           const failedTurn = turnsNow.find((t) => Number(t.turnIndex) === Number(modelTurnIndex));

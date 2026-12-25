@@ -41,6 +41,63 @@ export function pickPreselectedSlotTarget(slots = []) {
   return String(selectable[0].target || "");
 }
 
+function formatResetClock(isoStr) {
+  if (!isoStr) return "";
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function formatAgeShort(fetchedAtIso, nowMs = Date.now()) {
+  if (!fetchedAtIso) return "";
+  const ts = Date.parse(fetchedAtIso);
+  if (!Number.isFinite(ts)) return "";
+  const diffMin = Math.floor(Math.max(0, nowMs - ts) / 60_000);
+  if (diffMin < 5) return "";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+export function formatSlotQuotaSummary(quota, status = "", nowMs = Date.now()) {
+  const effectiveStatus = String(status || quota?.status || "").toLowerCase();
+  if (quota?.supported === false || effectiveStatus === "unsupported") {
+    return { text: "Usage not tracked", exhausted: false, stale: false, unsupported: true, pending: false };
+  }
+  if (quota?.fiveHour) {
+    const five = quota.fiveHour;
+    const weekly = quota.weekly;
+    const fiveExhausted = Boolean(five.exhausted || Number(five.leftPct) <= 0);
+    const weeklyExhausted = Boolean(weekly && (weekly.exhausted || Number(weekly.leftPct) <= 0));
+    const exhausted = fiveExhausted || weeklyExhausted;
+    const age = quota.stale || formatAgeShort(quota.fetchedAt, nowMs) ? formatAgeShort(quota.fetchedAt, nowMs) : "";
+    let text = "";
+    if (exhausted) {
+      const resetAt = weeklyExhausted ? weekly?.resetAt : five?.resetAt || quota.blockedUntil;
+      const clock = formatResetClock(resetAt);
+      const fiveLabel = fiveExhausted && clock ? `5h 0% (resets ${clock})` : `5h ${five.leftPct}%`;
+      const wkLabel = weekly
+        ? weeklyExhausted && !fiveExhausted && clock
+          ? `Wk 0% (resets ${clock})`
+          : `Wk ${weekly.leftPct}%`
+        : "Wk —";
+      text = `${fiveLabel} · ${wkLabel}`;
+    } else {
+      text = `5h ${five.leftPct}% · Wk ${weekly?.leftPct ?? "—"}%`;
+    }
+    if (age) text += ` · ${age}`;
+    return { text, exhausted, stale: Boolean(age), unsupported: false, pending: false };
+  }
+  if (effectiveStatus === "pending") {
+    return { text: "Checking usage…", exhausted: false, stale: false, unsupported: false, pending: true };
+  }
+  return { text: "", exhausted: false, stale: false, unsupported: false, pending: false };
+}
+
 export function createSlotPicker({
   doc = globalThis.document,
   slots = [],
@@ -289,7 +346,10 @@ export function createSlotPicker({
       const sub = doc.createElement("span");
       sub.className = "gem-slot-sub";
       const loc = slot.isRemote ? (String(slot.nodeName || "").trim() || "Remote") : "";
-      sub.textContent = (loc ? `${loc} · ` : "") + meta.label + (slot.quota?.fiveHour ? ` · 5h ${slot.quota.fiveHour.leftPct}% · Wk ${slot.quota.weekly?.leftPct ?? "—"}%` : "");
+      const qSummary = formatSlotQuotaSummary(slot.quota, slot.quotaStatus || "");
+      sub.textContent = (loc ? `${loc} · ` : "") + meta.label + (qSummary.text ? ` · ${qSummary.text}` : "");
+      if (qSummary.exhausted) sub.classList.add("is-quota-exhausted");
+      if (qSummary.stale) sub.classList.add("is-quota-stale");
 
       body.appendChild(topRow);
       body.appendChild(sub);
@@ -318,7 +378,7 @@ export function createSlotPicker({
       });
 
       listEl.appendChild(btn);
-      cards.push({ el: btn, slot, target, disabledFlag });
+      cards.push({ el: btn, subEl: sub, slot, target, disabledFlag, metaLabel: meta.label, locPrefix: loc ? `${loc} · ` : "" });
     }
 
     syncCardStates();
@@ -401,6 +461,39 @@ export function createSlotPicker({
     onSelect?.(selected, currentSlots.find((s) => String(s.target || "") === selected) || null);
   }
 
+  function updateSlotQuota(target, quota, status = "") {
+    const cleanTarget = String(target || "").trim();
+    if (!cleanTarget) return;
+    const slotObj = currentSlots.find((s) => String(s.target || "") === cleanTarget);
+    if (slotObj) {
+      if (quota !== undefined && quota !== null) slotObj.quota = quota;
+      if (status) slotObj.quotaStatus = status;
+    }
+    const card = cards.find((c) => c.target === cleanTarget);
+    if (!card?.subEl) return;
+    const effectiveQuota = quota !== undefined && quota !== null ? quota : card.slot?.quota;
+    const effectiveStatus = status || card.slot?.quotaStatus || "";
+    const qSummary = formatSlotQuotaSummary(effectiveQuota, effectiveStatus);
+    card.subEl.textContent =
+      (card.locPrefix || "") + (card.metaLabel || "") + (qSummary.text ? ` · ${qSummary.text}` : "");
+    card.subEl.classList.toggle("is-quota-exhausted", Boolean(qSummary.exhausted));
+    card.subEl.classList.toggle("is-quota-stale", Boolean(qSummary.stale));
+    if (card.slot) {
+      if (quota !== undefined && quota !== null) card.slot.quota = quota;
+      if (status) card.slot.quotaStatus = status;
+    }
+  }
+
+  function setQuotaChecking(checking) {
+    if (!checking) return;
+    for (const card of cards) {
+      if (card.disabledFlag || card.slot?.isRemote) continue;
+      if (!card.slot?.quota?.fiveHour && card.slot?.quota?.supported !== false) {
+        updateSlotQuota(card.target, card.slot?.quota, "pending");
+      }
+    }
+  }
+
   function getSelectedTarget() {
     return selected;
   }
@@ -424,6 +517,8 @@ export function createSlotPicker({
     focusSelected,
     setBusy,
     setSlots,
+    updateSlotQuota,
+    setQuotaChecking,
     updateScrollableState,
     destroy,
   };
