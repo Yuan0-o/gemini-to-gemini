@@ -275,22 +275,6 @@ non-root user, `Restart=always`). Adjust `User`, `WorkingDirectory`, and
 paths, copy both to `/etc/systemd/system/`, then
 `systemctl enable --now gemini-xvfb gemini-platform`.
 
-### Windows (PowerShell)
-
-```powershell
-git clone <this-repo-url>
-cd gemini-to-gemini
-npm --prefix web install; npm --prefix web run build
-npm --prefix server install; npx --prefix server playwright install chromium
-
-$env:ADMIN_INIT_USER = "your_admin"
-$env:ADMIN_INIT_PASSWORD = "your_strong_password"
-npm run start:server
-```
-
-Windows runs the Playwright Chromium path (`CHROME_NATIVE_X11=0`); Linux
-with native Chrome + X11 is the better-supported production setup.
-
 ## 8. Data, backup, upgrade, rollback
 
 **Data layout** (everything under `DATA_DIR` / the `/app/data` volume):
@@ -352,8 +336,8 @@ Operational consequences:
   before retrying — a failed test job means no image was published.
 - Deploy by immutable `sha-` tag, not `latest`, so the running version is
   always identifiable and rollback is a tag change.
-- The repository and GHCR package are private; build machines and
-  deployment hosts need authenticated pulls (`read:packages`).
+- The repository is public, but the GHCR package is private; build
+  machines and deployment hosts need authenticated pulls (`read:packages`).
 
 ## 10. Development and tests
 
@@ -409,8 +393,9 @@ npm run start         # start the server (needs web/dist built)
   firewalled or reachable only through your reverse proxy/CDN.
 - Treat `data/` — especially slot Chrome profiles — as credential
   material: restricted permissions, encrypted backups, never in Git.
-- Keep the repository and container image private; deployment hosts pull
-  with a least-privilege `read:packages` token.
+- The container image is private; deployment hosts pull with a
+  least-privilege `read:packages` token. Never commit credentials,
+  slot profiles, or `data/` to the (public) repository.
 - Do not expose slave-node admin ports to the Internet; use a private
   network or IP-allowlisted HTTPS.
 - Rotate any credential that has appeared in chat, logs, or screenshots

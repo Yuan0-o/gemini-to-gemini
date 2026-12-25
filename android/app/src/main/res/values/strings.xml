@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">GTG</string>
-    <string name="share_label">发送给 GTG</string>
-    <string name="open_with_label">用 GTG 打开</string>
-    <string name="shortcut_change_server">切换服务器地址</string>
-</resources>
