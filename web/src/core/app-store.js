@@ -5,6 +5,7 @@
  */
 
 import {
+  accountTierLabel,
   coerceModelForTier,
   coerceTaskModel,
   filterModelsForTier,
@@ -159,21 +160,30 @@ export function tierFromSlotStatus(slotStatus) {
   );
 }
 
+function normalizeSlotKey(raw) {
+  return String(raw || "").trim().replace(/^local:/i, "");
+}
+
 export function effectiveTierFromState(state) {
+  const activeSlotTier = tierFromSlotStatus(state?.slotStatus);
   if (state?.cid && !state?.isTemporary) {
+    const activeId = normalizeSlotKey(
+      state?.slotStatus?.slotId || state?.slotStatus?.id || state?.activeSlotTarget || state?.user?.slotId || ""
+    );
+    const originId = normalizeSlotKey(state?.activeConvOriginSlotId || "");
+    const isCrossSlot = Boolean(originId && activeId && originId !== activeId);
     const convTier = normalizeAccountTier(state.activeConvSlotTier || "");
-    if (convTier) return convTier;
-    if (state.activeConvOriginSlotId && Array.isArray(state.allowedSlots)) {
-      const origin = String(state.activeConvOriginSlotId || "").trim();
-      const match = state.allowedSlots.find((s) => {
-        const t = String(s?.target || "").trim();
-        return t === origin || t === `local:${origin}`;
-      });
-      const slotTier = normalizeAccountTier(match?.tier || "");
-      if (slotTier) return slotTier;
+    const allowedMatchTier = (() => {
+      if (!originId || !Array.isArray(state.allowedSlots)) return "";
+      const match = state.allowedSlots.find((s) => normalizeSlotKey(s?.target) === originId);
+      return normalizeAccountTier(match?.tier || "");
+    })();
+    if (isCrossSlot) {
+      return convTier || allowedMatchTier || activeSlotTier;
     }
+    return activeSlotTier || convTier || allowedMatchTier;
   }
-  return tierFromSlotStatus(state?.slotStatus);
+  return activeSlotTier;
 }
 
 function slotBlocksNewTask(slotStatus, role, tier) {
@@ -937,10 +947,20 @@ export function createAppStore(options = {}) {
     // Only carry over for the same slot — a switch must never inherit metadata.
     const prev = state.slotStatus;
     if (next && typeof next === "object" && prev && typeof prev === "object") {
-      const idOf = (s) => String(s?.slotId || s?.id || s?.target || "").trim();
-      const sameSlot = !idOf(next) || !idOf(prev) || idOf(next) === idOf(prev);
+      const idOf = (s) => normalizeSlotKey(s?.slotId || s?.id || s?.target);
+      const prevId = idOf(prev);
+      const nextId = idOf(next);
+      const activeId = normalizeSlotKey(state.activeSlotTarget || state.user?.slotId);
+      const sameSlot =
+        prevId && nextId
+          ? prevId === nextId
+          : !prevId && !nextId
+            ? true
+            : prevId
+              ? !activeId || prevId === activeId
+              : !activeId || nextId === activeId;
       if (sameSlot) {
-        if (!tierFromSlotStatus(next)) {
+        if (next.googleSignedIn !== false && !tierFromSlotStatus(next)) {
           const prevTier = tierFromSlotStatus(prev);
           if (prevTier) {
             next = {
@@ -1007,9 +1027,17 @@ export function createAppStore(options = {}) {
         nextModel = sanitizeModelId(state.model, effectiveTier);
       }
     }
+    const resolvedActiveId = normalizeSlotKey(
+      next?.slotId || next?.id || next?.target || state.activeSlotTarget || state.user?.slotId || ""
+    );
+    const originId = normalizeSlotKey(state.activeConvOriginSlotId || "");
+    const isSameSlotConv = Boolean(
+      state.cid && !state.isTemporary && (!originId || !resolvedActiveId || originId === resolvedActiveId)
+    );
     const patch = {
       slotStatus: next,
       ...(tier ? { models: filterModelsForTier(state.models, tier) } : {}),
+      ...(tier && isSameSlotConv ? { activeConvSlotTier: tier } : {}),
       ...(effectiveTier && nextModel !== state.model ? { model: nextModel } : {}),
     };
     if (state.mode === "task") {
@@ -1607,8 +1635,25 @@ export function createAppStore(options = {}) {
     const cleanTier = normalizeAccountTier(tier);
     const nextSlotStatus =
       cleanTier && state.slotStatus
-        ? { ...state.slotStatus, accountTier: cleanTier }
+        ? {
+            ...state.slotStatus,
+            accountTier: cleanTier,
+            googleTier: accountTierLabel(cleanTier),
+            health: {
+              ...(state.slotStatus.health || {}),
+              accountTier: cleanTier,
+              googleTier: accountTierLabel(cleanTier),
+            },
+          }
         : state.slotStatus;
+    const isSameSlotConv = (() => {
+      if (!state.cid || state.isTemporary) return false;
+      const activeId = normalizeSlotKey(
+        nextSlotStatus?.slotId || nextSlotStatus?.id || state.activeSlotTarget || state.user?.slotId || ""
+      );
+      const originId = normalizeSlotKey(state.activeConvOriginSlotId || "");
+      return !originId || !activeId || originId === activeId;
+    })();
     const effectiveTier = effectiveTierFromState({
       ...state,
       slotStatus: nextSlotStatus,
@@ -1640,6 +1685,7 @@ export function createAppStore(options = {}) {
       models: Array.isArray(models) ? filterModelsForTier(models, tier) : [],
       ...(nextModel !== state.model ? { model: nextModel } : {}),
       ...(cleanTier && state.slotStatus ? { slotStatus: nextSlotStatus } : {}),
+      ...(cleanTier && isSameSlotConv ? { activeConvSlotTier: cleanTier } : {}),
     });
   }
 

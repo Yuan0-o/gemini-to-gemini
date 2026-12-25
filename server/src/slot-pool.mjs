@@ -95,8 +95,10 @@ import {
   accountTierLabel,
   coerceModelForTier,
   filterModelsForTier,
+  inferTierFromModels,
   modelsForTier,
   normalizeAccountTier,
+  parseUsagePlanTier,
   resolveAccountTier,
 } from "./model-tier.mjs";
 import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
@@ -122,10 +124,79 @@ export const GEMINI_APP_URL = "https://gemini.google.com/app";
 export const DEFAULT_COOKIE_SNAPSHOT_TTL_MS = 60_000;
 export const DEFAULT_HEALTH_CACHE_TTL_MS = 60_000;
 export const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
+export const DEFAULT_TIER_SIGNAL_TTL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_POST_LOGIN_TIER_PROBE_DELAY_MS = 2_000;
 export const DEFAULT_MAX_SLOT_QUEUE = 30;
 export const MAX_TEMP_SESSION_IDS = 256;
 export const MAX_OWNERSHIP_ENTRIES = 2000;
 export const SLOT_ERROR_CODES = RELAY_ERROR_CODES;
+
+function normalizeGoogleAccountIdentity(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "not signed in" || s === "google account active") return "";
+  const email = s.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+  return email ? email[0].toLowerCase() : s;
+}
+
+export function extractExplicitTierLabelInPage() {
+  const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
+  const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
+  const TIER_TEXT_RE =
+    /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
+  const direct = document.querySelector(
+    ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
+  );
+  if (direct) {
+    const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
+    if (txt && !UPSELL_RE.test(txt)) return txt;
+  }
+  const containers = Array.from(
+    document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
+  );
+  const isElVisible = (el) => {
+    if (!el || el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
+    if (typeof el.getBoundingClientRect === "function") {
+      const r = el.getBoundingClientRect();
+      if (r && r.width === 0 && r.height === 0) return false;
+    } else if (el.offsetParent === null) {
+      return false;
+    }
+    return true;
+  };
+  const cleanElText = (el) => {
+    try {
+      if (typeof el.cloneNode === "function") {
+        const clone = el.cloneNode(true);
+        const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
+        for (const ic of icons) ic.remove?.();
+        return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+      }
+    } catch {}
+    return String(el.textContent || "").replace(/\s+/g, " ").trim();
+  };
+  for (const container of containers) {
+    const candidates = Array.from(container.querySelectorAll("span, div, a, button, p"));
+    for (const el of candidates) {
+      if (
+        el.closest?.(
+          "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
+        )
+      ) {
+        continue;
+      }
+      if (!isElVisible(el)) continue;
+      const txt = cleanElText(el);
+      if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
+      const actionAncestor = el.closest?.("a, button, [role='button']");
+      const checkNode = actionAncestor || el;
+      const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
+      const href = String(checkNode.getAttribute?.("href") || "");
+      if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
+      return txt;
+    }
+  }
+  return "";
+}
 
 function isTaskConversationItem(it) {
   if (!it || typeof it !== "object") return false;
@@ -1099,7 +1170,19 @@ export class GeminiSlotRuntime {
     this._nativeChromeChild = null;
     this._nativeCdpBrowser = null;
     this._nativeCdpPort = 0;
-    this.cachedGoogleProfile = { displayName: "", tier: String(slotRow.account_tier || ""), taskModeAvailable: false };
+    const seededTier = normalizeAccountTier(slotRow.account_tier || "");
+    this.cachedGoogleProfile = {
+      displayName: "",
+      tier: "",
+      tierAt: 0,
+      usageTier: "",
+      usageTierAt: 0,
+      seededTier,
+      seededTierAt: seededTier ? pool.nowFn() : 0,
+      taskModeAvailable: false,
+    };
+    this._lastScrapedModels = null;
+    this._lastScrapedModelsAt = 0;
     this.lastRunningCids = [];
     this.lastHealth = {
       online: false,
@@ -1195,6 +1278,11 @@ export class GeminiSlotRuntime {
           await rt.page.waitForTimeout(1500);
           return rt.page.evaluate(readQuotaInPage);
         }, { timeoutMs: 30000 });
+        const onUsagePage = !snap?.url || /gemini\.google\.com\/usage/i.test(String(snap.url));
+        if (onUsagePage && snap?.text) {
+          const usageTier = parseUsagePlanTier(snap.text);
+          if (usageTier) this._setUsageTier(usageTier);
+        }
         const q = quotaFromSnapshot(snap, this.pool.nowFn());
         if (q) {
           this._quota = q; this._quotaAt = this.pool.nowFn();
@@ -1216,25 +1304,115 @@ export class GeminiSlotRuntime {
     })().finally(() => { this._quotaInFlight = null; });
     return this._quotaInFlight;
   }
-  getAccountTier() {
-    return resolveAccountTier(
-      this.cachedGoogleProfile?.tier || this.lastHealth?.googleTier || "",
-      this.lastModels?.models,
-    );
+  _isFreshSignal(ts) {
+    const ttl = Number(this.pool?.tierSignalTtlMs) || DEFAULT_TIER_SIGNAL_TTL_MS;
+    if (!ts) return true; // Allows unit tests setting cachedGoogleProfile.tier directly without timestamp
+    return this.pool.nowFn() - ts < ttl;
   }
 
-  _persistAccountTier(tier) {
-    const clean = ["free", "plus", "pro", "ultra"].includes(String(tier || "").toLowerCase())
-      ? String(tier).toLowerCase() : "";
-    if (!clean) return;
-    if (this.lastHealth) {
+  _hasFreshAuthoritativeTier() {
+    const p = this.cachedGoogleProfile || {};
+    const explicit = normalizeAccountTier(p.tier || "");
+    if (explicit && this._isFreshSignal(p.tierAt)) return true;
+    const usage = normalizeAccountTier(p.usageTier || "");
+    if (usage && this._isFreshSignal(p.usageTierAt)) return true;
+    return false;
+  }
+
+  getAccountTier() {
+    const p = this.cachedGoogleProfile || {};
+    // 1. Explicit DOM plan label (highest precedence)
+    const explicit = normalizeAccountTier(p.tier || "");
+    if (explicit && this._isFreshSignal(p.tierAt)) return explicit;
+    // 2. Authoritative /usage page plan
+    const usage = normalizeAccountTier(p.usageTier || "");
+    if (usage && this._isFreshSignal(p.usageTierAt)) return usage;
+    // 3. Live menu inference (capped at Pro; uses raw scraped models first, never backfilled)
+    const rawModels = Array.isArray(this._lastScrapedModels)
+      ? this._lastScrapedModels
+      : this.lastModels?.models;
+    const inferred = inferTierFromModels(rawModels);
+    const seeded = normalizeAccountTier(p.seededTier || "");
+    const seededFresh = Boolean(seeded && this._isFreshSignal(p.seededTierAt));
+    if (inferred) {
+      // Menu inference caps at Pro; preserve authoritative Ultra DB seed while compatible with Pro menu
+      if (seededFresh && seeded === "ultra" && inferred === "pro") return "ultra";
+      return inferred;
+    }
+    // 4. Cold-boot DB seed fallback
+    return seededFresh ? seeded : "";
+  }
+
+  _syncHealthTierDisplay(tier = this.getAccountTier()) {
+    const clean = normalizeAccountTier(tier);
+    if (this.lastHealth && typeof this.lastHealth === "object") {
       this.lastHealth.accountTier = clean;
       this.lastHealth.googleTier = accountTierLabel(clean);
+      this.lastHealth.taskModeAvailable = this.effectiveTaskModeAvailable();
     }
+  }
+
+  _persistAccountTier(tier, { authoritative = false } = {}) {
+    const clean = normalizeAccountTier(tier);
+    this._syncHealthTierDisplay(clean);
+    if (!authoritative || !clean) return;
     try {
       this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = ? WHERE id = ? AND account_tier != ?")
         .run(clean, this.slotId, clean);
     } catch {}
+  }
+
+  _setExplicitTier(rawTier) {
+    const clean = normalizeAccountTier(rawTier);
+    if (!clean) return "";
+    const now = this.pool.nowFn();
+    this.cachedGoogleProfile.tier = clean;
+    this.cachedGoogleProfile.tierAt = now;
+    this.cachedGoogleProfile.seededTier = "";
+    this.cachedGoogleProfile.seededTierAt = 0;
+    this._persistAccountTier(clean, { authoritative: true });
+    return clean;
+  }
+
+  _setUsageTier(rawTier) {
+    const clean = normalizeAccountTier(rawTier);
+    if (!clean) return "";
+    const now = this.pool.nowFn();
+    this.cachedGoogleProfile.usageTier = clean;
+    this.cachedGoogleProfile.usageTierAt = now;
+    this.cachedGoogleProfile.seededTier = "";
+    this.cachedGoogleProfile.seededTierAt = 0;
+    const effective = this.getAccountTier() || clean;
+    this._persistAccountTier(effective, { authoritative: true });
+    return clean;
+  }
+
+  clearAccountTierCache({ clearDb = false } = {}) {
+    this.cachedGoogleProfile = {
+      ...(this.cachedGoogleProfile || {}),
+      tier: "",
+      tierAt: 0,
+      usageTier: "",
+      usageTierAt: 0,
+      seededTier: "",
+      seededTierAt: 0,
+    };
+    this._lastScrapedModels = null;
+    this._lastScrapedModelsAt = 0;
+    this.lastModels = null;
+    this.lastModelsAt = 0;
+    this._quota = null;
+    this._quotaAt = 0;
+    if (this.lastHealth && typeof this.lastHealth === "object") {
+      this.lastHealth.googleTier = "";
+      this.lastHealth.accountTier = "";
+    }
+    if (clearDb) {
+      try {
+        this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ? AND account_tier != ''")
+          .run(this.slotId);
+      } catch {}
+    }
   }
 
   coerceModel(model) {
@@ -3583,7 +3761,56 @@ export class GeminiSlotRuntime {
             bodyText
           );
         const nameEl = document.querySelector(".mavatar-user-name, bard-sidenav .user-name");
-        const tierEl = document.querySelector(".mavatar-tier-label, bard-sidenav .tier-label");
+        const extractTier = () => {
+          const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
+          const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
+          const TIER_TEXT_RE =
+            /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
+          const direct = document.querySelector(
+            ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
+          );
+          if (direct) {
+            const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
+            if (txt && !UPSELL_RE.test(txt)) return txt;
+          }
+          const containers = Array.from(
+            document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
+          );
+          const cleanElText = (el) => {
+            try {
+              if (typeof el.cloneNode === "function") {
+                const clone = el.cloneNode(true);
+                const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
+                for (const ic of icons) ic.remove?.();
+                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+              }
+            } catch {}
+            return String(el.textContent || "").replace(/\s+/g, " ").trim();
+          };
+          for (const container of containers) {
+            const candidates = Array.from(container.querySelectorAll("span, div, a, button, p"));
+            for (const el of candidates) {
+              if (
+                el.closest?.(
+                  "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
+                )
+              ) {
+                continue;
+              }
+              if (!isVis(el)) continue;
+              const txt = cleanElText(el);
+              if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
+              const actionAncestor = el.closest?.("a, button, [role='button']");
+              const checkNode = actionAncestor || el;
+              const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
+              const href = String(checkNode.getAttribute?.("href") || "");
+              if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
+              return txt;
+            }
+          }
+          return "";
+        };
+        const tierText = extractTier();
         const avatarImg =
           document.querySelector(
             'img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/ogw/"], img.mavatar-image[src*="googleusercontent.com"], a[aria-label*="Google Account"] img[src*="googleusercontent.com"], a[aria-label*="Google 账号"] img[src*="googleusercontent.com"], img.gb_Q[src*="googleusercontent.com"]'
@@ -3608,7 +3835,7 @@ export class GeminiSlotRuntime {
           googleAccount: acctLabel,
           hasAuthGateText,
           displayName: (nameEl?.textContent || "").trim(),
-          tier: (tierEl?.textContent || "").trim(),
+          tier: tierText,
           avatarUrl,
           currentModel,
         };
@@ -3629,10 +3856,20 @@ export class GeminiSlotRuntime {
     const signedIn = Boolean(authClass.isSignedIn && !captchaBlocked);
     if (signedIn) {
       this.consecutiveFailures = 0;
+      const prevAcctId = normalizeGoogleAccountIdentity(this.lastHealth?.googleAccount);
+      const nextAcctId = normalizeGoogleAccountIdentity(domInfo.googleAccount || authClass.googleAccount);
+      if (prevAcctId && nextAcctId && prevAcctId !== nextAcctId) {
+        this.clearAccountTierCache({ clearDb: true });
+        this.cachedGoogleProfile.displayName = "";
+        this.cachedGoogleProfile.avatarUrl = "";
+        this.cachedGoogleProfile.taskModeAvailable = false;
+        this.cachedGoogleProfile.taskModeNegative = false;
+        this.cachedGoogleProfile.taskModeNegativeAt = 0;
+        this.invalidateConvCache(null);
+      }
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
       if (domInfo.tier && !/^\s*(upgrade|get|try)\b/i.test(domInfo.tier) && !/升级/.test(domInfo.tier)) {
-        this.cachedGoogleProfile.tier = domInfo.tier;
-        this._persistAccountTier(this.getAccountTier());
+        this._setExplicitTier(domInfo.tier);
       }
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
@@ -3642,7 +3879,12 @@ export class GeminiSlotRuntime {
       const taskEvidence = await this.page.evaluate(detectTaskToggleInPage).catch(() => null);
       this._applyTaskEvidence(taskEvidence);
     } else {
-      this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
+      this.clearAccountTierCache({ clearDb: true });
+      this.cachedGoogleProfile.displayName = "";
+      this.cachedGoogleProfile.avatarUrl = "";
+      this.cachedGoogleProfile.taskModeAvailable = false;
+      this.cachedGoogleProfile.taskModeNegative = false;
+      this.cachedGoogleProfile.taskModeNegativeAt = 0;
       this.invalidateConvCache(null);
     }
 
@@ -3742,56 +3984,101 @@ export class GeminiSlotRuntime {
             if (!trigger) return null;
             const triggerText = (trigger.textContent || "").trim().replace(/\s+/g, " ");
             trigger.click();
-            await new Promise((r) => setTimeout(r, 350));
 
-            const menuRoot = document.querySelector('[data-test-id="gem-mode-menu"]') || document;
-            let modelEls = Array.from(menuRoot.querySelectorAll("gem-menu-item[data-mode-id]"));
-            if (modelEls.length === 0) {
-              modelEls = Array.from(menuRoot.querySelectorAll('[role="menuitemradio"]')).filter(
-                (el) => !el.closest(".cdk-overlay-popover") && !/^(low|medium|high|minimal|fast|balanced|deep|低|中|高|极简|快速|均衡|深度)\b/i.test((el.innerText || "").trim())
-              );
+            const findMenuItems = () => {
+              const root =
+                document.querySelector('[data-test-id="gem-mode-menu"]') ||
+                document.querySelector('.cdk-overlay-pane [role="menu"]') ||
+                document.querySelector('.cdk-overlay-container') ||
+                document;
+              let els = Array.from(root.querySelectorAll("gem-menu-item[data-mode-id]"));
+              if (els.length === 0) {
+                els = Array.from(root.querySelectorAll('[role="menuitemradio"]')).filter(
+                  (el) =>
+                    !el.closest(".cdk-overlay-popover") &&
+                    !/^(low|medium|high|minimal|fast|balanced|deep|低|中|高|极简|快速|均衡|深度)\b/i.test((el.innerText || "").trim())
+                );
+              }
+              return els;
+            };
+            let modelEls = findMenuItems();
+            const pollDeadline = Date.now() + 1500;
+            while (modelEls.length === 0 && Date.now() < pollDeadline) {
+              await new Promise((r) => setTimeout(r, 100));
+              modelEls = findMenuItems();
             }
+            if (modelEls.length > 0) {
+              await new Promise((r) => setTimeout(r, 150));
+              modelEls = findMenuItems();
+            }
+
+            const cleanItemText = (el) => {
+              try {
+                if (typeof el.cloneNode === "function") {
+                  const clone = el.cloneNode(true);
+                  const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
+                  for (const ic of icons) ic.remove?.();
+                  return String(clone.innerText ?? clone.textContent ?? "");
+                }
+              } catch {}
+              return String(el.innerText ?? el.textContent ?? "");
+            };
+
             const models = [];
             let activeModel = "";
             for (const el of modelEls) {
               const modeId = el.getAttribute("data-mode-id") || "";
-              const lines = (el.innerText || "")
+              const cleanLines = cleanItemText(el)
                 .split("\n")
                 .map((s) => s.trim())
                 .filter(Boolean);
+              const fallbackLines = String(el.innerText ?? el.textContent ?? "")
+                .split("\n")
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const lines = cleanLines.length > 0 ? cleanLines : fallbackLines;
               if (!lines.length) continue;
               const title = lines[0];
               const subtitle = lines[1] || "";
+              const fullText = lines.join(" ").toLowerCase();
               const radio = el.matches('[role="menuitemradio"]') ? el : el.querySelector('[role="menuitemradio"]');
               const checked =
                 el.getAttribute("aria-checked") === "true" ||
                 radio?.getAttribute("aria-checked") === "true" ||
                 el.classList.contains("selected");
-              const lowSub = `${subtitle} ${title}`.toLowerCase();
               let id = title.toLowerCase().replace(/[^a-z0-9]+/g, "-");
               let triggerLabel = title;
               let taskAllowed = true;
-              if (lowSub.includes("auto")) {
+              if (/\bauto\b|自动|自動/.test(fullText)) {
                 id = "auto";
                 triggerLabel = "Auto";
                 taskAllowed = false;
-              } else if (lowSub.includes("helium") || lowSub.includes("hydrogen")) {
+              } else if (fullText.includes("helium") || fullText.includes("hydrogen")) {
                 id = "helium";
                 triggerLabel = "Helium";
-              } else if (lowSub.includes("neon")) {
+              } else if (fullText.includes("neon")) {
                 id = "neon";
                 triggerLabel = "Neon";
-              } else if (lowSub.includes("carbon")) {
+              } else if (fullText.includes("carbon")) {
                 id = "carbon";
                 triggerLabel = "Carbon";
               }
-              const menuText = (el.innerText || "").toLowerCase();
+              const hasLockIcon = Array.from(
+                el.querySelectorAll?.("mat-icon, .material-icons, .google-material-symbols") || []
+              ).some((n) => /^lock(_outline)?$/i.test((n.textContent || "").trim()));
+              const hasUpsellLink = Boolean(
+                el.querySelector?.('a[href*="one.google.com"], a[href*="upgrade"], [data-test-id*="upsell"]')
+              );
+              const cls = `${String(el.className || "")} ${String(radio?.className || "")}`.toLowerCase();
               const locked =
                 el.getAttribute("aria-disabled") === "true" ||
                 radio?.getAttribute("aria-disabled") === "true" ||
                 el.hasAttribute("disabled") ||
-                /\b(disabled|locked)\b/.test(String(el.className || "").toLowerCase()) ||
-                /\b(upgrade|ultra only|pro only|plus only)\b|升级|仅限\s*(ultra|pro|plus)/.test(menuText);
+                Boolean(radio?.hasAttribute?.("disabled")) ||
+                hasLockIcon ||
+                hasUpsellLink ||
+                /\b(disabled|locked|upsell)\b/.test(cls) ||
+                /\b(upgrade|ultra only|pro only|plus only)\b|升级|仅限\s*(ultra|pro|plus)|需要\s*(ultra|pro|plus)/i.test(fullText);
               if (checked && !locked) activeModel = id;
               models.push({ id, modeId, triggerLabel, title, subtitle, taskAllowed, available: !locked, locked });
             }
@@ -3802,12 +4089,15 @@ export class GeminiSlotRuntime {
         await this.page.keyboard?.press?.("Escape").catch(() => {});
 
         const scrapedModels = Array.isArray(scraped?.models) ? scraped.models : [];
-        // Tier: explicit label scrape wins; upstream menu inference is a
-        // capped fallback (Neon => Pro, Helium => Plus, Auto => Free).
-        // Carbon in the menu is a locked upsell on Pro and must never
-        // infer Ultra, and inferred tiers are never cached as the
-        // account label.
-        const accountTier = resolveAccountTier(this.cachedGoogleProfile?.tier, scrapedModels);
+        if (scraped && scrapedModels.length >= 1) {
+          this._lastScrapedModels = scrapedModels;
+          this._lastScrapedModelsAt = this.pool.nowFn();
+        }
+        // Tier: explicit label scrape > /usage plan > live menu inference
+        // (capped at Pro) > cold-boot DB seed. Carbon in the menu is a
+        // locked upsell on Pro and must never infer Ultra, and inferred
+        // tiers are never persisted to SQLite.
+        const accountTier = this.getAccountTier();
         const tierModels = filterModelsForTier(scrapedModels, accountTier);
         const result =
           scraped && scrapedModels.length >= 1
@@ -3835,7 +4125,7 @@ export class GeminiSlotRuntime {
                 activeThinkingLevel: "balanced",
               };
 
-        this._persistAccountTier(accountTier);
+        this._syncHealthTierDisplay(accountTier);
         if (result.syncedFromUpstream) {
           this.lastModels = result;
           this.lastModelsAt = this.pool.nowFn();
@@ -3854,7 +4144,12 @@ export class GeminiSlotRuntime {
 
   markAuthExpired(reason = "The bound account's sign-in has expired. Please ask an administrator to verify it again.") {
     const msg = redactSensitiveErrorText(reason) || "The bound account's sign-in has expired. Please ask an administrator to verify it again.";
-    this.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
+    this.clearAccountTierCache({ clearDb: true });
+    this.cachedGoogleProfile.displayName = "";
+    this.cachedGoogleProfile.avatarUrl = "";
+    this.cachedGoogleProfile.taskModeAvailable = false;
+    this.cachedGoogleProfile.taskModeNegative = false;
+    this.cachedGoogleProfile.taskModeNegativeAt = 0;
     this.invalidateConvCache(null);
     this.lastError = msg;
     this.lastHealthAt = 0;
@@ -3865,6 +4160,7 @@ export class GeminiSlotRuntime {
       googleAccount: "",
       googleDisplayName: "",
       googleTier: "",
+      accountTier: "",
       googleAvatarUpstreamUrl: "",
       runningCids: [],
       lastCheckedAt: new Date(this.pool.nowFn()).toISOString(),
@@ -3933,6 +4229,13 @@ export class SlotPoolManager extends EventEmitter {
     this.cookieTtlMs = clamp(options.cookieTtlMs ?? DEFAULT_COOKIE_SNAPSHOT_TTL_MS, 1000, 10 * 60_000);
     this.healthTtlMs = clamp(options.healthTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS, 500, 5 * 60_000);
     this.modelsTtlMs = clamp(options.modelsTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS, 1000, 30 * 60_000);
+    this.tierSignalTtlMs = Math.max(1000, Number(options.tierSignalTtlMs ?? DEFAULT_TIER_SIGNAL_TTL_MS) || DEFAULT_TIER_SIGNAL_TTL_MS);
+    const rawProbeDelay = options.postLoginTierProbeDelayMs;
+    this.postLoginTierProbeDelayMs =
+      rawProbeDelay !== undefined && rawProbeDelay !== null && Number.isFinite(Number(rawProbeDelay))
+        ? Math.max(0, Number(rawProbeDelay))
+        : DEFAULT_POST_LOGIN_TIER_PROBE_DELAY_MS;
+    this._postLoginProbeTimers = new Map();
     this.nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
 
     this._hasCustomLauncher = typeof options.launchContextFn === "function";
@@ -5311,6 +5614,7 @@ export class SlotPoolManager extends EventEmitter {
         return rt.getStatusSnapshot();
       }
       const loginLocked = this.loginLocks.has(row.id);
+      const persistedTier = normalizeAccountTier(row.account_tier || "");
       return {
         id: row.id,
         slotId: row.id,
@@ -5325,7 +5629,8 @@ export class SlotPoolManager extends EventEmitter {
         signedIn: false,
         googleAccount: "",
         googleDisplayName: "",
-        googleTier: "",
+        googleTier: accountTierLabel(persistedTier),
+        accountTier: persistedTier,
         loginLocked,
         loginInProgress: loginLocked,
         queueDepth: 0,
@@ -5378,6 +5683,7 @@ export class SlotPoolManager extends EventEmitter {
     }
 
     // Step 1 (immediate, pre-lock): mark login-locked synchronously so concurrent enqueue calls fail fast
+    this._cancelPostLoginTierProbe(id);
     this.loginLocks.add(id);
     const immediateRt = this.runtimes.get(id);
     if (immediateRt) {
@@ -5431,6 +5737,51 @@ export class SlotPoolManager extends EventEmitter {
     return null;
   }
 
+  _cancelPostLoginTierProbe(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id || !this._postLoginProbeTimers) return;
+    const timer = this._postLoginProbeTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this._postLoginProbeTimers.delete(id);
+    }
+  }
+
+  _schedulePostLoginTierProbe(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id || this._shuttingDown) return;
+    this._cancelPostLoginTierProbe(id);
+    const delayMs = Math.max(0, Number(this.postLoginTierProbeDelayMs ?? DEFAULT_POST_LOGIN_TIER_PROBE_DELAY_MS) || 0);
+    const timer = setTimeout(() => {
+      this._postLoginProbeTimers?.delete(id);
+      const rt = this.runtimes.get(id);
+      if (!rt || this._shuttingDown || rt.disposed || !rt.enabled || rt.isLoginLocked() || rt.busy) return;
+      void (async () => {
+        try {
+          await rt.checkHealth({ force: true }).catch(() => {});
+          if (this._shuttingDown || rt.disposed || rt.isLoginLocked()) return;
+          await rt.getModels({ force: true }).catch(() => {});
+          if (this._shuttingDown || rt.disposed || rt.isLoginLocked()) return;
+          if (!rt._hasFreshAuthoritativeTier()) {
+            await rt.getQuota({ refresh: true }).catch(() => {});
+          }
+        } catch {}
+      })();
+    }, delayMs);
+    timer.unref?.();
+    this._postLoginProbeTimers.set(id, timer);
+  }
+
+  clearSlotPersistedTier(slotId) {
+    const id = String(slotId ?? "").trim();
+    if (!id) return;
+    this._cancelPostLoginTierProbe(id);
+    try {
+      this.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ? AND account_tier != ''")
+        .run(id);
+    } catch {}
+  }
+
   async resumeSlotAfterLogin(slotId, options = {}) {
     const id = String(slotId ?? "").trim();
     if (!id) {
@@ -5446,8 +5797,12 @@ export class SlotPoolManager extends EventEmitter {
           ? options.verifiedLogin
           : null;
 
+      if (verifiedLogin) {
+        this.clearSlotPersistedTier(id);
+      }
+
       if ((!rt || rt.disposed) && row && verifiedLogin) {
-        rt = new GeminiSlotRuntime(row, this);
+        rt = new GeminiSlotRuntime({ ...row, account_tier: "" }, this);
         this.runtimes.set(id, rt);
       }
 
@@ -5465,6 +5820,20 @@ export class SlotPoolManager extends EventEmitter {
         }
 
         if (verifiedLogin) {
+          rt.clearAccountTierCache({ clearDb: true });
+          rt.cachedGoogleProfile.displayName = "";
+          rt.cachedGoogleProfile.avatarUrl = "";
+          rt.cachedGoogleProfile.taskModeAvailable = false;
+          rt.cachedGoogleProfile.taskModeNegative = false;
+          rt.cachedGoogleProfile.taskModeNegativeAt = 0;
+
+          if (verifiedLogin.googleTier) {
+            rt._setExplicitTier(verifiedLogin.googleTier);
+          }
+          if (verifiedLogin.usageTier) {
+            rt._setUsageTier(verifiedLogin.usageTier);
+          }
+
           const nowMs = this.nowFn();
           const checkedAtIso = String(verifiedLogin.checkedAt || new Date(nowMs).toISOString());
           const verifiedAccount = String(verifiedLogin.googleAccount || "").trim();
@@ -5474,6 +5843,7 @@ export class SlotPoolManager extends EventEmitter {
               : rt.lastHealth?.googleAccount && rt.lastHealth.googleAccount.toLowerCase() !== "not signed in"
                 ? rt.lastHealth.googleAccount
                 : "Google Account Active";
+          const currentTier = rt.getAccountTier();
           rt.lastError = "";
           rt.consecutiveFailures = 0;
           rt.lastHealthAt = nowMs;
@@ -5484,9 +5854,15 @@ export class SlotPoolManager extends EventEmitter {
             proxyUrl: maskProxyUrl(rt.getProxyUrl()),
             googleSignedIn: true,
             googleAccount: nextAccount,
+            googleTier: accountTierLabel(currentTier),
+            accountTier: currentTier,
+            taskModeAvailable: rt.effectiveTaskModeAvailable(true),
             lastCheckedAt: checkedAtIso,
             error: null,
           };
+          if (!rt._hasFreshAuthoritativeTier() && options?.skipTierProbe !== true) {
+            this._schedulePostLoginTierProbe(id);
+          }
         } else {
           rt.lastHealthAt = 0;
         }
@@ -5514,6 +5890,7 @@ export class SlotPoolManager extends EventEmitter {
     if (!id) return { ok: true, slotId: "", stopped: false };
 
     return await this.withLifecycleLock(id, async () => {
+      this._cancelPostLoginTierProbe(id);
       const rt = this.runtimes.get(id);
       const row = this.getSlotRow(id);
       const profileDir = rt?.profileDir || row?.profile_dir || "";
@@ -5539,14 +5916,21 @@ export class SlotPoolManager extends EventEmitter {
     }
 
     return await this.withLifecycleLock(id, async () => {
+      this._cancelPostLoginTierProbe(id);
       this.loginLocks.delete(id);
       const rt = this.runtimes.get(id);
       const row = this.getSlotRow(id);
       const profileDir = rt?.profileDir || row?.profile_dir || "";
 
+      this.clearSlotPersistedTier(id);
       if (rt) {
         rt._loginLocked = false;
-        rt.cachedGoogleProfile = { displayName: "", tier: "", avatarUrl: "", taskModeAvailable: false };
+        rt.clearAccountTierCache({ clearDb: true });
+        rt.cachedGoogleProfile.displayName = "";
+        rt.cachedGoogleProfile.avatarUrl = "";
+        rt.cachedGoogleProfile.taskModeAvailable = false;
+        rt.cachedGoogleProfile.taskModeNegative = false;
+        rt.cachedGoogleProfile.taskModeNegativeAt = 0;
         rt.lastError = "";
         rt.consecutiveFailures = 0;
         rt.lastHealthAt = 0;
@@ -5559,6 +5943,7 @@ export class SlotPoolManager extends EventEmitter {
           googleAccount: "",
           googleDisplayName: "",
           googleTier: "",
+          accountTier: "",
           googleAvatarUpstreamUrl: "",
           runningCids: [],
           lastCheckedAt: null,
@@ -5654,6 +6039,12 @@ export class SlotPoolManager extends EventEmitter {
 
   async shutdownAll() {
     this._shuttingDown = true;
+    if (this._postLoginProbeTimers) {
+      for (const timer of this._postLoginProbeTimers.values()) {
+        clearTimeout(timer);
+      }
+      this._postLoginProbeTimers.clear();
+    }
     if (this._idleTimer) {
       clearInterval(this._idleTimer);
       this._idleTimer = null;
@@ -5843,6 +6234,9 @@ export class SlotPoolManager extends EventEmitter {
         const health = await rt.checkHealth({ force: true });
         // Pre-warm models & sidebar conversations right after boot so first visitor loads in <20ms
         await rt.getModels({ force: false }).catch(() => {});
+        if (health?.googleSignedIn && !rt._hasFreshAuthoritativeTier()) {
+          void rt.getQuota({ refresh: false }).catch(() => {});
+        }
         const listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
         if (this.localTextCache?.enabled && listRes && Array.isArray(listRes.items)) {
           this.localTextCache.saveConversationList(row.id, listRes);

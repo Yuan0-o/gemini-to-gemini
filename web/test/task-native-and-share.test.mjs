@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createAppStore } from "../src/core/app-store.js";
+import { createAppStore, effectiveTierFromState } from "../src/core/app-store.js";
 import { createApiClient } from "../src/core/api-client.js";
 import { createTaskPanel } from "../src/features/task-panel.js";
 import { createTurnRenderer } from "../src/render/turn-renderer.js";
@@ -444,4 +444,53 @@ test("main.js openConversation & boot wiring: authoritative Task reconciliation,
   assert.match(src, /detectedMode\s*!==\s*"task"\s*&&\s*hasGeneratedImages/);
   assert.match(src, /mobileModelCaretSpan\.hidden\s*=\s*!modelMenuUseful/);
   assert.match(src, /const effectiveTier\s*=\s*tierFromComposerState\(stNow\)\s*\|\|\s*accountTier/);
+});
+
+test("setSlotStatus missing slotId/signed-out guards + same-slot vs cross-slot effectiveTierFromState", () => {
+  const storage = memoryStorage();
+  const store = createAppStore({
+    doc: null,
+    win: null,
+    themeStorage: storage,
+    initialState: {
+      user: { id: "u1", username: "alice", role: "user", slotId: "s1" },
+      activeSlotTarget: "local:s1",
+    },
+  });
+
+  // Missing slotId when activeSlotTarget changed to local:s2 must NOT inherit s1's pro tier
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", googleSignedIn: true });
+  assert.equal(store.getState().slotStatus.accountTier, "pro");
+  store.setSlotSelectionState({ activeSlotTarget: "local:s2" });
+  store.setSlotStatus({ googleSignedIn: true, online: true });
+  assert.equal(store.getState().slotStatus.accountTier, undefined);
+
+  // Signed-out status must NOT carry over previous pro tier on the same slot
+  store.setSlotSelectionState({ activeSlotTarget: "local:s1" });
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", googleSignedIn: true });
+  store.setSlotStatus({ slotId: "s1", googleSignedIn: false });
+  assert.equal(store.getState().slotStatus.accountTier, undefined);
+
+  // Same-slot open conversation updates effectiveTierFromState when setSlotStatus / setModels lands
+  store.setSlotStatus({ slotId: "s1", accountTier: "plus", googleSignedIn: true });
+  store.setActiveConversation("c_same");
+  store.applyConversationContext({ cid: "c_same", originSlotId: "s1", accountTier: "plus" });
+  assert.equal(effectiveTierFromState(store.getState()), "plus");
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", googleSignedIn: true });
+  assert.equal(effectiveTierFromState(store.getState()), "pro");
+  assert.equal(store.getState().activeConvSlotTier, "pro");
+
+  store.setSlotStatus({ slotId: "s1", accountTier: "plus", googleSignedIn: true });
+  store.setActiveConversation("c_same2");
+  store.applyConversationContext({ cid: "c_same2", originSlotId: "s1", accountTier: "plus" });
+  store.setModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }], "pro");
+  assert.equal(effectiveTierFromState(store.getState()), "pro");
+  assert.equal(store.getState().activeConvSlotTier, "pro");
+  assert.equal(store.getState().slotStatus.googleTier, "Pro");
+
+  // Cross-slot conversation preserves its origin Ultra tier when active slot s1 updates to Pro
+  store.setActiveConversation("c_cross");
+  store.applyConversationContext({ cid: "c_cross", originSlotId: "s2", accountTier: "ultra" });
+  store.setSlotStatus({ slotId: "s1", accountTier: "pro", googleSignedIn: true });
+  assert.equal(effectiveTierFromState(store.getState()), "ultra");
 });

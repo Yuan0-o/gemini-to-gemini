@@ -8,7 +8,7 @@
 
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { UI_COPY } from "../core/ui-copy.js";
-import { accountTierLabel } from "../core/model-tier.js";
+import { accountTierLabel, normalizeAccountTier } from "../core/model-tier.js";
 import { createSlotPicker, slotStatusMeta } from "./slot-picker.js";
 import { THEME_OPTIONS } from "../core/theme-options.js";
 import {
@@ -2214,6 +2214,27 @@ export function createSidebar(options = {}) {
         } else {
           api.getQuota().then((r) => {
             const q = r?.quota;
+            const cleanTier = normalizeAccountTier(r?.accountTier || "");
+            if (cleanTier) {
+              const badgeText = accountTierLabel(cleanTier);
+              store.setSlotStatus({
+                ...(store.getState().slotStatus || {}),
+                ...(r?.slotId ? { slotId: r.slotId } : {}),
+                accountTier: cleanTier,
+                googleTier: badgeText,
+              });
+              const existingBadge = accountHeader.querySelector?.("[data-account-tier]");
+              if (existingBadge) {
+                existingBadge.setAttribute("data-account-tier", badgeText.toLowerCase());
+                existingBadge.textContent = badgeText;
+              } else if (badgeText) {
+                const tierBadge = doc.createElement("span");
+                tierBadge.className = "gem-ws-popover-tier-badge";
+                tierBadge.setAttribute("data-account-tier", badgeText.toLowerCase());
+                tierBadge.textContent = badgeText;
+                accountHeader.appendChild(tierBadge);
+              }
+            }
             settleQuota(() => {
               if (q?.fiveHour) {
                 usage.appendChild(quotaRow("Current usage", q.fiveHour, false));

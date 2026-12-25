@@ -3221,3 +3221,377 @@ test("findCachedGeneratedFile: exact filename wins over shifted fileIndex", () =
   assert.equal(findCachedGeneratedFile(files, { filename: "missing.pdf", fileIndex: 1 })?.fileId, "gf-deck");
   assert.equal(findCachedGeneratedFile(files, { filename: "missing.pdf", fileIndex: 9 }), null);
 });
+
+test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycle invalidation", async () => {
+  seedIsolatedFixture();
+  const readDbTier = (id) =>
+    String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = ?").get(id)?.account_tier || "");
+  const setDbTier = (id, t) =>
+    db.prepare("UPDATE gemini_slots SET account_tier = ? WHERE id = ?").run(t, id);
+
+  let fakeNow = Date.parse("2026-12-25T10:00:00Z");
+  let menuModels = [
+    { id: "auto", modeId: "m_auto", triggerLabel: "Auto", title: "Auto", subtitle: "", available: true, locked: false },
+    { id: "helium", modeId: "m_hel", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", available: true, locked: false },
+  ];
+  let launchCount = 0;
+
+  const makeMenuPage = () => ({
+    url: () => "https://gemini.google.com/app",
+    isClosed: () => false,
+    setDefaultTimeout: () => {},
+    on: () => {},
+    goto: async () => {},
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    keyboard: { press: async () => {} },
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("gem-mode-menu")) {
+        return { triggerText: "Auto", models: menuModels, activeModel: "auto" };
+      }
+      return null;
+    },
+  });
+
+  const makeCtx = () => {
+    const page = makeMenuPage();
+    return {
+      pages: () => [page],
+      newPage: async () => makeMenuPage(),
+      on: () => {},
+      cookies: async () => [],
+      storageState: async () => ({ cookies: [], origins: [] }),
+      close: async () => {},
+    };
+  };
+
+  setDbTier("slot-alpha", "");
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    nowFn: () => fakeNow,
+    tierSignalTtlMs: 6 * 60 * 60 * 1000,
+    launchContextFn: async () => {
+      launchCount += 1;
+      return makeCtx();
+    },
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+
+  try {
+    const rt = pool.getSlotRuntime("slot-alpha");
+    const ctx = makeCtx();
+    rt.context = ctx;
+    rt.page = ctx.pages()[0];
+    rt.lastHealth.googleSignedIn = true;
+
+    // 1. Inferred tier must NOT poison SQLite or lock lastHealth.googleTier
+    const m1 = await rt.getModels({ force: true });
+    assert.equal(m1.accountTier, "plus");
+    assert.equal(rt.getAccountTier(), "plus");
+    assert.equal(readDbTier("slot-alpha"), "", "inferred tier must never be persisted to DB");
+
+    menuModels = [
+      ...menuModels,
+      { id: "neon", modeId: "m_neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", available: true, locked: false },
+    ];
+    const m2 = await rt.getModels({ force: true });
+    assert.equal(m2.accountTier, "pro", "subsequent menu scrape immediately heals plus -> pro");
+    assert.equal(rt.getAccountTier(), "pro");
+    assert.equal(readDbTier("slot-alpha"), "");
+
+    // 2. Precedence: explicit DOM > usage > menu inference > DB seed
+    rt.cachedGoogleProfile.seededTier = "plus";
+    rt.cachedGoogleProfile.seededTierAt = fakeNow;
+    assert.equal(rt.getAccountTier(), "pro", "poisoned plus seed overridden by live pro menu");
+
+    rt.cachedGoogleProfile.seededTier = "ultra";
+    rt.cachedGoogleProfile.seededTierAt = fakeNow;
+    assert.equal(rt.getAccountTier(), "ultra", "ultra seed survives pro-capped menu scrape");
+
+    rt._setUsageTier("plus");
+    assert.equal(rt.getAccountTier(), "plus", "usage tier overrides menu inference and seed");
+    assert.equal(readDbTier("slot-alpha"), "plus");
+
+    rt._setExplicitTier("pro");
+    assert.equal(rt.getAccountTier(), "pro", "explicit DOM label overrides usage tier");
+    assert.equal(readDbTier("slot-alpha"), "pro");
+
+    // 3. Stale tier TTL expiration lets live menu inference take over
+    menuModels = [
+      { id: "auto", modeId: "m_auto", triggerLabel: "Auto", title: "Auto", subtitle: "", available: true, locked: false },
+      { id: "helium", modeId: "m_hel", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", available: true, locked: false },
+    ];
+    rt._lastScrapedModels = menuModels;
+    fakeNow += 6 * 60 * 60 * 1000 + 1000;
+    assert.equal(rt.getAccountTier(), "plus", "expired explicit/usage tier yields to live menu inference");
+
+    // 4. markAuthExpired clears DB, memory tier, lastHealth.accountTier, and lastModels
+    setDbTier("slot-alpha", "pro");
+    rt._setExplicitTier("pro");
+    rt.markAuthExpired("expired");
+    assert.equal(readDbTier("slot-alpha"), "");
+    assert.equal(rt.getAccountTier(), "");
+    assert.equal(rt.lastHealth.accountTier, "");
+    assert.equal(rt.lastModels, null);
+
+    // 5. resumeSlotAfterLogin with usageTier sets DB + memory synchronously with launchCount === 0
+    setDbTier("slot-alpha", "pro");
+    rt.lastHealth.googleAccount = "old@gmail.com";
+    await pool.resumeSlotAfterLogin("slot-alpha", {
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "new@gmail.com",
+        usageTier: "plus",
+        checkedAt: new Date(fakeNow).toISOString(),
+      },
+    });
+    assert.equal(launchCount, 0);
+    assert.equal(readDbTier("slot-alpha"), "plus");
+    assert.equal(rt.getAccountTier(), "plus");
+
+    // 6. resumeSlotAfterLogin with NO tier clears old occupant's DB tier
+    setDbTier("slot-alpha", "pro");
+    await pool.resumeSlotAfterLogin("slot-alpha", {
+      skipTierProbe: true,
+      verifiedLogin: {
+        googleSignedIn: true,
+        googleAccount: "another@gmail.com",
+        checkedAt: new Date(fakeNow).toISOString(),
+      },
+    });
+    assert.equal(launchCount, 0);
+    assert.equal(readDbTier("slot-alpha"), "");
+    assert.equal(rt.getAccountTier(), "");
+
+    // 7. resetSlot clears DB account_tier
+    setDbTier("slot-alpha", "pro");
+    await pool.resetSlot("slot-alpha");
+    assert.equal(readDbTier("slot-alpha"), "");
+  } finally {
+    await pool.shutdownAll();
+  }
+});
+
+test("_inspectHealthUnlocked occupant change clears stale tier, lastModels, and DB account_tier", async () => {
+  seedIsolatedFixture();
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const mock = createHealthInspectPageMock({
+    url: "https://gemini.google.com/app",
+    cookies: [
+      { name: "__Secure-1PSID", value: "g.a000valid-psid-value-1234567890", domain: ".google.com", path: "/", expires: futureExp },
+      { name: "SAPISID", value: "valid-sapisid-value-123456", domain: ".google.com", path: "/", expires: futureExp },
+    ],
+    bodyText: "Gemini",
+    elements: [
+      { tagName: "DIV", className: "ql-editor" },
+      {
+        tagName: "A",
+        attrs: {
+          "aria-label": "Google Account: New User (new@gmail.com)",
+          href: "https://accounts.google.com/SignOutOptions?hl=en&continue=https://gemini.google.com/app",
+        },
+      },
+    ],
+  });
+  db.prepare("UPDATE gemini_slots SET account_tier = 'pro' WHERE id = 'slot-alpha'").run();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => mock.context,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 12, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  try {
+    const rt = pool.getSlotRuntime("slot-alpha");
+    rt.context = mock.context;
+    rt.page = mock.page;
+    rt.lastHealth.googleSignedIn = true;
+    rt.lastHealth.googleAccount = "Google Account: Old User (old@gmail.com)";
+    rt._setExplicitTier("pro");
+    rt.lastModels = { models: [{ id: "auto" }, { id: "helium" }, { id: "neon" }] };
+
+    const health = await rt._inspectHealthUnlocked();
+    assert.equal(health.googleSignedIn, true);
+    assert.equal(health.accountTier, "");
+    assert.equal(rt.lastModels, null);
+    assert.equal(
+      String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = 'slot-alpha'").get()?.account_tier || ""),
+      "",
+    );
+  } finally {
+    await pool.shutdownAll();
+  }
+});
+
+test("getModels parses 3-line mat-icon Neon item and locked Carbon mat-icon without inferring Ultra", async () => {
+  seedIsolatedFixture();
+  const makeIconItem = ({ modeId, icon, lines, radioAttrs = {} }) => {
+    const makeIconNode = (text) => ({
+      tagName: "MAT-ICON",
+      textContent: text,
+      remove() {
+        this._removed = true;
+      },
+    });
+    const makeNode = (text, includeIcons) => {
+      const icons = icon ? [makeIconNode(icon)] : [];
+      return {
+        tagName: "GEM-MENU-ITEM",
+        className: "",
+        classList: { contains: () => false },
+        attrs: { "data-mode-id": modeId },
+        _icons: icons,
+        get innerText() {
+          const activeIcons = this._icons.filter((i) => !i._removed).map((i) => i.textContent);
+          return [...activeIcons, ...lines].join("\n");
+        },
+        get textContent() {
+          return this.innerText;
+        },
+        getAttribute(k) {
+          return this.attrs[k] ?? null;
+        },
+        hasAttribute(k) {
+          return Object.prototype.hasOwnProperty.call(this.attrs, k);
+        },
+        matches(sel) {
+          return sel === '[role="menuitemradio"]' && this.attrs.role === "menuitemradio";
+        },
+        querySelector(sel) {
+          if (sel === '[role="menuitemradio"]') {
+            return {
+              className: "",
+              getAttribute: (k) => radioAttrs[k] ?? null,
+              hasAttribute: (k) => Object.prototype.hasOwnProperty.call(radioAttrs, k),
+            };
+          }
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (includeIcons && sel.includes("mat-icon")) {
+            return this._icons.filter((i) => !i._removed);
+          }
+          return [];
+        },
+        cloneNode() {
+          return makeNode(text, true);
+        },
+        closest() {
+          return null;
+        },
+      };
+    };
+    return makeNode("", true);
+  };
+
+  const items = [
+    makeIconItem({ modeId: "m_auto", icon: "", lines: ["Auto", "Adapts to your needs"] }),
+    makeIconItem({ modeId: "m_neon", icon: "auto_awesome", lines: ["Deeper analysis", "4 Neon"] }),
+    makeIconItem({ modeId: "m_carbon", icon: "lock", lines: ["Code & complex work", "4 Carbon"] }),
+  ];
+  const trigger = { textContent: "Auto", click() {} };
+  const fakeDoc = {
+    querySelector(sel) {
+      if (sel.includes("bard-mode-menu-button")) return trigger;
+      if (sel.includes("gem-mode-menu")) {
+        return {
+          querySelectorAll: (s) => (s.includes("gem-menu-item") ? items : []),
+        };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const fakePage = {
+    url: () => "https://gemini.google.com/app",
+    isClosed: () => false,
+    setDefaultTimeout: () => {},
+    on: () => {},
+    keyboard: { press: async () => {} },
+    evaluate: async (fn) => {
+      const prevDoc = globalThis.document;
+      globalThis.document = fakeDoc;
+      try {
+        return await fn();
+      } finally {
+        globalThis.document = prevDoc;
+      }
+    },
+  };
+  const fakeCtx = {
+    pages: () => [fakePage],
+    newPage: async () => fakePage,
+    on: () => {},
+    cookies: async () => [],
+    storageState: async () => ({ cookies: [], origins: [] }),
+    close: async () => {},
+  };
+
+  db.prepare("UPDATE gemini_slots SET account_tier = '' WHERE id = 'slot-alpha'").run();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    launchContextFn: async () => fakeCtx,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  try {
+    const rt = pool.getSlotRuntime("slot-alpha");
+    rt.context = fakeCtx;
+    rt.page = fakePage;
+    const res = await rt.getModels({ force: true });
+    assert.equal(res.syncedFromUpstream, true);
+    assert.equal(res.accountTier, "pro");
+    assert.deepEqual(res.models.map((m) => m.id), ["auto", "helium", "neon"]);
+    const rawCarbon = rt._lastScrapedModels.find((m) => m.id === "carbon");
+    assert.equal(rawCarbon.locked, true);
+    assert.equal(rawCarbon.available, false);
+    const rawNeon = rt._lastScrapedModels.find((m) => m.id === "neon");
+    assert.equal(rawNeon.locked, false);
+  } finally {
+    await pool.shutdownAll();
+  }
+});
+
+test("getQuota records /usage plan tier even with no quota bars and ignores redirects off /usage", async () => {
+  seedIsolatedFixture();
+  db.prepare("UPDATE gemini_slots SET account_tier = '' WHERE id = 'slot-alpha'").run();
+  const pool = createSlotPool({
+    db,
+    cacheBaseDir: TMP_SHM_DIR,
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  try {
+    const rt = pool.getSlotRuntime("slot-alpha");
+    let snapToReturn = { vals: [], text: "Current plan\nGoogle AI Pro\n", url: "https://gemini.google.com/usage" };
+    rt.runConcurrentPageTask = async (fn) =>
+      fn({
+        page: {
+          goto: async () => {},
+          waitForTimeout: async () => {},
+          evaluate: async () => snapToReturn,
+        },
+      });
+    await rt.getQuota({ refresh: true });
+    assert.equal(rt.getAccountTier(), "pro");
+    assert.equal(
+      String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = 'slot-alpha'").get()?.account_tier || ""),
+      "pro",
+    );
+
+    // Redirect off /usage must NOT overwrite tier
+    snapToReturn = { vals: [], text: "Your plan: Google AI Ultra", url: "https://accounts.google.com/ServiceLogin" };
+    await rt.getQuota({ refresh: true });
+    assert.equal(rt.getAccountTier(), "pro");
+    assert.equal(
+      String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = 'slot-alpha'").get()?.account_tier || ""),
+      "pro",
+    );
+  } finally {
+    await pool.shutdownAll();
+  }
+});

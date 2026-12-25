@@ -16,6 +16,8 @@ import {
   hasValidGeminiAuthCookies,
   isGoogleAuthUrl,
 } from "./gemini-auth-state.mjs";
+import { normalizeAccountTier, parseUsagePlanTier } from "./model-tier.mjs";
+import { readQuotaInPage } from "./slot-quota.mjs";
 
 const GOOGLE_LOGIN_URL =
   "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1&continue=https%3A%2F%2Fgemini.google.com%2Fapp&followup=https%3A%2F%2Fgemini.google.com%2Fapp&ec=GAZAkgU&hl=en";
@@ -635,6 +637,59 @@ export async function inspectLoginPage(page, context) {
         }
       }
 
+      let googleTier = "";
+      if (onGemini) {
+        const UPSELL_RE = /\b(upgrade|get|try|unlock|subscribe|switch|compare|start\s+trial)\b|升级|试用|获取/i;
+        const UPSELL_HREF_RE = /upgrade|upsell|plans/i;
+        const TIER_TEXT_RE =
+          /^(?:(?:google\s+(?:one\s+)?ai|gemini)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*plan)?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
+        const direct = document.querySelector(
+          ".mavatar-tier-label, bard-sidenav .tier-label, side-navigation-v2 .tier-label, [data-test-id='tier-label'], [data-test-id='plan-badge'], [data-test-id='subscription-badge']"
+        );
+        if (direct) {
+          const txt = String(direct.textContent || "").replace(/\s+/g, " ").trim();
+          if (txt && !UPSELL_RE.test(txt)) googleTier = txt;
+        }
+        if (!googleTier) {
+          const cleanElText = (el) => {
+            try {
+              if (typeof el.cloneNode === "function") {
+                const clone = el.cloneNode(true);
+                const icons = clone.querySelectorAll?.("mat-icon, svg, i, .material-icons, .google-material-symbols") || [];
+                for (const ic of icons) ic.remove?.();
+                return String(clone.textContent || "").replace(/\s+/g, " ").trim();
+              }
+            } catch {}
+            return String(el.textContent || "").replace(/\s+/g, " ").trim();
+          };
+          const containers = Array.from(
+            document.querySelectorAll('header, bard-sidenav, side-navigation-v2, top-bar-actions, .top-bar, [role="banner"]')
+          );
+          for (const container of containers) {
+            for (const el of Array.from(container.querySelectorAll("span, div, a, button, p"))) {
+              if (
+                el.closest?.(
+                  "conversations-list, .conversations-container, input-area-v2, [data-test-id='bard-mode-menu-button'], [data-test-id='gem-mode-menu'], model-response, user-query"
+                )
+              ) {
+                continue;
+              }
+              if (!isVis(el)) continue;
+              const txt = cleanElText(el);
+              if (!txt || txt.length > 32 || !TIER_TEXT_RE.test(txt)) continue;
+              const actionAncestor = el.closest?.("a, button, [role='button']");
+              const checkNode = actionAncestor || el;
+              const checkText = `${String(checkNode.textContent || "")} ${String(checkNode.getAttribute?.("aria-label") || "")}`;
+              const href = String(checkNode.getAttribute?.("href") || "");
+              if (UPSELL_RE.test(checkText) || UPSELL_HREF_RE.test(href)) continue;
+              googleTier = txt;
+              break;
+            }
+            if (googleTier) break;
+          }
+        }
+      }
+
       return {
         url,
         title,
@@ -646,6 +701,7 @@ export async function inspectLoginPage(page, context) {
         hasSignInLink: Boolean(signInLink),
         hasAccountButton,
         googleAccount,
+        googleTier,
         hasAuthGateText,
         h1,
         subText,
@@ -664,12 +720,16 @@ export async function inspectLoginPage(page, context) {
     })
     .catch((e) => ({ error: e?.message || String(e), url: typeof page.url === "function" ? page.url() : "" }));
 
-  return classifyGeminiLoginState({
+  const classified = classifyGeminiLoginState({
     url: info.url || (typeof page.url === "function" ? page.url() : ""),
     title: info.title || "",
     cookies,
     domInfo: info,
   });
+  if (classified?.isSignedIn && info.googleTier) {
+    return { ...classified, googleTier: String(info.googleTier).trim() };
+  }
+  return classified;
 }
 
 function classifyLoginError(err, fallback = "Failed to start the remote sign-in browser. Please try again.") {
@@ -1520,6 +1580,7 @@ export class SlotLoginManager {
       String(verified?.url || "").trim() ||
       (session.page && typeof session.page.url === "function" ? String(session.page.url() || "") : "");
     const verifiedAccount = String(verified?.googleAccount || "").trim() || "Google Account Active";
+    const verifiedTier = normalizeAccountTier(verified?.googleTier || "");
     const checkedAt = new Date().toISOString();
 
     this._emitEvent(session, {
@@ -1531,10 +1592,30 @@ export class SlotLoginManager {
       session.context && typeof session.context.storageState === "function" && session.profileDir
     );
     let storageSaved = !storageRequired;
+    let usageTier = "";
     let resumeResult = null;
     try {
       if (storageRequired) {
         storageSaved = await this._persistSessionStorageState(session);
+      }
+      if (
+        storageSaved &&
+        !verifiedTier &&
+        session.context &&
+        typeof session.context.newPage === "function"
+      ) {
+        let usagePage = null;
+        try {
+          usagePage = await session.context.newPage();
+          await usagePage.goto("https://gemini.google.com/usage", { waitUntil: "domcontentloaded", timeout: 10_000 });
+          await usagePage.waitForTimeout?.(1200);
+          const snap = await usagePage.evaluate(readQuotaInPage);
+          if (/gemini\.google\.com\/usage/i.test(String(snap?.url || ""))) {
+            usageTier = parseUsagePlanTier(snap?.text || "");
+          }
+        } catch {} finally {
+          await usagePage?.close?.().catch(() => {});
+        }
       }
       await this._closeContextOnly(session, session.profileDir);
 
@@ -1568,6 +1649,8 @@ export class SlotLoginManager {
             verifiedLogin: {
               googleSignedIn: true,
               googleAccount: verifiedAccount,
+              googleTier: verifiedTier,
+              usageTier,
               url: verifiedUrl,
               checkedAt,
             },

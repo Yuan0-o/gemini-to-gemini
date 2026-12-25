@@ -52,7 +52,7 @@ import {
 } from "./render/turn-renderer.js";
 import { createComposer, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
-import { coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
+import { accountTierLabel, coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
 import { RENDER_VENDORS_READY_EVENT } from "./render/render-vendors.js";
 
@@ -331,7 +331,9 @@ function createAppController() {
         appStore.setSlotStatus({
           ...(st.slotStatus || {}),
           googleSignedIn: false,
-          health: { ...(st.slotStatus?.health || {}), googleSignedIn: false },
+          accountTier: "",
+          googleTier: "",
+          health: { ...(st.slotStatus?.health || {}), googleSignedIn: false, accountTier: "", googleTier: "" },
         });
         return;
       }
@@ -342,7 +344,9 @@ function createAppController() {
       appStore.setSlotStatus({
         ...(st.slotStatus || {}),
         googleSignedIn: false,
-        health: { ...(st.slotStatus?.health || {}), googleSignedIn: false },
+        accountTier: "",
+        googleTier: "",
+        health: { ...(st.slotStatus?.health || {}), googleSignedIn: false, accountTier: "", googleTier: "" },
       });
     },
     onSlotSelectionRequired: ({ revoked = false } = {}) => {
@@ -4949,7 +4953,8 @@ function createAppController() {
             const st = appStore.getState();
             appStore.setSlotStatus({
               ...(st.slotStatus || {}),
-              ...(accountTier ? { accountTier } : {}),
+              ...(res?.slotId ? { slotId: res.slotId } : {}),
+              ...(accountTier ? { accountTier, googleTier: accountTierLabel(accountTier) } : {}),
               ...(typeof res?.taskModePolicy === "string" && res.taskModePolicy
                 ? { taskModePolicy: res.taskModePolicy }
                 : {}),

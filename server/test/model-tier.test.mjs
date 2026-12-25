@@ -7,6 +7,7 @@ import {
   inferTierFromModels,
   modelsForTier,
   normalizeAccountTier,
+  parseUsagePlanTier,
   resolveAccountTier,
 } from "../src/model-tier.mjs";
 import { sanitizeRequestedModel } from "../src/workspace-routes.mjs";
@@ -76,4 +77,25 @@ test("legacy hydrogen aliases to helium", () => {
   const helium = filtered.find((m) => m.id === "helium");
   assert.equal(helium.triggerLabel, "Helium");
   assert.equal(helium.modeId, "abc123abc123");
+});
+
+test("normalizeAccountTier handles trial qualifiers and legacy Pro names", () => {
+  assert.equal(normalizeAccountTier("Google AI Pro (Free trial)"), "pro");
+  assert.equal(normalizeAccountTier("Google AI Pro · 免费试用"), "pro");
+  assert.equal(normalizeAccountTier("Google One AI Premium"), "pro");
+  assert.equal(normalizeAccountTier("Gemini Advanced"), "pro");
+  assert.equal(normalizeAccountTier("Google AI Pro · Upgrade to Ultra"), "pro");
+});
+
+test("parseUsagePlanTier extracts owned plan and rejects upsell-only text", () => {
+  assert.equal(
+    parseUsagePlanTier("Current plan\nGoogle AI Pro\nCurrent usage 12%\nUpgrade to Google AI Ultra"),
+    "pro",
+  );
+  assert.equal(parseUsagePlanTier("Your plan: Google AI Ultra\nCurrent usage 5%"), "ultra");
+  assert.equal(parseUsagePlanTier("当前方案：Google AI Plus\n升级到 Google AI Pro"), "plus");
+  assert.equal(parseUsagePlanTier("Google AI Pro · Family plan\nCurrent usage 0%"), "pro");
+  assert.equal(parseUsagePlanTier("Free\nUpgrade to Google AI Pro\nGet Google AI Ultra"), "free");
+  assert.equal(parseUsagePlanTier("Usage\nUpgrade to Google AI Pro\nGet Google AI Ultra"), "");
+  assert.equal(parseUsagePlanTier("Google AI Pro (Free trial)"), "pro");
 });

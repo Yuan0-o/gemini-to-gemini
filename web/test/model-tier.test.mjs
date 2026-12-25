@@ -23,6 +23,10 @@ test("tier matrix: Free=Auto, Plus=+Helium, Pro=+Neon, Ultra=+Carbon", () => {
 
 test("tier label parsing incl. Chinese variants", () => {
   assert.equal(normalizeAccountTier("Google AI Pro"), "pro");
+  assert.equal(normalizeAccountTier("Google AI Pro (Free trial)"), "pro");
+  assert.equal(normalizeAccountTier("Google AI Pro · 免费试用"), "pro");
+  assert.equal(normalizeAccountTier("Google One AI Premium"), "pro");
+  assert.equal(normalizeAccountTier("Gemini Advanced"), "pro");
   assert.equal(normalizeAccountTier("Ultra"), "ultra");
   assert.equal(normalizeAccountTier("Plus"), "plus");
   assert.equal(normalizeAccountTier("免费版"), "free");

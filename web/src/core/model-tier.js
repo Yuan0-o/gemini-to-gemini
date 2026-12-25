@@ -39,15 +39,17 @@ export function normalizeAccountTier(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
   if (ACCOUNT_TIERS.includes(s)) return s;
+  // Strip trial qualifiers so "Google AI Pro (Free trial)" does not match "free".
+  const cleaned = s.replace(/\bfree\s+trial\b|免费试用/gi, " ");
   // A label mentioning several plans (e.g. "Google AI Pro · Upgrade to
   // Ultra") describes the lower, owned plan plus an upsell target.
   // Return the lowest mentioned tier so upsell copy can never grant
   // Carbon to a Pro account.
   const mentioned = [];
-  if (/\bfree\b|免费/.test(s)) mentioned.push("free");
-  if (/\bplus\b|增强版/.test(s)) mentioned.push("plus");
-  if (/\bpro\b|专业版|高级版/.test(s)) mentioned.push("pro");
-  if (/\bultra\b|至尊|旗舰/.test(s)) mentioned.push("ultra");
+  if (/\bfree\b|免费/.test(cleaned)) mentioned.push("free");
+  if (/\bplus\b|增强版/.test(cleaned)) mentioned.push("plus");
+  if (/\bpro\b|\bgoogle\s+one\s+ai\s+premium\b|\bgemini\s+advanced\b|专业版|高级版/.test(cleaned)) mentioned.push("pro");
+  if (/\bultra\b|至尊|旗舰/.test(cleaned)) mentioned.push("ultra");
   return mentioned[0] || "";
 }
 

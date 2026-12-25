@@ -354,11 +354,13 @@ export function createServerRuntime({
           status = "signin";
         }
         const rawTier =
-          (typeof rt?.getAccountTier === "function" ? rt.getAccountTier() : "") ||
-          rt?.lastHealth?.googleTier ||
-          rt?.cachedGoogleProfile?.tier ||
-          slotRow?.account_tier ||
-          "";
+          status === "signin"
+            ? ""
+            : (typeof rt?.getAccountTier === "function" ? rt.getAccountTier() : "") ||
+              rt?.lastHealth?.googleTier ||
+              rt?.cachedGoogleProfile?.tier ||
+              (!rt ? slotRow?.account_tier : "") ||
+              "";
         out.push({
           target: entry.target,
           name: String(slotRow?.name || entry.localSlotId || ""),
@@ -973,11 +975,14 @@ export function createServerRuntime({
               : "";
           const rtInst = getLocalSlotRuntimeWithoutCreate(row.id);
           const rawTier =
-            (typeof rtInst?.getAccountTier === "function" ? rtInst.getAccountTier() : "") ||
-            rt.accountTier ||
-            rt.tier ||
-            rt.health?.googleTier ||
-            "";
+            rtInst && !googleSignedIn
+              ? ""
+              : (typeof rtInst?.getAccountTier === "function" ? rtInst.getAccountTier() : "") ||
+                rt.accountTier ||
+                rt.tier ||
+                rt.health?.googleTier ||
+                (!rtInst ? row.account_tier : "") ||
+                "";
           return {
             id: row.id,
             slotId: row.id,

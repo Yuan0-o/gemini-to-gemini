@@ -39,7 +39,7 @@ export function readQuotaInPage() {
   const bars = [...document.querySelectorAll('[role="progressbar"], mat-progress-bar, progress')];
   const vals = bars.map(b => Number(b.getAttribute("aria-valuenow") ?? b.value)).filter(Number.isFinite);
   const text = document.body?.innerText || "";
-  return { vals, text: text.slice(0, 8000) };
+  return { vals, text: text.slice(0, 8000), url: typeof location !== "undefined" ? String(location.href || "") : "" };
 }
 export function quotaFromSnapshot(snap, nowMs = Date.now()) {
   if (snap?.vals?.length >= 2) {

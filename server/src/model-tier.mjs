@@ -39,16 +39,78 @@ export function normalizeAccountTier(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
   if (!s) return "";
   if (ACCOUNT_TIERS.includes(s)) return s;
+  // Strip trial qualifiers so "Google AI Pro (Free trial)" does not match "free".
+  const cleaned = s.replace(/\bfree\s+trial\b|免费试用/gi, " ");
   // A label mentioning several plans (e.g. "Google AI Pro · Upgrade to
   // Ultra") describes the lower, owned plan plus an upsell target.
   // Return the lowest mentioned tier so upsell copy can never grant
   // Carbon to a Pro account.
   const mentioned = [];
-  if (/\bfree\b|免费/.test(s)) mentioned.push("free");
-  if (/\bplus\b|增强版/.test(s)) mentioned.push("plus");
-  if (/\bpro\b|专业版|高级版/.test(s)) mentioned.push("pro");
-  if (/\bultra\b|至尊|旗舰/.test(s)) mentioned.push("ultra");
+  if (/\bfree\b|免费/.test(cleaned)) mentioned.push("free");
+  if (/\bplus\b|增强版/.test(cleaned)) mentioned.push("plus");
+  if (/\bpro\b|\bgoogle\s+one\s+ai\s+premium\b|\bgemini\s+advanced\b|专业版|高级版/.test(cleaned)) mentioned.push("pro");
+  if (/\bultra\b|至尊|旗舰/.test(cleaned)) mentioned.push("ultra");
   return mentioned[0] || "";
+}
+
+const USAGE_UPSELL_BEFORE_RE =
+  /\b(upgrade|get|try|switch\s+to|unlock|compare|start\s+(?:a\s+)?(?:free\s+)?trial|learn\s+more|view\s+plans?)\b|升级|试用|获取|切换至|比较方案|了解更多/i;
+const USAGE_LABEL_PREFIX_RE =
+  /^(?:current\s+plan|your\s+plan|active\s+plan|plan|subscription|membership|当前方案|您的方案|当前订阅|订阅方案|会员等级|方案)\s*[:：]?\s*(.*)$/i;
+const USAGE_EXPLICIT_PLAN_RE =
+  /\b(?:google\s+(?:one\s+)?ai\s+(?:ultra|pro|plus|free)|google\s+one\s+ai\s+premium|gemini\s+(?:advanced|ultra|pro|plus|free))\b|google\s+ai\s*(?:至尊版?|旗舰版?|专业版|高级版|增强版|免费版)/i;
+const USAGE_STANDALONE_TIER_RE =
+  /^(?:free|plus|pro|ultra|免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
+
+function stripUsageUpsellTail(line) {
+  return String(line || "")
+    .replace(/(?:[·•|—–-]\s*)?(?:\b(?:upgrade|get|try|switch\s+to)\b|升级).*$/i, "")
+    .trim();
+}
+
+function isUsageUpsellLine(line, matchIndex = line.length) {
+  return USAGE_UPSELL_BEFORE_RE.test(String(line || "").slice(0, matchIndex));
+}
+
+// Parse the owned plan tier from gemini.google.com/usage body text.
+// Upsell copy ("Upgrade to Google AI Ultra", "Get Google AI Pro") must
+// never promote the tier.
+export function parseUsagePlanTier(text) {
+  const lines = String(text || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return "";
+
+  // Pass 1: Labeled plan line (highest confidence).
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(USAGE_LABEL_PREFIX_RE);
+    if (!m) continue;
+    const candidate = (m[1] || "").trim() || lines[i + 1] || "";
+    if (!candidate || new RegExp("^\\s*(?:" + USAGE_UPSELL_BEFORE_RE.source + ")", "i").test(candidate)) continue;
+    const tier = normalizeAccountTier(stripUsageUpsellTail(candidate));
+    if (tier) return tier;
+  }
+
+  // Pass 2: Explicit product plan name on a non-upsell line.
+  for (const line of lines) {
+    const m = line.match(USAGE_EXPLICIT_PLAN_RE);
+    if (!m || isUsageUpsellLine(line, m.index)) continue;
+    const tier = normalizeAccountTier(stripUsageUpsellTail(line.slice(m.index))) || normalizeAccountTier(m[0]);
+    if (tier) return tier;
+  }
+
+  // Pass 3: Standalone tier badge line near top of page (first 15 lines).
+  const topLines = lines.slice(0, 15);
+  for (let i = 0; i < topLines.length; i += 1) {
+    const line = topLines[i];
+    if (!USAGE_STANDALONE_TIER_RE.test(line)) continue;
+    if (i > 0 && USAGE_UPSELL_BEFORE_RE.test(topLines[i - 1])) continue;
+    const tier = normalizeAccountTier(line);
+    if (tier) return tier;
+  }
+
+  return "";
 }
 
 export function accountTierLabel(tier) {

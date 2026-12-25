@@ -3698,7 +3698,13 @@ export function createWorkspaceRouter({
       const { slotId, runtime } = resolveIsolatedSlotContext(req, { allowDuringLogin: true });
       const quota = runtime?.getQuota ? await runtime.getQuota({ refresh: req.query?.refresh === "1" }) : null;
       const { source, ...pub } = quota || {};
-      res.json({ ok: true, slotId, quota: isAdminUser(req.user) ? quota : pub, serverNow: Date.now() });
+      res.json({
+        ok: true,
+        slotId,
+        quota: isAdminUser(req.user) ? quota : pub,
+        accountTier: normalizeAccountTier(runtime?.getAccountTier?.() || ""),
+        serverNow: Date.now(),
+      });
     } catch (err) { sendWorkspaceError(req, res, err); }
   });
   geminiSubRouter.get("/models", async (req, res) => {

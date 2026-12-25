@@ -749,3 +749,73 @@ test("multi-slot admin API: legacy slotId compat, allowedSlots CRUD, single defa
   assert.equal(slotA.boundUsersCount, 3);
   assert.equal(slotB.boundUsersCount, 1);
 });
+
+test("cold slot exposes persisted DB account_tier; signed-out slot hides stale DB tier", async (t) => {
+  const db = createTestDb();
+  const now = new Date().toISOString();
+  const addSlot = db.prepare(
+    "INSERT INTO gemini_slots(id, name, enabled, profile_dir, account_tier, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?)"
+  );
+  addSlot.run("slot-cold", "Cold Pro", "/p/cold", "pro", now, now);
+  addSlot.run("slot-out", "Signed Out", "/p/out", "pro", now, now);
+
+  db.prepare(
+    "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, 'slot-cold', ?, ?)"
+  ).run("u-admin", "admin", hashPassword("adminpass"), now, now);
+  replaceAllowed(db, "u-admin", ["slot-cold", "slot-out"], "slot-cold");
+
+  const realPool = new SlotPoolManager({
+    db,
+    cacheBaseDir: "/home/hatch/workspace/tier-fix-20261225/test-cache-multi-slot",
+    testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
+    reclaimProfileLockFn: async () => ({ killed: [] }),
+  });
+  const coldList = await realPool.listSlotStatuses();
+  const coldEntry = coldList.find((s) => s.slotId === "slot-cold");
+  assert.equal(coldEntry.accountTier, "pro");
+  assert.equal(coldEntry.googleTier, "Pro");
+
+  const signedOutRt = {
+    slotId: "slot-out",
+    disposed: false,
+    _quota: null,
+    cachedGoogleProfile: { tier: "pro" },
+    lastHealth: {
+      online: true,
+      googleSignedIn: false,
+      googleTier: "Pro",
+      lastCheckedAt: now,
+    },
+    getAccountTier: () => "pro",
+  };
+  const poolWrapper = Object.create(realPool);
+  poolWrapper.getSlotRuntime = (id) => (id === "slot-out" ? signedOutRt : null);
+  poolWrapper.getSlotContext = poolWrapper.getSlotRuntime;
+  poolWrapper.runtimes = new Map([["slot-out", signedOutRt]]);
+
+  const runtime = createServerRuntime({
+    dbInstance: db,
+    slotPoolInstance: poolWrapper,
+    startClusterSync: false,
+  });
+  const srv = await listenApp(runtime.app);
+  t.after(async () => {
+    runtime.stopBackgroundTimers();
+    await srv.close();
+    await realPool.shutdownAll();
+  });
+
+  const login = await fetch(`${srv.baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "admin", password: "adminpass" }),
+  }).then((r) => r.json());
+  const me = await fetch(`${srv.baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${login.token}` },
+  }).then((r) => r.json());
+  const allowedCold = me.allowedSlots.find((s) => s.target === "slot-cold");
+  const allowedOut = me.allowedSlots.find((s) => s.target === "slot-out");
+  assert.equal(allowedCold.tier, "pro");
+  assert.equal(allowedOut.status, "signin");
+  assert.equal(allowedOut.tier, "");
+});
