@@ -27,13 +27,12 @@ documentation is intentionally out of scope.
 3. [First-time setup](#3-first-time-setup)
 4. [Configuration](#4-configuration)
 5. [Reverse proxy](#5-reverse-proxy)
-6. [Multi-node master/slave cluster](#6-multi-node-masterslave-cluster)
-7. [Source deployment](#7-source-deployment)
-8. [Data, backup, upgrade, rollback](#8-data-backup-upgrade-rollback)
-9. [CI and image publishing](#9-ci-and-image-publishing)
-10. [Development and tests](#10-development-and-tests)
-11. [Troubleshooting](#11-troubleshooting)
-12. [Security checklist](#12-security-checklist)
+6. [Source deployment](#6-source-deployment)
+7. [Data, backup, upgrade, rollback](#7-data-backup-upgrade-rollback)
+8. [CI and image publishing](#8-ci-and-image-publishing)
+9. [Development and tests](#9-development-and-tests)
+10. [Troubleshooting](#10-troubleshooting)
+11. [Security checklist](#11-security-checklist)
 
 ---
 
@@ -62,7 +61,7 @@ view.
 Image: `ghcr.io/yuan0-o/gemini-to-gemini` (private package — `docker login
 ghcr.io` with a token that has `read:packages` before pulling). Tags:
 `latest`, `main`, and immutable per-commit `sha-<short-sha>` (see
-[CI and image publishing](#9-ci-and-image-publishing)). Pin a `sha-` tag in
+[CI and image publishing](#8-ci-and-image-publishing)). Pin a `sha-` tag in
 production so upgrades and rollbacks are exact.
 
 ### Docker Compose
@@ -216,33 +215,7 @@ caching for API/streaming paths, allow request bodies up to at least
 Task runs are not cut off. Static assets under `/assets/` are
 content-hashed and safe to edge-cache aggressively.
 
-## 6. Multi-node master/slave cluster
-
-Optional scale-out: one `master` serves the UI and schedules work; `slave`
-nodes run Chrome slots on other hosts. `docker-compose.cluster.yml` shows
-both roles on one host for evaluation; in production, run only the relevant
-service per machine and adapt the image reference to this fork's GHCR image.
-
-1. **Start a slave on Host B** (admin-only worker):
-   ```bash
-   docker run -d --name gemini-slave --restart unless-stopped --shm-size=1g \
-     -p 18849:18848 -v "$(pwd)/data-slave:/app/data" \
-     -e NODE_TYPE=slave -e ADMIN_INIT_USER=your_admin \
-     -e ADMIN_INIT_PASSWORD=your_strong_password \
-     ghcr.io/yuan0-o/gemini-to-gemini:sha-<short-sha>
-   ```
-2. Open `http://<SLAVE_IP>:18849` → **Cluster Keys → Generate New Key** and
-   copy the `g2g_sk_...` key (or pre-seed it with `-e SLAVE_INIT_KEY=...`).
-   Sign into Google slots on the slave via its Admin Console as usual.
-3. On the **master**, go to **Admin Console → Cluster → + Add Slave Node**,
-   enter the slave host/port/key, test, and save. Then assign users to the
-   remote slave slots under **Users**.
-4. For cross-Internet clusters, put slaves behind WireGuard/Tailscale or an
-   IP-allowlisted HTTPS reverse proxy — never expose a slave's admin port to
-   the open Internet. Each node keeps its own `data/` volume; back them up
-   independently.
-
-## 7. Source deployment
+## 6. Source deployment
 
 Use this only when you cannot run Docker. Prerequisites: Node.js
 >= 22.12.0, Git, 2+ vCPU / 2+ GB RAM (`SHARED_BROWSER=1` on 2 GB hosts).
@@ -274,7 +247,7 @@ non-root user, `Restart=always`). Adjust `User`, `WorkingDirectory`, and
 paths, copy both to `/etc/systemd/system/`, then
 `systemctl enable --now gemini-xvfb gemini-platform`.
 
-## 8. Data, backup, upgrade, rollback
+## 7. Data, backup, upgrade, rollback
 
 **Data layout** (everything under `DATA_DIR` / the `/app/data` volume):
 
@@ -316,7 +289,7 @@ is verified.
 incompatibly, restore the pre-upgrade `data/` backup as well. Never roll
 back by deleting `data/` — that destroys accounts and slot sessions.
 
-## 9. CI and image publishing
+## 8. CI and image publishing
 
 GitHub Actions workflow `.github/workflows/docker-publish.yml` runs on pushes
 to `main`, `v*` tags, and manual dispatch:
@@ -338,7 +311,7 @@ Operational consequences:
 - The repository is public, but the GHCR package is private; build
   machines and deployment hosts need authenticated pulls (`read:packages`).
 
-## 10. Development and tests
+## 9. Development and tests
 
 ```bash
 npm run test:web      # frontend tests
@@ -357,7 +330,7 @@ npm run start         # start the server (needs web/dist built)
 - Verify changes in CI before deploying; a green local run is not a
   substitute when browser versions differ between hosts.
 
-## 11. Troubleshooting
+## 10. Troubleshooting
 
 - **`Cannot find package 'node:sqlite'`** — upgrade to Node.js >= 22.12.0.
 - **Blank page / missing `web/dist`** (source deployment) — run
@@ -367,7 +340,7 @@ npm run start         # start the server (needs web/dist built)
   egress IP; avoid datacenter IPs Google distrusts, or route via
   `DEFAULT_PROXY`.
 - **Image pull "not found"** — confirm the commit's CI run succeeded and
-  the exact `sha-` tag was published (see section 9); also confirm
+  the exact `sha-` tag was published (see section 8); also confirm
   `docker login ghcr.io` on the host, since the package is private.
 - **Chrome tabs crashing / slots timing out** — check `--shm-size=1g` is
   set, host RAM headroom, and lower `SLOT_MAX_CONCURRENT_TABS` or enable
@@ -384,7 +357,7 @@ npm run start         # start the server (needs web/dist built)
   Login** for that slot; check egress proxy/IP reputation if Google keeps
   challenging the session.
 
-## 12. Security checklist
+## 11. Security checklist
 
 - Change the default admin credentials before exposing the service; use a
   strong, unique password.
