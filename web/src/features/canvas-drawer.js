@@ -9,7 +9,6 @@
  */
 
 import { UI_COPY } from "../core/ui-copy.js";
-import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { appStore } from "../core/app-store.js";
 import { draftStore, isTemporaryChatId } from "../core/draft-store.js";
 import { OVERLAY_TYPES, overlayManager } from "../core/overlay-manager.js";
@@ -335,44 +334,7 @@ function clampSplitRatio(ratio) {
   return Math.min(CANVAS_RESIZE_LIMITS.maxRatio, Math.max(0.28, Math.round(n * 1000) / 1000));
 }
 
-function encodeUtf8ToBase64(text) {
-  const str = String(text ?? "");
-  if (typeof TextEncoder === "function" && typeof btoa === "function") {
-    const bytes = new TextEncoder().encode(str);
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  }
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(str, "utf8").toString("base64");
-  }
-  return "";
-}
-
-async function defaultTriggerDownload({ filename, mimeType, content, downloadUrl, doc, win = globalThis.window ?? null }) {
-  if (!downloadUrl) {
-    const androidBridge = win?.__geminiAndroidDownload ?? globalThis.window?.__geminiAndroidDownload ?? null;
-    if (
-      androidBridge &&
-      (typeof androidBridge.saveBase64FileAsync === "function" ||
-        typeof androidBridge.saveBase64File === "function")
-    ) {
-      const b64 = encodeUtf8ToBase64(String(content ?? ""));
-      if (!b64) {
-        throw new Error("Export content is empty");
-      }
-      // Group3-#12: STRICTLY await verified disk write from Android native layer before declaring saved!
-      return await saveBase64ViaAndroidBridge(androidBridge, {
-        filename: String(filename || "canvas.txt"),
-        mimeType: String(mimeType || "application/octet-stream"),
-        base64: b64,
-        win: win ?? globalThis.window ?? null,
-      });
-    }
-  }
+async function defaultTriggerDownload({ filename, mimeType, content, downloadUrl, doc }) {
   if (!doc || typeof doc.createElement !== "function") return false;
   let objectUrl = "";
   try {

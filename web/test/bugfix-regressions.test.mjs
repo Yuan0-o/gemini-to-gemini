@@ -929,50 +929,6 @@ test("Audit #13: 退出登录请求未送达服务端时不假退出且保留本
   store.destroy();
 });
 
-test("Audit #16: Android WebView 下 CSV 导出优先通过原生 __geminiAndroidDownload 桥接而非 blob:", async () => {
-  const saved = [];
-  const { doc, win } = createMinimalDom();
-  win.__geminiAndroidDownload = {
-    saveBase64File(fileName, mimeType, base64Data) {
-      saved.push({ fileName, mimeType, text: Buffer.from(base64Data, "base64").toString("utf8") });
-      return true;
-    },
-  };
-  const container = doc.createElement("div");
-  const block = doc.createElement("div");
-  block.className = "gem-table-block";
-  block.setAttribute("data-table-index", "0");
-  const btn = doc.createElement("button");
-  btn.setAttribute("data-action", "export-csv");
-  const table = doc.createElement("table");
-  const tr = doc.createElement("tr");
-  const td1 = doc.createElement("td");
-  td1.textContent = "项目";
-  const td2 = doc.createElement("td");
-  td2.textContent = "状态";
-  tr.appendChild(td1);
-  tr.appendChild(td2);
-  table.appendChild(tr);
-  block.appendChild(btn);
-  block.appendChild(table);
-  container.appendChild(block);
-
-  const unbind = bindMarkdownInteractions(container, {
-    doc,
-    win,
-    overlays: { toast() {} },
-  });
-  // Dispatch delegated click targeting the export-csv button
-  for (const fn of container.listeners.get("click") || []) {
-    await fn({ target: btn });
-  }
-  unbind();
-
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0].fileName, "gemini-table-1.csv");
-  assert.ok(saved[0].text.includes("项目"));
-});
-
 test("Live Sync: Clearing interactive_cards must clear waitingForUser AND goalStatus", async () => {
   const { applyTurnSseDelta } = await import("../src/render/turn-renderer.js");
   let liveTurn = { turnIndex: 1, role: "model", isStreaming: true, thinking: { isThinking: true } };

@@ -24,7 +24,6 @@ import { resolveMediaBlob } from "../core/media-cache.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import { renderMarkdownPipeline } from "../render/markdown-katex.js";
 import { isSafeMediaStreamUrl, buildMediaDirectDownloadUrl, formatByteSize } from "./media-gallery.js";
-import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 
 export const ATTACHMENT_PREVIEW_OVERLAY_ID = "gem_attachment_preview";
 export const PREVIEW_TEXT_MAX_BYTES = 1024 * 1024; // 1 MiB of text fetched for preview
@@ -279,36 +278,11 @@ async function readResponseTextCapped(response, maxBytes = PREVIEW_TEXT_MAX_BYTE
   return { text: text.slice(0, maxBytes), truncated: text.length > maxBytes };
 }
 
-export function getAndroidDownloadBridge(win) {
-  const bridge =
-    win?.AndroidDownloadBridge || win?.__geminiAndroidDownload || win?.GeminiAndroidBridge || null;
-  if (
-    bridge &&
-    (typeof bridge.saveBase64FileAsync === "function" ||
-      typeof bridge.saveBase64File === "function")
-  ) {
-    return bridge;
-  }
-  return null;
-}
-
-async function blobToBase64(blob, win) {
-  const buf = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < buf.length; i += chunk) {
-    binary += String.fromCharCode(...buf.subarray(i, i + chunk));
-  }
-  return (win?.btoa || globalThis.btoa)(binary);
-}
-
 /**
  * Download from the preview overlay. A caller-supplied fetchBlobOverride
  * (generated/canvas files) ALWAYS wins — even when a streamUrl is also
  * present — so the 410 token-refresh + /generated-file fallback chain in
  * fetchGeneratedFileBlob is never bypassed by a raw streamUrl?download=1.
- * On Android WebView the blob goes through the native bridge (an
- * <a download> click does not save there); desktop falls back to anchor.
  * Returns false when nothing downloadable is available.
  */
 export async function downloadPreviewAttachment({
@@ -323,7 +297,6 @@ export async function downloadPreviewAttachment({
   doc = globalThis.document ?? null,
   onObjectUrl = null,
 } = {}) {
-  const androidBridge = getAndroidDownloadBridge(win);
   let blob = null;
   let href = "";
   if (typeof fetchBlobOverride === "function") {
@@ -331,34 +304,17 @@ export async function downloadPreviewAttachment({
   } else if (localBlob) {
     blob = localBlob;
   } else if ((streamUrl || !localUrl) && typeof fetchStreamBlob === "function") {
-    // Always fetch through the recovery / browser-cache chain (Android bridge
-    // AND desktop): a raw ?download=1 href saves a JSON 410 body when the
-    // token/upstream expired, and a browser-cached blob can still download
-    // offline even after the 30-day server cache expired.
+    // Always fetch through the recovery / browser-cache chain:
+    // a raw ?download=1 href saves a JSON 410 body when the token/upstream
+    // expired, and a browser-cached blob can still download offline even
+    // after the 30-day server cache expired.
     blob = await fetchStreamBlob();
   } else if (streamUrl) {
     href = buildMediaDirectDownloadUrl(streamUrl) || streamUrl;
-  } else if (localUrl && androidBridge) {
-    // Bridge needs bytes: read the blob:/data: preview URL back.
-    try {
-      const doFetch = typeof win?.fetch === "function" ? win.fetch.bind(win) : globalThis.fetch;
-      blob = await (await doFetch(localUrl)).blob();
-    } catch {
-      href = localUrl;
-    }
   } else if (localUrl) {
     href = localUrl;
   }
   if (blob) {
-    if (androidBridge) {
-      await saveBase64ViaAndroidBridge(androidBridge, {
-        filename: name || "download",
-        mimeType: mimeType || blob.type || "application/octet-stream",
-        base64: await blobToBase64(blob, win),
-        win: win ?? globalThis.window ?? null,
-      });
-      return true;
-    }
     href = URL.createObjectURL(blob);
     onObjectUrl?.(href);
   }

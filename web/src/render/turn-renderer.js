@@ -38,7 +38,6 @@ import {
 import { Icons, geminiSparkleSvg } from "../icons.js";
 import { openAttachmentPreview, extensionFromFileTypeBadge } from "../features/attachment-preview.js";
 import { chunkSpeakableText, resolveSpeechLanguage } from "../core/speech.js";
-import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { createImeEnterGuard } from "../core/input-env.js";
 import {
   RENDER_EXTENDED_COPY,
@@ -2084,46 +2083,21 @@ export function createTurnRenderer(options = {}) {
           overlays?.toast?.(`Preparing download of ${file.filename}…`, { type: "info", duration: 2400 });
           try {
             const blob = await sharedFetchBlob();
-            const androidBridge =
-              win?.AndroidDownloadBridge ||
-              win?.__geminiAndroidDownload ||
-              win?.GeminiAndroidBridge ||
-              null;
-            if (
-              androidBridge &&
-              (typeof androidBridge.saveBase64FileAsync === "function" ||
-                typeof androidBridge.saveBase64File === "function")
-            ) {
-              const buf = new Uint8Array(await blob.arrayBuffer());
-              let binary = "";
-              const chunk = 0x8000;
-              for (let i = 0; i < buf.length; i += chunk) {
-                binary += String.fromCharCode(...buf.subarray(i, i + chunk));
-              }
-              const b64 = (win?.btoa || globalThis.btoa)(binary);
-              await saveBase64ViaAndroidBridge(androidBridge, {
-                filename: file.filename || file.name || "download",
-                mimeType: file.mimeType || blob.type || "application/octet-stream",
-                base64: b64,
-                win: win ?? globalThis.window ?? null,
-              });
-            } else {
-              const blobUrl = (win?.URL || globalThis.URL).createObjectURL(blob);
-              try {
-                const tmpLink = doc.createElement("a");
-                tmpLink.href = blobUrl;
-                tmpLink.download = file.filename || file.name || "download";
-                tmpLink.style.display = "none";
-                doc.body?.appendChild?.(tmpLink);
-                tmpLink.click();
-                tmpLink.remove?.();
-              } finally {
-                setTimeout(() => {
-                  try {
-                    (win?.URL || globalThis.URL).revokeObjectURL(blobUrl);
-                  } catch {}
-                }, 8000);
-              }
+            const blobUrl = (win?.URL || globalThis.URL).createObjectURL(blob);
+            try {
+              const tmpLink = doc.createElement("a");
+              tmpLink.href = blobUrl;
+              tmpLink.download = file.filename || file.name || "download";
+              tmpLink.style.display = "none";
+              doc.body?.appendChild?.(tmpLink);
+              tmpLink.click();
+              tmpLink.remove?.();
+            } finally {
+              setTimeout(() => {
+                try {
+                  (win?.URL || globalThis.URL).revokeObjectURL(blobUrl);
+                } catch {}
+              }, 8000);
             }
             if (retryBtn) retryBtn.style.display = "none";
           } catch (err) {

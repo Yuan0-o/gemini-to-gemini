@@ -20,22 +20,17 @@ export function isMobileTouchInputEnv({ win, nav, override } = {}) {
     nav !== undefined ? nav : (resolvedWin?.navigator ?? globalThis.navigator ?? null);
   const ua = String(resolvedNav?.userAgent || "");
 
-  // 1. Android WebView native bridge present
-  if (Boolean(resolvedWin?.GeminiAndroidBridge || resolvedWin?.__geminiAndroidDownload)) {
-    return true;
-  }
-
-  // 2. Client Hints mobile flag
+  // 1. Client Hints mobile flag
   if (resolvedNav?.userAgentData?.mobile === true) {
     return true;
   }
 
-  // 3. Mobile / tablet UA token
+  // 2. Mobile / tablet UA token
   if (MOBILE_UA_RE.test(ua)) {
     return true;
   }
 
-  // 4. iPadOS / iOS Safari "Request Desktop Website" (Macintosh UA with multi-touch)
+  // 3. iPadOS / iOS Safari "Request Desktop Website" (Macintosh UA with multi-touch)
   if (
     (/Macintosh/i.test(ua) || resolvedNav?.platform === "MacIntel") &&
     Number(resolvedNav?.maxTouchPoints) > 1
@@ -43,7 +38,7 @@ export function isMobileTouchInputEnv({ win, nav, override } = {}) {
     return true;
   }
 
-  // 5. Primary pointer is coarse AND cannot hover
+  // 4. Primary pointer is coarse AND cannot hover
   const mm =
     typeof resolvedWin?.matchMedia === "function"
       ? resolvedWin.matchMedia.bind(resolvedWin)

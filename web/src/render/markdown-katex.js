@@ -21,7 +21,6 @@ import DOMPurify from "dompurify";
 import { getKatex, getHljs, ensureKatex, ensureHljs } from "./render-vendors.js";
 import { UI_COPY } from "../core/ui-copy.js";
 import { overlayManager } from "../core/overlay-manager.js";
-import { saveBase64ViaAndroidBridge } from "../core/android-download-bridge.js";
 import { Icons } from "../icons.js";
 
 export const RENDER_EXTENDED_COPY = Object.freeze({
@@ -2059,46 +2058,11 @@ async function defaultCopyText(text, { win = globalThis.window ?? null, doc = gl
   return false;
 }
 
-function encodeUtf8ToBase64(text) {
-  const str = String(text ?? "");
-  if (typeof TextEncoder === "function" && typeof btoa === "function") {
-    const bytes = new TextEncoder().encode(str);
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  }
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(str, "utf8").toString("base64");
-  }
-  return "";
-}
-
 async function defaultTriggerCsvDownload(
   csvContent,
   filename,
   { doc = globalThis.document ?? null, win = globalThis.window ?? null } = {},
 ) {
-  const androidBridge = win?.__geminiAndroidDownload ?? globalThis.window?.__geminiAndroidDownload ?? null;
-  if (
-    androidBridge &&
-    (typeof androidBridge.saveBase64FileAsync === "function" ||
-      typeof androidBridge.saveBase64File === "function")
-  ) {
-    const b64 = encodeUtf8ToBase64(csvContent);
-    if (!b64) {
-      throw new Error("Nothing to export");
-    }
-    // Group3-#12: STRICTLY await real disk write completion from Android before returning success!
-    return await saveBase64ViaAndroidBridge(androidBridge, {
-      filename: String(filename || "table.csv"),
-      mimeType: "text/csv;charset=utf-8",
-      base64: b64,
-      win: win ?? globalThis.window ?? null,
-    });
-  }
   const urlApi = win?.URL ?? globalThis.URL ?? null;
   const BlobCtor = win?.Blob ?? globalThis.Blob ?? null;
   if (!doc || !urlApi || typeof urlApi.createObjectURL !== "function" || !BlobCtor) {

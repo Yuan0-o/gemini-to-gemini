@@ -1416,13 +1416,6 @@ test("Issue 1: mobile Enter/newline does not submit, desktop touchscreen laptop 
       },
     },
     {
-      name: "Android WebView native bridge",
-      win: {
-        GeminiAndroidBridge: {},
-        navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
-      },
-    },
-    {
       name: "iPadOS desktop mode (MacIntel + maxTouchPoints=5)",
       win: {
         navigator: {

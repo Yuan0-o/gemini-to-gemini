@@ -332,7 +332,6 @@ test("main.js wiring: logout teardown, epoch gates, cross-tab and pageshow", asy
     "purgeAllMediaCaches()",
     "generateAuthEpoch()",
     "broadcastAuthTransition(",
-    "window.GeminiAndroidBridge?.onLogout?.()",
     "buildAuthEpochUrl(nextEpoch, targetHash)",
   ]) {
     assert.ok(main.includes(needle), `main.js logout teardown missing: ${needle}`);
@@ -360,33 +359,6 @@ test("main.js wiring: logout teardown, epoch gates, cross-tab and pageshow", asy
   );
   // History entries carry the epoch.
   assert.ok(main.includes("authEpoch: activeAuthEpoch"));
-});
-
-test("Android bridge clears history/cache/form data/share queue on logout", async () => {
-  const java = await readFile(
-    new URL(
-      "../../android/app/src/main/java/com/geminitogemini/app/MainActivity.java",
-      import.meta.url,
-    ),
-    "utf8",
-  );
-  assert.match(java, /@JavascriptInterface\s+public void onLogout\(\)/);
-  for (const needle of [
-    "pendingShareQueue.clear()",
-    "webView.clearHistory()",
-    "webView.clearCache(true)",
-    "webView.clearFormData()",
-    "clearHistoryOnNextPageFinished = true",
-    "view.clearHistory()",
-  ]) {
-    assert.ok(java.includes(needle), `MainActivity missing: ${needle}`);
-  }
-  const onPageFinished = java.slice(java.indexOf("public void onPageFinished"));
-  assert.ok(
-    onPageFinished.indexOf("clearHistoryOnNextPageFinished") <
-      onPageFinished.indexOf("dispatchPendingShareToWeb()"),
-    "history cleared on page finished before share dispatch",
-  );
 });
 
 test("back from home exits: stale entries are skipped, never converted to home", () => {

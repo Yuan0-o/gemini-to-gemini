@@ -14,7 +14,6 @@ import { appStore, sanitizeModelId, shouldReloadActiveConversationOnSync, themeC
 import { createLoginThemePicker } from "./features/login-theme-picker.js";
 import { createSlotPicker } from "./features/slot-picker.js";
 import { draftStore } from "./core/draft-store.js";
-import { createNativeShareQueueController } from "./core/android-download-bridge.js";
 import { overlayManager, OVERLAY_TYPES } from "./core/overlay-manager.js";
 import { buildMediaDescriptor, createApiClient, generateRequestId, translateError } from "./core/api-client.js";
 import { registerDefaultLightbox, revokeAllTrackedBlobUrls } from "./features/media-gallery.js";
@@ -51,7 +50,7 @@ import {
   extractStreamErrorMessage,
   mediaToolFailureMessage,
 } from "./render/turn-renderer.js";
-import { createComposer, MAX_ATTACHMENTS_PER_MESSAGE, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
+import { createComposer, resolveAvailableModels, thinkingVisibleFromState, tierFromComposerState } from "./features/composer.js";
 import { createTaskPanel } from "./features/task-panel.js";
 import { coerceModelForTier, coerceTaskModel, normalizeAccountTier } from "./core/model-tier.js";
 import { createSidebar } from "./features/sidebar.js";
@@ -1236,10 +1235,6 @@ function createAppController() {
         appStore.purgeUserLocalStorage?.(prevUid);
       }
       revokeAllTrackedBlobUrls();
-      try {
-        window.__geminiPendingNativeShares = [];
-        window.__geminiPendingNativeShare = null;
-      } catch {}
       await Promise.race([
         Promise.resolve(
           purgeAll ? purgeAllMediaCaches() : purgeUserMediaCache(prevUid),
@@ -1266,9 +1261,6 @@ function createAppController() {
           prevUid,
         );
       }
-      try {
-        window.GeminiAndroidBridge?.onLogout?.();
-      } catch {}
       const gwTarget=normalizeGatewayLoginUrl(gatewayLoginUrl);window.location.replace(redirectUrl || (gwTarget && targetHash==="#/login" && !window.location.search.includes("local=1") ? `${gwTarget}/?reauth=1` : buildAuthEpochUrl(nextEpoch, targetHash)));
       return { ok: true, epoch: nextEpoch };
     } catch {
@@ -1419,9 +1411,6 @@ function createAppController() {
           activeAuthEpoch = loginEpoch;
           writeSessionAuthEpoch(safeSessionStorage(), loginEpoch);
           broadcastAuthTransition("login", loginEpoch, nextUser?.id || "");
-          try {
-            window.GeminiAndroidBridge?.onLogout?.();
-          } catch {}
           window.location.replace(buildAuthEpochUrl(loginEpoch, targetHash));
           return;
         } catch (err) {
@@ -1697,10 +1686,6 @@ function createAppController() {
         activeAuthEpoch = loginEpoch;
         writeSessionAuthEpoch(safeSessionStorage(), loginEpoch);
         broadcastAuthTransition("login", loginEpoch, me.user.id);
-        try {
-          // Native history/cache/share-queue clear for the epoch change.
-          window.GeminiAndroidBridge?.onLogout?.();
-        } catch {}
         window.location.replace(buildAuthEpochUrl(loginEpoch, targetHash));
         return;
       } catch (err) {
@@ -5064,19 +5049,6 @@ function createAppController() {
         syncChatEmptyState();
       }
     }
-
-    if (Array.isArray(window.__geminiPendingNativeShares) && window.__geminiPendingNativeShares.length > 0) {
-      const earlyShares = window.__geminiPendingNativeShares.splice(0);
-      for (const item of earlyShares) {
-        void nativeShareQueue.receive(item);
-      }
-    }
-    if (window.__geminiPendingNativeShare) {
-      const queuedShare = window.__geminiPendingNativeShare;
-      window.__geminiPendingNativeShare = null;
-      void nativeShareQueue.receive(queuedShare);
-    }
-    void nativeShareQueue.drain();
   }
 
   async function routeCurrentHash(rawHash = window.location.hash, { fromHistory = false } = {}) {
@@ -5108,61 +5080,6 @@ function createAppController() {
       fromHistory,
     });
   }
-
-  async function receiveNativeSharePayload(payload) {
-    if (!payload || typeof payload !== "object") return false;
-    if (!composerCtrl) {
-      return false;
-    }
-    if (appStore.getState().view !== "chat") {
-      activateView("chat");
-    }
-    const rawFiles = Array.isArray(payload.files) ? payload.files : [];
-    const builtFiles = [];
-    for (let i = 0; i < rawFiles.length; i += 1) {
-      const f = rawFiles[i];
-      if (!f || !f.base64) continue;
-      try {
-        const binStr = atob(String(f.base64));
-        const bytes = new Uint8Array(binStr.length);
-        for (let j = 0; j < binStr.length; j += 1) {
-          bytes[j] = binStr.charCodeAt(j);
-        }
-        const mime = String(f.mimeType || "application/octet-stream").trim() || "application/octet-stream";
-        const ext = mime.includes("png") ? "png" : mime.includes("webp") ? "webp" : mime.includes("jpeg") || mime.includes("jpg") ? "jpg" : "bin";
-        const name = String(f.name || `shared_${i + 1}.${ext}`).trim();
-        builtFiles.push(new File([bytes], name, { type: mime }));
-      } catch {
-        // Ignore individual broken share items
-      }
-    }
-    const beforeCount = composerCtrl.getState?.()?.attachments?.length ?? 0;
-    const acceptedCount = Math.max(0, Math.min(builtFiles.length, MAX_ATTACHMENTS_PER_MESSAGE - beforeCount));
-    if (builtFiles.length > 0 && typeof composerCtrl.enqueueFiles === "function") {
-      composerCtrl.enqueueFiles(builtFiles);
-    }
-    const sharedText = String(payload.text || "").trim();
-    if (sharedText && typeof composerCtrl.setText === "function") {
-      const prev = String(composerCtrl.getText?.() || "").trim();
-      const merged = prev ? `${prev}\n${sharedText}` : sharedText;
-      composerCtrl.setText(merged, { syncDraft: true });
-    }
-    dom?.composerMountEl?.querySelector?.("textarea")?.focus?.();
-    if (acceptedCount > 0) {
-      overlayManager.toast(`Imported ${acceptedCount} shared file(s)`, { type: "info" });
-    }
-    return true;
-  }
-
-  const nativeShareQueue = createNativeShareQueueController({
-    getBridge: () => window.GeminiAndroidBridge ?? null,
-    isReady: () => Boolean(composerCtrl),
-    onImport: (payload) => receiveNativeSharePayload(payload),
-  });
-
-  window.__geminiReceiveNativeShare = (payload) => {
-    void nativeShareQueue.receive(payload);
-  };
 
   async function start() {
     syncViewportHeight();

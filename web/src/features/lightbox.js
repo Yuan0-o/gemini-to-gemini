@@ -1158,17 +1158,6 @@ export function createLightbox({
       const blob = await fetched.response.blob();
       const filename =
         active.filename || active.name || `gemini-${active.kind || "media"}`;
-      const bridge =
-        globalThis.AndroidDownloadBridge || globalThis.__geminiAndroidDownload || null;
-      if (bridge && typeof bridge.saveBase64FileAsync === "function") {
-        const buf = new Uint8Array(await blob.arrayBuffer());
-        let binary = "";
-        for (let i = 0; i < buf.length; i += 0x8000) {
-          binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-        }
-        await bridge.saveBase64FileAsync(filename, blob.type || "application/octet-stream", btoa(binary));
-        return true;
-      }
       const blobUrl = URL.createObjectURL(blob);
       try {
         const a = doc.createElement("a");

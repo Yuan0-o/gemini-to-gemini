@@ -1360,10 +1360,9 @@ function createActionButton(doc, { className, iconSvg, label, title = label, onC
 
 /**
  * Download a media item through the recovery chain (browser cache ->
- * fetchMediaWithRecovery with descriptor -> Android bridge / blob anchor)
- * instead of a raw <a href="...?download=1">, which saves a JSON 410 body
- * when the token/upstream expired and does not save at all in Android
- * WebView.
+ * fetchMediaWithRecovery with descriptor -> blob anchor) instead of a raw
+ * <a href="...?download=1">, which saves a JSON 410 body when the
+ * token/upstream expired.
  */
 export async function downloadMediaItem(item, {
   cid = "",
@@ -1407,20 +1406,6 @@ export async function downloadMediaItem(item, {
   const filename =
     normalized.filename || normalized.name ||
     (normalized.mediaId ? `${normalized.mediaId}` : "gemini-media");
-  const bridge = win?.AndroidDownloadBridge || win?.__geminiAndroidDownload || null;
-  if (bridge && typeof bridge.saveBase64FileAsync === "function") {
-    const buf = new Uint8Array(await blob.arrayBuffer());
-    let binary = "";
-    for (let i = 0; i < buf.length; i += 0x8000) {
-      binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-    }
-    await bridge.saveBase64FileAsync(
-      filename,
-      blob.type || normalized.mimeType || "application/octet-stream",
-      (win?.btoa || globalThis.btoa)(binary)
-    );
-    return true;
-  }
   if (!doc?.body) return false;
   const blobUrl = trackBlobUrl(blob);
   const a = doc.createElement("a");
