@@ -37,21 +37,4 @@ tmp/
 *.jpeg
 *.webp
 !docs/assets/**
-!android/app/src/main/res/**
-!desktop/src-tauri/icons/**
-
-# Desktop (Tauri 2 / Rust) build outputs (NEVER commit!)
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
-*.exe
-*.msi
-
-# Android build outputs & signing secrets (NEVER commit!)
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-*.jks
-*.keystore
-*.apk
 
