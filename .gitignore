@@ -36,5 +36,4 @@ tmp/
 *.jpg
 *.jpeg
 *.webp
-!docs/assets/**
 
