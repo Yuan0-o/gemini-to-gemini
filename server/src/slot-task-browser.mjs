@@ -11,7 +11,7 @@
  * lock, allowlist-based modifier chords, popup/URL-drift revocation, X11
  * input-lock coordination, idle TTL, and SSE-disconnect grace release.
  *
- * No GTG client, no local bridge, no auto-consent: this only mirrors the
+ * No native desktop client, no local bridge, no auto-consent: this only mirrors the
  * official cloud VM surface.
  */
 

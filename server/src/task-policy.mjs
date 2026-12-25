@@ -3,7 +3,7 @@ import { MODEL_CATALOG, allowedModelIdsForTier, normalizeModelId } from "./model
 /**
  * Task/Agent mode policy + safety classification (Part 2, safe re-add).
  *
- * No GTG desktop client, no local bridge, no auto-consent anywhere in this
+ * No native desktop client, no local bridge, no auto-consent anywhere in this
  * design: Task runs in Google's cloud VM, confirmation cards are clicked
  * only by a human, and account-level consent cards on shared slots are
  * admin-only (see classifyConsentCard).
