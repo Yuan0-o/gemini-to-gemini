@@ -2567,9 +2567,6 @@ export function createApiClient({
       { method: "DELETE", context: "mutation" },
     );
 
-  const getAdminVersion = ({ force = false } = {}) =>
-    requestJson(force ? "/api/admin/version?force=1" : "/api/admin/version");
-
   const getAdminRelayConfig = () => requestJson("/api/admin/relay/config");
 
   const updateAdminRelayConfig = (patch = {}) => {
@@ -2666,7 +2663,6 @@ export function createApiClient({
     listExtensions,
     toggleExtension,
     getAdminOverview,
-    getAdminVersion,
     testAdminProxy,
     listAdminUsers,
     createAdminUser,

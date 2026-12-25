@@ -5017,15 +5017,6 @@ function createAppController() {
           }
         }),
       ];
-      if (appStore.getState().role === "admin" && typeof api.getAdminVersion === "function") {
-        initTasks.push(
-          api.getAdminVersion().then((vInfo) => {
-            if (appStore.getState().role === "admin" && vInfo && typeof vInfo === "object") {
-              appStore.setUpdateInfo(vInfo);
-            }
-          }),
-        );
-      }
       startWorkspaceEventSync();
       void Promise.allSettled(initTasks);
     }

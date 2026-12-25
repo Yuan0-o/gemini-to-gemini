@@ -39,7 +39,6 @@ import {
   normalizeNodeType,
   parseCompositeSlotTarget,
 } from "./cluster-manager.mjs";
-import { createVersionChecker } from "./version-checker.mjs";
 import {
   migrateCachedUnownedConversations,
   crawlAndMigrateUpstreamUnowned,
@@ -344,7 +343,6 @@ export function createAdminRouter({
   testProxyUpstreamFn = testProxyUpstream,
   reclaimProfileLockFn = reclaimProfileLock,
   hashPasswordFn = defaultHashPassword,
-  versionChecker = null,
   slotsDir = null,
   cacheBaseDir = "/dev/shm",
   removeDirFn = null,
@@ -495,12 +493,6 @@ export function createAdminRouter({
   };
 
   const configStore = createConfigStore(dbHandle);
-  const resolvedVersionChecker =
-    versionChecker && typeof versionChecker.checkForUpdates === "function"
-      ? versionChecker
-      : createVersionChecker({
-          getProxyUrl: () => normalizeProxyUrl(configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL)),
-        });
   const resolvedCacheBaseDir = String(cacheBaseDir || "/dev/shm");
   const resolveSlotsDir = () => {
     if (slotsDir) return String(slotsDir);
@@ -900,18 +892,6 @@ export function createAdminRouter({
       return;
     }
     next(err);
-  });
-
-  // ================= VERSION UPDATE CHECK (ADMIN ONLY) =================
-
-  adminSubRouter.get("/version", async (req, res) => {
-    try {
-      const force = req.query?.force === "1" || req.query?.force === "true";
-      const info = await resolvedVersionChecker.checkForUpdates({ force });
-      res.json(info);
-    } catch (err) {
-      sendError(res, err, 500, "UPSTREAM_BUSY", "Failed to check for updates");
-    }
   });
 
   // ================= OVERVIEW & 10808 PROXY DIAGNOSTICS =================

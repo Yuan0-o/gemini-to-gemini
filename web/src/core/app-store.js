@@ -567,7 +567,6 @@ export function createAppStore(options = {}) {
     activeSlotTarget: initialActiveSlotTarget,
     slotSelectionRequired: Boolean(initial.slotSelectionRequired),
     slotRevoked: Boolean(initial.slotRevoked),
-    updateInfo: normalizeRole(initialUser) === "admin" && initial.updateInfo ? { ...initial.updateInfo } : null,
     slotStatus: initial.slotStatus ?? null,
     activeConvSlotTier: normalizeAccountTier(initial.activeConvSlotTier || ""),
     activeConvOriginSlotId: normalizeId(initial.activeConvOriginSlotId),
@@ -877,9 +876,6 @@ export function createAppStore(options = {}) {
       patch.activePanel = PANEL_MODES.NONE;
       patch.canvasState = createInitialCanvasState();
       patch.taskPanelState = createInitialTaskPanelState();
-      patch.updateInfo = null;
-    } else if (nextRole !== "admin") {
-      patch.updateInfo = null;
     }
     commit(patch);
   }
@@ -1031,27 +1027,6 @@ export function createAppStore(options = {}) {
     commit(patch);
   }
 
-  function setUpdateInfo(info) {
-    if (state.role !== "admin" || !info || typeof info !== "object") {
-      if (state.updateInfo !== null) {
-        commit({ updateInfo: null });
-      }
-      return;
-    }
-    const releaseUrl = String(info.releaseUrl || "").trim();
-    commit({
-      updateInfo: {
-        currentVersion: String(info.currentVersion || "").trim(),
-        latestVersion: info.latestVersion ? String(info.latestVersion).trim() : null,
-        hasUpdate: Boolean(info.hasUpdate),
-        releaseUrl: releaseUrl.startsWith("https://github.com/") ? releaseUrl : "",
-        releaseName: String(info.releaseName || "").trim(),
-        checkedAt: info.checkedAt || null,
-      },
-    });
-  }
-
-
   function setRelayMeta(relay) {
     commit({ relay: relay && typeof relay === "object" ? { ...state.relay, ...relay } : state.relay });
   }
@@ -1088,7 +1063,6 @@ export function createAppStore(options = {}) {
       activeSlotTarget: "",
       slotSelectionRequired: false,
       slotRevoked: false,
-      updateInfo: null,
       slotStatus: null,
       activeConvSlotTier: "",
       activeConvOriginSlotId: "",
@@ -1810,7 +1784,6 @@ export function createAppStore(options = {}) {
     clearRecentlyDeleted,
     isRecentlyDeleted,
     setSlotStatus,
-    setUpdateInfo,
     setRelayMeta,
     purgeUserLocalStorage,
     purgeAllUserLocalStorage,

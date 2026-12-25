@@ -72,7 +72,6 @@
 }
 
 .gem-ws-sidebar.is-collapsed .gem-ws-brand-name,
-.gem-ws-sidebar.is-collapsed .gem-ws-version-badge,
 .gem-ws-sidebar.is-collapsed .gem-ws-nav-label,
 .gem-ws-sidebar.is-collapsed .gem-ws-temp-label,
 .gem-ws-sidebar.is-collapsed .gem-ws-search,
@@ -101,54 +100,6 @@
 .gem-ws-sidebar.is-collapsed .gem-ws-brand-group {
   flex: 0 0 auto;
   justify-content: center;
-}
-
-.gem-ws-version-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 9999px;
-  background: #fef3c7;
-  color: #b45309;
-  border: 1px solid #fde68a;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  text-decoration: none;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 160ms ease, border-color 160ms ease;
-}
-
-.gem-ws-version-badge:hover {
-  background: #fde68a;
-  border-color: #fcd34d;
-}
-
-.gem-ws-version-badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-  background: #f59e0b;
-  flex-shrink: 0;
-}
-
-html.dark .gem-ws-version-badge {
-  background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
-  border-color: rgba(245, 158, 11, 0.36);
-}
-
-html.dark .gem-ws-version-badge:hover {
-  background: rgba(245, 158, 11, 0.24);
-  border-color: rgba(251, 191, 36, 0.5);
-}
-
-html.dark .gem-ws-version-badge-dot {
-  background: #fbbf24;
 }
 
 .gem-ws-sidebar.is-collapsed .gem-ws-sidebar-top {

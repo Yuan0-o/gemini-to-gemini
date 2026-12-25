@@ -177,7 +177,6 @@ annotated reference. The most relevant ones:
 | `PROXY_WAIT_MAX_MS` | `90000` | Max startup wait for network/proxy readiness. |
 | `SLAVE_INIT_KEY` | unset | Slave nodes only: pre-seed a cluster connection key (>= 8 chars) on first init. |
 | `SITE_DOMAIN` | unset | Display-only public domain label in the console. |
-| `UPDATE_CHECK_DISABLED` | `1` in Docker | Disables the upstream version check against GitHub. |
 
 Keep real passwords, proxy credentials, and cluster keys out of Git: pass
 them via the deployment environment or a secrets store, never in committed

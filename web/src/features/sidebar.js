@@ -678,10 +678,6 @@ export function createSidebar(options = {}) {
     const hasAnyConversations =
       (Array.isArray(st.pinnedConversations) && st.pinnedConversations.length > 0) ||
       (Array.isArray(st.conversations) && st.conversations.length > 0);
-    const updateSig =
-      isAdminRole(st.user) && st.updateInfo?.hasUpdate
-        ? `${st.updateInfo.currentVersion || ""}|${st.updateInfo.latestVersion || ""}|${st.updateInfo.releaseUrl || ""}`
-        : "";
     return [
       st.isTemporary ? 1 : 0,
       st.tempId || "",
@@ -696,7 +692,6 @@ export function createSidebar(options = {}) {
       isSectionEffectiveCollapsed("earlier", st) ? 1 : 0,
       u,
       slot,
-      updateSig,
       packList(st.pinnedConversations),
       packList(st.conversations),
     ].join("||");
@@ -2835,45 +2830,6 @@ export function createSidebar(options = {}) {
     const brandGroup = doc.createElement("div");
     brandGroup.className = "gem-ws-brand-group";
     brandGroup.appendChild(brand);
-
-    // Only for admins when a new version is detected: a gentle yellow version pill next to the top-left icon (no popup, invisible to regular users)
-    if (isAdminRole(state.user) && state.updateInfo && state.updateInfo.hasUpdate === true) {
-      const curVer = normalizeText(state.updateInfo.currentVersion).replace(/^v/i, "");
-      const latestVer = normalizeText(state.updateInfo.latestVersion).replace(/^v/i, "");
-      const rawUrl = normalizeText(state.updateInfo.releaseUrl);
-      const safeHref = rawUrl.startsWith("https://github.com/")
-        ? rawUrl
-        : "https://github.com/mumuhaha487/gemini-to-gemini/releases";
-      const tipText = latestVer
-        ? curVer
-          ? `New version v${latestVer} available (current v${curVer}). Click to view the update.`
-          : `New version v${latestVer} available. Click to view the update.`
-        : "New version available. Click to view the update.";
-
-      const badge = doc.createElement("a");
-      badge.className = "gem-ws-version-badge";
-      badge.setAttribute("data-admin-update-badge", "true");
-      badge.setAttribute("href", safeHref);
-      badge.setAttribute("target", "_blank");
-      badge.setAttribute("rel", "noopener noreferrer");
-      badge.setAttribute("title", tipText);
-      badge.setAttribute("aria-label", tipText);
-      badge.addEventListener("click", (ev) => {
-        ev.stopPropagation?.();
-      });
-
-      const verText = doc.createElement("span");
-      verText.className = "gem-ws-version-badge-text";
-      verText.textContent = curVer ? `v${curVer}` : "Update available";
-
-      const dot = doc.createElement("span");
-      dot.className = "gem-ws-version-badge-dot";
-      dot.setAttribute("aria-hidden", "true");
-
-      badge.appendChild(verText);
-      badge.appendChild(dot);
-      brandGroup.appendChild(badge);
-    }
 
     topIcons.appendChild(searchToggleBtn);
     topIcons.appendChild(toggleBtn);

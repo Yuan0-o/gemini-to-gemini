@@ -273,7 +273,6 @@ test("setUser account switch resets conversation/search/admin slices before rend
   assert.equal(st.view, "chat");
   assert.equal(st.slotStatus, null);
   assert.deepEqual(st.tools, []);
-  assert.equal(st.updateInfo, null);
   store.destroy();
 });
 
