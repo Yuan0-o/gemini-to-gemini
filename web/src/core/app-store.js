@@ -966,7 +966,10 @@ export function createAppStore(options = {}) {
               ? !activeId || prevId === activeId
               : !activeId || nextId === activeId;
       if (sameSlot) {
-        if (next.googleSignedIn !== false && !tierFromSlotStatus(next)) {
+        const hasExplicitTierField =
+          Object.prototype.hasOwnProperty.call(next, "accountTier") ||
+          Object.prototype.hasOwnProperty.call(next, "googleTier");
+        if (next.googleSignedIn !== false && !hasExplicitTierField && !tierFromSlotStatus(next)) {
           const prevTier = tierFromSlotStatus(prev);
           if (prevTier) {
             next = {

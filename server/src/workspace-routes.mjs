@@ -128,8 +128,8 @@ import {
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 
-// Model gating by detected account tier: Free=Auto, Plus=+Helium,
-// Pro=+Neon, Ultra=+Carbon. Unknown tier never grants Carbon, so a
+// Model gating by authoritative account tier: Free=Auto, Plus=+Helium,
+// Pro=+Neon, Ultra=+Carbon. Unknown tier never grants Neon or Carbon, so a
 // client forcing an over-tier model via API/localStorage coerces to Auto.
 export function sanitizeRequestedModel(raw, tier = "") {
   return coerceModelForTier(raw, tier);

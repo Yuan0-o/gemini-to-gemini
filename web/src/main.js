@@ -1459,24 +1459,26 @@ function createAppController() {
             }
             if (Array.isArray(snap?.allowedSlots) && snap.allowedSlots.length) {
               appStore.setSlotSelectionState?.({ allowedSlots: snap.allowedSlots });
+              picker.syncSlotsIfOrderOrTierChanged?.(snap.allowedSlots);
               for (const s of snap.allowedSlots) {
                 if (s?.target && (s.quota || s.quotaStatus)) {
-                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "", s.tier);
                 }
               }
             }
           },
-          onSlotQuota: ({ target, quota, status }) => {
+          onSlotQuota: ({ target, quota, status, tier }) => {
             if (submitting) {
               loginQuotaStream?.abort?.();
               return;
             }
-            picker.updateSlotQuota?.(target, quota, status || "");
+            picker.updateSlotQuota?.(target, quota, status || "", tier);
           },
           onDone: (done) => {
             if (submitting) return;
             if (Array.isArray(done?.allowedSlots) && done.allowedSlots.length) {
               appStore.setSlotSelectionState?.({ allowedSlots: done.allowedSlots });
+              picker.syncSlotsIfOrderOrTierChanged?.(done.allowedSlots);
             }
           },
         });
@@ -1484,10 +1486,11 @@ function createAppController() {
         void api.getSlotQuotas?.().then((r) => {
           if (submitting) return;
           if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
-            for (const s of r.allowedSlots) {
-              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
-            }
             appStore.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+            picker.syncSlotsIfOrderOrTierChanged?.(r.allowedSlots);
+            for (const s of r.allowedSlots) {
+              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "", s.tier);
+            }
           }
         }).catch(() => {});
       }

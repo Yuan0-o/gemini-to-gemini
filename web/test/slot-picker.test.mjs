@@ -386,3 +386,62 @@ test("resolveCrossSlotComposerMeta: nickname-safe, healthy vs exhausted auto-arm
   assert.equal(fallbackMeta.originName, "another workspace");
   assert.equal(fallbackMeta.activeName, "active workspace");
 });
+
+test("slot-picker: DB-vs-UI contradiction regression (Free displays Free) and Pro-first live reorder sync", () => {
+  const doc = mockDoc();
+  const slots = [
+    { target: "s-pro-1", name: "Saga", enabled: true, status: "ready", tier: "pro", isDefault: true, lastUsedAt: 0 },
+    { target: "s-pro-2", name: "Tim", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+    { target: "s-free-1", name: "Luies", enabled: true, status: "ready", tier: "free", isDefault: false, lastUsedAt: 0 },
+    { target: "s-unk-1", name: "Rorea", enabled: true, status: "ready", tier: "", isDefault: false, lastUsedAt: 0 },
+  ];
+  const picker = createSlotPicker({ doc, slots });
+
+  // Server order preserved: Pro slots first, Free next, Unknown last
+  assert.deepEqual(
+    picker.listElement.children.map((c) => c.getAttribute("data-slot-target")),
+    ["s-pro-1", "s-pro-2", "s-free-1", "s-unk-1"],
+  );
+  // Stored Free slot MUST display Free badge (never Pro)
+  const freeBadge = picker.listElement.children[2].querySelectorAll((el) => el.classList.contains("gem-ws-popover-tier-badge"));
+  assert.equal(freeBadge.length, 1);
+  assert.equal(freeBadge[0].textContent, "Free");
+  assert.equal(freeBadge[0].getAttribute("data-account-tier"), "free");
+  // Unknown slot renders no badge until resolved
+  const unkBadgeBefore = picker.listElement.children[3].querySelectorAll((el) => el.classList.contains("gem-ws-popover-tier-badge"));
+  assert.equal(unkBadgeBefore.length, 0);
+
+  // Live SSE slot_quota resolves s-unk-1 to Free in-place
+  picker.updateSlotQuota("s-unk-1", { supported: true, fiveHour: { leftPct: 99, usedPct: 1, exhausted: false }, weekly: null }, "ok", "free");
+  const unkBadgeAfter = picker.listElement.children[3].querySelectorAll((el) => el.classList.contains("gem-ws-popover-tier-badge"));
+  assert.equal(unkBadgeAfter.length, 1);
+  assert.equal(unkBadgeAfter[0].textContent, "Free");
+  assert.equal(unkBadgeAfter[0].getAttribute("data-account-tier"), "free");
+
+  // Live SSE done delivers freshly server-sorted order (e.g. s-unk-1 became Pro -> moves ahead of Free)
+  picker.selectTarget("s-free-1", { notify: false });
+  const changed = picker.syncSlotsIfOrderOrTierChanged([
+    { target: "s-pro-1", name: "Saga", enabled: true, status: "ready", tier: "pro", isDefault: true, lastUsedAt: 0 },
+    { target: "s-pro-2", name: "Tim", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+    { target: "s-unk-1", name: "Rorea", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+    { target: "s-free-1", name: "Luies", enabled: true, status: "ready", tier: "free", isDefault: false, lastUsedAt: 0 },
+  ]);
+  assert.equal(changed, true);
+  assert.deepEqual(
+    picker.listElement.children.map((c) => c.getAttribute("data-slot-target")),
+    ["s-pro-1", "s-pro-2", "s-unk-1", "s-free-1"],
+  );
+  // Selection stays on s-free-1 across silent reorder
+  assert.equal(picker.getSelectedTarget(), "s-free-1");
+  // No-op when order & tiers already match
+  assert.equal(
+    picker.syncSlotsIfOrderOrTierChanged([
+      { target: "s-pro-1", name: "Saga", enabled: true, status: "ready", tier: "pro", isDefault: true, lastUsedAt: 0 },
+      { target: "s-pro-2", name: "Tim", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+      { target: "s-unk-1", name: "Rorea", enabled: true, status: "ready", tier: "pro", isDefault: false, lastUsedAt: 0 },
+      { target: "s-free-1", name: "Luies", enabled: true, status: "ready", tier: "free", isDefault: false, lastUsedAt: 0 },
+    ]),
+    false,
+  );
+  picker.destroy();
+});

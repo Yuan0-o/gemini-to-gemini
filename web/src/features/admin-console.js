@@ -9,6 +9,7 @@
 
 import { UI_COPY, formatProxyLatency } from "../core/ui-copy.js";
 import { appStore } from "../core/app-store.js";
+import { accountTierLabel, normalizeAccountTier } from "../core/model-tier.js";
 import { OVERLAY_TYPES, overlayManager } from "../core/overlay-manager.js";
 import {
   ApiError,
@@ -521,6 +522,8 @@ function normalizeSlotItem(raw) {
     taskModePolicy: normalizeTaskPolicyClient(raw.taskModePolicy ?? raw.task_mode_policy, "auto"),
     taskTakeoverPolicy: normalizeTaskPolicyClient(raw.taskTakeoverPolicy ?? raw.task_takeover_policy, "dedicated_only"),
     taskModeAvailable: Boolean(raw.taskModeAvailable),
+    tier: normalizeAccountTier(raw.tier ?? raw.accountTier ?? ""),
+    accountTier: normalizeAccountTier(raw.accountTier ?? raw.tier ?? ""),
     lastError: raw.lastError ? redactDiagnosticText(String(raw.lastError)) : "",
   };
 }
@@ -3305,6 +3308,16 @@ export function createAdminConsole({
       head.appendChild(titleWrap);
 
       const badges = createEl("div", { className: "gem-admin-badge-group" });
+      const tierText = accountTierLabel(slot.tier || slot.accountTier || "");
+      if (tierText) {
+        badges.appendChild(
+          createEl("span", {
+            className: "gem-admin-badge gem-ws-popover-tier-badge",
+            attrs: { "data-account-tier": tierText.toLowerCase() },
+            text: tierText,
+          }),
+        );
+      }
       const loginBadge = createEl("span", {
         className: `gem-admin-badge ${
           slot.loginInProgress ? "is-amber" : slot.googleSignedIn ? "is-green" : "is-red"

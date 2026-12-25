@@ -17,6 +17,12 @@ import {
   TASK_TAKEOVER_DEFAULT_POLICY,
 } from "./task-policy.mjs";
 import {
+  accountTierLabel,
+  normalizeAccountTier,
+  readVerifiedTierFromRow,
+  sortSlotsByTier,
+} from "./model-tier.mjs";
+import {
   buildProxyUrlFromFields,
   isDirectProxy,
   maskProxyUrl,
@@ -579,6 +585,16 @@ export function createAdminRouter({
       const online = Boolean(runtime.online ?? runtime.ready ?? runtime.health?.online ?? false);
       const loginInProgress = Boolean(loginSnap.active || runtime.loginLocked || runtime.loginInProgress);
       const effectiveProxy = normalizeProxyUrl(row.proxy_override || defaultProxy);
+      const lastCheckedAt = runtime.lastCheckedAt ?? runtime.health?.lastCheckedAt ?? null;
+      const signedOutConfirmed = Boolean(lastCheckedAt && !googleSignedIn);
+      const resolvedTier = signedOutConfirmed
+        ? ""
+        : normalizeAccountTier(
+            runtime.accountTier ??
+              runtime.tier ??
+              (typeof slotPool?.getSlotTier === "function" ? slotPool.getSlotTier(row.id) : "") ??
+              readVerifiedTierFromRow(row)
+          );
 
       slots.push({
         id: row.id,
@@ -598,6 +614,9 @@ export function createAdminRouter({
         taskTakeoverPolicy: normalizeTaskPolicy(row.task_takeover_policy, TASK_TAKEOVER_DEFAULT_POLICY),
         task_takeover_policy: normalizeTaskPolicy(row.task_takeover_policy, TASK_TAKEOVER_DEFAULT_POLICY),
         taskModeAvailable: Boolean(runtime.taskModeAvailable ?? runtime.health?.taskModeAvailable ?? false),
+        tier: resolvedTier,
+        accountTier: resolvedTier,
+        googleTier: accountTierLabel(resolvedTier),
         online,
         googleSignedIn,
         signedIn: googleSignedIn,
@@ -611,7 +630,7 @@ export function createAdminRouter({
         lastError: runtime.lastError || runtime.health?.error || null,
       });
     }
-    return slots;
+    return sortSlotsByTier(slots, (s) => s.tier);
   };
 
   const adminSubRouter = express.Router();
@@ -1087,28 +1106,36 @@ export function createAdminRouter({
 
   const buildAdminAllowedSlotsForUser = (userId, { remoteNodeMap, localSlotMap }) => {
     const entries = listUserAllowedSlots(dbHandle, userId);
-    return entries.map((e) => {
+    const mapped = entries.map((e) => {
       if (e.isRemote) {
         const node = remoteNodeMap?.get(e.remoteNodeId) || null;
         const remoteSlot = Array.isArray(node?.remoteSlots)
           ? node.remoteSlots.find((s) => s.slotId === e.remoteSlotId) || null
           : null;
+        const tier = normalizeAccountTier(remoteSlot?.tier || "");
         return {
           target: e.target,
           name: String(remoteSlot?.name || e.remoteSlotId),
           isRemote: true,
           nodeName: String(node?.name || e.remoteNodeId),
+          tier,
           isDefault: Boolean(e.isDefault),
         };
       }
+      const tier =
+        typeof slotPool?.getSlotTier === "function"
+          ? normalizeAccountTier(slotPool.getSlotTier(e.localSlotId))
+          : "";
       return {
         target: e.target,
         name: String(localSlotMap?.get(e.localSlotId) || e.localSlotId || ""),
         isRemote: false,
         nodeName: null,
+        tier,
         isDefault: Boolean(e.isDefault),
       };
     });
+    return sortSlotsByTier(mapped, (s) => s.tier);
   };
 
   const validateSingleSlotTarget = (parsed) => {

@@ -750,19 +750,21 @@ test("multi-slot admin API: legacy slotId compat, allowedSlots CRUD, single defa
   assert.equal(slotB.boundUsersCount, 1);
 });
 
-test("cold slot exposes persisted DB account_tier; signed-out slot hides stale DB tier", async (t) => {
+test("cold slot exposes verified DB account_tier, heals legacy unverified rows, hides signed-out tier, and orders Pro before Free", async (t) => {
   const db = createTestDb();
   const now = new Date().toISOString();
   const addSlot = db.prepare(
-    "INSERT INTO gemini_slots(id, name, enabled, profile_dir, account_tier, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?)"
+    "INSERT INTO gemini_slots(id, name, enabled, profile_dir, account_tier, account_tier_source, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?)"
   );
-  addSlot.run("slot-cold", "Cold Pro", "/p/cold", "pro", now, now);
-  addSlot.run("slot-out", "Signed Out", "/p/out", "pro", now, now);
+  addSlot.run("slot-free", "Verified Free", "/p/free", "free", "usage", "2026-01-01T00:00:01Z", now);
+  addSlot.run("slot-legacy", "Legacy Poisoned", "/p/legacy", "plus", "", "2026-01-01T00:00:02Z", now);
+  addSlot.run("slot-cold", "Cold Pro", "/p/cold", "pro", "usage", "2026-01-01T00:00:03Z", now);
+  addSlot.run("slot-out", "Signed Out", "/p/out", "pro", "usage", "2026-01-01T00:00:04Z", now);
 
   db.prepare(
     "INSERT INTO users(id, username, password_hash, role, enabled, slot_id, created_at, updated_at) VALUES (?, ?, ?, 'admin', 1, 'slot-cold', ?, ?)"
   ).run("u-admin", "admin", hashPassword("adminpass"), now, now);
-  replaceAllowed(db, "u-admin", ["slot-cold", "slot-out"], "slot-cold");
+  replaceAllowed(db, "u-admin", ["slot-free", "slot-legacy", "slot-cold", "slot-out"], "slot-cold");
 
   const realPool = new SlotPoolManager({
     db,
@@ -770,16 +772,32 @@ test("cold slot exposes persisted DB account_tier; signed-out slot hides stale D
     testProxyUpstreamFn: async () => ({ ok: true, tcpOpen: true, latencyMs: 10, httpStatus: 204 }),
     reclaimProfileLockFn: async () => ({ killed: [] }),
   });
+
+  // Legacy poisoned row (account_tier='plus', source='') must self-heal automatically to ''
+  const healedRow = db.prepare("SELECT account_tier, account_tier_source FROM gemini_slots WHERE id = 'slot-legacy'").get();
+  assert.equal(healedRow.account_tier, "");
+  assert.equal(healedRow.account_tier_source, "");
+
   const coldList = await realPool.listSlotStatuses();
   const coldEntry = coldList.find((s) => s.slotId === "slot-cold");
+  const freeEntry = coldList.find((s) => s.slotId === "slot-free");
+  const legacyEntry = coldList.find((s) => s.slotId === "slot-legacy");
   assert.equal(coldEntry.accountTier, "pro");
   assert.equal(coldEntry.googleTier, "Pro");
+  assert.equal(freeEntry.accountTier, "free");
+  assert.equal(freeEntry.googleTier, "Free");
+  assert.equal(legacyEntry.accountTier, "");
+  // Server-side ordering: Pro slots first (stable), then Free, then Unknown
+  assert.deepEqual(
+    coldList.map((s) => s.slotId),
+    ["slot-cold", "slot-out", "slot-free", "slot-legacy"],
+  );
 
   const signedOutRt = {
     slotId: "slot-out",
     disposed: false,
     _quota: null,
-    cachedGoogleProfile: { tier: "pro" },
+    cachedGoogleProfile: {},
     lastHealth: {
       online: true,
       googleSignedIn: false,
@@ -814,8 +832,29 @@ test("cold slot exposes persisted DB account_tier; signed-out slot hides stale D
     headers: { Authorization: `Bearer ${login.token}` },
   }).then((r) => r.json());
   const allowedCold = me.allowedSlots.find((s) => s.target === "slot-cold");
+  const allowedFree = me.allowedSlots.find((s) => s.target === "slot-free");
+  const allowedLegacy = me.allowedSlots.find((s) => s.target === "slot-legacy");
   const allowedOut = me.allowedSlots.find((s) => s.target === "slot-out");
   assert.equal(allowedCold.tier, "pro");
+  assert.equal(allowedFree.tier, "free");
+  assert.equal(allowedLegacy.tier, "");
   assert.equal(allowedOut.status, "signin");
   assert.equal(allowedOut.tier, "");
+  // /api/auth/me must order Pro first, then Free, then Unknown (stable within tier)
+  assert.deepEqual(
+    me.allowedSlots.map((s) => s.target),
+    ["slot-cold", "slot-free", "slot-legacy", "slot-out"],
+  );
+
+  // /api/admin/slots must agree on tier and Pro-first ordering
+  const adminSlots = await fetch(`${srv.baseUrl}/api/admin/slots`, {
+    headers: { Authorization: `Bearer ${login.token}` },
+  }).then((r) => r.json());
+  assert.equal(adminSlots.ok, true);
+  assert.deepEqual(
+    adminSlots.slots.map((s) => s.id),
+    ["slot-cold", "slot-free", "slot-legacy", "slot-out"],
+  );
+  assert.equal(adminSlots.slots.find((s) => s.id === "slot-free")?.tier, "free");
+  assert.equal(adminSlots.slots.find((s) => s.id === "slot-cold")?.tier, "pro");
 });

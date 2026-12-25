@@ -80,7 +80,9 @@ test("resolveChatTimeoutMs gives long-generation tools a bounded 600s base", () 
   assert.equal(resolveChatTimeoutMs(["canvas"]), 180_000);
   assert.deepEqual(normalizeRouteTools(["video_gen", "create video", "bogus"]), ["video_gen"]);
   assert.equal(sanitizeRequestedModel("Carbon"), "auto");
-  assert.equal(sanitizeRequestedModel("neon"), "neon");
+  assert.equal(sanitizeRequestedModel("neon"), "auto");
+  assert.equal(sanitizeRequestedModel("neon", "pro"), "neon");
+  assert.equal(sanitizeRequestedModel("helium"), "helium");
 });
 
 test("filterStudioGalleryItems strict: only owned cid kept, no-cid dropped, 0-owned empty", () => {

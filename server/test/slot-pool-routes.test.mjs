@@ -2038,6 +2038,7 @@ test("same-slot website accounts (alice & alice2 on slot-alpha) strictly isolate
 
 test("Pending stream job visibility in GET /conversations, resolvedJobs upgrade, /chat/stream/:reqId/status isolation, and __pending__ stop", async () => {
   seedIsolatedFixture();
+  db.prepare("UPDATE gemini_slots SET account_tier = 'pro', account_tier_source = 'usage' WHERE id = 'slot-alpha'").run();
   const fakeBrowser = createFakeBrowserContext();
   const pool = createSlotPool({
     db,
@@ -3223,17 +3224,23 @@ test("findCachedGeneratedFile: exact filename wins over shifted fileIndex", () =
   assert.equal(findCachedGeneratedFile(files, { filename: "missing.pdf", fileIndex: 9 }), null);
 });
 
-test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycle invalidation", async () => {
+test("tier detection: single /usage source, legacy self-heal, menu never overrides tier, lifecycle invalidation", async () => {
   seedIsolatedFixture();
-  const readDbTier = (id) =>
-    String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = ?").get(id)?.account_tier || "");
-  const setDbTier = (id, t) =>
-    db.prepare("UPDATE gemini_slots SET account_tier = ? WHERE id = ?").run(t, id);
+  const readDbRow = (id) =>
+    db
+      .prepare("SELECT account_tier, account_tier_source, account_tier_raw, account_tier_updated_at, account_tier_account FROM gemini_slots WHERE id = ?")
+      .get(id);
+  const readDbTier = (id) => String(readDbRow(id)?.account_tier || "");
+  const setDbTier = (id, t, src = "usage") =>
+    db
+      .prepare("UPDATE gemini_slots SET account_tier = ?, account_tier_source = ?, account_tier_raw = '', account_tier_updated_at = 0 WHERE id = ?")
+      .run(t, src, id);
 
   let fakeNow = Date.parse("2026-12-25T10:00:00Z");
   let menuModels = [
     { id: "auto", modeId: "m_auto", triggerLabel: "Auto", title: "Auto", subtitle: "", available: true, locked: false },
     { id: "helium", modeId: "m_hel", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", available: true, locked: false },
+    { id: "neon", modeId: "m_neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", available: true, locked: false },
   ];
   let launchCount = 0;
 
@@ -3267,12 +3274,14 @@ test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycl
     };
   };
 
-  setDbTier("slot-alpha", "");
+  // Seed legacy poisoned rows (empty source & old 'badge' source) BEFORE pool init
+  setDbTier("slot-alpha", "plus", "");
+  setDbTier("slot-beta", "pro", "badge");
+
   const pool = createSlotPool({
     db,
     cacheBaseDir: TMP_SHM_DIR,
     nowFn: () => fakeNow,
-    tierSignalTtlMs: 6 * 60 * 60 * 1000,
     launchContextFn: async () => {
       launchCount += 1;
       return makeCtx();
@@ -3282,94 +3291,69 @@ test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycl
   });
 
   try {
+    // 1. Legacy poisoned rows self-heal automatically on startup without manual SQL
+    assert.equal(readDbTier("slot-alpha"), "", "legacy plus with empty source must self-heal to ''");
+    assert.equal(readDbTier("slot-beta"), "", "legacy pro with 'badge' source must self-heal to ''");
+
     const rt = pool.getSlotRuntime("slot-alpha");
     const ctx = makeCtx();
     rt.context = ctx;
     rt.page = ctx.pages()[0];
     rt.lastHealth.googleSignedIn = true;
 
-    // 1. Inferred tier must NOT poison SQLite or lock lastHealth.googleTier
+    // 2. Model menu scrape NEVER infers tier or poisons SQLite (unknown stays unknown; Neon/Carbon blocked)
     const m1 = await rt.getModels({ force: true });
-    assert.equal(m1.accountTier, "plus");
-    assert.equal(rt.getAccountTier(), "plus");
-    assert.equal(readDbTier("slot-alpha"), "", "inferred tier must never be persisted to DB");
+    assert.equal(m1.accountTier, "");
+    assert.equal(rt.getAccountTier(), "");
+    assert.deepEqual(m1.models.map((m) => m.id), ["auto", "helium"], "unknown tier never grants Neon or Carbon");
+    assert.equal(readDbTier("slot-alpha"), "", "menu scrape must never persist tier");
 
-    menuModels = [
-      ...menuModels,
-      { id: "neon", modeId: "m_neon", triggerLabel: "Neon", title: "Deeper analysis", subtitle: "4 Neon", available: true, locked: false },
-    ];
-    const m2 = await rt.getModels({ force: true });
-    assert.equal(m2.accountTier, "pro", "subsequent menu scrape immediately heals plus -> pro");
+    // 3. DB-vs-UI contradiction regression: verified Free tier stays Free even if menu lists Neon
+    rt.setUsageTier("free", { raw: "Usage limits (no paid plan badge)" });
+    assert.equal(rt.getAccountTier(), "free");
+    assert.equal(readDbRow("slot-alpha").account_tier, "free");
+    assert.equal(readDbRow("slot-alpha").account_tier_source, "usage");
+
+    const mFree = await rt.getModels({ force: true });
+    assert.equal(mFree.accountTier, "free", "model menu must never override verified Free tier");
+    assert.deepEqual(mFree.models.map((m) => m.id), ["auto"]);
+
+    // 4. Authoritative /usage probe resolves Pro and persists source='usage'
+    rt.setUsageTier("pro", { raw: "Usage limits · PRO" });
     assert.equal(rt.getAccountTier(), "pro");
-    assert.equal(readDbTier("slot-alpha"), "");
+    assert.equal(readDbRow("slot-alpha").account_tier, "pro");
+    assert.equal(readDbRow("slot-alpha").account_tier_source, "usage");
+    const mPro = await rt.getModels({ force: true });
+    assert.equal(mPro.accountTier, "pro");
+    assert.deepEqual(mPro.models.map((m) => m.id), ["auto", "helium", "neon"]);
 
-    // 2. Approved A1 precedence: usageTier > explicitTier > verifiedDbSeed > inferred > unverifiedLegacySeed
-    // Unverified legacy seed (source='') yields to live menu inference
-    rt.cachedGoogleProfile.seededTier = "plus";
-    rt.cachedGoogleProfile.seededTierSource = "";
-    rt.cachedGoogleProfile.seededTierAt = fakeNow;
-    assert.equal(rt.getAccountTier(), "pro", "unverified legacy plus seed yields to live pro menu");
-
-    // Verified DB seed (source='usage'|'badge'|'manual') is NEVER overridden by menu inference
-    rt.cachedGoogleProfile.seededTier = "free";
-    rt.cachedGoogleProfile.seededTierSource = "usage";
-    rt.cachedGoogleProfile.seededTierAt = fakeNow;
-    assert.equal(rt.getAccountTier(), "free", "verified free seed must NOT be overridden by pro menu inference");
-
-    rt.cachedGoogleProfile.seededTier = "ultra";
-    rt.cachedGoogleProfile.seededTierSource = "usage";
-    rt.cachedGoogleProfile.seededTierAt = fakeNow;
-    assert.equal(rt.getAccountTier(), "ultra", "verified ultra seed survives pro-capped menu scrape");
-
-    // Explicit badge vs usage: usageTier outranks explicitTier AND _setUsageTier persists its OWN clean tier
-    rt._setExplicitTier("plus");
-    assert.equal(rt.getAccountTier(), "plus");
-    assert.equal(readDbTier("slot-alpha"), "plus");
-
-    rt._setUsageTier("free", "Current plan: Free");
-    assert.equal(rt.getAccountTier(), "free", "usage tier overrides stale explicit DOM badge");
-    assert.equal(readDbTier("slot-alpha"), "free", "_setUsageTier persists clean 'free', never stale 'plus'");
-
-    // Subsequent stale badge scrape does NOT overwrite fresh usageTier in DB
-    rt._setExplicitTier("plus");
-    assert.equal(rt.getAccountTier(), "free", "fresh usageTier remains higher than explicit badge");
-    assert.equal(readDbTier("slot-alpha"), "free", "DB keeps authoritative usage tier");
-
-    // 3. Stale tier TTL expiration falls back to live menu inference (when no verified seed remains)
-    menuModels = [
-      { id: "auto", modeId: "m_auto", triggerLabel: "Auto", title: "Auto", subtitle: "", available: true, locked: false },
-      { id: "helium", modeId: "m_hel", triggerLabel: "Helium", title: "Everyday help", subtitle: "Helium", available: true, locked: false },
-    ];
-    rt._lastScrapedModels = menuModels;
-    fakeNow += 6 * 60 * 60 * 1000 + 1000;
-    assert.equal(rt.getAccountTier(), "plus", "expired explicit/usage tier yields to live menu inference");
-
-    // 4. markAuthExpired clears DB, memory tier, lastHealth.accountTier, and lastModels
-    setDbTier("slot-alpha", "pro");
-    rt._setExplicitTier("pro");
+    // 5. markAuthExpired clears DB, memory tier, lastHealth.accountTier, and lastModels
     rt.markAuthExpired("expired");
     assert.equal(readDbTier("slot-alpha"), "");
+    assert.equal(readDbRow("slot-alpha").account_tier_source, "");
     assert.equal(rt.getAccountTier(), "");
     assert.equal(rt.lastHealth.accountTier, "");
     assert.equal(rt.lastModels, null);
 
-    // 5. resumeSlotAfterLogin with usageTier sets DB + memory synchronously with launchCount === 0
-    setDbTier("slot-alpha", "pro");
+    // 6. resumeSlotAfterLogin with usageTier sets DB + memory synchronously with launchCount === 0
+    setDbTier("slot-alpha", "pro", "usage");
     rt.lastHealth.googleAccount = "old@gmail.com";
     await pool.resumeSlotAfterLogin("slot-alpha", {
       verifiedLogin: {
         googleSignedIn: true,
         googleAccount: "new@gmail.com",
-        usageTier: "plus",
+        usageTier: "free",
+        usageTierRaw: "Usage limits (no paid plan badge)",
         checkedAt: new Date(fakeNow).toISOString(),
       },
     });
     assert.equal(launchCount, 0);
-    assert.equal(readDbTier("slot-alpha"), "plus");
-    assert.equal(rt.getAccountTier(), "plus");
+    assert.equal(readDbTier("slot-alpha"), "free");
+    assert.equal(readDbRow("slot-alpha").account_tier_source, "usage");
+    assert.equal(rt.getAccountTier(), "free");
 
-    // 6. resumeSlotAfterLogin with NO tier clears old occupant's DB tier
-    setDbTier("slot-alpha", "pro");
+    // 7. resumeSlotAfterLogin with NO tier clears old occupant's DB tier
+    setDbTier("slot-alpha", "pro", "usage");
     await pool.resumeSlotAfterLogin("slot-alpha", {
       skipTierProbe: true,
       verifiedLogin: {
@@ -3382,8 +3366,8 @@ test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycl
     assert.equal(readDbTier("slot-alpha"), "");
     assert.equal(rt.getAccountTier(), "");
 
-    // 7. resetSlot clears DB account_tier
-    setDbTier("slot-alpha", "pro");
+    // 8. resetSlot clears DB account_tier
+    setDbTier("slot-alpha", "pro", "usage");
     await pool.resetSlot("slot-alpha");
     assert.equal(readDbTier("slot-alpha"), "");
   } finally {
@@ -3391,7 +3375,7 @@ test("tier detection: no inferred DB poisoning, precedence, TTL expiry, lifecycl
   }
 });
 
-test("_inspectHealthUnlocked occupant change clears stale tier, lastModels, and DB account_tier", async () => {
+test("_inspectHealthUnlocked occupant change clears stale tier, lastModels, and DB account_tier (including persisted account hash)", async () => {
   seedIsolatedFixture();
   const futureExp = Math.floor(Date.now() / 1000) + 3600;
   const mock = createHealthInspectPageMock({
@@ -3412,7 +3396,7 @@ test("_inspectHealthUnlocked occupant change clears stale tier, lastModels, and 
       },
     ],
   });
-  db.prepare("UPDATE gemini_slots SET account_tier = 'pro' WHERE id = 'slot-alpha'").run();
+  db.prepare("UPDATE gemini_slots SET account_tier = 'pro', account_tier_source = 'usage' WHERE id = 'slot-alpha'").run();
   const pool = createSlotPool({
     db,
     cacheBaseDir: TMP_SHM_DIR,
@@ -3426,13 +3410,26 @@ test("_inspectHealthUnlocked occupant change clears stale tier, lastModels, and 
     rt.page = mock.page;
     rt.lastHealth.googleSignedIn = true;
     rt.lastHealth.googleAccount = "Google Account: Old User (old@gmail.com)";
-    rt._setExplicitTier("pro");
+    rt.setUsageTier("pro", { raw: "Usage limits · PRO", accountId: "Google Account: Old User (old@gmail.com)" });
     rt.lastModels = { models: [{ id: "auto" }, { id: "helium" }, { id: "neon" }] };
 
+    // Occupant changed from old@gmail.com -> new@gmail.com: clears tier, models, and DB row
     const health = await rt._inspectHealthUnlocked();
     assert.equal(health.googleSignedIn, true);
     assert.equal(health.accountTier, "");
     assert.equal(rt.lastModels, null);
+    const clearedRow = db
+      .prepare("SELECT account_tier, account_tier_source, account_tier_account FROM gemini_slots WHERE id = 'slot-alpha'")
+      .get();
+    assert.equal(String(clearedRow?.account_tier || ""), "");
+    assert.equal(String(clearedRow?.account_tier_source || ""), "");
+    assert.equal(String(clearedRow?.account_tier_account || ""), "");
+
+    // Also test persisted account_tier_account hash invalidation on cold boot (even when lastHealth.googleAccount is empty)
+    rt.setUsageTier("pro", { raw: "Usage limits · PRO", accountId: "old@gmail.com" });
+    rt.lastHealth.googleAccount = "";
+    const healthAfterRestart = await rt._inspectHealthUnlocked();
+    assert.equal(healthAfterRestart.accountTier, "", "persisted account hash mismatch must invalidate tier even on cold boot");
     assert.equal(
       String(db.prepare("SELECT account_tier FROM gemini_slots WHERE id = 'slot-alpha'").get()?.account_tier || ""),
       "",
@@ -3558,15 +3555,22 @@ test("getModels parses 3-line mat-icon Neon item and locked Carbon mat-icon with
     const rt = pool.getSlotRuntime("slot-alpha");
     rt.context = fakeCtx;
     rt.page = fakePage;
-    const res = await rt.getModels({ force: true });
-    assert.equal(res.syncedFromUpstream, true);
-    assert.equal(res.accountTier, "pro");
-    assert.deepEqual(res.models.map((m) => m.id), ["auto", "helium", "neon"]);
+    // Without verified /usage tier, menu scrape does NOT infer Pro/Ultra (stays unknown, fails closed for Neon/Carbon)
+    const resUnknown = await rt.getModels({ force: true });
+    assert.equal(resUnknown.syncedFromUpstream, true);
+    assert.equal(resUnknown.accountTier, "");
+    assert.deepEqual(resUnknown.models.map((m) => m.id), ["auto", "helium"]);
     const rawCarbon = rt._lastScrapedModels.find((m) => m.id === "carbon");
     assert.equal(rawCarbon.locked, true);
     assert.equal(rawCarbon.available, false);
     const rawNeon = rt._lastScrapedModels.find((m) => m.id === "neon");
     assert.equal(rawNeon.locked, false);
+
+    // Once /usage verifies Pro, getModels exposes Pro models without inferring Ultra from locked Carbon
+    rt.setUsageTier("pro", { raw: "Usage limits · PRO" });
+    const resPro = await rt.getModels({ force: true });
+    assert.equal(resPro.accountTier, "pro");
+    assert.deepEqual(resPro.models.map((m) => m.id), ["auto", "helium", "neon"]);
   } finally {
     await pool.shutdownAll();
   }
@@ -3708,10 +3712,10 @@ test("quota persists in SQLite across restart, caps global concurrency at 2, and
     assert.equal(rt1._quota?.fiveHour?.usedPct, 10);
     assert.equal(rt1._quota?.fiveHour?.leftPct, 90);
 
-    // Warmup fetches quota even when explicit tier is ALREADY set (no longer gated on !_hasFreshAuthoritativeTier())
+    // Warmup fetches quota even when verified tier is ALREADY set
     const rtAlpha = pool2.getSlotRuntime("slot-alpha");
-    rtAlpha._setExplicitTier("pro");
-    assert.equal(rtAlpha._hasFreshAuthoritativeTier(), true);
+    rtAlpha.setUsageTier("pro", { raw: "Usage limits · PRO" });
+    assert.equal(rtAlpha.getAccountTier(), "pro");
     let alphaQuotaCalled = false;
     rtAlpha.ensureReady = async () => {};
     rtAlpha.checkHealth = async () => ({ googleSignedIn: true });

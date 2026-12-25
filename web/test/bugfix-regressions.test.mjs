@@ -246,7 +246,7 @@ function createMinimalDom() {
   return { doc, win };
 }
 
-test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模式持久化、未知等级 Carbon 消毒为 auto", () => {
+test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模式持久化、未知等级 Neon/Carbon 消毒为 auto", () => {
   const { doc, win } = createMinimalDom();
   const storage = createMemoryStorage();
 
@@ -254,7 +254,7 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模�
     doc,
     win,
     themeStorage: storage,
-    initialState: { user: { id: "u1", role: "user" } },
+    initialState: { user: { id: "u1", role: "user" }, slotStatus: { slotId: "s1", accountTier: "pro" } },
   });
   store1.setMode("task");
   store1.setModel("neon");
@@ -263,7 +263,20 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模�
   assert.equal(storage.getItem("gem_ui_composer_prefs_v1"), null, "旧全局偏好键不得再写入");
   store1.destroy();
 
-  // 模拟 F5 刷新后重建 appStore
+  // 模拟 F5 刷新后重建 appStore（Pro 槽位恢复 Neon）
+  const storePro = createAppStore({
+    doc,
+    win,
+    themeStorage: storage,
+    initialState: { user: { id: "u1", role: "user" }, slotStatus: { slotId: "s1", accountTier: "pro" } },
+  });
+  assert.equal(storePro.getState().mode, "task", "task mode persists across reload");
+  assert.equal(storePro.getState().model, "neon");
+  assert.deepEqual(storePro.getConversationPrefs("conv-neon-1"), { mode: "task", model: "neon" });
+  storePro.destroy();
+
+  // 未知等级：冷启动尚未收到 setModels/setSlotStatus 前保留原始持久化偏好；
+  // 一旦 setModels/setModel 在未知等级执行，Neon 与 Carbon 均被过滤并消毒为 auto / helium
   const store2 = createAppStore({
     doc,
     win,
@@ -271,10 +284,10 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模�
     initialState: { user: { id: "u1", role: "user" } },
   });
   assert.equal(store2.getState().mode, "task", "task mode persists across reload");
-  assert.equal(store2.getState().model, "neon");
+  assert.equal(store2.getState().model, "neon", "raw persisted pref survives before status/models land");
   assert.deepEqual(store2.getConversationPrefs("conv-neon-1"), { mode: "task", model: "neon" });
 
-  // 未知等级：模型列表含 Carbon 须过滤，目录补齐 Auto/Helium/Neon（旧 hydrogen 条目别名迁移）
+  // 未知等级：模型列表含 Neon/Carbon 须过滤，仅保留 Auto/Helium（旧 hydrogen 条目别名迁移）
   const drafts = createDraftStore({ storage: createMemoryStorage() });
   const overlays = createOverlayManager({ doc, win, autoAttach: false });
   const container = doc.createElement("div");
@@ -298,9 +311,12 @@ test("Bug #1: appStore 持久化 mode/model 与会话级模型映射，task 模�
   });
   assert.equal(composer.getState().modelMeta.id, "auto", "当前 auto 命中目录补齐的 Auto");
 
-  // Carbon 必须被过滤/消毒：setModel("carbon") 回落 auto，模型列表不含 carbon
+  // Carbon 与 Neon 在未知等级必须被过滤/消毒：回落 auto
   assert.ok(!store2.getState().models.some((m) => m.id === "carbon"), "setModels 必须过滤 Carbon");
+  assert.ok(!store2.getState().models.some((m) => m.id === "neon"), "未知等级 setModels 必须过滤 Neon");
   store2.setModel("carbon");
+  assert.equal(store2.getState().model, "auto");
+  store2.setModel("neon");
   assert.equal(store2.getState().model, "auto");
   composer.setModel("carbon");
   assert.equal(store2.getState().model, "auto", "composer setModel(carbon) 必须消毒为 auto");

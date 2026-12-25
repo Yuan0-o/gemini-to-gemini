@@ -16,11 +16,7 @@ import {
   hasValidGeminiAuthCookies,
   isGoogleAuthUrl,
 } from "./gemini-auth-state.mjs";
-import {
-  extractExplicitTierLabelInPage,
-  normalizeAccountTier,
-  parseUsagePlanTierDetail,
-} from "./model-tier.mjs";
+import { parseUsagePageTier } from "./model-tier.mjs";
 import { readQuotaInPage } from "./slot-quota.mjs";
 
 const GOOGLE_LOGIN_URL =
@@ -641,9 +637,6 @@ export async function inspectLoginPage(page, context) {
         }
       }
 
-      // Tier label is extracted strictly via shared extractExplicitTierLabelInPage() after evaluate.
-      const googleTier = "";
-
       return {
         url,
         title,
@@ -655,7 +648,6 @@ export async function inspectLoginPage(page, context) {
         hasSignInLink: Boolean(signInLink),
         hasAccountButton,
         googleAccount,
-        googleTier,
         hasAuthGateText,
         h1,
         subText,
@@ -680,16 +672,6 @@ export async function inspectLoginPage(page, context) {
     cookies,
     domInfo: info,
   });
-  let googleTier = info.googleTier ? String(info.googleTier).trim() : "";
-  if (classified?.isSignedIn && info.onGemini && !googleTier && typeof page.evaluate === "function") {
-    try {
-      const strict = await page.evaluate(extractExplicitTierLabelInPage);
-      if (strict) googleTier = String(strict).trim();
-    } catch {}
-  }
-  if (classified?.isSignedIn && googleTier) {
-    return { ...classified, googleTier };
-  }
   return classified;
 }
 
@@ -1541,7 +1523,6 @@ export class SlotLoginManager {
       String(verified?.url || "").trim() ||
       (session.page && typeof session.page.url === "function" ? String(session.page.url() || "") : "");
     const verifiedAccount = String(verified?.googleAccount || "").trim() || "Google Account Active";
-    const verifiedTier = normalizeAccountTier(verified?.googleTier || "");
     const checkedAt = new Date().toISOString();
 
     this._emitEvent(session, {
@@ -1560,7 +1541,7 @@ export class SlotLoginManager {
       if (storageRequired) {
         storageSaved = await this._persistSessionStorageState(session);
       }
-      // Always probe /usage on login finalization because /usage outranks chrome badge scraping.
+      // Probe /usage on login finalization (single authoritative tier source).
       if (
         storageSaved &&
         session.context &&
@@ -1570,10 +1551,28 @@ export class SlotLoginManager {
         try {
           usagePage = await session.context.newPage();
           await usagePage.goto("https://gemini.google.com/usage", { waitUntil: "domcontentloaded", timeout: 10_000 });
-          await usagePage.waitForTimeout?.(1200);
+          if (typeof usagePage.waitForFunction === "function") {
+            await usagePage
+              .waitForFunction(
+                () => {
+                  const txt = document.body?.innerText || "";
+                  if (/\d{1,3}\s*%/.test(txt)) return true;
+                  if (document.querySelectorAll('mat-progress-bar[aria-valuenow], [role="progressbar"][aria-valuenow]').length >= 2) return true;
+                  return (
+                    /usage\s+limits?|用量上限|用量限制|使用限额|使用上限/i.test(txt) &&
+                    /your\s+plan(?:'s)?\s+limits|current\s+usage|weekly\s+limit|not\s+(?:available|tracked)|当前用量|每周限/i.test(txt)
+                  );
+                },
+                { timeout: 6000 }
+              )
+              .catch(() => {});
+            await usagePage.waitForTimeout?.(300);
+          } else {
+            await usagePage.waitForTimeout?.(1200);
+          }
           const snap = await usagePage.evaluate(readQuotaInPage);
           if (/gemini\.google\.com\/usage/i.test(String(snap?.url || ""))) {
-            const detail = parseUsagePlanTierDetail(snap?.text || "");
+            const detail = parseUsagePageTier(snap);
             usageTier = detail.tier;
             usageTierRaw = detail.raw;
           }
@@ -1613,7 +1612,6 @@ export class SlotLoginManager {
             verifiedLogin: {
               googleSignedIn: true,
               googleAccount: verifiedAccount,
-              googleTier: verifiedTier,
               usageTier,
               usageTierRaw,
               url: verifiedUrl,

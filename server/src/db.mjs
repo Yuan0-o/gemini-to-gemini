@@ -119,6 +119,7 @@ db.exec(`
     account_tier_source TEXT NOT NULL DEFAULT '',
     account_tier_raw TEXT NOT NULL DEFAULT '',
     account_tier_updated_at INTEGER NOT NULL DEFAULT 0,
+    account_tier_account TEXT NOT NULL DEFAULT '',
     quota_json TEXT NOT NULL DEFAULT '',
     quota_fetched_at INTEGER NOT NULL DEFAULT 0,
     profile_dir TEXT NOT NULL,
@@ -387,13 +388,55 @@ export function ensureTaskPolicyColumns(targetDb) {
     if (!cols.has("account_tier_updated_at")) {
       targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier_updated_at INTEGER NOT NULL DEFAULT 0;");
     }
+    if (!cols.has("account_tier_account")) {
+      targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN account_tier_account TEXT NOT NULL DEFAULT '';");
+    }
     if (!cols.has("quota_json")) {
       targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN quota_json TEXT NOT NULL DEFAULT '';");
     }
     if (!cols.has("quota_fetched_at")) {
       targetDb.exec("ALTER TABLE gemini_slots ADD COLUMN quota_fetched_at INTEGER NOT NULL DEFAULT 0;");
     }
+    healLegacyAccountTierRows(targetDb);
   } catch {}
+}
+
+/**
+ * Self-heal legacy or poisoned tier rows without manual SQL:
+ * Only rows with account_tier_source = 'usage' and a valid tier ('free'|'plus'|'pro'|'ultra')
+ * are authoritative. Legacy rows (empty source, old 'badge' source, or invalid tier values)
+ * are reset to explicit unknown ('') so the slot re-probes /usage automatically.
+ */
+export function healLegacyAccountTierRows(targetDb) {
+  if (!targetDb?.prepare) return 0;
+  try {
+    const cols = new Set(targetDb.prepare("PRAGMA table_info(gemini_slots)").all().map((c) => c.name));
+    if (!cols.has("account_tier") || !cols.has("account_tier_source")) return 0;
+    const hasRaw = cols.has("account_tier_raw");
+    const hasUpdated = cols.has("account_tier_updated_at");
+    const hasAccount = cols.has("account_tier_account");
+    const sets = ["account_tier = ''", "account_tier_source = ''"];
+    if (hasRaw) sets.push("account_tier_raw = ''");
+    if (hasUpdated) sets.push("account_tier_updated_at = 0");
+    if (hasAccount) sets.push("account_tier_account = ''");
+    const res = targetDb
+      .prepare(
+        `UPDATE gemini_slots
+         SET ${sets.join(", ")}
+         WHERE (account_tier != '' AND (lower(trim(account_tier_source)) != 'usage' OR lower(trim(account_tier)) NOT IN ('free', 'plus', 'pro', 'ultra')))
+            OR (account_tier = '' AND account_tier_source != '')`
+      )
+      .run();
+    const healed = Number(res?.changes || 0);
+    if (healed > 0) {
+      try {
+        console.info("[tier] self-healed legacy/unverified DB rows", { clearedCount: healed });
+      } catch {}
+    }
+    return healed;
+  } catch {
+    return 0;
+  }
 }
 ensureTaskPolicyColumns(db);
 

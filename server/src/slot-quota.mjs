@@ -72,6 +72,16 @@ export function readQuotaInPage() {
     if (/\bspinner\b|\bindeterminate\b|\bloading\b/.test(cls)) return true;
     return false;
   };
+  const isVisible = (el) => {
+    if (!el || el.hidden || el.getAttribute?.("aria-hidden") === "true") return false;
+    if (typeof el.getBoundingClientRect === "function") {
+      const r = el.getBoundingClientRect();
+      if (r && r.width === 0 && r.height === 0) return false;
+    } else if (el.offsetParent === null) {
+      return false;
+    }
+    return true;
+  };
   const bars = [...document.querySelectorAll('[role="progressbar"], mat-progress-bar, progress')];
   const vals = bars
     .filter((b) => !isSpinner(b))
@@ -84,10 +94,58 @@ export function readQuotaInPage() {
     })
     .filter((n) => Number.isFinite(n) && n >= 0 && n <= 100);
   const text = document.body?.innerText || "";
+
+  // Extract authoritative plan badge from the /usage "Usage limits" primary header.
+  // Paid accounts render a non-interactive badge sibling next to <h1>Usage limits</h1>
+  // (e.g. <span>PRO</span>); Free accounts render <h1>Usage limits</h1> with no badge sibling.
+  const USAGE_HEADING_RE = /^(?:usage\s+limits?|用量上限|用量限制|使用限额|使用上限|使用量上限|使用量限制)$/i;
+  const PURE_PLAN_BADGE_RE =
+    /^(?:(?:google\s+(?:one\s+)?ai|gemini|ai)\s+)?(?:ultra|pro|plus|free|advanced)(?:\s*(?:plan|tier))?$|^google\s+one\s+ai\s+premium$|^(?:免费版?|增强版|专业版|高级版|至尊版?|旗舰版?)$/i;
+  const UPSELL_RE = /\b(?:upgrade|get|try|unlock|subscribe|switch|compare|explore|learn\s+more)\b|升级|试用|获取|订阅/i;
+  const UPSELL_HREF_RE = /one\.google\.com|\/subscriptions|upgrade|upsell|plans/i;
+  const USAGE_BODY_RE =
+    /\b(?:your\s+plan(?:'s)?\s+limits|current\s+usage|weekly\s+limit|usage\s+(?:is\s+)?not\s+(?:available|tracked)|usage\s+isn'?t\s+(?:available|tracked)|updated\s+just\s+now)\b|\b\d{1,3}\s*%\s*(?:used|left|remaining)\b|当前用量|每周限|方案限|已使用|剩余\s*\d{1,3}\s*%|用量不可用|使用量不可用/i;
+  const SIGN_IN_RE =
+    /\b(?:sign\s+in\s+to\s+(?:continue|use\s+gemini)|you(?:'ve|\s+have)\s+been\s+signed\s+out)\b|请先登录|使用前请登录|已退出登录/i;
+
+  const headings = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')];
+  let headingEl = headings.find((h) => isVisible(h) && USAGE_HEADING_RE.test(String(h.textContent || "").replace(/\s+/g, " ").trim())) || null;
+  if (!headingEl) {
+    headingEl =
+      [...document.querySelectorAll('h2, [role="heading"]')].find(
+        (h) => isVisible(h) && USAGE_HEADING_RE.test(String(h.textContent || "").replace(/\s+/g, " ").trim()),
+      ) || null;
+  }
+
+  let usageHeader = { found: false, headingText: "", badgeText: "", settled: false };
+  if (headingEl) {
+    const headingText = String(headingEl.textContent || "").replace(/\s+/g, " ").trim();
+    let badgeText = "";
+    const parent = headingEl.parentElement;
+    if (parent && parent.children) {
+      for (const child of [...parent.children]) {
+        if (child === headingEl || !isVisible(child)) continue;
+        if (child.closest?.("a, button, [role='button']") || child.querySelector?.("a, button, [role='button']")) {
+          continue;
+        }
+        const href = String(child.getAttribute?.("href") || "");
+        const txt = String(child.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 40) continue;
+        if (UPSELL_RE.test(txt) || UPSELL_HREF_RE.test(href)) continue;
+        if (!PURE_PLAN_BADGE_RE.test(txt)) continue;
+        badgeText = txt;
+        break;
+      }
+    }
+    const settled = Boolean(!SIGN_IN_RE.test(text) && (vals.length >= 1 || USAGE_BODY_RE.test(text)));
+    usageHeader = { found: true, headingText, badgeText, settled };
+  }
+
   return {
     vals,
     text: text.slice(0, 8000),
     url: typeof location !== "undefined" ? String(location.href || "") : "",
+    usageHeader,
   };
 }
 

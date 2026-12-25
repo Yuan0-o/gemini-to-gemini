@@ -2050,21 +2050,23 @@ export function createSidebar(options = {}) {
             if (activeSlotModalPicker !== picker) return;
             if (Array.isArray(snap?.allowedSlots) && snap.allowedSlots.length) {
               store.setSlotSelectionState?.({ allowedSlots: snap.allowedSlots });
+              picker.syncSlotsIfOrderOrTierChanged?.(snap.allowedSlots);
               for (const s of snap.allowedSlots) {
                 if (s?.target && (s.quota || s.quotaStatus)) {
-                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
+                  picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "", s.tier);
                 }
               }
             }
           },
-          onSlotQuota: ({ target, quota, status }) => {
+          onSlotQuota: ({ target, quota, status, tier }) => {
             if (activeSlotModalPicker !== picker) return;
-            picker.updateSlotQuota?.(target, quota, status || "");
+            picker.updateSlotQuota?.(target, quota, status || "", tier);
           },
           onDone: (done) => {
             if (activeSlotModalPicker !== picker) return;
             if (Array.isArray(done?.allowedSlots) && done.allowedSlots.length) {
               store.setSlotSelectionState?.({ allowedSlots: done.allowedSlots });
+              picker.syncSlotsIfOrderOrTierChanged?.(done.allowedSlots);
             }
           },
         });
@@ -2072,10 +2074,11 @@ export function createSidebar(options = {}) {
         void api.getSlotQuotas?.().then((r) => {
           if (activeSlotModalPicker !== picker) return;
           if (Array.isArray(r?.allowedSlots) && r.allowedSlots.length) {
-            for (const s of r.allowedSlots) {
-              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "");
-            }
             store.setSlotSelectionState?.({ allowedSlots: r.allowedSlots });
+            picker.syncSlotsIfOrderOrTierChanged?.(r.allowedSlots);
+            for (const s of r.allowedSlots) {
+              if (s?.target) picker.updateSlotQuota?.(s.target, s.quota, s.quotaStatus || "", s.tier);
+            }
           }
         }).catch(() => {});
       }
@@ -2251,11 +2254,18 @@ export function createSidebar(options = {}) {
             const cleanTier = normalizeAccountTier(r?.accountTier || "");
             if (cleanTier) {
               const badgeText = accountTierLabel(cleanTier);
+              const curState = store.getState();
+              const curSlotStatus = curState.slotStatus || {};
               store.setSlotStatus({
-                ...(store.getState().slotStatus || {}),
+                ...curSlotStatus,
                 ...(r?.slotId ? { slotId: r.slotId } : {}),
                 accountTier: cleanTier,
                 googleTier: badgeText,
+                health: {
+                  ...(curSlotStatus.health || {}),
+                  accountTier: cleanTier,
+                  googleTier: badgeText,
+                },
               });
               const existingBadge = accountHeader.querySelector?.("[data-account-tier]");
               if (existingBadge) {
@@ -3225,9 +3235,7 @@ export function createSidebar(options = {}) {
       normalizeText(state.slotStatus?.googleDisplayName) ||
       normalizeText(state.slotStatus?.health?.googleDisplayName) ||
       "Gemini User";
-    // Detected account tier only; never default to Ultra.
-    // Slot Google plan label: Pro/Ultra/Free/Plus. accountTier (from
-    // /models) is authoritative; googleTier label is the fallback.
+    // Authoritative server-provided Google plan label (Pro/Ultra/Free/Plus).
     const tierText =
       accountTierLabel(state.slotStatus?.accountTier) ||
       accountTierLabel(state.slotStatus?.googleTier) ||

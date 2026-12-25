@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { execFile, spawn } from "node:child_process";
 import { chromium } from "playwright";
 import { createX11FocusLock } from "./x11-native-input.mjs";
-import { db as defaultDb, ensureIsolationSchema, isConversationTombstoned, getConversationTombstone, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
+import { db as defaultDb, ensureIsolationSchema, healLegacyAccountTierRows, isConversationTombstoned, getConversationTombstone, getConfig as defaultGetConfig, setConfig as defaultSetConfig, getAllConfig as defaultGetAllConfig } from "./db.mjs";
 import {
   isDirectProxy,
   maskProxyUrl,
@@ -92,17 +92,17 @@ import {
 } from "./task-policy.mjs";
 import { disposeTaskBrowser, forceReleaseTaskForSlot } from "./slot-task-browser.mjs";
 import {
+  AUTHORITATIVE_TIER_SOURCE,
   accountTierLabel,
   coerceModelForTier,
-  extractExplicitTierLabelInPage,
   filterModelsForTier,
-  inferTierFromModels,
+  isAuthoritativeTierSource,
   modelsForTier,
   normalizeAccountTier,
-  parseUsagePlanTierDetail,
-  resolveAccountTier,
+  parseUsagePageTier,
+  readVerifiedTierFromRow,
+  sortSlotsByTier,
 } from "./model-tier.mjs";
-export { extractExplicitTierLabelInPage };
 import { hasUserSlotsTable, isAllowed as isUserSlotAllowed } from "./user-slots.mjs";
 import { quotaFromSnapshot, readQuotaInPage } from "./slot-quota.mjs";
 /**
@@ -126,7 +126,6 @@ export const GEMINI_APP_URL = "https://gemini.google.com/app";
 export const DEFAULT_COOKIE_SNAPSHOT_TTL_MS = 60_000;
 export const DEFAULT_HEALTH_CACHE_TTL_MS = 60_000;
 export const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
-export const DEFAULT_TIER_SIGNAL_TTL_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_POST_LOGIN_TIER_PROBE_DELAY_MS = 2_000;
 export const DEFAULT_MAX_SLOT_QUEUE = 30;
 export const MAX_TEMP_SESSION_IDS = 256;
@@ -138,6 +137,12 @@ function normalizeGoogleAccountIdentity(raw) {
   if (!s || s === "not signed in" || s === "google account active") return "";
   const email = s.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
   return email ? email[0].toLowerCase() : s;
+}
+
+function hashGoogleAccountIdentity(raw) {
+  const norm = normalizeGoogleAccountIdentity(raw);
+  if (!norm) return "";
+  return crypto.createHash("sha256").update(norm).digest("hex").slice(0, 16);
 }
 
 function isTaskConversationItem(it) {
@@ -364,11 +369,6 @@ export function createExtendableDeadline(timeoutMs, onTimeout) {
 }
 
 const KNOWN_ERROR_CODES = new Set([...SLOT_ERROR_CODES, "SLOT_SELECTION_REQUIRED"]);
-
-// Fallback menu before the upstream scrape lands. Unknown tier never
-// grants Carbon, so this is Auto/Helium/Neon; getModels() narrows or
-// widens it once the account tier is detected.
-export const DEFAULT_ULTRA_MODELS = Object.freeze(modelsForTier(""));
 
 export const DEFAULT_THINKING_LEVELS = Object.freeze([
   { id: "fast", label: "Low", labelEn: "Low", subtitle: "Fast and efficient" },
@@ -1115,20 +1115,18 @@ export class GeminiSlotRuntime {
     this._nativeChromeChild = null;
     this._nativeCdpBrowser = null;
     this._nativeCdpPort = 0;
-    const seededTier = normalizeAccountTier(slotRow.account_tier || "");
-    const seededTierSource = String(slotRow.account_tier_source || "").trim().toLowerCase();
-    const seededTierRaw = String(slotRow.account_tier_raw || "").trim().slice(0, 120);
-    const seededTierUpdatedAt = Number(slotRow.account_tier_updated_at || 0) || 0;
+    const verifiedTier = readVerifiedTierFromRow(slotRow);
+    this._tierState = {
+      tier: verifiedTier,
+      source: verifiedTier ? AUTHORITATIVE_TIER_SOURCE : "",
+      raw: verifiedTier ? String(slotRow.account_tier_raw || "").trim().slice(0, 120) : "",
+      updatedAt: verifiedTier ? Number(slotRow.account_tier_updated_at || 0) || 0 : 0,
+      accountHash: verifiedTier ? String(slotRow.account_tier_account || "").trim() : "",
+    };
+    this._lastUsageProbeAt = 0;
     this.cachedGoogleProfile = {
       displayName: "",
-      tier: "",
-      tierAt: 0,
-      usageTier: "",
-      usageTierAt: 0,
-      seededTier,
-      seededTierSource,
-      seededTierRaw,
-      seededTierAt: seededTierUpdatedAt || (seededTier ? pool.nowFn() : 0),
+      avatarUrl: "",
       taskModeAvailable: false,
     };
     this._lastQuota = null;
@@ -1160,20 +1158,20 @@ export class GeminiSlotRuntime {
       googleSignedIn: false,
       googleAccount: "",
       googleDisplayName: "",
-      googleTier: "",
-      accountTier: "",
+      googleTier: accountTierLabel(verifiedTier),
+      accountTier: verifiedTier,
       runningCids: [],
       taskModeAvailable: false,
       currentModel: "",
-      availableModels: DEFAULT_ULTRA_MODELS,
+      availableModels: modelsForTier(verifiedTier),
       thinkingLevels: DEFAULT_THINKING_LEVELS,
       lastCheckedAt: null,
       error: null,
     };
   }
 
-  // Detected Google AI plan for this slot ("free"|"plus"|"pro"|"ultra"|"").
-  // Label scrape wins; the upstream model menu is the fallback signal.
+  // Subscription tier is determined strictly from gemini.google.com/usage
+  // (single authoritative source = "usage", explicit unknown = "").
   _applyTaskEvidence(evidence) {
     this.cachedGoogleProfile.taskModeAvailable = mergeTaskCapability(
       this.cachedGoogleProfile.taskModeAvailable,
@@ -1273,12 +1271,18 @@ export class GeminiSlotRuntime {
     this._postSendQuotaTimer.unref?.();
   }
 
-  // On-demand quota: persisted in SQLite, cached 60s, globally semaphore-limited,
-  // total 30s deadline covering tab acquisition too, never main page.
+  // On-demand quota + authoritative /usage tier probe: persisted in SQLite,
+  // cached 60s, globally semaphore-limited, total 30s deadline covering tab
+  // acquisition too, never main page.
   async getQuota({ refresh = false, allowColdLaunch = true, maxAgeMs = 60_000, timeoutMs = 30_000 } = {}) {
     const now = this.pool.nowFn();
     const ageLimit = Math.max(0, Number(maxAgeMs) || 60_000);
-    if (this._quota && (!refresh || (this._quotaAt > 0 && now - this._quotaAt < ageLimit))) {
+    const needsTierProbe = Boolean(
+      refresh &&
+      !this.getAccountTier() &&
+      (!this._lastUsageProbeAt || now - this._lastUsageProbeAt >= ageLimit)
+    );
+    if (this._quota && !needsTierProbe && (!refresh || (this._quotaAt > 0 && now - this._quotaAt < ageLimit))) {
       return this._quota;
     }
     if (this._quotaInFlight) return this._quotaInFlight;
@@ -1296,9 +1300,15 @@ export class GeminiSlotRuntime {
             if (typeof rt.page.waitForFunction === "function") {
               await rt.page
                 .waitForFunction(
-                  () =>
-                    /\d{1,3}\s*%/.test(document.body?.innerText || "") ||
-                    document.querySelectorAll('mat-progress-bar[aria-valuenow], [role="progressbar"][aria-valuenow]').length >= 2,
+                  () => {
+                    const txt = document.body?.innerText || "";
+                    if (/\d{1,3}\s*%/.test(txt)) return true;
+                    if (document.querySelectorAll('mat-progress-bar[aria-valuenow], [role="progressbar"][aria-valuenow]').length >= 2) return true;
+                    return (
+                      /usage\s+limits?|用量上限|用量限制|使用限额|使用上限/i.test(txt) &&
+                      /your\s+plan(?:'s)?\s+limits|current\s+usage|weekly\s+limit|not\s+(?:available|tracked)|当前用量|每周限/i.test(txt)
+                    );
+                  },
                   { timeout: 6000 }
                 )
                 .catch(() => {});
@@ -1315,12 +1325,15 @@ export class GeminiSlotRuntime {
           timer.unref?.();
         });
         const snap = await Promise.race([workPromise, timeoutPromise]);
-        const onUsagePage = !snap?.url || /gemini\.google\.com\/usage/i.test(String(snap.url));
-        if (onUsagePage && snap?.text) {
-          const usageDetail = parseUsagePlanTierDetail(snap.text);
-          if (usageDetail.tier) this._setUsageTier(usageDetail.tier, usageDetail.raw);
-        }
         const fetchedAtMs = this.pool.nowFn();
+        this._lastUsageProbeAt = fetchedAtMs;
+        const onUsagePage = !snap?.url || /gemini\.google\.com\/usage/i.test(String(snap.url));
+        if (onUsagePage && snap) {
+          const usageDetail = parseUsagePageTier(snap);
+          if (usageDetail.tier) {
+            this.setUsageTier(usageDetail.tier, { raw: usageDetail.raw });
+          }
+        }
         const q = quotaFromSnapshot(
           onUsagePage ? { ...(snap || {}), settled: true } : snap,
           fetchedAtMs
@@ -1359,47 +1372,17 @@ export class GeminiSlotRuntime {
     })().finally(() => { this._quotaInFlight = null; });
     return this._quotaInFlight;
   }
-  _isFreshSignal(ts) {
-    const ttl = Number(this.pool?.tierSignalTtlMs) || DEFAULT_TIER_SIGNAL_TTL_MS;
-    if (!ts) return true; // Allows unit tests setting cachedGoogleProfile.tier directly without timestamp
-    return this.pool.nowFn() - ts < ttl;
-  }
-
-  _isVerifiedSeedSource(src) {
-    const s = String(src || "").trim().toLowerCase();
-    return s === "usage" || s === "badge" || s === "manual";
-  }
-
-  _hasFreshAuthoritativeTier() {
-    const p = this.cachedGoogleProfile || {};
-    const usage = normalizeAccountTier(p.usageTier || "");
-    if (usage && this._isFreshSignal(p.usageTierAt)) return true;
-    const explicit = normalizeAccountTier(p.tier || "");
-    if (explicit && this._isFreshSignal(p.tierAt)) return true;
-    return false;
-  }
 
   getAccountTier() {
-    const p = this.cachedGoogleProfile || {};
-    // 1. Authoritative /usage page plan (highest precedence)
-    const usage = normalizeAccountTier(p.usageTier || "");
-    if (usage && this._isFreshSignal(p.usageTierAt)) return usage;
-    // 2. Strict explicit DOM chrome badge
-    const explicit = normalizeAccountTier(p.tier || "");
-    if (explicit && this._isFreshSignal(p.tierAt)) return explicit;
-    // 3. Verified DB seed (usage | badge | manual) — NEVER overridden by menu inference
-    const seeded = normalizeAccountTier(p.seededTier || "");
-    const seededVerified = this._isVerifiedSeedSource(p.seededTierSource);
-    if (seeded && seededVerified) return seeded;
-    // 4. Hardened live menu inference fallback (capped at Pro, never persisted)
-    const rawModels = Array.isArray(this._lastScrapedModels)
-      ? this._lastScrapedModels
-      : this.lastModels?.models;
-    const inferred = inferTierFromModels(rawModels);
-    if (inferred) return inferred;
-    // 5. Unverified legacy DB seed (source === '') — soft fallback until /usage probes
-    const seededFresh = Boolean(seeded && this._isFreshSignal(p.seededTierAt));
-    return seededFresh ? seeded : "";
+    const st = this._tierState;
+    if (!st || !isAuthoritativeTierSource(st.source)) return "";
+    return normalizeAccountTier(st.tier);
+  }
+
+  getAccountTierSource() {
+    const st = this._tierState;
+    if (!st || !isAuthoritativeTierSource(st.source) || !normalizeAccountTier(st.tier)) return "";
+    return AUTHORITATIVE_TIER_SOURCE;
   }
 
   _syncHealthTierDisplay(tier = this.getAccountTier()) {
@@ -1408,96 +1391,92 @@ export class GeminiSlotRuntime {
       this.lastHealth.accountTier = clean;
       this.lastHealth.googleTier = accountTierLabel(clean);
       this.lastHealth.taskModeAvailable = this.effectiveTaskModeAvailable();
+      this.lastHealth.availableModels = filterModelsForTier(this._lastScrapedModels || this.lastModels?.models, clean);
+    }
+    if (this.lastModels && typeof this.lastModels === "object") {
+      const nextModels = filterModelsForTier(this._lastScrapedModels || this.lastModels.models, clean);
+      this.lastModels = {
+        ...this.lastModels,
+        accountTier: clean,
+        models: nextModels,
+        activeModel: coerceModelForTier(this.lastModels.activeModel || "auto", clean),
+      };
     }
   }
 
-  _persistAccountTier(tier, { authoritative = false, source = "", raw = "" } = {}) {
-    const clean = normalizeAccountTier(tier);
+  _persistTierAccountHash(accountHash) {
+    if (!accountHash) return;
+    try {
+      this.pool?.db
+        ?.prepare?.("UPDATE gemini_slots SET account_tier_account = ? WHERE id = ?")
+        .run(accountHash, this.slotId);
+    } catch {}
+  }
+
+  setUsageTier(rawTier, { raw = "", accountId = "" } = {}) {
+    const clean = normalizeAccountTier(rawTier);
+    if (!clean) return "";
     const prevTier = this.getAccountTier();
-    this._syncHealthTierDisplay(clean);
-    if (!authoritative || !clean) return;
-    const safeSource = String(source || "").trim().toLowerCase();
-    const safeRaw = String(raw || "").replace(/\s+/g, " ").trim().slice(0, 120);
     const nowMs = this.pool.nowFn();
+    const safeRaw = String(raw || rawTier || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const acctHash =
+      hashGoogleAccountIdentity(accountId || this.lastHealth?.googleAccount || "") ||
+      this._tierState?.accountHash ||
+      "";
+    this._tierState = {
+      tier: clean,
+      source: AUTHORITATIVE_TIER_SOURCE,
+      raw: safeRaw,
+      updatedAt: nowMs,
+      accountHash: acctHash,
+    };
+    this._syncHealthTierDisplay(clean);
+
     let changed = prevTier !== clean;
     try {
       const existing = this.pool?.db
         ?.prepare?.("SELECT account_tier, account_tier_source FROM gemini_slots WHERE id = ?")
         .get(this.slotId);
-      if (!existing || existing.account_tier !== clean || existing.account_tier_source !== safeSource) {
+      if (!existing || existing.account_tier !== clean || existing.account_tier_source !== AUTHORITATIVE_TIER_SOURCE) {
         changed = true;
       }
-      this.pool?.db
-        ?.prepare?.(
-          "UPDATE gemini_slots SET account_tier = ?, account_tier_source = ?, account_tier_raw = ?, account_tier_updated_at = ? WHERE id = ?"
-        )
-        .run(clean, safeSource, safeRaw, nowMs, this.slotId);
+      try {
+        this.pool?.db
+          ?.prepare?.(
+            "UPDATE gemini_slots SET account_tier = ?, account_tier_source = ?, account_tier_raw = ?, account_tier_updated_at = ?, account_tier_account = ? WHERE id = ?"
+          )
+          .run(clean, AUTHORITATIVE_TIER_SOURCE, safeRaw, nowMs, acctHash, this.slotId);
+      } catch {
+        this.pool?.db
+          ?.prepare?.(
+            "UPDATE gemini_slots SET account_tier = ?, account_tier_source = ?, account_tier_raw = ?, account_tier_updated_at = ? WHERE id = ?"
+          )
+          .run(clean, AUTHORITATIVE_TIER_SOURCE, safeRaw, nowMs, this.slotId);
+      }
     } catch {}
     if (changed) {
       try {
         console.info("[tier] resolved", {
           slotId: this.slotId,
-          prevTier: existingTierForLog(prevTier),
+          prevTier: prevTier || "",
           nextTier: clean,
-          source: safeSource,
+          source: AUTHORITATIVE_TIER_SOURCE,
           raw: safeRaw,
         });
       } catch {}
     }
-    function existingTierForLog(v) {
-      return v || "";
-    }
-  }
-
-  _setExplicitTier(rawTier, raw = "") {
-    const clean = normalizeAccountTier(rawTier);
-    if (!clean) return "";
-    const now = this.pool.nowFn();
-    this.cachedGoogleProfile.tier = clean;
-    this.cachedGoogleProfile.tierAt = now;
-    const hasFreshUsage = Boolean(
-      normalizeAccountTier(this.cachedGoogleProfile.usageTier || "") &&
-      this._isFreshSignal(this.cachedGoogleProfile.usageTierAt)
-    );
-    if (!hasFreshUsage) {
-      this.cachedGoogleProfile.seededTier = "";
-      this.cachedGoogleProfile.seededTierSource = "";
-      this.cachedGoogleProfile.seededTierRaw = "";
-      this.cachedGoogleProfile.seededTierAt = 0;
-      this._persistAccountTier(clean, { authoritative: true, source: "badge", raw: raw || rawTier });
-    } else {
-      this._syncHealthTierDisplay(this.getAccountTier());
-    }
-    return clean;
-  }
-
-  _setUsageTier(rawTier, raw = "") {
-    const clean = normalizeAccountTier(rawTier);
-    if (!clean) return "";
-    const now = this.pool.nowFn();
-    this.cachedGoogleProfile.usageTier = clean;
-    this.cachedGoogleProfile.usageTierAt = now;
-    this.cachedGoogleProfile.seededTier = "";
-    this.cachedGoogleProfile.seededTierSource = "";
-    this.cachedGoogleProfile.seededTierRaw = "";
-    this.cachedGoogleProfile.seededTierAt = 0;
-    // Always persist /usage's own clean tier (never getAccountTier() which may hold a stale badge).
-    this._persistAccountTier(clean, { authoritative: true, source: "usage", raw: raw || rawTier });
     return clean;
   }
 
   clearAccountTierCache({ clearDb = false } = {}) {
-    this.cachedGoogleProfile = {
-      ...(this.cachedGoogleProfile || {}),
+    this._tierState = {
       tier: "",
-      tierAt: 0,
-      usageTier: "",
-      usageTierAt: 0,
-      seededTier: "",
-      seededTierSource: "",
-      seededTierRaw: "",
-      seededTierAt: 0,
+      source: "",
+      raw: "",
+      updatedAt: 0,
+      accountHash: "",
     };
+    this._lastUsageProbeAt = 0;
     this._lastScrapedModels = null;
     this._lastScrapedModelsAt = 0;
     this.lastModels = null;
@@ -1508,15 +1487,28 @@ export class GeminiSlotRuntime {
     if (this.lastHealth && typeof this.lastHealth === "object") {
       this.lastHealth.googleTier = "";
       this.lastHealth.accountTier = "";
+      this.lastHealth.availableModels = modelsForTier("");
     }
     if (clearDb) {
       try {
         this.pool?.db
           ?.prepare?.(
-            "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0 WHERE id = ?"
+            "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0, account_tier_account = '' WHERE id = ?"
           )
           .run(this.slotId);
-      } catch {}
+      } catch {
+        try {
+          this.pool?.db
+            ?.prepare?.(
+              "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0 WHERE id = ?"
+            )
+            .run(this.slotId);
+        } catch {
+          try {
+            this.pool?.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ?").run(this.slotId);
+          } catch {}
+        }
+      }
     }
   }
 
@@ -3866,7 +3858,6 @@ export class GeminiSlotRuntime {
             bodyText
           );
         const nameEl = document.querySelector(".mavatar-user-name, bard-sidenav .user-name");
-        const tierText = "";
         const avatarImg =
           document.querySelector(
             'img[src*="googleusercontent.com/a/"], img[src*="googleusercontent.com/ogw/"], img.mavatar-image[src*="googleusercontent.com"], a[aria-label*="Google Account"] img[src*="googleusercontent.com"], a[aria-label*="Google 账号"] img[src*="googleusercontent.com"], img.gb_Q[src*="googleusercontent.com"]'
@@ -3891,7 +3882,6 @@ export class GeminiSlotRuntime {
           googleAccount: acctLabel,
           hasAuthGateText,
           displayName: (nameEl?.textContent || "").trim(),
-          tier: tierText,
           avatarUrl,
           currentModel,
         };
@@ -3913,8 +3903,15 @@ export class GeminiSlotRuntime {
     if (signedIn) {
       this.consecutiveFailures = 0;
       const prevAcctId = normalizeGoogleAccountIdentity(this.lastHealth?.googleAccount);
-      const nextAcctId = normalizeGoogleAccountIdentity(domInfo.googleAccount || authClass.googleAccount);
-      if (prevAcctId && nextAcctId && prevAcctId !== nextAcctId) {
+      const nextAcctRaw = domInfo.googleAccount || authClass.googleAccount || "";
+      const nextAcctId = normalizeGoogleAccountIdentity(nextAcctRaw);
+      const nextAcctHash = hashGoogleAccountIdentity(nextAcctRaw);
+      const storedAcctHash = String(this._tierState?.accountHash || "");
+      const occupantChanged = Boolean(
+        (prevAcctId && nextAcctId && prevAcctId !== nextAcctId) ||
+        (storedAcctHash && nextAcctHash && storedAcctHash !== nextAcctHash)
+      );
+      if (occupantChanged) {
         this.clearAccountTierCache({ clearDb: true });
         this.cachedGoogleProfile.displayName = "";
         this.cachedGoogleProfile.avatarUrl = "";
@@ -3922,16 +3919,11 @@ export class GeminiSlotRuntime {
         this.cachedGoogleProfile.taskModeNegative = false;
         this.cachedGoogleProfile.taskModeNegativeAt = 0;
         this.invalidateConvCache(null);
+      } else if (nextAcctHash && this._tierState?.tier && !storedAcctHash) {
+        this._tierState.accountHash = nextAcctHash;
+        this._persistTierAccountHash(nextAcctHash);
       }
       if (domInfo.displayName) this.cachedGoogleProfile.displayName = domInfo.displayName;
-      const strictBadgeTier =
-        domInfo.tier ||
-        (typeof this.page?.evaluate === "function"
-          ? await this.page.evaluate(extractExplicitTierLabelInPage).catch(() => "")
-          : "");
-      if (strictBadgeTier && !/^\s*(upgrade|get|try|subscribe|explore)\b/i.test(strictBadgeTier) && !/升级|订阅/.test(strictBadgeTier)) {
-        this._setExplicitTier(strictBadgeTier, strictBadgeTier);
-      }
       if (domInfo.avatarUrl && isAllowedGoogleUrl(domInfo.avatarUrl)) {
         this.cachedGoogleProfile.avatarUrl = domInfo.avatarUrl;
       }
@@ -4160,10 +4152,7 @@ export class GeminiSlotRuntime {
           this._lastScrapedModels = scrapedModels;
           this._lastScrapedModelsAt = this.pool.nowFn();
         }
-        // Tier: explicit label scrape > /usage plan > live menu inference
-        // (capped at Pro) > cold-boot DB seed. Carbon in the menu is a
-        // locked upsell on Pro and must never infer Ultra, and inferred
-        // tiers are never persisted to SQLite.
+        // Single authoritative tier from /usage only; model menu NEVER infers or overrides tier.
         const accountTier = this.getAccountTier();
         const tierModels = filterModelsForTier(scrapedModels, accountTier);
         const result =
@@ -4258,8 +4247,14 @@ export class GeminiSlotRuntime {
       signedIn: Boolean(this.lastHealth.googleSignedIn),
       googleAccount: this.lastHealth.googleAccount || "",
       googleDisplayName: this.lastHealth.googleDisplayName || "",
-      googleTier: this.lastHealth.googleTier || accountTierLabel(this.getAccountTier()),
-      accountTier: this.getAccountTier(),
+      googleTier:
+        this.lastHealth.lastCheckedAt && !this.lastHealth.googleSignedIn
+          ? ""
+          : this.lastHealth.googleTier || accountTierLabel(this.getAccountTier()),
+      accountTier:
+        this.lastHealth.lastCheckedAt && !this.lastHealth.googleSignedIn
+          ? ""
+          : this.getAccountTier(),
       taskModeAvailable,
       taskModeNegative,
       taskModePolicy: this.taskModePolicy,
@@ -4285,6 +4280,7 @@ export class SlotPoolManager extends EventEmitter {
     this.setMaxListeners(100);
 
     this.db = options.db || defaultDb;
+    healLegacyAccountTierRows(this.db);
     this.configStore = createConfigStoreFromDb(this.db, {
       getConfig: options.getConfig || (options.db ? undefined : defaultGetConfig),
       setConfig: options.setConfig || (options.db ? undefined : defaultSetConfig),
@@ -4296,7 +4292,6 @@ export class SlotPoolManager extends EventEmitter {
     this.cookieTtlMs = clamp(options.cookieTtlMs ?? DEFAULT_COOKIE_SNAPSHOT_TTL_MS, 1000, 10 * 60_000);
     this.healthTtlMs = clamp(options.healthTtlMs ?? DEFAULT_HEALTH_CACHE_TTL_MS, 500, 5 * 60_000);
     this.modelsTtlMs = clamp(options.modelsTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS, 1000, 30 * 60_000);
-    this.tierSignalTtlMs = Math.max(1000, Number(options.tierSignalTtlMs ?? DEFAULT_TIER_SIGNAL_TTL_MS) || DEFAULT_TIER_SIGNAL_TTL_MS);
     const rawProbeDelay = options.postLoginTierProbeDelayMs;
     this.postLoginTierProbeDelayMs =
       rawProbeDelay !== undefined && rawProbeDelay !== null && Number.isFinite(Number(rawProbeDelay))
@@ -5697,7 +5692,7 @@ export class SlotPoolManager extends EventEmitter {
   async listSlotStatuses() {
     const rows = this.db.prepare("SELECT * FROM gemini_slots ORDER BY created_at ASC").all();
     const defaultProxy = normalizeProxyUrl(this.configStore.getConfig("default_proxy", DEFAULT_LOCAL_PROXY_URL));
-    return rows.map((row) => {
+    const list = rows.map((row) => {
       const rt = this.runtimes.get(row.id);
       if (rt && !rt.disposed) {
         rt.name = String(row.name || row.id);
@@ -5707,7 +5702,7 @@ export class SlotPoolManager extends EventEmitter {
         return rt.getStatusSnapshot();
       }
       const loginLocked = this.loginLocks.has(row.id);
-      const persistedTier = normalizeAccountTier(row.account_tier || "");
+      const persistedTier = readVerifiedTierFromRow(row);
       return {
         id: row.id,
         slotId: row.id,
@@ -5740,6 +5735,7 @@ export class SlotPoolManager extends EventEmitter {
         },
       };
     });
+    return sortSlotsByTier(list, (s) => s.accountTier);
   }
 
   async getAdminOverview() {
@@ -5853,11 +5849,11 @@ export class SlotPoolManager extends EventEmitter {
         try {
           await rt.checkHealth({ force: true }).catch(() => {});
           if (this._shuttingDown || rt.disposed || rt.isLoginLocked()) return;
-          await rt.getModels({ force: true }).catch(() => {});
-          if (this._shuttingDown || rt.disposed || rt.isLoginLocked()) return;
-          if (!rt._hasFreshAuthoritativeTier()) {
+          if (!rt.getAccountTier()) {
             await rt.getQuota({ refresh: true }).catch(() => {});
           }
+          if (this._shuttingDown || rt.disposed || rt.isLoginLocked()) return;
+          await rt.getModels({ force: true }).catch(() => {});
         } catch {}
       })();
     }, delayMs);
@@ -5870,9 +5866,24 @@ export class SlotPoolManager extends EventEmitter {
     if (!id) return;
     this._cancelPostLoginTierProbe(id);
     try {
-      this.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ? AND account_tier != ''")
+      this.db
+        ?.prepare?.(
+          "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0, account_tier_account = '' WHERE id = ?"
+        )
         .run(id);
-    } catch {}
+    } catch {
+      try {
+        this.db
+          ?.prepare?.(
+            "UPDATE gemini_slots SET account_tier = '', account_tier_source = '', account_tier_raw = '', account_tier_updated_at = 0 WHERE id = ?"
+          )
+          .run(id);
+      } catch {
+        try {
+          this.db?.prepare?.("UPDATE gemini_slots SET account_tier = '' WHERE id = ? AND account_tier != ''").run(id);
+        } catch {}
+      }
+    }
   }
 
   async resumeSlotAfterLogin(slotId, options = {}) {
@@ -5895,7 +5906,17 @@ export class SlotPoolManager extends EventEmitter {
       }
 
       if ((!rt || rt.disposed) && row && verifiedLogin) {
-        rt = new GeminiSlotRuntime({ ...row, account_tier: "" }, this);
+        rt = new GeminiSlotRuntime(
+          {
+            ...row,
+            account_tier: "",
+            account_tier_source: "",
+            account_tier_raw: "",
+            account_tier_updated_at: 0,
+            account_tier_account: "",
+          },
+          this
+        );
         this.runtimes.set(id, rt);
       }
 
@@ -5920,13 +5941,6 @@ export class SlotPoolManager extends EventEmitter {
           rt.cachedGoogleProfile.taskModeNegative = false;
           rt.cachedGoogleProfile.taskModeNegativeAt = 0;
 
-          if (verifiedLogin.googleTier) {
-            rt._setExplicitTier(verifiedLogin.googleTier, verifiedLogin.googleTier);
-          }
-          if (verifiedLogin.usageTier) {
-            rt._setUsageTier(verifiedLogin.usageTier, verifiedLogin.usageTierRaw || verifiedLogin.usageTier);
-          }
-
           const nowMs = this.nowFn();
           const checkedAtIso = String(verifiedLogin.checkedAt || new Date(nowMs).toISOString());
           const verifiedAccount = String(verifiedLogin.googleAccount || "").trim();
@@ -5936,6 +5950,12 @@ export class SlotPoolManager extends EventEmitter {
               : rt.lastHealth?.googleAccount && rt.lastHealth.googleAccount.toLowerCase() !== "not signed in"
                 ? rt.lastHealth.googleAccount
                 : "Google Account Active";
+          if (verifiedLogin.usageTier) {
+            rt.setUsageTier(verifiedLogin.usageTier, {
+              raw: verifiedLogin.usageTierRaw || verifiedLogin.usageTier,
+              accountId: nextAccount,
+            });
+          }
           const currentTier = rt.getAccountTier();
           rt.lastError = "";
           rt.consecutiveFailures = 0;
@@ -5953,7 +5973,7 @@ export class SlotPoolManager extends EventEmitter {
             lastCheckedAt: checkedAtIso,
             error: null,
           };
-          if (!rt._hasFreshAuthoritativeTier() && options?.skipTierProbe !== true) {
+          if (!rt.getAccountTier() && options?.skipTierProbe !== true) {
             this._schedulePostLoginTierProbe(id);
           }
         } else {
@@ -6359,7 +6379,7 @@ export class SlotPoolManager extends EventEmitter {
       if (this._shuttingDown || !rt || rt.disposed || !rt.enabled || rt.isLoginLocked()) continue;
       if (rt.busy || rt.queueDepth > 0) continue;
       if (!rt.lastHealth?.googleSignedIn) continue;
-      if (rt._quotaAt > 0 && now - rt._quotaAt < staleThresholdMs) continue;
+      if (rt.getAccountTier() && rt._quotaAt > 0 && now - rt._quotaAt < staleThresholdMs) continue;
       tasks.push(rt.getQuota({ refresh: true, allowColdLaunch: false, maxAgeMs: staleThresholdMs }).catch(() => {}));
     }
     if (tasks.length) {
@@ -6388,9 +6408,9 @@ export class SlotPoolManager extends EventEmitter {
         const health = await rt.checkHealth({ force: true });
         // Pre-warm models & sidebar conversations right after boot so first visitor loads in <20ms
         await rt.getModels({ force: false }).catch(() => {});
-        // Warm up quota for ALL signed-in slots whose persisted quota is missing or >5m stale
-        // (no longer gated on !_hasFreshAuthoritativeTier()). Concurrency is capped globally by _acquireQuotaPermit().
-        if (health?.googleSignedIn && (!rt._quotaAt || this.nowFn() - rt._quotaAt > staleThresholdMs)) {
+        // Warm up quota + authoritative /usage tier for ALL signed-in slots whose quota is
+        // missing/stale OR whose verified /usage tier is still unknown (e.g. after legacy self-heal).
+        if (health?.googleSignedIn && (!rt.getAccountTier() || !rt._quotaAt || this.nowFn() - rt._quotaAt > staleThresholdMs)) {
           void rt.getQuota({ refresh: true, maxAgeMs: staleThresholdMs }).catch(() => {});
         }
         const listRes = await this.modules.conversations.listConversations(rt, { limit: 40 }).catch(() => null);
@@ -6422,14 +6442,20 @@ export class SlotPoolManager extends EventEmitter {
   }
 
   // Synchronous tier lookup for request-time model coercion. Unknown
-  // tier ("") never grants Carbon. Falls back to persisted SQLite tier on
-  // cold runtimes before models/profile have been scraped.
+  // tier ("") never grants Neon or Carbon. For cold runtimes, only trusts
+  // verified DB rows with account_tier_source === "usage".
   getSlotTier(slotId) {
     const rt = this.runtimes.get(slotId);
-    const liveTier = rt && typeof rt.getAccountTier === "function" ? rt.getAccountTier() : "";
-    if (liveTier) return liveTier;
+    if (rt) {
+      if (rt.lastHealth && rt.lastHealth.lastCheckedAt !== null && rt.lastHealth.lastCheckedAt !== undefined && rt.lastHealth.googleSignedIn === false) {
+        return "";
+      }
+      if (typeof rt.getAccountTier === "function") {
+        return normalizeAccountTier(rt.getAccountTier());
+      }
+    }
     try {
-      return normalizeAccountTier(this.getSlotRow(slotId)?.account_tier || "");
+      return readVerifiedTierFromRow(this.getSlotRow(slotId));
     } catch {
       return "";
     }

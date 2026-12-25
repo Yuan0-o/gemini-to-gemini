@@ -884,7 +884,7 @@ test("Task toggle detector: handles <gem-icon>, .google-symbols, <nav>, disabled
   }
 });
 
-test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable, reloadSlots syncs policy + clears stale negative, getSlotTier falls back to DB", async () => {
+test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable, reloadSlots syncs policy + clears stale negative, getSlotTier falls back to verified DB only", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`
     CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -897,6 +897,10 @@ test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable,
       task_mode_policy TEXT NOT NULL DEFAULT 'auto',
       task_takeover_policy TEXT NOT NULL DEFAULT 'dedicated_only',
       account_tier TEXT NOT NULL DEFAULT '',
+      account_tier_source TEXT NOT NULL DEFAULT '',
+      account_tier_raw TEXT NOT NULL DEFAULT '',
+      account_tier_updated_at INTEGER NOT NULL DEFAULT 0,
+      account_tier_account TEXT NOT NULL DEFAULT '',
       profile_dir TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT ''
@@ -906,13 +910,18 @@ test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable,
   const profileDir = path.join(tmpRoot, "p1");
   const cacheBaseDir = path.join(tmpRoot, "cache");
   db.prepare(
-    "INSERT INTO gemini_slots(id, name, enabled, task_mode_policy, task_takeover_policy, account_tier, profile_dir, created_at, updated_at) VALUES (?, ?, 1, 'auto', 'dedicated_only', 'pro', ?, '2026-01-01', '2026-01-01')"
+    "INSERT INTO gemini_slots(id, name, enabled, task_mode_policy, task_takeover_policy, account_tier, account_tier_source, profile_dir, created_at, updated_at) VALUES (?, ?, 1, 'auto', 'dedicated_only', 'pro', 'usage', ?, '2026-01-01', '2026-01-01')"
   ).run("slot-1", "Slot 1", profileDir);
+  db.prepare(
+    "INSERT INTO gemini_slots(id, name, enabled, task_mode_policy, task_takeover_policy, account_tier, account_tier_source, profile_dir, created_at, updated_at) VALUES (?, ?, 1, 'auto', 'dedicated_only', 'pro', '', ?, '2026-01-01', '2026-01-01')"
+  ).run("slot-unverified", "Slot Unverified", profileDir);
 
   const pool = createSlotPool({ db, cacheBaseDir });
   try {
-    // Cold runtime tier lookup falls back to SQLite account_tier
-    assert.equal(pool.getSlotTier("slot-1"), "pro", "cold slot must fall back to DB account_tier");
+    // Cold runtime tier lookup falls back to verified SQLite account_tier (source='usage')
+    assert.equal(pool.getSlotTier("slot-1"), "pro", "cold slot must fall back to verified DB account_tier");
+    // Unverified legacy row (source='') self-heals to ''
+    assert.equal(pool.getSlotTier("slot-unverified"), "", "unverified DB tier must not be trusted");
 
     const rt = pool.getSlotRuntime("slot-1");
     rt.lastHealth.googleSignedIn = true;
@@ -926,8 +935,8 @@ test("SlotPoolManager: taskModePolicy=enabled forces effectiveTaskModeAvailable,
     assert.equal(Boolean(rt.cachedGoogleProfile.taskModeNegative), false);
     assert.equal(rt.effectiveTaskModeAvailable(true), true, "Pro slot stays available on passive zero-state miss");
 
-    // Simulate stale negative (e.g. from chat-only observation) on a free/unscraped slot
-    rt.cachedGoogleProfile.tier = "free";
+    // Simulate stale negative (e.g. from chat-only observation) on a free slot
+    rt.setUsageTier("free", { raw: "Usage limits (no paid plan badge)" });
     rt._applyTaskEvidence({ available: false, conclusive: true, hasChat: true, hasTask: false });
     assert.equal(rt.cachedGoogleProfile.taskModeNegative, true);
     assert.equal(rt.effectiveTaskModeAvailable(true), false);

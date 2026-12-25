@@ -331,8 +331,9 @@ export function createSlotPicker({
       }
 
       const tierText = accountTierLabel(slot.tier || "");
+      let tierBadge = null;
       if (tierText) {
-        const tierBadge = doc.createElement("span");
+        tierBadge = doc.createElement("span");
         tierBadge.className = "gem-ws-popover-tier-badge";
         tierBadge.setAttribute("data-account-tier", tierText.toLowerCase());
         tierBadge.textContent = tierText;
@@ -378,7 +379,18 @@ export function createSlotPicker({
       });
 
       listEl.appendChild(btn);
-      cards.push({ el: btn, subEl: sub, slot, target, disabledFlag, metaLabel: meta.label, locPrefix: loc ? `${loc} · ` : "" });
+      cards.push({
+        el: btn,
+        subEl: sub,
+        topRowEl: topRow,
+        trailingEl: trailing,
+        tierBadgeEl: tierBadge,
+        slot,
+        target,
+        disabledFlag,
+        metaLabel: meta.label,
+        locPrefix: loc ? `${loc} · ` : "",
+      });
     }
 
     syncCardStates();
@@ -454,20 +466,50 @@ export function createSlotPicker({
     searchInput.disabled = busy;
   }
 
-  function setSlots(nextSlots, { selectedTarget: nextSelected } = {}) {
-    currentSlots = Array.isArray(nextSlots) ? nextSlots.map((s) => ({ ...s })) : [];
+  function setSlots(nextSlots, { selectedTarget: nextSelected, silent = false } = {}) {
+    const normalizedNext = Array.isArray(nextSlots) ? nextSlots.map((s) => ({ ...s })) : [];
+    const hadFocus = Boolean(
+      doc?.activeElement &&
+      cards.some((c) => c.el === doc.activeElement)
+    );
+    currentSlots = normalizedNext;
     selected = resolveInitialSelection(nextSelected !== undefined ? nextSelected : selected);
     renderCards();
-    onSelect?.(selected, currentSlots.find((s) => String(s.target || "") === selected) || null);
+    if (hadFocus) {
+      focusSelected();
+    }
+    if (!silent) {
+      onSelect?.(selected, currentSlots.find((s) => String(s.target || "") === selected) || null);
+    }
   }
 
-  function updateSlotQuota(target, quota, status = "") {
+  function syncSlotsIfOrderOrTierChanged(nextSlots) {
+    const list = Array.isArray(nextSlots) ? nextSlots : [];
+    if (!list.length) return false;
+    const sameOrderAndTiers =
+      list.length === currentSlots.length &&
+      list.every((s, idx) => {
+        const cur = currentSlots[idx];
+        return (
+          cur &&
+          String(cur.target || "") === String(s?.target || "") &&
+          String(cur.tier || "") === String(s?.tier || "") &&
+          String(cur.status || "") === String(s?.status || "")
+        );
+      });
+    if (sameOrderAndTiers) return false;
+    setSlots(list, { selectedTarget: selected, silent: true });
+    return true;
+  }
+
+  function updateSlotQuota(target, quota, status = "", tier = undefined) {
     const cleanTarget = String(target || "").trim();
     if (!cleanTarget) return;
     const slotObj = currentSlots.find((s) => String(s.target || "") === cleanTarget);
     if (slotObj) {
       if (quota !== undefined && quota !== null) slotObj.quota = quota;
       if (status) slotObj.quotaStatus = status;
+      if (tier !== undefined) slotObj.tier = String(tier || "");
     }
     const card = cards.find((c) => c.target === cleanTarget);
     if (!card?.subEl) return;
@@ -478,9 +520,29 @@ export function createSlotPicker({
       (card.locPrefix || "") + (card.metaLabel || "") + (qSummary.text ? ` · ${qSummary.text}` : "");
     card.subEl.classList.toggle("is-quota-exhausted", Boolean(qSummary.exhausted));
     card.subEl.classList.toggle("is-quota-stale", Boolean(qSummary.stale));
+    if (tier !== undefined) {
+      const nextTierText = accountTierLabel(tier || "");
+      if (nextTierText) {
+        if (!card.tierBadgeEl) {
+          const badge = doc.createElement("span");
+          badge.className = "gem-ws-popover-tier-badge";
+          card.trailingEl?.appendChild?.(badge);
+          if (card.trailingEl && card.topRowEl && card.trailingEl.parent !== card.topRowEl && !card.trailingEl.parentNode) {
+            card.topRowEl.appendChild(card.trailingEl);
+          }
+          card.tierBadgeEl = badge;
+        }
+        card.tierBadgeEl.setAttribute("data-account-tier", nextTierText.toLowerCase());
+        card.tierBadgeEl.textContent = nextTierText;
+      } else if (card.tierBadgeEl) {
+        card.tierBadgeEl.remove?.();
+        card.tierBadgeEl = null;
+      }
+    }
     if (card.slot) {
       if (quota !== undefined && quota !== null) card.slot.quota = quota;
       if (status) card.slot.quotaStatus = status;
+      if (tier !== undefined) card.slot.tier = String(tier || "");
     }
   }
 
@@ -517,6 +579,7 @@ export function createSlotPicker({
     focusSelected,
     setBusy,
     setSlots,
+    syncSlotsIfOrderOrTierChanged,
     updateSlotQuota,
     setQuotaChecking,
     updateScrollableState,

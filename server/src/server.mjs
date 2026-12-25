@@ -25,6 +25,7 @@ import { createMediaStreamRelay } from "./media-stream-relay.mjs";
 import { createUploadStreamRelay } from "./upload-stream-relay.mjs";
 import { getUserAssetStore } from "./user-asset-store.mjs";
 import { slotPool } from "./slot-pool.mjs";
+import { normalizeAccountTier, readVerifiedTierFromRow, sortSlotsByTier } from "./model-tier.mjs";
 import { assignSlotNicknames, slotNickname } from "./slot-nickname.mjs";
 import { SlotLoginManager } from "./slot-login-wizard.mjs";
 import { createWorkspaceRouter } from "./workspace-routes.mjs";
@@ -58,12 +59,6 @@ const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 12;
 const SLOT_SWITCH_WINDOW_MS = 60 * 1000;
 const SLOT_SWITCH_MAX_PER_MIN = 20;
-const VALID_TIERS = new Set(["free", "plus", "pro", "ultra"]);
-
-function normalizeSafeTier(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  return VALID_TIERS.has(s) ? s : "";
-}
 
 export async function probeNativeX11Readiness({
   env = process.env,
@@ -330,7 +325,7 @@ export function createServerRuntime({
           nodeName: String(node?.name || entry.remoteNodeId),
           enabled,
           status,
-          tier: normalizeSafeTier(remoteSlot?.tier || ""),
+          tier: normalizeAccountTier(remoteSlot?.tier || ""),
           isDefault: Boolean(entry.isDefault),
           isActive: Boolean(activeClean && activeClean === entry.target),
           lastUsedAt: Number(entry.lastUsedAt || 0),
@@ -377,14 +372,17 @@ export function createServerRuntime({
           // "Google sign-in needed".
           status = "signin";
         }
-        const rawTier =
-          status === "signin"
-            ? ""
-            : (typeof rt?.getAccountTier === "function" ? rt.getAccountTier() : "") ||
-              rt?.lastHealth?.googleTier ||
-              rt?.cachedGoogleProfile?.tier ||
-              (!rt ? slotRow?.account_tier : "") ||
-              "";
+        let resolvedTier = "";
+        if (status !== "signin") {
+          if (rt && typeof rt.getAccountTier === "function") {
+            resolvedTier = normalizeAccountTier(rt.getAccountTier());
+          } else if (!rt) {
+            resolvedTier =
+              typeof slotPoolInstance?.getSlotTier === "function"
+                ? normalizeAccountTier(slotPoolInstance.getSlotTier(entry.localSlotId))
+                : readVerifiedTierFromRow(slotRow);
+          }
+        }
         out.push({
           target: entry.target,
           name: String(slotRow?.name || entry.localSlotId || ""),
@@ -393,7 +391,7 @@ export function createServerRuntime({
           nodeName: "",
           enabled,
           status,
-          tier: normalizeSafeTier(rawTier),
+          tier: resolvedTier,
           isDefault: Boolean(entry.isDefault),
           isActive: Boolean(activeClean && activeClean === entry.target),
           lastUsedAt: Number(entry.lastUsedAt || 0),
@@ -418,7 +416,7 @@ export function createServerRuntime({
       // admin-chosen infrastructure label, not account-identifying.
       out.forEach((slot, i) => { slot.name = nicks[i]; slot.description = ""; if (!slot.isRemote) slot.nodeName = ""; });
     }
-    return out;
+    return sortSlotsByTier(out, (s) => s.tier);
   }
 
   function activeSlotTargetForNick(req) {
@@ -1009,15 +1007,19 @@ export function createServerRuntime({
               ? String(account.name || account.displayName || "")
               : "";
           const rtInst = getLocalSlotRuntimeWithoutCreate(row.id);
-          const rawTier =
-            rtInst && !googleSignedIn
-              ? ""
-              : (typeof rtInst?.getAccountTier === "function" ? rtInst.getAccountTier() : "") ||
-                rt.accountTier ||
-                rt.tier ||
-                rt.health?.googleTier ||
-                (!rtInst ? row.account_tier : "") ||
-                "";
+          let resolvedTier = "";
+          if (!rtInst || googleSignedIn) {
+            if (rtInst && typeof rtInst.getAccountTier === "function") {
+              resolvedTier = normalizeAccountTier(rtInst.getAccountTier());
+            } else if (!rtInst) {
+              resolvedTier =
+                typeof slotPoolInstance?.getSlotTier === "function"
+                  ? normalizeAccountTier(slotPoolInstance.getSlotTier(row.id))
+                  : readVerifiedTierFromRow(row);
+            } else {
+              resolvedTier = normalizeAccountTier(rt.accountTier || rt.tier || "");
+            }
+          }
           return {
             id: row.id,
             slotId: row.id,
@@ -1028,19 +1030,20 @@ export function createServerRuntime({
             googleSignedIn,
             googleEmail,
             googleDisplayName,
-            tier: normalizeSafeTier(rawTier),
+            tier: resolvedTier,
             effectiveProxy: maskProxyUrl(normalizeProxyUrl(row.proxy_override || defaultProxy)),
             busy: Boolean(rt.busy),
             queueDepth: Math.max(0, Number(rt.queueDepth ?? rt.queued ?? 0) || 0),
           };
         });
+        const sortedSlots = sortSlotsByTier(slots, (s) => s.tier);
         res.json({
           ok: true,
           nodeType: "slave",
           service: "gemini-native-relay-platform",
           proxy: maskProxyUrl(defaultProxy),
           proxyReachable: Boolean(proxyReachable),
-          slots,
+          slots: sortedSlots,
         });
       } catch (err) {
         res.status(500).json({
@@ -1384,22 +1387,26 @@ export function createServerRuntime({
         if (!rt?.getQuota) return;
 
         const existingAt = Number(rt._quotaAt || 0);
-        const needsRefresh = !rt._quota || !existingAt || nowMs - existingAt >= 60_000;
+        const currentTier = typeof rt.getAccountTier === "function" ? normalizeAccountTier(rt.getAccountTier()) : "";
+        const needsRefresh = !rt._quota || !existingAt || nowMs - existingAt >= 60_000 || !currentTier;
         if (!needsRefresh) return;
 
-        sendSse("slot_quota", { target: entry.target, status: "pending", quota: formatQuotaPayload(rt._quota, existingAt, "ok") });
+        sendSse("slot_quota", { target: entry.target, status: "pending", quota: formatQuotaPayload(rt._quota, existingAt, "ok"), tier: currentTier });
         try {
           const q = await rt.getQuota({ refresh: true, maxAgeMs: 60_000, timeoutMs: 25_000 });
           if (closed) return;
           const payload = formatQuotaPayload(q, rt._quotaAt || 0, q?.status || rt._quotaStatus || "ok");
           const status = payload?.status || q?.status || rt._quotaStatus || "error";
-          sendSse("slot_quota", { target: entry.target, status, quota: payload });
+          const nextTier = typeof rt.getAccountTier === "function" ? normalizeAccountTier(rt.getAccountTier()) : "";
+          sendSse("slot_quota", { target: entry.target, status, quota: payload, tier: nextTier });
         } catch {
           if (closed) return;
+          const nextTier = typeof rt.getAccountTier === "function" ? normalizeAccountTier(rt.getAccountTier()) : "";
           sendSse("slot_quota", {
             target: entry.target,
             status: "error",
             quota: formatQuotaPayload(rt._quota, rt._quotaAt || 0, "error"),
+            tier: nextTier,
           });
         }
       });
@@ -1443,7 +1450,8 @@ export function createServerRuntime({
             null;
           const payload = formatQuotaPayload(rt?._quota, rt?._quotaAt || 0, rt?._quotaStatus || "ok");
           if (payload) quotas[entry.target] = payload;
-          if (rt?.getQuota && (!rt._quota || !rt._quotaAt || nowMs - rt._quotaAt >= 60_000)) {
+          const currentTier = typeof rt?.getAccountTier === "function" ? normalizeAccountTier(rt.getAccountTier()) : "";
+          if (rt?.getQuota && (!rt._quota || !rt._quotaAt || nowMs - rt._quotaAt >= 60_000 || !currentTier)) {
             void rt.getQuota({ refresh: true, maxAgeMs: 60_000, timeoutMs: 25_000 }).catch(() => {});
           }
         }

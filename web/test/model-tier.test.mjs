@@ -1,58 +1,72 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import * as webModelTier from "../src/core/model-tier.js";
 import {
+  TIER_SORT_RANK,
   accountTierLabel,
   allowedModelIdsForTier,
   coerceModelForTier,
-  inferTierFromModels,
   normalizeAccountTier,
-  resolveAccountTier,
+  sortSlotsByTier,
+  tierSortRank,
 } from "../src/core/model-tier.js";
 import { DEFAULT_COMPOSER_MODELS, THINKING_LEVEL_OPTIONS, resolveAvailableModels } from "../src/features/composer.js";
 
-test("tier matrix: Free=Auto, Plus=+Helium, Pro=+Neon, Ultra=+Carbon", () => {
+test("client model-tier never exports menu inference (single server->UI tier)", () => {
+  assert.equal("inferTierFromModels" in webModelTier, false);
+  assert.equal("resolveAccountTier" in webModelTier, false);
+});
+
+test("tier matrix: Free=Auto, Plus=+Helium, Pro=+Neon, Ultra=+Carbon, Unknown fails closed (no Neon/Carbon)", () => {
   assert.deepEqual(allowedModelIdsForTier("free"), ["auto"]);
   assert.deepEqual(allowedModelIdsForTier("plus"), ["auto", "helium"]);
   assert.deepEqual(allowedModelIdsForTier("pro"), ["auto", "helium", "neon"]);
   assert.deepEqual(allowedModelIdsForTier("ultra"), ["auto", "helium", "neon", "carbon"]);
-  // Unknown tier never grants Carbon.
-  assert.deepEqual(allowedModelIdsForTier(""), ["auto", "helium", "neon"]);
-  assert.deepEqual(allowedModelIdsForTier("bogus"), ["auto", "helium", "neon"]);
+  // Unknown tier NEVER grants Neon or Carbon.
+  assert.deepEqual(allowedModelIdsForTier(""), ["auto", "helium"]);
+  assert.deepEqual(allowedModelIdsForTier("bogus"), ["auto", "helium"]);
 });
 
-test("tier label parsing incl. Chinese variants", () => {
+test("tier label parsing incl. Chinese variants and upsell rejection", () => {
   assert.equal(normalizeAccountTier("Google AI Pro"), "pro");
   assert.equal(normalizeAccountTier("Google AI Pro (Free trial)"), "pro");
   assert.equal(normalizeAccountTier("Google AI Pro · 免费试用"), "pro");
   assert.equal(normalizeAccountTier("Google One AI Premium"), "pro");
   assert.equal(normalizeAccountTier("Gemini Advanced"), "pro");
+  assert.equal(normalizeAccountTier("Google AI Pro · Upgrade to Ultra"), "pro");
   assert.equal(normalizeAccountTier("Ultra"), "ultra");
   assert.equal(normalizeAccountTier("Plus"), "plus");
   assert.equal(normalizeAccountTier("免费版"), "free");
   assert.equal(normalizeAccountTier(""), "");
   assert.equal(normalizeAccountTier("Saga"), "");
+  // Upsell/pricing strings never normalize to a paid tier
+  assert.equal(normalizeAccountTier("Get Pro"), "");
+  assert.equal(normalizeAccountTier("Get 2x more usage with AI Plus"), "");
+  assert.equal(normalizeAccountTier("Upgrade to Google AI Pro"), "");
+  assert.equal(normalizeAccountTier("$4.99/month"), "");
 });
 
-test("menu inference + label wins", () => {
-  assert.equal(inferTierFromModels([{ id: "auto" }]), "free");
-  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }]), "plus");
-  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }]), "pro");
-  // Carbon in the menu is a locked upsell on Pro; never infer Ultra.
-  assert.equal(
-    inferTierFromModels([{ id: "auto" }, { id: "helium" }, { id: "neon" }, { id: "carbon" }]),
-    "pro",
-  );
-  assert.equal(inferTierFromModels([{ id: "carbon" }]), "");
-  assert.equal(normalizeAccountTier("Google AI Pro · Upgrade to Ultra"), "pro");
-  assert.equal(resolveAccountTier("Pro", [{ id: "carbon" }]), "pro");
-  assert.equal(resolveAccountTier("", [{ id: "neon" }]), "pro");
+test("sortSlotsByTier orders Ultra > Pro > Plus > Free > Unknown stably", () => {
+  assert.deepEqual(TIER_SORT_RANK, { ultra: 0, pro: 1, plus: 2, free: 3, "": 4 });
+  assert.equal(tierSortRank("pro") < tierSortRank("free"), true);
+  assert.equal(tierSortRank("free") < tierSortRank(""), true);
+  const ordered = sortSlotsByTier([
+    { target: "f1", tier: "free" },
+    { target: "u1", tier: "" },
+    { target: "p1", tier: "pro" },
+    { target: "f2", tier: "free" },
+    { target: "p2", tier: "pro" },
+  ]);
+  assert.deepEqual(ordered.map((s) => s.target), ["p1", "p2", "f1", "f2", "u1"]);
 });
 
 test("coercion: over-tier models fall back to Auto", () => {
   assert.equal(coerceModelForTier("carbon", "pro"), "auto");
   assert.equal(coerceModelForTier("carbon", "ultra"), "carbon");
   assert.equal(coerceModelForTier("neon", "plus"), "auto");
+  assert.equal(coerceModelForTier("neon", ""), "auto");
+  assert.equal(coerceModelForTier("carbon", ""), "auto");
   assert.equal(coerceModelForTier("helium", "free"), "auto");
   assert.equal(coerceModelForTier("neon", "pro"), "neon");
   assert.equal(coerceModelForTier("", "pro"), "");
@@ -72,6 +86,7 @@ test("resolveAvailableModels filters by tier and fills catalog entries", () => {
     resolveAvailableModels(all, "chat", "ultra").map((m) => m.id),
     ["auto", "helium", "neon", "carbon"],
   );
+  assert.deepEqual(resolveAvailableModels(all, "chat", "").map((m) => m.id), ["auto", "helium"]);
   assert.deepEqual(resolveAvailableModels([], "chat", "pro").map((m) => m.id), ["auto", "helium", "neon"]);
   const carbon = resolveAvailableModels([], "chat", "ultra").find((m) => m.id === "carbon");
   assert.equal(carbon.triggerLabel, "Carbon");
@@ -98,7 +113,6 @@ test("legacy hydrogen aliases to helium (catalog, coercion, menu)", () => {
   assert.equal(coerceModelForTier("hydrogen", "plus"), "helium");
   assert.equal(coerceModelForTier("4 Hydrogen", "pro"), "helium");
   assert.equal(coerceModelForTier("hydrogen", "free"), "auto");
-  assert.equal(inferTierFromModels([{ id: "auto" }, { id: "hydrogen" }]), "plus");
   const models = resolveAvailableModels(
     [{ id: "hydrogen", label: "Hydrogen", triggerLabel: "Hydrogen" }],
     "chat",
@@ -121,6 +135,7 @@ test("sidebar footer tier label reflects slot Google plan; unlock matches tier",
   assert.equal(accountTierLabel("plus"), "Plus");
   assert.equal(accountTierLabel("pro"), "Pro");
   assert.equal(accountTierLabel("ultra"), "Ultra");
+  assert.equal(accountTierLabel(""), "");
   assert.deepEqual(allowedModelIdsForTier("free"), ["auto"]);
   assert.deepEqual(allowedModelIdsForTier("plus"), ["auto", "helium"]);
   assert.deepEqual(allowedModelIdsForTier("pro"), ["auto", "helium", "neon"]);
